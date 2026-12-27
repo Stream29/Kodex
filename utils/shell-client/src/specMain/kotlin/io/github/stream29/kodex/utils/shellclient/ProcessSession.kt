@@ -21,8 +21,11 @@ public data class RawProcessCommand(
     public val environment: Map<String, String> = emptyMap(),
     public val tty: Boolean = false,
     public val requireOutputAck: Boolean = false,
+    /** Opt into [InteractiveStdout] from the first byte, independently of the stream type. */
+    public val interactiveOutput: Boolean = false,
 ) {
     init {
+        require(!interactiveOutput || !requireOutputAck) { "Interactive output cannot require continuous output ACKs." }
         require(executable.isNotBlank() && '\u0000' !in executable && argv.none { '\u0000' in it }) {
             "An executable must be nonblank and process arguments must not contain NUL."
         }
@@ -74,7 +77,7 @@ public interface ProcessSession : AutoCloseable {
      */
     public suspend fun closeStdin()
 
-    /** Bounded, non-destructive merged standard output and standard error buffer. */
+    /** Merged stdout/stderr. An [InteractiveStdout] when [RawProcessCommand.interactiveOutput] was selected. */
     public val stdout: StdoutBuffer
 
     /**

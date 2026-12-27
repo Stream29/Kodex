@@ -3,10 +3,10 @@ package io.github.stream29.kodex.provider.catalog
 public enum class ProviderRejectionReason {
     CREDENTIAL_LABEL_CONFLICT,
     CREDENTIAL_NOT_FOUND,
+    FORBIDDEN,
     INVALID_REQUEST,
     INVALID_SETTINGS,
     OAUTH_BUSY,
-    PROVIDER_GENERATION_CONFLICT,
     USAGE_RESET_NOT_AVAILABLE,
 }
 

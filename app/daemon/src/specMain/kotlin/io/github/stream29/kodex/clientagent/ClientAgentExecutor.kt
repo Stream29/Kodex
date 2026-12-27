@@ -3,6 +3,7 @@
 package io.github.stream29.kodex.clientagent
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentOperation
 import io.github.stream29.kodex.env.protocol.EnvironmentOperationResult
 import io.github.stream29.kodex.env.protocol.ExecutionCallId
@@ -50,10 +51,12 @@ public interface ClientAgentExecutor : AutoCloseable {
     public suspend fun cleanupDisconnected()
 
     /**
-     * Attaches the daemon's authenticated HTTP transport for terminal reports and file transfers.
+     * Binds the daemon's authenticated HTTP transport to its configured environment. The daemon
+     * verifies this identity against BackendWelcome before accepting any dispatch.
      * Executors that wrap another executor should forward this call to their delegate.
      */
     public fun attachTerminalReportHttpClient(
+        environmentId: EnvironmentId,
         httpClient: HttpClient,
         backendHttpBaseUrl: String,
         token: String,
@@ -96,6 +99,7 @@ public expect class DefaultClientAgentExecutor : ClientAgentExecutor {
     public override suspend fun cleanupDisconnected()
 
     public override fun attachTerminalReportHttpClient(
+        environmentId: EnvironmentId,
         httpClient: HttpClient,
         backendHttpBaseUrl: String,
         token: String,

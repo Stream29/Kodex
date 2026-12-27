@@ -8,11 +8,15 @@ import io.github.stream29.kodex.provider.llm.requireRetries
 internal const val GEMINI_PURE_DISPATCH = "Gemini:store=false"
 internal const val GEMINI_STORED_DISPATCH = "Gemini:store=true"
 
-// Old pending observations lack a store flag. Only explicit proof of a pure dispatch permits replay.
+// Both markers belong exclusively to foreground SSE sampling. Stored continuations
+// branch from an immutable parent. Never infer an old dispatch from current settings.
 internal fun SamplingEvidence.geminiRetries(): Int {
-    val pure = pending.values.all { it.outcome == "Gemini:DispatchPending" && it.reason == GEMINI_PURE_DISPATCH }
+    val replayable = pending.values.all {
+        (it.outcome == "Gemini:DispatchPending" || it.outcome == "Gemini:TransientFailure") &&
+            (it.reason == GEMINI_PURE_DISPATCH || it.reason == GEMINI_STORED_DISPATCH)
+    }
     return decide(
-        if (pure) RemoteEffectMutability.Pure else RemoteEffectMutability.Stateful,
+        if (replayable) RemoteEffectMutability.Pure else RemoteEffectMutability.Stateful,
         SAMPLING_MAX_RECOVERY_RETRIES,
     ).requireRetries("Gemini")
 }

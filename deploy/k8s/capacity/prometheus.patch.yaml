@@ -1,0 +1,14 @@
+spec:
+  template:
+    spec:
+      containers:
+        - name: prometheus
+          volumeMounts:
+            - name: expected-capacity
+              mountPath: /etc/prometheus/kodex-expected-capacity.yml
+              subPath: kodex-expected-capacity.yml
+              readOnly: true
+      volumes:
+        - name: expected-capacity
+          configMap:
+            name: kodex-expected-capacity

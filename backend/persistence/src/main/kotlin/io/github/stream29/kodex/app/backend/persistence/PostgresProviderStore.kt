@@ -17,10 +17,12 @@ import io.github.stream29.kodex.app.settings.contract.maxCapabilities
 import io.github.stream29.kodex.eventbus.postgres.normalizeToPostgresMicros
 import io.github.stream29.kodex.eventbus.postgres.instantWithTimeZone
 import io.github.stream29.kodex.identity.ResourceOwner
+import io.github.stream29.kodex.identity.ResourceScope
 import io.github.stream29.kodex.identity.UserContext
 import io.github.stream29.kodex.identity.isVisibleTo
+import io.github.stream29.kodex.identity.resolveResourceScopeTransfer
 import io.github.stream29.kodex.eventbus.postgres.pgClockTimestamp
-import io.github.stream29.kodex.eventbus.postgres.pgNotifyChannel
+import io.github.stream29.kodex.scheduler.postgres.hintAfterCommit
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.OpenAiSubscriptionPlan
 import io.github.stream29.kodex.openai.OpenAiSubscriptionTokens
@@ -43,23 +45,18 @@ import io.github.stream29.kodex.provider.validatePatch
 import io.github.stream29.kodex.rpc.models.OAuthTarget
 import io.github.stream29.kodex.rpc.models.OpenAiOAuthTarget
 import io.github.stream29.kodex.utils.redis.SharedRedisClient
-import java.security.MessageDigest
 import java.sql.Connection
 import java.sql.PreparedStatement
-import java.sql.SQLException
 import java.sql.Types
 import java.time.OffsetDateTime
 import java.time.ZoneOffset
-import java.util.HexFormat
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.days
 import kotlin.time.Duration.Companion.minutes
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.Instant
-import kotlin.time.TimeSource
 import kotlin.time.toKotlinInstant
 import kotlin.uuid.Uuid
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
@@ -67,7 +64,6 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
-import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
@@ -80,15 +76,15 @@ import org.jetbrains.exposed.v1.core.SortOrder
 import org.jetbrains.exposed.v1.core.Table
 import org.jetbrains.exposed.v1.core.and
 import org.jetbrains.exposed.v1.core.eq
+import org.jetbrains.exposed.v1.core.exists
+import org.jetbrains.exposed.v1.core.isNull
 import org.jetbrains.exposed.v1.core.or
-import org.jetbrains.exposed.v1.core.plus
 import org.jetbrains.exposed.v1.core.statements.UpdateBuilder
 import org.jetbrains.exposed.v1.jdbc.JdbcTransaction
 import org.jetbrains.exposed.v1.jdbc.insertReturning
 import org.jetbrains.exposed.v1.jdbc.select
 import org.jetbrains.exposed.v1.jdbc.selectAll
 import org.jetbrains.exposed.v1.jdbc.updateReturning
-import org.postgresql.PGConnection
 
 private val ProviderJson = Json {
     encodeDefaults = true
@@ -124,13 +120,18 @@ private object OwnedProvidersTable : Table("cloud_providers") {
     val lastRefreshAt = instantWithTimeZone("last_refresh_at").nullable()
     val health = text("health").default("active")
     val lastError = text("last_error").nullable()
-    val generation = long("generation").default(0L)
     val createdAt = instantWithTimeZone("created_at")
     val updatedAt = instantWithTimeZone("updated_at")
     override val primaryKey = PrimaryKey(id)
 
     fun owned(id: String, owner: ResourceOwner) = (this.id eq id) and (ownerKind eq owner.dbKind) and
         (tenantId eq owner.dbTenantId) and (userId eq owner.dbUserId)
+}
+
+/** bindResources already holds FOR SHARE on this row. Keep SQL failures visible to the transaction. */
+internal fun JdbcTransaction.readLockedSearchProvider(id: String, owner: ResourceOwner): StoredProvider {
+    val row = requireNotNull(OwnedProvidersTable.selectAll().where { OwnedProvidersTable.owned(id, owner) }.singleOrNull())
+    return credentialOperation("Decoding search provider") { row.toStoredProvider() }
 }
 
 private fun UpdateBuilder<*>.setOwner(owner: ResourceOwner) {
@@ -166,20 +167,7 @@ private const val RefreshStatusTerminalInvalid: String = "TERMINAL_INVALID"
 private const val RefreshStatusOutcomeUnknown: String = "OUTCOME_UNKNOWN"
 private val ProviderRefreshLeaseDuration: Duration = 2.minutes
 private const val ProviderRefreshRetentionDays: Long = 36_500L
-private const val ProviderListenMinPoolSize: Int = 4
-private const val ProviderListenSocketWaitMillis: Int = 1_000
-private val DefaultProviderListenReconnectDelay: Duration = 1.seconds
-private val DefaultProviderPollFallbackInterval: Duration = 1.seconds
 private val DefaultProviderFallbackResyncInterval: Duration = 30.seconds
-private val PostgresChannelNamePattern: Regex = Regex("[a-z_][a-z0-9_]{0,62}")
-
-/** Schema-scoped PostgreSQL `NOTIFY`/`LISTEN` channel for committed `cloud_providers` mutations. */
-public fun cloudProvidersChannel(schema: String): String {
-    val hash = HexFormat.of().formatHex(
-        MessageDigest.getInstance("SHA-256").digest(schema.encodeToByteArray()),
-    ).take(24)
-    return "kodex_providers_$hash"
-}
 
 @Serializable
 private data class ProviderRefreshContext(
@@ -204,140 +192,53 @@ private fun String?.platformState(): ProviderRefreshRow? = if (this != null && s
     ProviderJson.decodeFromString(ProviderRefreshRow.serializer(), removePrefix(PlatformRefreshPrefix))
 } else null
 
+/** Only disable periodic recovery when the consuming Manager runs its own resync loop. */
 public class PostgresProviderStore(
     private val database: PostgresDatabase,
     private val redis: SharedRedisClient? = null,
     private val namespace: String = "",
-    private val notifyChannel: String? = cloudProvidersChannel(database.schema),
     private val externalChanges: Flow<Unit>? = null,
-    private val reconnectDelay: Duration = DefaultProviderListenReconnectDelay,
-    private val pollFallbackInterval: Duration = DefaultProviderPollFallbackInterval,
     private val fallbackResyncInterval: Duration = DefaultProviderFallbackResyncInterval,
 ) : ProviderStore {
     init {
-        if (notifyChannel != null) {
-            require(notifyChannel.matches(PostgresChannelNamePattern)) {
-                "Invalid PostgreSQL notify channel name: '$notifyChannel'."
-            }
-        }
-        require(reconnectDelay.isFinite() && reconnectDelay.isPositive()) {
-            "reconnectDelay must be finite and positive: $reconnectDelay"
-        }
-        require(pollFallbackInterval.isFinite() && pollFallbackInterval.isPositive()) {
-            "pollFallbackInterval must be finite and positive: $pollFallbackInterval"
-        }
-        require(fallbackResyncInterval.isPositive()) {
-            "fallbackResyncInterval must be positive: $fallbackResyncInterval"
-        }
+        require(fallbackResyncInterval.isPositive())
     }
 
     override val changes: Flow<Unit> = flow {
-        if (externalChanges != null) {
-            emit(Unit)
-            coroutineScope {
-                val signals = Channel<Unit>(Channel.CONFLATED)
-                val forwarder = launch {
-                    try {
-                        externalChanges.collect { signals.trySend(Unit) }
-                    } finally {
-                        signals.close()
-                    }
-                }
-                try {
-                    while (currentCoroutineContext().isActive) {
-                        val received = if (fallbackResyncInterval.isFinite()) {
-                            withTimeoutOrNull(fallbackResyncInterval) { signals.receiveCatching() }
-                        } else {
-                            signals.receiveCatching()
+        emit(Unit)
+        coroutineScope {
+            val signals = Channel<Unit>(Channel.CONFLATED)
+            val forwarder = externalChanges?.let { changes ->
+                launch {
+                    var backoff = 1.seconds
+                    while (isActive) {
+                        try {
+                            changes.collect { signals.trySend(Unit) }
+                            break // A finite source must not close the periodic recovery path.
+                        } catch (_: Exception) {
+                            currentCoroutineContext().ensureActive()
+                            ProviderPersistenceLogger.warn { "Provider change stream interrupted; retrying." }
+                            signals.trySend(Unit)
+                            delay(backoff)
+                            backoff = minOf(30.seconds, backoff * 2)
                         }
-                        if (received != null && received.isClosed) break
-                        emit(Unit)
                     }
-                } finally {
-                    forwarder.cancel()
-                    signals.close()
                 }
             }
-            return@flow
-        }
-        val channel = notifyChannel
-        if (channel == null) {
-            if (!fallbackResyncInterval.isFinite()) return@flow
-            while (currentCoroutineContext().isActive) {
-                delay(fallbackResyncInterval)
-                emit(Unit)
-            }
-            return@flow
-        }
-        if (database.poolSize < ProviderListenMinPoolSize) {
-            ProviderPersistenceLogger.info {
-                "Provider PostgreSQL change listener using periodic polling (pool size ${database.poolSize} < $ProviderListenMinPoolSize)."
-            }
-            while (currentCoroutineContext().isActive) {
-                emit(Unit)
-                delay(pollFallbackInterval)
-            }
-            return@flow
-        }
-        while (currentCoroutineContext().isActive) {
             try {
-                listenForProviderChanges(channel) { emit(Unit) }
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (failure: Exception) {
-                currentCoroutineContext().ensureActive()
-                ProviderPersistenceLogger.warn(database.mapJdbcFailure(failure)) {
-                    "Provider PostgreSQL LISTEN interrupted; reconnecting with resync pulse."
-                }
-                emit(Unit)
-                delay(reconnectDelay)
-            }
-        }
-    }.flowOn(database.ioDispatcher)
-
-    private suspend fun listenForProviderChanges(
-        channel: String,
-        onSignal: suspend () -> Unit,
-    ) {
-        database.jdbcDataSource.connection.use { connection ->
-            connection.autoCommit = true
-            val pg = connection.unwrap(PGConnection::class.java)
-            var subscribed = false
-            try {
-                connection.createStatement().use { stmt ->
-                    stmt.execute("LISTEN $channel")
-                    subscribed = true
-                }
-                // Resync immediately after LISTEN so mutations committed before subscribe are not missed.
-                var lastEmit = TimeSource.Monotonic.markNow()
-                onSignal()
-                while (true) {
-                    currentCoroutineContext().ensureActive()
-                    val notifications = pg.getNotifications(ProviderListenSocketWaitMillis)
-                    val matched = !notifications.isNullOrEmpty() && notifications.any { it.name == channel }
-                    val fallbackDue = fallbackResyncInterval.isFinite() && lastEmit.elapsedNow() >= fallbackResyncInterval
-                    if (matched || fallbackDue) {
-                        lastEmit = TimeSource.Monotonic.markNow()
-                        onSignal()
-                    }
+                while (isActive) {
+                    withTimeoutOrNull(fallbackResyncInterval) { signals.receive() }
+                    emit(Unit)
                 }
             } finally {
-                if (subscribed) {
-                    try {
-                        connection.createStatement().use { stmt ->
-                            stmt.execute("UNLISTEN $channel")
-                        }
-                    } catch (_: SQLException) {
-                        // Connection may already be broken; closing returns or discards it.
-                    }
-                }
+                forwarder?.cancel()
+                signals.close()
             }
         }
     }
 
     private fun JdbcTransaction.notifyProvidersChanged() {
-        val channel = notifyChannel ?: return
-        pgNotifyChannel(channel)
+        hintAfterCommit(ConfigHint.Providers)
     }
 
     private suspend fun <T> providerTransaction(operation: String, block: JdbcTransaction.() -> T): T =
@@ -357,33 +258,25 @@ public class PostgresProviderStore(
         }
     }
 
-    override suspend fun isCurrent(
-        caller: UserContext, owner: ResourceOwner, id: String, generation: Long,
-    ): Boolean = owner.isVisibleTo(caller) && providerTransaction("Checking provider binding") {
-        (connection.connection as Connection).prepareStatement(
-            """SELECT 1 FROM cloud_providers WHERE id = ? AND generation = ? AND owner_kind = ?
-               AND tenant_id IS NOT DISTINCT FROM ? AND user_id IS NOT DISTINCT FROM ?
-               AND EXISTS (SELECT 1 FROM users WHERE user_id = ? AND tenant_id = ? AND deleting_at IS NULL)""",
-        ).use { stmt ->
-            stmt.setString(1, id)
-            stmt.setLong(2, generation)
-            stmt.setString(3, owner.dbKind)
-            stmt.setString(4, owner.dbTenantId)
-            stmt.setString(5, owner.dbUserId)
-            stmt.setString(6, caller.userId.value)
-            stmt.setString(7, caller.tenantId.value)
-            stmt.executeQuery().use { it.next() }
+    override suspend fun isCurrent(caller: UserContext, record: StoredProvider): Boolean =
+        record.owner.isVisibleTo(caller) && providerTransaction("Checking provider binding") {
+            val member = AuthUsers.select(AuthUsers.userId).where {
+                (AuthUsers.userId eq caller.userId.value) and (AuthUsers.tenantId eq caller.tenantId.value) and
+                    AuthUsers.deletingAt.isNull()
+            }
+            OwnedProvidersTable.selectAll().where {
+                OwnedProvidersTable.owned(record.id, record.owner) and exists(member)
+            }.singleOrNull()?.toStoredProvider()?.matchesForAdmission(record) == true
         }
-    }
 
-    override suspend fun requireWritableProvider(
-        caller: UserContext, owner: ResourceOwner, id: String, generation: Long,
-    ): Unit = providerTransaction("Authorizing provider operation") {
-        requireResourceWrite(caller, owner)
-        require(OwnedProvidersTable.select(OwnedProvidersTable.id).where {
-            OwnedProvidersTable.owned(id, owner) and (OwnedProvidersTable.generation eq generation)
-        }.forUpdate().any()) { "Provider changed or unavailable." }
-    }
+    override suspend fun requireWritableProvider(caller: UserContext, record: StoredProvider): Unit =
+        providerTransaction("Authorizing provider operation") {
+            requireResourceWrite(caller, record.owner)
+            val current = OwnedProvidersTable.selectAll().where {
+                OwnedProvidersTable.owned(record.id, record.owner)
+            }.forUpdate().singleOrNull()?.toStoredProvider()
+            require(current?.matchesForAdmission(record) == true) { "Provider changed or unavailable." }
+        }
 
     // A v22 cross-scope label conflict is raised by a BEFORE trigger, not handled by ON CONFLICT.
     private suspend fun mutate(
@@ -456,7 +349,6 @@ public class PostgresProviderStore(
                     (OwnedProvidersTable.protocol eq ProviderProtocol.ChatGptOAuth.dbValue)
             }) {
                 it.setOAuthCredentials(payload)
-                it[generation] = generation + 1L
                 it[updatedAt] = now
             }.singleOrNull()?.toStoredProvider()
             if (updated != null) {
@@ -472,9 +364,19 @@ public class PostgresProviderStore(
         id: String,
         now: Instant,
     ): OAuthRefreshClaimResult = providerTransaction("Claiming OAuth provider refresh") {
-        // Lock order across all dual-table transactions: cloud_providers -> cloud_oauth_attempts.
+        // Check/lock tenant fence before locking cloud_providers to match tenant deletion lock order.
+        val peek = OwnedProvidersTable.select(OwnedProvidersTable.ownerKind, OwnedProvidersTable.tenantId)
+            .where { OwnedProvidersTable.id eq id }.singleOrNull()
+        val peekTenant = peek?.get(OwnedProvidersTable.tenantId)
+        if (peek?.get(OwnedProvidersTable.ownerKind) == "tenant" && peekTenant != null && !isTenantActive(peekTenant, lock = true)) {
+            return@providerTransaction OAuthRefreshClaimResult.Skip(providerUpdated = false)
+        }
+        // Lock order across all dual-table transactions: tenants (if tenant-owned) -> cloud_providers -> cloud_oauth_attempts.
         val current = OwnedProvidersTable.selectAll().where { OwnedProvidersTable.id eq id }
             .forUpdate().singleOrNull()?.toStoredProvider()
+        if (current?.owner is ResourceOwner.Tenant && (current.owner as ResourceOwner.Tenant).tenantId.value != peekTenant) {
+            return@providerTransaction OAuthRefreshClaimResult.Skip(providerUpdated = false)
+        }
         val tokens = current?.tokens
         val fingerprint = current?.oauthCredentialFingerprint()
         if (current == null || current.protocol != ProviderProtocol.ChatGptOAuth || tokens == null || fingerprint == null) {
@@ -552,7 +454,6 @@ public class PostgresProviderStore(
             record = current,
             claim = OAuthRefreshClaim(
                 providerId = id,
-                expectedGeneration = current.generation,
                 claimToken = claimToken,
                 credentialFingerprint = fingerprint,
                 previousFailureCount = previousFailureCount,
@@ -565,10 +466,19 @@ public class PostgresProviderStore(
         payload: CredentialWritePayload,
         now: Instant,
     ): OAuthRefreshWriteResult = providerTransaction("Committing OAuth provider refresh") {
-        // Lock order: cloud_providers -> cloud_oauth_attempts.
+        val peek = OwnedProvidersTable.select(OwnedProvidersTable.ownerKind, OwnedProvidersTable.tenantId)
+            .where { OwnedProvidersTable.id eq claim.providerId }.singleOrNull()
+        val peekTenant = peek?.get(OwnedProvidersTable.tenantId)
+        if (peek?.get(OwnedProvidersTable.ownerKind) == "tenant" && peekTenant != null && !isTenantActive(peekTenant, lock = true)) {
+            return@providerTransaction OAuthRefreshWriteResult.NotFound
+        }
+        // Lock order: tenants (if tenant-owned) -> cloud_providers -> cloud_oauth_attempts.
         val current = OwnedProvidersTable.selectAll().where { OwnedProvidersTable.id eq claim.providerId }
             .forUpdate().singleOrNull()?.toStoredProvider()
         if (current == null || current.protocol != ProviderProtocol.ChatGptOAuth) {
+            return@providerTransaction OAuthRefreshWriteResult.NotFound
+        }
+        if (current.owner is ResourceOwner.Tenant && (current.owner as ResourceOwner.Tenant).tenantId.value != peekTenant) {
             return@providerTransaction OAuthRefreshWriteResult.NotFound
         }
         val currentFingerprint = current.oauthCredentialFingerprint()
@@ -582,15 +492,12 @@ public class PostgresProviderStore(
             return@providerTransaction OAuthRefreshWriteResult.Superseded
         }
         val updated = OwnedProvidersTable.updateReturning(where = {
-            (OwnedProvidersTable.id eq current.id) and
-                (OwnedProvidersTable.protocol eq ProviderProtocol.ChatGptOAuth.dbValue) and
-                (OwnedProvidersTable.generation eq current.generation)
+            OwnedProvidersTable.owned(current.id, current.owner) and
+                (OwnedProvidersTable.protocol eq ProviderProtocol.ChatGptOAuth.dbValue)
         }) {
             it.setOAuthCredentials(payload)
-            it[generation] = current.generation + 1L
             it[updatedAt] = now
-        }.singleOrNull()?.toStoredProvider()
-            ?: return@providerTransaction OAuthRefreshWriteResult.Superseded
+        }.single().toStoredProvider()
         if (current.owner != ResourceOwner.Platform) deleteProviderRefreshState(claim.providerId, current.owner)
         notifyProvidersChanged()
         OAuthRefreshWriteResult.Updated(updated)
@@ -678,11 +585,12 @@ public class PostgresProviderStore(
             RefreshStatusOutcomeUnknown -> OAuthRefreshCoordinationStatus.OutcomeUnknown
             else -> null
         }
+        val fingerprint = current.oauthCredentialFingerprint()
         OAuthRefreshInspection.Present(
-            record = current,
-            currentFingerprint = current.oauthCredentialFingerprint(),
+            currentFingerprint = fingerprint,
             coordinationStatus = status,
-            claimMatches = coord?.context?.claimToken == claimToken,
+            claimMatches = coord != null && coord.context.claimToken == claimToken &&
+                coord.context.credentialFingerprint == fingerprint,
         )
     }
 
@@ -700,7 +608,6 @@ public class PostgresProviderStore(
                 UpdateProviderRequest(
                     scope = request.scope,
                     id = existingId,
-                    expectedGeneration = requireNotNull(request.expectedGeneration),
                     label = request.label,
                     baseUrl = baseUrl,
                     apiKey = request.apiKey,
@@ -757,9 +664,6 @@ public class PostgresProviderStore(
             if (requiredProtocol != null && existing.protocol != requiredProtocol) {
                 return@providerTransaction ProviderMutationResult.Invalid("Provider protocol cannot be changed.")
             }
-            if (existing.generation != request.expectedGeneration) {
-                return@providerTransaction ProviderMutationResult.GenerationConflict
-            }
             existing.validatePatch(request)?.let { return@providerTransaction it }
             val nextCaps = request.capabilities ?: existing.capabilities
             val nextExtraModelIds = request.extraModelIds ?: existing.extraModelIds
@@ -781,7 +685,7 @@ public class PostgresProviderStore(
                 else -> patch.value?.trim()?.takeIf(String::isNotBlank)
             }
             val updated = OwnedProvidersTable.updateReturning(where = {
-                OwnedProvidersTable.owned(existing.id, owner) and (OwnedProvidersTable.generation eq request.expectedGeneration)
+                OwnedProvidersTable.owned(existing.id, owner)
             }) {
                 it.setConfiguration(
                     request.label?.trim() ?: existing.label, request.baseUrl?.trim() ?: existing.baseUrl,
@@ -789,9 +693,8 @@ public class PostgresProviderStore(
                     nextImageModel, nextExtraModelIds, nextModelOverrides,
                 )
                 it[geminiStore] = request.geminiStore ?: existing.geminiStore
-                it[generation] = request.expectedGeneration + 1L
                 it[updatedAt] = now
-            }.singleOrNull()?.toStoredProvider() ?: return@providerTransaction ProviderMutationResult.GenerationConflict
+            }.single().toStoredProvider()
             notifyProvidersChanged()
             ProviderMutationResult.Success(updated)
         }
@@ -829,6 +732,33 @@ public class PostgresProviderStore(
         return deleted
     }
 
+    override suspend fun transferScope(
+        caller: UserContext,
+        id: String,
+        targetScope: ResourceScope,
+        now: Instant,
+    ): ProviderMutationResult = try {
+        providerTransaction("Transferring provider ownership") {
+            if (!hasScopeTransferAuthority(caller)) return@providerTransaction ProviderMutationResult.Forbidden
+            val current = OwnedProvidersTable.selectAll().where { OwnedProvidersTable.id eq id }
+                .forUpdate().singleOrNull()?.toStoredProvider()
+                ?: return@providerTransaction ProviderMutationResult.NotFound
+            val nextOwner = resolveResourceScopeTransfer(caller, current.owner, targetScope)
+                ?: return@providerTransaction ProviderMutationResult.Forbidden
+            if (nextOwner == current.owner) return@providerTransaction ProviderMutationResult.Success(current)
+            val updated = OwnedProvidersTable.updateReturning(where = {
+                OwnedProvidersTable.owned(current.id, current.owner)
+            }) {
+                it.setOwner(nextOwner)
+                it[updatedAt] = now
+            }.single().toStoredProvider()
+            notifyProvidersChanged()
+            ProviderMutationResult.Success(updated)
+        }
+    } catch (failure: PostgresFailure) {
+        if (failure.kind == PostgresErrorKind.UniqueViolation) ProviderMutationResult.LabelConflict else throw failure
+    }
+
     private fun markProviderRefreshFailedIfChanged(
         current: StoredProvider,
         error: String,
@@ -838,15 +768,13 @@ public class PostgresProviderStore(
             return null
         }
         return OwnedProvidersTable.updateReturning(where = {
-            (OwnedProvidersTable.id eq current.id) and
-                (OwnedProvidersTable.protocol eq ProviderProtocol.ChatGptOAuth.dbValue) and
-                (OwnedProvidersTable.generation eq current.generation)
+            OwnedProvidersTable.owned(current.id, current.owner) and
+                (OwnedProvidersTable.protocol eq ProviderProtocol.ChatGptOAuth.dbValue)
         }) {
             it[OwnedProvidersTable.health] = ProviderHealth.RefreshFailed.dbValue
             if (current.owner != ResourceOwner.Platform) it[OwnedProvidersTable.lastError] = error
-            it[generation] = current.generation + 1L
             it[updatedAt] = failedAt
-        }.singleOrNull()?.toStoredProvider()
+        }.single().toStoredProvider()
     }
 
     private fun JdbcTransaction.readProviderRefreshState(
@@ -1031,7 +959,6 @@ private fun ResultRow.toStoredProvider(): StoredProvider {
         lastRefreshAt = this[OwnedProvidersTable.lastRefreshAt],
         health = health,
         lastError = if (owner == ResourceOwner.Platform) error.platformState()?.diagnostic else error,
-        generation = this[OwnedProvidersTable.generation],
         createdAt = this[OwnedProvidersTable.createdAt],
         updatedAt = this[OwnedProvidersTable.updatedAt],
     )

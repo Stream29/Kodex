@@ -402,16 +402,20 @@ internal class ResponsesLlmProvider(
                     refreshAfterCompaction()
                     return true
                 }
+                val isPureEmptyHandoff = rows.singleOrNull()?.commit.let {
+                    it is CompactionPoint.Handoff && it.retainedItems.isEmpty()
+                }
                 val request = try {
                     replay.project(slots)
                 } catch (failure: ReplayProjectionFailure) {
-                    if (failure.position < 0 || compactionFallback.handoffWrites > 0) throw failure
+                    if (failure.position < 0 || compactionFallback.handoffWrites > 0 || isPureEmptyHandoff) throw failure
                     localReplacement(HandoffCause.Unreadable, slotsRequireImage)
                     continue
                 }
                 val requestRequiresImage = slotsRequireImage || request.containsImageInput()
                 revalidate(settings, binding, requireImage = requestRequiresImage)
                 suspend fun recoverFromContextLengthExceeded(): Boolean {
+                    if (isPureEmptyHandoff) return false
                     if (local || !canAutoCompact) return localReplacement(HandoffCause.Rejected, requestRequiresImage)
                     if (compactionFallback.tryPreCompaction(
                             host, frontier, { checkNotNull(compactForRequest(HandoffCause.Rejected, requestRequiresImage)) },
@@ -422,6 +426,12 @@ internal class ResponsesLlmProvider(
                     return localReplacement(HandoffCause.Rejected, requestRequiresImage)
                 }
                 if (capacity != null && request.cost(protocol) > capacity) {
+                    if (isPureEmptyHandoff) {
+                        throw ProviderUnavailableException(
+                            providerId,
+                            "Responses window still exceeds target capacity; refusing to send.",
+                        )
+                    }
                     check(compactionFallback.handoffWrites == 0 && localReplacement(HandoffCause.Soft, requestRequiresImage)) {
                         "Responses window still exceeds target capacity; refusing to send."
                     }
@@ -1682,6 +1692,7 @@ internal data class CompletedAttempt(
             retries = retries,
             diagnostics = diagnostics,
             ttftNanoseconds = observed.ttftNanoseconds,
+            totalElapsedNanoseconds = observed.totalElapsedNanoseconds,
         )
     }
 }

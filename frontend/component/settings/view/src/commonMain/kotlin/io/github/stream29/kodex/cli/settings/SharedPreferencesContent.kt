@@ -13,10 +13,8 @@ import io.github.stream29.kodex.app.settings.contract.SharedPreferencesState
 import io.github.stream29.kodex.app.settings.contract.SharedPreferencesViewModel
 import io.github.stream29.kodex.app.settings.contract.activeFailureBannerScope
 import io.github.stream29.kodex.app.settings.contract.directoryError
-import io.github.stream29.kodex.frontend.component.widgets.ui.SettingsRenderer
 import io.github.stream29.kodex.frontend.component.widgets.ui.UiActionRole
 import io.github.stream29.kodex.frontend.component.widgets.ui.UiActions
-import io.github.stream29.kodex.frontend.component.widgets.ui.UiChoiceOption
 import io.github.stream29.kodex.frontend.component.widgets.ui.UiColumn
 import io.github.stream29.kodex.frontend.component.widgets.ui.UiProse
 import io.github.stream29.kodex.frontend.component.widgets.ui.UiText
@@ -28,13 +26,26 @@ public actual fun SharedPreferencesContent(
     viewModel: SharedPreferencesViewModel,
     scope: SettingsScope,
     editable: Boolean,
-    renderer: SettingsRenderer,
+    root: SettingsRootRenderer,
+    switchScope: () -> Unit,
 ) {
+    val renderer = root.fields.preferences
+    val personal = scope == SettingsScope.User
     key(viewModel, scope, editable) {
         val state by viewModel.state.collectAsState()
         val bannerScope = viewModel.activeFailureBannerScope?.collectAsState()?.value
-        val page = state.pages[scope] ?: return@key
+        val page = state.pages[scope]
         val enabled = editable && !state.saving
+        root.chrome.PageHeader(SettingsSectionId.SharedSettings.settingsLabel(), null) {
+            root.chrome.Action(if (personal) "Tenant defaults" else "User overrides", SettingsActionPresentation.Standard,
+                UiActionRole.Normal, true, switchScope)
+            if (personal && editable && page != null && (page.layer.patch != SharedSettingsPatch() || page.layer.rejected.isNotEmpty())) {
+                root.chrome.Action("Reset all", SettingsActionPresentation.Outlined, UiActionRole.Normal, enabled) {
+                    viewModel.resetOverrides(page)
+                }
+            }
+        }
+        if (!editable) root.chrome.InfoStrip("Only tenant owners or admins can change tenant defaults.", true, null)
         UiColumn {
             val showBannerRefresh = bannerScope == scope
             state.error?.let { error ->
@@ -43,11 +54,7 @@ public actual fun SharedPreferencesContent(
             if (state.error != null || showBannerRefresh) {
                 renderer.Action("Refresh", viewModel::refresh, !state.saving, false, UiActionRole.Secondary)
             }
-            if (editable && scope == SettingsScope.User && page.layer.patch != SharedSettingsPatch()) {
-                UiActions {
-                    renderer.Action("Reset all", { viewModel.resetOverrides(page) }, enabled, false, UiActionRole.Secondary)
-                }
-            }
+            if (page == null) return@UiColumn
             for ((title, fields) in page.sections) {
                 renderer.Section(title) {
                     for (field in fields) {
@@ -57,20 +64,12 @@ public actual fun SharedPreferencesContent(
                             fields.firstOrNull { it.key == parentKey }?.selectedKey
                         }
                         key(field.key, parentSelectedKey) {
-                            renderer.Choice(
-                                fieldKey = "shared:${scope.name}:${field.key}",
-                                label = field.label,
-                                options = field.options.map { UiChoiceOption(it.key, it.label, it.enabled) },
-                                selectedKey = field.selectedKey,
-                                onSelect = { if (enabled) viewModel.select(page, field.key, it) },
-                                enabled = enabled,
-                                supportingText = null,
-                            )
+                            root.chrome.SharedChoice(scope, field, enabled) { if (enabled) viewModel.select(page, field.key, it) }
                         }
                     }
+                    if (title == "Context") SharedDirectories(viewModel, page, state, editable, root)
                 }
             }
-            SharedDirectories(viewModel, page, state, editable, renderer)
         }
     }
 }
@@ -81,20 +80,19 @@ private fun SharedDirectories(
     page: SharedPreferencesPage,
     state: SharedPreferencesState,
     editable: Boolean,
-    renderer: SettingsRenderer,
+    root: SettingsRootRenderer,
 ) {
+    val renderer = root.fields.preferences
     val layer = page.layer
     val personal = layer.scope == SettingsScope.User
     val enabled = editable && !state.saving
-    if (personal) renderer.Section("Inherited context directories") {
+    if (personal) {
+        renderer.SectionHeader("Inherited context directories") {}
         if (page.inheritedDirectories.isEmpty()) UiText("None", UiTextRole.Supporting)
-        for (path in page.inheritedDirectories) key(path) {
+        root.chrome.DirectoryList(page.inheritedDirectories, layer.rejected) { path ->
             val accepted = path !in layer.rejected
-            renderer.Toggle(
-                label = path, checked = accepted, enabled = enabled,
-                supportingText = if (accepted) "Accepted" else "Rejected",
-                onChange = { if (enabled) viewModel.acceptDirectory(page, path, it) },
-            )
+            renderer.Action(if (accepted) "Reject" else "Accept", { viewModel.acceptDirectory(page, path, !accepted) },
+                enabled, false, UiActionRole.Normal)
         }
     }
     val draft = state.drafts[layer.scope]
@@ -104,9 +102,9 @@ private fun SharedDirectories(
         )
     }
     if (layer.directories.isEmpty() && draft == null) UiText("None", UiTextRole.Supporting)
-    for (path in layer.directories) key(path) {
-        if (!editable) UiText(path) else renderer.Item(path, null, enabled) {
-            renderer.Action("Remove", { viewModel.removeDirectory(page, path) }, enabled, false, UiActionRole.Destructive)
+    root.chrome.DirectoryList(layer.directories, emptyList()) { path ->
+        if (editable) root.chrome.Action("Remove $path", SettingsActionPresentation.Icon.Remove, UiActionRole.Destructive, enabled) {
+            viewModel.removeDirectory(page, path)
         }
     }
     if (editable && draft != null) {

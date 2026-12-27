@@ -1,9 +1,11 @@
 package io.github.stream29.kodex.mcp.impl
 
 import io.github.oshai.kotlinlogging.KotlinLogging
+import io.github.stream29.kodex.mcp.backend.McpHttpBinding
 import io.github.stream29.kodex.mcp.contract.McpClient
 import io.github.stream29.kodex.mcp.contract.McpClientFailureReason
 import io.github.stream29.kodex.mcp.contract.McpClientState
+import io.github.stream29.kodex.mcp.contract.McpOperationRejected
 import io.github.stream29.kodex.mcp.contract.McpServerConfiguration
 import io.github.stream29.kodex.mcp.contract.McpTool
 import io.github.stream29.kodex.mcp.contract.redactMcpDiagnostic
@@ -64,10 +66,12 @@ internal sealed interface McpClientCallResult<out Value> {
 }
 
 internal class McpClientImpl(
-    private val owner: McpClientOwner,
+    internal val owner: McpClientOwner,
     catalog: McpClientCatalog,
 ) : McpClient {
     override val serverName: String = owner.serverName
+    val creationBinding: McpHttpBinding? = owner.creationBinding
+    val isStdio: Boolean get() = owner.isStdio
     override val state: StateFlow<McpClientState> = owner.state
     private val sourceClient: Client? = catalog.sourceClient
 
@@ -88,6 +92,10 @@ internal class McpClientImpl(
         owner.reconnect()
     }
 
+    internal suspend fun reconnectManaged(validate: suspend () -> Unit) {
+        owner.reconnectManaged(validate)
+    }
+
     internal suspend fun awaitOrdinaryInitialFailure(): Boolean = owner.awaitOrdinaryInitialFailure()
 
     internal suspend fun <Value> call(
@@ -98,6 +106,7 @@ internal class McpClientImpl(
 /** Logical enabled client retained while browser authentication is required or start is gated. */
 internal class McpAuthenticationBlockedClient(
     override val serverName: String,
+    val creationBinding: McpHttpBinding?,
     tools: List<McpTool>,
 ) : McpClient {
     override val state: StateFlow<McpClientState> =
@@ -150,11 +159,13 @@ internal data class OwnerReleaseResult(
 internal class McpClientOwner(
     private val scope: CoroutineScope,
     val serverName: String,
+    val creationBinding: McpHttpBinding?,
     initialConfiguration: McpServerConfiguration,
-    private val isStdio: Boolean,
+    val isStdio: Boolean,
     private val openTransport: suspend (StdioAttemptState, () -> McpServerConfiguration) -> Transport,
     private val publishCatalog: suspend (McpClientOwner, McpClientCatalog, onPublished: () -> Unit) -> Boolean,
     private val release: () -> Unit = {},
+    private val isPublished: (McpClientOwner) -> Boolean,
 ) {
     private val lifecycleMutex = Mutex()
     private val reconnectMutex = Mutex()
@@ -256,6 +267,62 @@ internal class McpClientOwner(
                     )
                     return@reconnect
                 }
+                startConnectLocked(current)
+            }
+            try {
+                attempt.join()
+            } catch (cancelled: CancellationException) {
+                attempt.cancel(cancelled)
+                withContext(NonCancellable) { attempt.join() }
+                throw cancelled
+            }
+        }
+    }
+
+    private fun unavailable(): Nothing =
+        throw IllegalArgumentException(
+            "MCP server '$serverName' is not connected.",
+            McpOperationRejected.clientUnavailable(),
+        )
+
+    private suspend fun checkManagedAdmissionLocked(current: OwnerSnapshot) {
+        currentCoroutineContext().ensureActive()
+        if (closeStarted.load() || current.state == McpClientState.Closed || !isPublished(this)) {
+            unavailable()
+        }
+    }
+
+    suspend fun reconnectManaged(validate: suspend () -> Unit) {
+        var closedInitially = false
+        val existing = lifecycleMutex.withLock {
+            val current = snapshot.load()
+            if (current.state == McpClientState.Closed || closeStarted.load()) {
+                closedInitially = true
+                null
+            } else {
+                activeConnect
+            }
+        }
+        if (closedInitially) {
+            validate()
+            currentCoroutineContext().ensureActive()
+            unavailable()
+        }
+        if (existing != null) {
+            validate()
+            lifecycleMutex.withLock {
+                checkManagedAdmissionLocked(snapshot.load())
+            }
+            // Joining an in-flight automatic or manual attempt never cancels it on waiter cancel.
+            existing.join()
+            return
+        }
+
+        reconnectMutex.withLock {
+            validate()
+            val attempt = lifecycleMutex.withLock {
+                val current = snapshot.load()
+                checkManagedAdmissionLocked(current)
                 startConnectLocked(current)
             }
             try {

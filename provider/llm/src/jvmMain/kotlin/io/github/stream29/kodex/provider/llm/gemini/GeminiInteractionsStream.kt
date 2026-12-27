@@ -33,6 +33,7 @@ internal suspend fun readGeminiInteractionsStream(
     idleTimeout: Duration = DEFAULT_SSE_IDLE_TIMEOUT_MILLIS.milliseconds,
     initialRemainingIdle: Duration = idleTimeout,
     timeSource: TimeSource.WithComparableMarks = TimeSource.Monotonic,
+    attempt: GeminiStreamAttempt = GeminiStreamAttempt(),
 ): GeminiInteractionsResponse {
     val interaction = StreamingInteraction(store, hasPrevious, onTextDelta)
     val data = StringBuilder()
@@ -41,14 +42,15 @@ internal suspend fun readGeminiInteractionsStream(
     var remaining = initialRemainingIdle
     while (true) {
         if (remaining <= Duration.ZERO) {
-            geminiOutcomeUnknown("event stream made no progress for ${idleTimeout.inWholeMilliseconds} ms")
+            geminiIdleTimeout(idleTimeout.inWholeMilliseconds)
         }
         val readStart = timeSource.markNow()
         val read = withTimeoutOrNull(remaining) {
             LineRead(readTransport { reader.readLine() })
-        } ?: geminiOutcomeUnknown("event stream made no progress for ${idleTimeout.inWholeMilliseconds} ms")
+        } ?: geminiIdleTimeout(idleTimeout.inWholeMilliseconds)
         remaining -= (timeSource.markNow() - readStart)
         val rawLine = read.line ?: break
+        if (attempt.firstInbound == null) attempt.firstInbound = timeSource.markNow()
         val line = if (firstLine) rawLine.removePrefix("\uFEFF") else rawLine
         firstLine = false
         when {
@@ -63,10 +65,12 @@ internal suspend fun readGeminiInteractionsStream(
                     }
                     val receivedAt = timeSource.markNow()
                     val outcome = interaction.accept(type, event, receivedAt)
-                    outcome.response?.let { return it }
+                    if (type == "interaction.created") attempt.createdId = interaction.createdId
                     if (outcome.advanced) {
+                        if (attempt.firstProgress == null) attempt.firstProgress = receivedAt
                         remaining = idleTimeout
                     }
+                    outcome.response?.let { return it }
                     data.clear()
                 }
                 eventName = null
@@ -99,7 +103,8 @@ private class StreamingInteraction(
     private var accepted = false
     private var createdSeen = false
     private var createdAt: ComparableTimeMark? = null
-    private var createdId: String? = null
+    var createdId: String? = null
+        private set
     private var lastStatus: String? = null
 
     suspend fun accept(type: String, event: JsonObject, receivedAt: ComparableTimeMark): AcceptOutcome {

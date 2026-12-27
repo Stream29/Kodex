@@ -30,40 +30,83 @@ internal class SubagentsSidebarViewModelImpl(
     private val query get() = queryState.value
     private var visible = false
     private var selection: AgentTabViewModel? = null
-    private var connection = 0L
+    private var bindingToken = 0L
     private var retrying = false
-    private class Request(val tab: AgentTabViewModel, val query: SubagentsQuery)
+    private var sawReadyGen = 0L
+    private var disconnectedSinceLastPublish = false
+    private class Request(val tab: AgentTabViewModel, val query: SubagentsQuery, val bindingToken: Long)
     private val active = MutableStateFlow<Request?>(null)
     private class Snapshot(val request: Request, val revision: Long, val ready: Ready)
     private var lastSuccess: Snapshot? = null
     private val revision get() = catalog.changes.replayCache.lastOrNull()
-    private class Source(val request: Request, val generation: Long, val revision: Long?, val ready: Ready)
+    private class Source(
+        val request: Request,
+        val bindingToken: Long,
+        val revision: Long?,
+        val ready: Ready,
+        val connectionGen: Long = 0L,
+        var valid: Boolean = true,
+    )
     private var source: Source? = null
 
-    private fun publish(request: Request, page: Ready, observed: Long?) {
-        source = Source(request, connection, observed, page)
+    private fun checkConnectionHealth(): Pair<Long, Boolean> {
+        val scoped = catalog.invalidations ?: return 0L to true
+        val (gen, isReady) = scoped.currentReadiness()
+        if (isReady) {
+            if (sawReadyGen >= 1L && gen > sawReadyGen) {
+                disconnectedSinceLastPublish = true
+                source?.valid = false
+            }
+            if (gen > sawReadyGen) sawReadyGen = gen
+        } else if (sawReadyGen >= 1L) {
+            disconnectedSinceLastPublish = true
+            source?.valid = false
+        }
+        return gen to isReady
+    }
+
+    private fun publish(request: Request, page: Ready, observed: Long?, connectionGen: Long = 0L, valid: Boolean = true) {
+        source = Source(request, request.bindingToken, observed, page, connectionGen, valid)
         mutableState.value = page
     }
 
-    private val slot = observeQuery<Request, Unit>(
+    private val slot = catalog.invalidations?.let { scopedSource ->
+        observeScopedQuery<Request, Unit>(
+            scope = scope,
+            query = active,
+            source = scopedSource,
+            scopeOf = { CatalogScope.Subagents(it.tab.agentId) },
+            trailingWindow = 250.milliseconds,
+            onFailure = ::handleFailure,
+        ) { request, _, _, isCalibrationOnly ->
+            loadSubagents(request, scoped = true, isCalibrationOnly = isCalibrationOnly)
+        }
+    } ?: observeQuery<Request, Unit>(
         scope, active, catalog.changes, 250.milliseconds,
-        onFailure = { request, failure ->
-            if (failure !is CancellationException && request.isCurrent()) {
-                lastSuccess = null
-                connection++
-                val error = SubagentsSidebarState.Failed(
-                    "Could not load subagents: ${describeFrontendFailure(failure)}", failure,
-                )
-                val previous = source
-                if (previous == null) mutableState.value = error
-                else publish(request, previous.ready.withRefresh(error), previous.revision)
-            }
-        },
+        onFailure = ::handleFailure,
     ) { request, _, _ ->
-        if (!request.isCurrent()) return@observeQuery
-        val started = revision
-        val cached = lastSuccess
-        if (!retrying && cached != null && cached.revision == started &&
+        loadSubagents(request, scoped = false, isCalibrationOnly = false)
+    }
+
+    private fun handleFailure(request: Request, failure: Throwable) {
+        if (failure !is CancellationException && request.isCurrent()) {
+            lastSuccess = null
+            // True invalidation: do not resurrect the old handle on a later equal calibration.
+            source?.valid = false
+            val error = SubagentsSidebarState.Failed(
+                "Could not load subagents: ${describeFrontendFailure(failure)}", failure,
+            )
+            val previous = source
+            if (previous == null) mutableState.value = error
+            else publish(request, previous.ready.withRefresh(error), previous.revision, previous.connectionGen, valid = false)
+        }
+    }
+
+    private suspend fun loadSubagents(request: Request, scoped: Boolean, isCalibrationOnly: Boolean) {
+        if (!request.isCurrent()) return
+        val started = if (scoped) null else revision
+        val cached = if (scoped) null else lastSuccess
+        if (!scoped && !retrying && cached != null && cached.revision == started &&
             cached.request.tab === request.tab && cached.request.query == request.query &&
             store.holdsCatalogSummaries(this, cached.ready.childIds)
         ) {
@@ -73,34 +116,72 @@ internal class SubagentsSidebarViewModelImpl(
                 lastSuccess = Snapshot(request, cached.revision, restored)
                 publish(request, restored, started)
             }
-            return@observeQuery
+            return
         }
+        val (currentGen, _) = checkConnectionHealth()
+        val previous = source
+        val sameStablePage = !retrying && !disconnectedSinceLastPublish && previous != null &&
+            previous.valid &&
+            previous.bindingToken == request.bindingToken &&
+            previous.request.tab === request.tab &&
+            previous.request.query == request.query &&
+            previous.ready.failure == null &&
+            !previous.ready.refreshing &&
+            store.holdsCatalogSummaries(this, previous.ready.childIds)
+        val wasRetrying = retrying
         retrying = false
-        beginRefresh(request)
+        // Background refresh/calibration on the same accepted page keeps Ready, controls and open menus intact.
+        if (!sameStablePage) {
+            beginRefresh(request)
+        }
         val id = request.tab.agentId
         repeat(MaxSummaryRereads + 1) {
             currentCoroutineContext().ensureActive()
-            if (!request.isCurrent()) return@observeQuery
-            val observed = revision
+            if (!request.isCurrent()) return
+            val observed = if (scoped) null else revision
+            val (readGen, _) = checkConnectionHealth()
             store.beginRead().use { read ->
                 val result = catalog.list(id, request.query)
                 currentCoroutineContext().ensureActive()
-                if (!request.isCurrent()) return@observeQuery
+                if (!request.isCurrent()) return
                 val children = result.children.filter { it.parentAgentId == id && it.agentId != id }
                     .distinctBy { it.agentId }
                 val complete = read.commitPage(this, children.map { it.summary() })
-                if (!request.isCurrent()) return@observeQuery
+                if (!request.isCurrent()) return
                 if (!complete) return@use
+                val (afterGen, afterReady) = checkConnectionHealth()
+                val nextChildIds = children.map { it.agentId }
+                val nextHidden = if (request.query.includeCompleted) result.hiddenCompletedCount else 0
+                if (scoped && !wasRetrying && !disconnectedSinceLastPublish && sameStablePage &&
+                    previous.valid && afterGen == readGen && afterReady &&
+                    previous.ready.agentId == id &&
+                    previous.ready.childIds == nextChildIds &&
+                    previous.ready.selectedCwd == result.selectedCwd &&
+                    previous.ready.query == request.query &&
+                    previous.ready.hiddenCompletedCount == nextHidden
+                ) {
+                    // Preserve exact Ready instance & open menu handle when page structure is unchanged.
+                    // Summary values (including updatedAt live sort) are already updated in summary store.
+                    return
+                }
                 val ready = Ready(
                     agentId = id,
-                    childIds = children.map { it.agentId },
+                    childIds = nextChildIds,
                     selectedCwd = result.selectedCwd,
                     query = request.query,
-                    hiddenCompletedCount = if (request.query.includeCompleted) result.hiddenCompletedCount else 0,
+                    hiddenCompletedCount = nextHidden,
                 )
+                val streamHealthy = !scoped || afterReady || sawReadyGen < 1L
+                disconnectedSinceLastPublish = !streamHealthy
                 lastSuccess = observed?.let { Snapshot(request, it, ready) }
-                publish(request, ready, observed)
-                return@observeQuery
+                publish(
+                    request,
+                    ready,
+                    observed,
+                    connectionGen = maxOf(currentGen, afterGen),
+                    valid = streamHealthy,
+                )
+                return
             }
         }
         error("Subagent summaries changed during every read.")
@@ -111,7 +192,8 @@ internal class SubagentsSidebarViewModelImpl(
     }
 
     private fun Request.isCurrent(): Boolean =
-        active.value === this && visible && selectedTab() === tab && this.query == queryState.value
+        active.value === this && bindingToken == this@SubagentsSidebarViewModelImpl.bindingToken &&
+            visible && selectedTab() === tab && this.query == queryState.value
 
     override fun setVisible(visible: Boolean) {
         val changed = this.visible != visible
@@ -123,11 +205,13 @@ internal class SubagentsSidebarViewModelImpl(
         val tab = selectedTab()
         if (!mountChanged && selection === tab) return
         selection = tab
-        connection++
+        bindingToken++
         active.value = null
+        source?.valid = false
         source = null
         lastSuccess = null
         retrying = false
+        disconnectedSinceLastPublish = false
         mutableState.value = when {
             !visible -> SubagentsSidebarState.Closed
             tab == null -> SubagentsSidebarState.Draft
@@ -135,7 +219,7 @@ internal class SubagentsSidebarViewModelImpl(
         }
         mutableQuery.value = SubagentsQuery(includeCompleted = query.includeCompleted)
         store.releaseCatalog(this)
-        if (visible && tab != null) active.value = Request(tab, query)
+        if (visible && tab != null) active.value = Request(tab, query, bindingToken)
     }
 
     private fun Ready.withRefresh(
@@ -147,7 +231,7 @@ internal class SubagentsSidebarViewModelImpl(
         val previous = source
         if (previous == null) mutableState.value = SubagentsSidebarState.Loading
         else if (!previous.ready.refreshing || previous.request !== request) {
-            publish(request, previous.ready.withRefresh(), previous.revision)
+            publish(request, previous.ready.withRefresh(), previous.revision, previous.connectionGen, valid = previous.valid)
         }
     }
 
@@ -175,9 +259,12 @@ internal class SubagentsSidebarViewModelImpl(
 
     private fun updateQuery(next: SubagentsQuery) {
         if (query == next) return
+        val tab = active.value?.tab ?: return
         mutableQuery.value = next
         retrying = false
-        val request = Request(active.value?.tab ?: return, next)
+        bindingToken++
+        source?.valid = false
+        val request = Request(tab, next, bindingToken)
         beginRefresh(request)
         active.value = request
     }
@@ -185,9 +272,11 @@ internal class SubagentsSidebarViewModelImpl(
     override fun current(from: Ready, target: AgentId): Boolean = visibleRow(from, target) != null
 
     private fun visibleRow(from: Ready, target: AgentId): AgentSummary? {
+        checkConnectionHealth()
         val origin = source ?: return null
         val request = origin.request
-        if (origin.ready !== from || origin.generation != connection || origin.revision != revision ||
+        if (origin.ready !== from || !origin.valid || origin.bindingToken != bindingToken ||
+            (catalog.invalidations == null && origin.revision != revision) ||
             !request.isCurrent() || state.value !== from || request.tab.agentId != from.agentId ||
             !store.holdsCatalogSummaries(this, listOf(target))
         ) return null

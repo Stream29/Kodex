@@ -77,6 +77,10 @@ public class SharedRedisClient private constructor(
     public suspend fun connectDedicatedStrings(): StatefulRedisConnection<String, String> =
         openDedicated { client.connectAsync(StringCodec.UTF8, redisUri) }
 
+    /** Caller-owned Pub/Sub connection isolated from [bus] (for dedicated pull-reply relays). */
+    public suspend fun connectDedicatedPubSubStrings(): StatefulRedisPubSubConnection<String, String> =
+        openDedicated { client.connectPubSubAsync(StringCodec.UTF8, redisUri) }
+
     internal suspend fun connectPubSubStrings(): StatefulRedisPubSubConnection<String, String> =
         openDedicated { client.connectPubSubAsync(StringCodec.UTF8, redisUri) }
 

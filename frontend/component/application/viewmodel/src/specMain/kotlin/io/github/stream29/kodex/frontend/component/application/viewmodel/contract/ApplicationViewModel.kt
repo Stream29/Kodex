@@ -18,6 +18,18 @@ import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupsViewMod
 import io.github.stream29.kodex.app.sessioncatalog.contract.TasksCatalogViewModel
 import kotlinx.coroutines.flow.StateFlow
 
+public enum class SessionOpenResult { Selected, Superseded, Recheck }
+
+/** One delayed selection intent, bound to the original Application and root. */
+public interface SessionOpenHandle {
+    /**
+     * Checks [valid] synchronously under the navigation lock before and after local acquisition.
+     * Selected (including reselection) and Superseded are final. Recheck means no selection was
+     * committed; only fresh evidence for the same intent can justify another attempt.
+     */
+    public suspend fun tryOpen(valid: () -> Boolean): SessionOpenResult
+}
+
 public sealed interface WorkingDirectoryTarget {
     public data object NewSession : WorkingDirectoryTarget
     public data object EnvironmentFiles : WorkingDirectoryTarget
@@ -98,6 +110,9 @@ public interface ApplicationViewModel : AutoCloseable {
      * @throws kotlinx.coroutines.CancellationException if the caller is cancelled before admission.
      */
     public suspend fun openSession(rootAgentId: AgentId): AgentTabViewModel
+
+    /** Replaces the previous intent without opening a tab. Explicit selection supersedes it; restoration does not. */
+    public suspend fun beginSessionOpen(rootAgentId: AgentId): SessionOpenHandle
 
     /**
      * Restores tab order only while [expected] is still the initial navigation snapshot and

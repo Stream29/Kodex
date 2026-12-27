@@ -12,10 +12,12 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwaitRe
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
 import io.github.stream29.kodex.agentstorage.contract.*
 import io.github.stream29.kodex.agentstorage.contract.ext.latestActiveContinuationWithIndex
+import io.github.stream29.kodex.agentstorage.contract.ext.matchesSwitchGroup
 import io.github.stream29.kodex.agentstorage.contract.ext.modelWindowAt
 import io.github.stream29.kodex.provider.llm.acp.AcpConfigCommit
 import io.github.stream29.kodex.provider.llm.acp.AcpLlmProvider
 import io.github.stream29.kodex.provider.llm.responses.SwitchTargetUnsupportedException
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -57,23 +59,30 @@ internal suspend fun LlmProtocol.reconfigure(
         val through = storage.getLastCommitsIn(upper..upper, limit = 1, expectedRevertClock = epoch).last().position
         val acp = target.runner is AgentRunnerSettings.Acp
         val rows = if (acp) emptyList() else storage.modelWindowAt(upper, epoch)
-        val frozen = FrozenSwitchWindow(storage, frontier, upper, through, rows, cursor, settled, prefixSource)
+        val frozen = FrozenSwitchWindow(storage, frontier, upper, through, rows, cursor, settled, prefixSource, resume)
         revalidateTarget?.invoke()
         val codec = replay.prepare(source, target, frozen)
-        val plan = codec.switchCommits(
-            source, target, if (acp) emptyList() else rows.map { it.commit } + settled, through, active, resume,
+        val windowPlan = codec.switchPlan(
+            source, target, if (acp) emptyList() else rows.map { it.commit } + settled, frozen.handoffThrough, active,
             continuationValidAfterSettlement = !(active is Continuation.Acp && settled.isNotEmpty()),
         )
-        val compacted = plan.commits.any { it is CompactionPoint }
-        val next = if (compacted) target.nextContextWindow() else target
-        val commits = buildList<AgentCommit> {
-            if (frozenPending.isNotEmpty()) {
-                add(Snapshot.PendingTools(emptyList()))
-                addAll(settled)
+
+        fun buildBatch(selected: SwitchWindowPlan): Pair<KodexAgentSettings, List<AgentCommit>> {
+            val planCommits = selected.buildCommits(target, active, resume)
+            val compacted = planCommits.any { it is CompactionPoint }
+            val next = if (compacted) target.nextContextWindow() else target
+            val batch = buildList<AgentCommit> {
+                if (frozenPending.isNotEmpty()) {
+                    add(Snapshot.PendingTools(emptyList()))
+                    addAll(settled)
+                }
+                add(next)
+                addAll(planCommits.drop(1))
             }
-            add(next)
-            addAll(plan.commits.drop(1))
+            return next to batch
         }
+
+        val (next, commits) = buildBatch(windowPlan)
 
         suspend fun beforeWrite() {
             revalidateTarget?.invoke()
@@ -85,13 +94,19 @@ internal suspend fun LlmProtocol.reconfigure(
             currentCoroutineContext().ensureActive()
         }
 
-        suspend fun commit(report: (AcpConfigCommit) -> Unit): SwitchLlmResult.Applied {
+        suspend fun commit(
+            selected: SwitchWindowPlan,
+            batch: List<AgentCommit>,
+            report: (AcpConfigCommit) -> Unit,
+        ): SwitchLlmResult.Applied {
+            val compacted = batch.any { it is CompactionPoint }
+            val continuationReused = selected.mode == SwitchWindowMode.ReuseContinuation
             report(AcpConfigCommit.NotCommitted)
             beforeWrite()
             return withContext(NonCancellable) {
                 report(AcpConfigCommit.Unknown)
                 val written = try {
-                    host.commit(frontier, commits, replayThrough = upper, expectedPending = frozenPending.takeIf { it.isNotEmpty() })
+                    host.commit(frontier, batch, replayThrough = upper, expectedPending = frozenPending.takeIf { it.isNotEmpty() })
                 } catch (failure: Throwable) {
                     if (failure is MainTrackFrontierMismatchException || failure is RevertClockMismatchException ||
                         failure is PendingRecordMismatchException
@@ -100,7 +115,7 @@ internal suspend fun LlmProtocol.reconfigure(
                         throw failure
                     }
                     val receipt = try {
-                        storage.switchReceipt(commandId, frontier, upper, commits)
+                        storage.switchReceipt(commandId, frontier, upper, batch)
                     } catch (readFailure: Throwable) {
                         if (readFailure !is Exception || readFailure.isProviderWriteOwnershipLost()) throw readFailure
                         if (readFailure !== failure) failure.addSuppressed(readFailure)
@@ -115,22 +130,39 @@ internal suspend fun LlmProtocol.reconfigure(
                     receipt
                 }
                 report(AcpConfigCommit.Committed)
-                SwitchLlmResult.Applied(written, compacted, plan.continuationReused)
+                SwitchLlmResult.Applied(written, compacted, continuationReused)
             }
         }
 
-        if (this !is AcpLlmProvider) return commit {}
+        if (this !is AcpLlmProvider) return commit(windowPlan, commits) {}
         var enteredCommit = false
+        var beforeWriteFailed = false
+        suspend fun checkedBeforeWrite() {
+            try {
+                beforeWrite()
+            } catch (failure: Throwable) {
+                beforeWriteFailed = true
+                throw failure
+            }
+        }
         try {
-            withReconfiguredOptions(source, next, active, plan.continuationReused, ::beforeWrite) { report ->
+            withReconfiguredOptions(source, next, active, windowPlan.mode == SwitchWindowMode.ReuseContinuation, ::checkedBeforeWrite) { report ->
                 enteredCommit = true
-                commit(report)
+                commit(windowPlan, commits, report)
             }
         } catch (failure: Exception) {
-            if (enteredCommit || failure.isProviderWriteOwnershipLost() ||
-                failure is MainTrackFrontierMismatchException || failure is ProviderUnavailableException
+            if (enteredCommit || beforeWriteFailed || failure is CancellationException ||
+                failure.isProviderWriteOwnershipLost() ||
+                failure is MainTrackFrontierMismatchException ||
+                failure is RevertClockMismatchException ||
+                failure is PendingRecordMismatchException ||
+                failure is ProviderUnavailableException ||
+                failure is SwitchTargetUnsupportedException
             ) throw failure
-            SwitchLlmResult.Rejected(SwitchLlmRejection.TargetUnavailable, "Could not reconcile live ACP options: ${failure.message}")
+            // Live bridge reconciliation failed before writing: retire reuse and commit cold-start invalidation.
+            val fallbackPlan = windowPlan.withInvalidatedContinuation(frozen.handoffThrough)
+            val (_, fallbackCommits) = buildBatch(fallbackPlan)
+            commit(fallbackPlan, fallbackCommits) {}
         }
     } catch (failure: MainTrackFrontierMismatchException) {
         if (failure.isProviderWriteOwnershipLost()) throw failure
@@ -160,11 +192,10 @@ private suspend fun KodexAgentStorage.switchReceipt(
     val settings = commits.indexOfFirst { it is KodexAgentSettings }
     if (index <= replayThrough || source.partIndex != settings || source.commit != commits[settings]) return null
     val group = getCommitsIn(index..index, expectedRevertClock = frontier.revertClock)
-    if (group.size != commits.size || group.indices.any { part ->
-            val row = group[part]
-            row.commitIndex != index || row.partIndex != part || row.commit != commits[part]
-        }
-    ) return null
+    if (group.indices.any { group[it].commitIndex != index || group[it].partIndex != it }) return null
+    val before = index - 1
+    val cursor = latestActiveContinuationWithIndex(frontier.revertClock.value, before)?.cursor
+    if (!matchesSwitchGroup(before, frontier.revertClock, cursor, commits, group.map { it.commit })) return null
     val actual = currentMainTrackFrontier()
     return index.takeIf { actual == frontier.copy(mainTrackIndex = index) }
 }

@@ -42,20 +42,20 @@ private class ScheduleDialogHandleImpl(
         val live = catalogState.containsSchedule(rootAgentId, baseline.scheduleId)
         val pending = handleState.pending
         val closed = handleState.closed
-        val validationError: String?
+        val validationIssue: ScheduleValidationError?
         val validChangedEdit: Boolean
         when (intent) {
             ScheduleDialogIntent.Delete -> {
-                validationError = null
+                validationIssue = null
                 validChangedEdit = false
             }
             ScheduleDialogIntent.Edit -> when (val evaluation = evaluateEdit(handleState.draft, baseline)) {
                 is EditEvaluation.Valid -> {
-                    validationError = null
+                    validationIssue = null
                     validChangedEdit = evaluation.changes.changed
                 }
                 is EditEvaluation.Invalid -> {
-                    validationError = evaluation.error
+                    validationIssue = evaluation.error
                     validChangedEdit = false
                 }
             }
@@ -72,7 +72,7 @@ private class ScheduleDialogHandleImpl(
             draft = handleState.draft,
             live = live,
             pendingAttempt = handleState.pendingAttempt,
-            validationError = validationError,
+            validationIssue = validationIssue,
             actionError = handleState.actionError,
             closed = closed,
             canEdit = canEdit,
@@ -167,14 +167,26 @@ private class ScheduleDialogHandleImpl(
 
 private sealed interface EditEvaluation {
     data class Valid(val changes: ScheduleEditChanges) : EditEvaluation
-    data class Invalid(val error: String) : EditEvaluation
+    data class Invalid(val error: ScheduleValidationError) : EditEvaluation
 }
 
 private fun evaluateEdit(draft: ScheduleEditDraft, baseline: ScheduleItem): EditEvaluation =
     try {
         EditEvaluation.Valid(draft.changesFrom(baseline))
+    } catch (failure: ScheduleDraftValidationException) {
+        EditEvaluation.Invalid(
+            ScheduleValidationError(
+                field = failure.field,
+                message = failure.message?.takeIf(String::isNotBlank) ?: failure.toString(),
+            ),
+        )
     } catch (failure: IllegalArgumentException) {
-        EditEvaluation.Invalid(failure.message?.takeIf(String::isNotBlank) ?: failure.toString())
+        EditEvaluation.Invalid(
+            ScheduleValidationError(
+                field = null,
+                message = failure.message?.takeIf(String::isNotBlank) ?: failure.toString(),
+            ),
+        )
     }
 
 private fun SchedulesCatalogState.containsSchedule(rootAgentId: AgentId, scheduleId: Long): Boolean =

@@ -8,6 +8,7 @@ import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.formatBusinessCallFailureMessage
 import io.github.stream29.kodex.mcp.contract.redactMcpDiagnostic
 import io.github.stream29.kodex.rpc.models.*
+import io.github.stream29.kodex.identity.UserContext
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -31,28 +32,41 @@ private class AccessSettingsPageOwner(
     override val tokenReveal = reveal.asStateFlow()
     private var pageScope: CoroutineScope? = null
     private var closed = false
-    private var revealVersion = 0L
+    private var revealVersion: Any? = null
 
-    override fun showPage() {
+    override fun showPage(caller: UserContext) {
         if (closed || pageScope != null) return
+        snapshot.value = AccessSettingsState(caller = caller)
         pageScope = CoroutineScope(ownerScope.coroutineContext + Job(ownerScope.coroutineContext[Job]))
         refresh()
     }
 
     override fun hidePage() {
-        dismissTokenReveal()
+        revealVersion = null
+        reveal.value = null
         val previous = pageScope
         pageScope = null
         previous?.cancel()
-        snapshot.update { it.copy(busy = false, refreshing = false, error = null) }
+        snapshot.value = AccessSettingsState()
     }
 
-    override fun dismissTokenReveal() {
-        revealVersion++
+    override fun dismissTokenReveal(requestKey: Any) {
+        if (revealVersion !== requestKey) return
+        revealVersion = null
         reveal.value = null
     }
 
-    override fun refresh() = runOperation("Could not load access metadata.", refreshing = true) {
+    override fun refresh() {
+        val current = snapshot.value
+        if (current.busy || current.refreshing || reveal.value != null) {
+            snapshot.update { it.copy(refreshPending = true) }
+            return
+        }
+        runOperation("Could not load access metadata.", refreshing = true) { refreshMetadata() }
+    }
+
+    private suspend fun refreshMetadata() {
+        snapshot.update { it.copy(refreshPending = false) }
         val (tokenFailure, passkeyFailure) = coroutineScope {
             val tokens = async(start = CoroutineStart.UNDISPATCHED) {
                 metadataFailure("Could not load device tokens.", ::refreshTokens)
@@ -66,25 +80,37 @@ private class AccessSettingsPageOwner(
         if (failures.isNotEmpty()) fail(failures.joinToString("\n"))
     }
 
-    override fun createToken(request: CreateAccessDeviceToken, onCreated: () -> Unit) =
-        runOperation("Could not confirm token creation. Refresh and check the token list before retrying.", credentialPayload = true) {
-            val version = revealVersion
+    private fun tokenFailure(key: Any, message: String) {
+        snapshot.update { it.copy(tokenError = AccessTokenError(key, message)) }
+    }
+
+    override fun createToken(request: CreateAccessDeviceToken, requestKey: Any, isCurrent: () -> Boolean) {
+        if (!isCurrent()) return
+        runOperation(
+            "Could not confirm token creation. Refresh and check the token list before retrying.",
+            credentialPayload = true,
+            onFailure = { if (revealVersion === requestKey && isCurrent()) tokenFailure(requestKey, it) },
+        ) {
+            revealVersion = requestKey
             val issued = source.createDeviceToken(request)
             currentCoroutineContext().ensureActive()
+            check(issued.metadata.role == request.role && issued.metadata.environmentId == request.environmentId)
             snapshot.update { current ->
                 current.copy(tokens = current.tokens?.filterNot { it.id == issued.metadata.id }?.plus(issued.metadata))
             }
-            if (version == revealVersion) {
-                reveal.value = AccessTokenReveal(issued.token, accessTokenCommand(backendUrl, issued))
+            if (revealVersion === requestKey && isCurrent()) {
+                reveal.value = AccessTokenReveal(requestKey, issued.token, accessTokenCommand(backendUrl, issued))
             }
-            onCreated()
         }
+    }
 
-    override fun revokeToken(id: String) = runOperation("Could not confirm token revocation. Refresh before retrying.") {
+    override fun revokeToken(id: String, presentationKey: Any) = runOperation(
+        "Could not confirm token revocation. Refresh before retrying.",
+        onFailure = { tokenFailure(presentationKey, it) },
+    ) {
         val revoked = source.revokeDeviceToken(id)
-        val refreshFailure = metadataFailure("Could not refresh device tokens.", ::refreshTokens)
-        val message = if (revoked) null else "The token was not revoked. Check the current token list."
-        if (message != null || refreshFailure != null) fail(listOfNotNull(message, refreshFailure).joinToString("\n"))
+        metadataFailure("Could not refresh device tokens.", ::refreshTokens)?.let(::fail)
+        if (!revoked) tokenFailure(presentationKey, "The token was not revoked. Check the current token list.")
     }
 
     override fun deletePasskey(id: String) = runOperation("Could not confirm passkey deletion. Refresh before retrying.") {
@@ -162,7 +188,6 @@ private class AccessSettingsPageOwner(
     override fun close() {
         closed = true
         hidePage()
-        snapshot.value = AccessSettingsState()
     }
 
     private suspend fun refreshTokens() {
@@ -200,7 +225,7 @@ private class AccessSettingsPageOwner(
         val scope = pageScope ?: return
         val state = snapshot.value
         if (!scope.isActive || state.busy || state.refreshing || reveal.value != null) return
-        snapshot.update { it.copy(busy = !refreshing, refreshing = refreshing, error = null) }
+        snapshot.update { it.copy(busy = !refreshing, refreshing = refreshing, error = null, tokenError = null) }
         scope.launch(start = CoroutineStart.UNDISPATCHED) {
             try {
                 block()

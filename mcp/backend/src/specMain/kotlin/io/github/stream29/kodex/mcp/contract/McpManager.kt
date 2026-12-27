@@ -42,7 +42,7 @@ public interface McpManager : AutoCloseable {
     public val servers: StateFlow<List<McpManagedServerState>>
 
     public suspend fun logout(serverName: String): Unit
-    public suspend fun reconnect(serverName: String): Unit
+    public suspend fun reconnect(serverId: String, validate: suspend (McpClient?) -> Unit): Unit
 
     override fun close(): Unit
 }

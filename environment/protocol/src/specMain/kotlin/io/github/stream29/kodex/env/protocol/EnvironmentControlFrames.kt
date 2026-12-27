@@ -183,25 +183,7 @@ public sealed interface EnvironmentControlFrame {
         public val servers: Map<String, RemoteStdioMcpState>,
     ) : EnvironmentControlFrame
 
-    /** Opens a transparent ACP stdio bridge using the specified executable and literal arguments. */
-    @Serializable
-    @SerialName("acp_bridge_open")
-    public data class AcpBridgeOpen(
-        public val generation: ConnectionGeneration,
-        public val bridgeId: String,
-        public val command: String,
-        public val args: List<String> = emptyList(),
-        public val environment: Map<String, String> = emptyMap(),
-    ) : EnvironmentControlFrame {
-        init {
-            require(command.isNotBlank()) { "ACP bridge command must not be blank." }
-        }
-
-        override fun toString(): String =
-            "AcpBridgeOpen(generation=$generation, bridgeId=$bridgeId, command=${redactMcpDiagnostic(command)}, environmentKeys=${environment.keys})"
-    }
-
-    /** Backend request asking the Environment Agent to close an open ACP stdio bridge. */
+    /** Backend request asking the Environment Agent to terminate a hosted ACP process and report [AcpBridgeState.Terminated]. */
     @Serializable
     @SerialName("acp_bridge_close")
     public data class AcpBridgeClose(
@@ -218,18 +200,273 @@ public sealed interface EnvironmentControlFrame {
         public val state: AcpBridgeState,
     ) : EnvironmentControlFrame
 
-    /** Monotonic cumulative d2c chunk acknowledgement sent by the Backend for one ACP bridge. */
+    /** Short-lived, credential-free probe requesting observed ACP config options. */
     @Serializable
-    @SerialName("acp_bridge_ack")
-    public data class AcpBridgeAck(
+    @SerialName("acp_local_probe")
+    public data class AcpLocalProbe(
         public val generation: ConnectionGeneration,
-        public val bridgeId: String,
+        public val probeId: String,
+        public val command: String,
+        public val args: List<String> = emptyList(),
+        public val cwd: String,
+        public val timeoutMillis: Long = MaxAcpLocalProbeTimeoutMillis,
+    ) : EnvironmentControlFrame {
+        init {
+            require(probeId.isNotBlank()) { "ACP probeId must not be blank." }
+            require(command.isNotBlank()) { "ACP probe command must not be blank." }
+            require(cwd.isNotBlank()) { "ACP probe cwd must not be blank." }
+            require('\u0000' !in command && args.none { '\u0000' in it } && '\u0000' !in cwd) {
+                "ACP probe command, args, and cwd must not contain NUL."
+            }
+            require(timeoutMillis in 1L..MaxAcpLocalProbeTimeoutMillis) {
+                "ACP probe timeoutMillis=$timeoutMillis must be within 1..$MaxAcpLocalProbeTimeoutMillis."
+            }
+        }
+
+        override fun toString(): String =
+            "AcpLocalProbe(generation=$generation, probeId=$probeId, command=${redactMcpDiagnostic(command)}, argsCount=${args.size})"
+    }
+
+    /** Daemon reply to one independent [AcpLocalProbe]. */
+    @Serializable
+    @SerialName("acp_local_probe_result")
+    public data class AcpLocalProbeResult(
+        public val generation: ConnectionGeneration,
+        public val probeId: String,
+        public val outcome: AcpLocalProbeOutcome,
+    ) : EnvironmentControlFrame {
+        init {
+            require(probeId.isNotBlank()) { "ACP probeId must not be blank." }
+        }
+
+        override fun toString(): String =
+            "AcpLocalProbeResult(generation=$generation, probeId=$probeId, outcome=$outcome)"
+    }
+
+    /** WS-owner request to reuse or open a Daemon-owned per-Agent ACP attachment. */
+    @Serializable
+    @SerialName("acp_local_acquire")
+    public data class AcpLocalAcquire(
+        public val target: AcpLocalTarget,
+        public val mode: AcpLocalAcquireMode,
+    ) : EnvironmentControlFrame {
+        override fun toString(): String = "AcpLocalAcquire(target=$target, mode=$mode)"
+    }
+
+    /** Daemon reply to one [AcpLocalAcquire] tied to its exact [AcpCallIdentity]. */
+    @Serializable
+    @SerialName("acp_local_acquire_result")
+    public data class AcpLocalAcquireResult(
+        public val call: AcpCallIdentity,
+        public val outcome: AcpLocalAcquireOutcome,
+    ) : EnvironmentControlFrame {
+        override fun toString(): String = "AcpLocalAcquireResult(call=$call, outcome=$outcome)"
+    }
+
+    /** Priority release or retire-after-use notice for one Daemon-owned ACP call or attachment. */
+    @Serializable
+    @SerialName("acp_local_release")
+    public data class AcpLocalRelease(
+        public val call: AcpCallIdentity,
+        public val attachmentGeneration: Long? = null,
+        public val retireAfterUse: Boolean = false,
+    ) : EnvironmentControlFrame {
+        init {
+            require(attachmentGeneration == null || attachmentGeneration > 0L) {
+                "ACP attachmentGeneration must be positive when present."
+            }
+        }
+
+        override fun toString(): String =
+            "AcpLocalRelease(call=$call, attachmentGeneration=$attachmentGeneration, retireAfterUse=$retireAfterUse)"
+    }
+
+    /** One ordered chunk of staged `session/prompt` parts validated before PG commit C. */
+    @Serializable
+    @SerialName("acp_local_prompt_stage_chunk")
+    public data class AcpLocalPromptStageChunk(
+        public val call: AcpCallIdentity,
+        public val attachmentGeneration: Long,
+        public val stageId: String,
+        public val chunkSeq: Long,
+        public val chunkOffset: Int,
+        public val totalBytes: Int,
+        public val isLastChunk: Boolean,
+        public val payloadBase64: String,
+    ) : EnvironmentControlFrame {
+        init {
+            require(attachmentGeneration > 0L) { "ACP attachmentGeneration must be positive." }
+            require(stageId.isNotBlank()) { "ACP stageId must not be blank." }
+            require(chunkSeq > 0L) { "ACP chunkSeq must be positive." }
+            require(totalBytes in 1..MaxAcpLocalStagePayloadBytes) {
+                "ACP staged payload totalBytes=$totalBytes exceeds limit $MaxAcpLocalStagePayloadBytes."
+            }
+            require(chunkOffset in 0 until totalBytes) { "ACP chunkOffset out of range." }
+            require(payloadBase64.isNotEmpty()) { "ACP chunk payload must not be empty." }
+        }
+
+        override fun toString(): String =
+            "AcpLocalPromptStageChunk(call=$call, attachmentGeneration=$attachmentGeneration, stageId=$stageId, chunkSeq=$chunkSeq, offset=$chunkOffset, total=$totalBytes, last=$isLastChunk)"
+    }
+
+    /** Priority abort freeing any staged prompt bytes without cancelling or retiring a healthy bridge. */
+    @Serializable
+    @SerialName("acp_local_prompt_stage_abort")
+    public data class AcpLocalPromptStageAbort(
+        public val call: AcpCallIdentity,
+        public val attachmentGeneration: Long,
+        public val stageId: String,
+    ) : EnvironmentControlFrame {
+        init {
+            require(attachmentGeneration > 0L) { "ACP attachmentGeneration must be positive." }
+            require(stageId.isNotBlank()) { "ACP stageId must not be blank." }
+        }
+
+        override fun toString(): String =
+            "AcpLocalPromptStageAbort(call=$call, attachmentGeneration=$attachmentGeneration, stageId=$stageId)"
+    }
+
+    /** Daemon reply to a staged prompt sequence after validating AGY and the 32 MiB line limit. */
+    @Serializable
+    @SerialName("acp_local_prompt_stage_result")
+    public data class AcpLocalPromptStageResult(
+        public val call: AcpCallIdentity,
+        public val attachmentGeneration: Long,
+        public val outcome: AcpLocalStageOutcome,
+    ) : EnvironmentControlFrame {
+        init {
+            require(attachmentGeneration > 0L) { "ACP attachmentGeneration must be positive." }
+        }
+
+        override fun toString(): String =
+            "AcpLocalPromptStageResult(call=$call, attachmentGeneration=$attachmentGeneration, outcome=$outcome)"
+    }
+
+    /** Small post-commit frame authorizing Daemon to enter `session/prompt` or native `/compact`. */
+    @Serializable
+    @SerialName("acp_local_prompt_authorize")
+    public data class AcpLocalPromptAuthorize(
+        public val authorization: AcpLocalPromptAuthorization,
+    ) : EnvironmentControlFrame {
+        override fun toString(): String = "AcpLocalPromptAuthorize($authorization)"
+    }
+
+    /** Priority cooperative cancel request. Sequence `>= 2` requires durable `cancel_unfenced` confirmation. */
+    @Serializable
+    @SerialName("acp_local_prompt_cancel")
+    public data class AcpLocalPromptCancel(
+        public val binding: AcpCallBinding,
+        public val cancelSeq: Int,
+        public val cancelUnfencedConfirmed: Boolean,
+    ) : EnvironmentControlFrame {
+        init {
+            require(cancelSeq >= 1) { "ACP cancelSeq must be >= 1." }
+        }
+
+        override fun toString(): String =
+            "AcpLocalPromptCancel(binding=$binding, cancelSeq=$cancelSeq, fenced=$cancelUnfencedConfirmed)"
+    }
+
+    /** Daemon reply for one deduplicated cooperative cancel sequence. */
+    @Serializable
+    @SerialName("acp_local_prompt_cancel_ack")
+    public data class AcpLocalPromptCancelAck(
+        public val call: AcpCallIdentity,
+        public val attachmentGeneration: Long,
+        public val cancelSeq: Int,
+        public val status: AcpLocalCancelStatus,
+    ) : EnvironmentControlFrame {
+        init {
+            require(attachmentGeneration > 0L) { "ACP attachmentGeneration must be positive." }
+            require(cancelSeq >= 1) { "ACP cancelSeq must be >= 1." }
+        }
+
+        override fun toString(): String =
+            "AcpLocalPromptCancelAck(call=$call, attachmentGeneration=$attachmentGeneration, cancelSeq=$cancelSeq, status=$status)"
+    }
+
+    /** Serialized live config option write on one held Daemon attachment. */
+    @Serializable
+    @SerialName("acp_local_config_write")
+    public data class AcpLocalConfigWrite(
+        public val binding: AcpCallBinding,
+        public val opId: String,
+        public val configId: String,
+        public val value: String,
+        public val timeoutMs: Long = MaxAcpLocalOperationTimeoutMillis,
+    ) : EnvironmentControlFrame {
+        init {
+            require(opId.isNotBlank() && configId.isNotBlank()) { "ACP opId and configId must not be blank." }
+            require(timeoutMs in 1L..MaxAcpLocalOperationTimeoutMillis) {
+                "ACP config timeoutMs=$timeoutMs must be within 1..$MaxAcpLocalOperationTimeoutMillis."
+            }
+        }
+
+        override fun toString(): String =
+            "AcpLocalConfigWrite(binding=$binding, opId=$opId, configId=$configId)"
+    }
+
+    /** Daemon reply to one [AcpLocalConfigWrite]. */
+    @Serializable
+    @SerialName("acp_local_config_write_result")
+    public data class AcpLocalConfigWriteResult(
+        public val call: AcpCallIdentity,
+        public val attachmentGeneration: Long,
+        public val opId: String,
+        public val outcome: AcpLocalConfigOutcome,
+    ) : EnvironmentControlFrame {
+        init {
+            require(attachmentGeneration > 0L) { "ACP attachmentGeneration must be positive." }
+            require(opId.isNotBlank()) { "ACP opId must not be blank." }
+        }
+
+        override fun toString(): String =
+            "AcpLocalConfigWriteResult(call=$call, attachmentGeneration=$attachmentGeneration, opId=$opId, outcome=$outcome)"
+    }
+
+    /** One ordered chunk of an [AcpLocalCallEvent] pushed one-way under the 64x64 KiB credit window. */
+    @Serializable
+    @SerialName("acp_local_event_chunk")
+    public data class AcpLocalEventChunk(
+        public val call: AcpCallIdentity,
+        public val attachmentGeneration: Long,
+        public val eventSeq: Long,
+        public val chunkSeq: Long,
+        public val chunkOffset: Int,
+        public val totalBytes: Int,
+        public val isLastChunk: Boolean,
+        public val terminal: Boolean,
+        public val payloadBase64: String,
+    ) : EnvironmentControlFrame {
+        init {
+            require(attachmentGeneration > 0L) { "ACP attachmentGeneration must be positive." }
+            require(eventSeq > 0L && chunkSeq > 0L) { "ACP eventSeq and chunkSeq must be positive." }
+            require(totalBytes in 1..MaxAcpLocalEventBytes) {
+                "ACP event totalBytes=$totalBytes exceeds limit $MaxAcpLocalEventBytes."
+            }
+            require(chunkOffset in 0 until totalBytes) { "ACP chunkOffset out of range." }
+            require(payloadBase64.isNotEmpty()) { "ACP event chunk payload must not be empty." }
+        }
+
+        override fun toString(): String =
+            "AcpLocalEventChunk(call=$call, attachmentGeneration=$attachmentGeneration, eventSeq=$eventSeq, chunkSeq=$chunkSeq, offset=$chunkOffset, total=$totalBytes, last=$isLastChunk, terminal=$terminal)"
+    }
+
+    /** Priority coalesced cumulative chunk credit return for one local ACP call. */
+    @Serializable
+    @SerialName("acp_local_event_ack")
+    public data class AcpLocalEventAck(
+        public val call: AcpCallIdentity,
+        public val attachmentGeneration: Long,
         public val ackedChunks: Long,
     ) : EnvironmentControlFrame {
         init {
-            require(bridgeId.isNotBlank()) { "ACP bridge ack bridgeId must not be blank." }
-            require(ackedChunks > 0L) { "ACP bridge ackedChunks must be positive, got $ackedChunks." }
+            require(attachmentGeneration > 0L) { "ACP attachmentGeneration must be positive." }
+            require(ackedChunks > 0L) { "ACP ackedChunks must be positive." }
         }
+
+        override fun toString(): String =
+            "AcpLocalEventAck(call=$call, attachmentGeneration=$attachmentGeneration, ackedChunks=$ackedChunks)"
     }
 }
 
@@ -266,6 +503,8 @@ public sealed interface EnvironmentOperation {
     @SerialName("spawn_terminal")
     public data class SpawnTerminal(
         public val terminalId: EnvironmentTerminalRef,
+        /** The original claim identity. Control traffic only; never inject into the process environment. */
+        public val dispatchTicket: String,
         public val command: String,
         public val workingDirectory: String,
         public val shellSpec: ResolvedShellSpec,
@@ -273,7 +512,13 @@ public sealed interface EnvironmentOperation {
         public val tty: Boolean = true,
         /** Command-specific values such as KODEX_CMD. Dispatch-level injection takes precedence. */
         public val env: Map<String, String> = emptyMap(),
-    ) : EnvironmentOperation
+    ) : EnvironmentOperation {
+        init {
+            require(dispatchTicket.isNotBlank()) { "Terminal dispatch ticket must not be blank." }
+        }
+
+        override fun toString(): String = "SpawnTerminal(terminalId=$terminalId)"
+    }
 
     @Serializable
     @SerialName("write_terminal")
@@ -288,6 +533,31 @@ public sealed interface EnvironmentOperation {
     public data class KillTerminal(
         public val terminalId: EnvironmentTerminalRef,
     ) : EnvironmentOperation
+
+    /**
+     * Read-only bounded pull of terminal output retained in the Daemon's memory registry.
+     * [observedTotal] is non-null only for follow pulls; when caught up the Daemon waits up to 2s.
+     */
+    @Serializable
+    @SerialName("read_terminal_output")
+    public data class ReadTerminalOutput(
+        public val terminalId: EnvironmentTerminalRef,
+        /** The original claim identity. Control traffic only; never log or expose to users. */
+        public val dispatchTicket: String,
+        public val offset: ULong,
+        public val limit: UInt,
+        public val observedTotal: ULong? = null,
+    ) : EnvironmentOperation {
+        init {
+            require(dispatchTicket.isNotBlank()) { "Terminal dispatch ticket must not be blank." }
+            require(limit <= MaxTerminalOutputSnapshotBytes) {
+                "Terminal output pull limit $limit exceeds $MaxTerminalOutputSnapshotBytes bytes."
+            }
+        }
+
+        override fun toString(): String =
+            "ReadTerminalOutput(terminalId=$terminalId, offset=$offset, limit=$limit, observedTotal=$observedTotal)"
+    }
 
     /**
      * Credential-free non-terminal one-shot executable invocation (for probes such as `agy usage --json`).
@@ -466,6 +736,26 @@ public sealed interface EnvironmentOperationResult {
     @Serializable
     @SerialName("kill_terminal_accepted")
     public data object KillTerminalAccepted : EnvironmentOperationResult
+
+    @Serializable
+    @SerialName("terminal_output_chunk")
+    public data class TerminalOutputChunk(
+        public val status: TerminalOutputPullStatus,
+        public val totalByteCount: ULong = 0uL,
+        public val offset: ULong = 0uL,
+        public val nextOffset: ULong = 0uL,
+        public val omittedByteCount: ULong = 0uL,
+        public val headBase64: String = "",
+        public val tailBase64: String = "",
+        public val sealed: Boolean = false,
+        public val sealIncomplete: Boolean = false,
+    ) : EnvironmentOperationResult {
+        init {
+            require(headBase64.length + tailBase64.length <= MaxTerminalOutputPullEncodedBytes) {
+                "Encoded terminal output exceeds $MaxTerminalOutputPullEncodedBytes bytes."
+            }
+        }
+    }
 
     @Serializable
     @SerialName("one_shot_command_output")

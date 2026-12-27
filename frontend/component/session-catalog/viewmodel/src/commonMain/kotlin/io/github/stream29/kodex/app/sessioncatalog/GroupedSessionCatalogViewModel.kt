@@ -7,6 +7,7 @@ import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlin.time.Duration
+import kotlin.time.Duration.Companion.milliseconds
 
 private val EmptyEnvironments = MutableStateFlow(emptyList<EnvironmentDescriptor>()).asStateFlow()
 
@@ -49,14 +50,31 @@ internal abstract class CatalogActions(
     }
 
     protected suspend fun <Q : Any, R> observe(
-        queries: Flow<Q>, onFailure: (Throwable) -> Unit,
+        queries: Flow<Q>,
+        scopeOf: (Q) -> CatalogScope,
+        onFailure: (Throwable) -> Unit,
         load: suspend (Q, Long, R?, invalidate: () -> Unit, requestImmediateRefresh: () -> Unit) -> R,
     ): Unit = owned {
         mounted.withLock {
             coroutineScope {
-                slot = observeQueryWithInvalidation(this, queries, reads.unifiedSessionCatalogNonce(),
-                    trailingWindow = Duration.ZERO,
-                    onFailure = { _, cause -> onFailure(cause) }, fetch = load)
+                val scoped = reads.catalogInvalidations()
+                slot = if (scoped != null) {
+                    observeScopedQueryWithInvalidation<Q, R>(
+                        this, queries, scoped, scopeOf,
+                        trailingWindow = 250.milliseconds,
+                        onFailure = { _, cause -> onFailure(cause) },
+                        fetch = { current, epoch, previous, _, invalidate, immediate ->
+                            load(current, epoch, previous, invalidate, immediate)
+                        },
+                    )
+                } else {
+                    observeQueryWithInvalidation(
+                        this, queries, reads.unifiedSessionCatalogNonce(),
+                        trailingWindow = Duration.ZERO,
+                        onFailure = { _, cause -> onFailure(cause) },
+                        fetch = load,
+                    )
+                }
                 try { awaitCancellation() } finally { slot?.close(); slot = null }
             }
         }
@@ -173,10 +191,14 @@ private class GroupedCatalog(
     override suspend fun observeGroups(focus: Flow<SessionGroupFocus?>, onFailure: (Throwable) -> Unit) {
         val latestFocusKey = MutableStateFlow<SessionGroupKey?>(null)
         val focusKeys = focus.map { it?.key }.distinctUntilChanged().onEach { latestFocusKey.value = it }
-        observe<CatalogReadQuery.View, LoadedGroups?>(combine(state, focusKeys) { snapshot, focusKey -> snapshot.query(focusKey) }, {
-            model.update { state -> state.copy(failure = it) }
-            onFailure(it)
-        }) { query, epoch, cache: LoadedGroups?, invalidate, _ ->
+        observe<CatalogReadQuery.View, LoadedGroups?>(
+            combine(state, focusKeys) { snapshot, focusKey -> snapshot.query(focusKey) },
+            scopeOf = { CatalogScope.Sessions },
+            onFailure = {
+                model.update { state -> state.copy(failure = it) }
+                onFailure(it)
+            },
+        ) { query, epoch, cache: LoadedGroups?, invalidate, _ ->
             val previous = cache?.takeIf {
                 it.epoch == epoch && it.query.showArchived == query.showArchived && it.query.showScheduled == query.showScheduled
             }
@@ -310,10 +332,14 @@ internal class TasksCatalog(
     override suspend fun observeTasks(onFailure: (Throwable) -> Unit) {
         // The slot may be cancelled after publication but before it saves its fetch result.
         var published: Pair<UnifiedTasksQuery, Long>? = null
-        observe<UnifiedTasksQuery, Unit>(state.map { it.query() }, {
-            model.update { state -> state.copy(failure = it) }
-            onFailure(it)
-        }) { query, epoch, _, _, requestImmediateRefresh ->
+        observe<UnifiedTasksQuery, Unit>(
+            state.map { it.query() },
+            scopeOf = { CatalogScope.Tasks(it.includeArchived, it.includeScheduled) },
+            onFailure = {
+                model.update { state -> state.copy(failure = it) }
+                onFailure(it)
+            },
+        ) { query, epoch, _, _, requestImmediateRefresh ->
             val key = query to epoch
             if (published == key && state.value.failure == null) return@observe
             val job = currentCoroutineContext().job

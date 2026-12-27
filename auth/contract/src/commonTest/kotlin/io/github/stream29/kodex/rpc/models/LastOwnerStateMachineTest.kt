@@ -2,32 +2,44 @@ package io.github.stream29.kodex.rpc.models
 
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.identity.TenantRole
+import io.github.stream29.kodex.identity.TenantRole.Admin
 import io.github.stream29.kodex.identity.TenantRole.Member
 import io.github.stream29.kodex.identity.TenantRole.Owner
 import kotlin.test.assertEquals
-import kotlin.test.assertFalse
-import kotlin.test.assertTrue
 
 val lastOwnerStateMachineTest by testSuite {
-    test("an active tenant can change or remove a member exactly when an owner survives") {
-        val roles = listOf(Owner, Member)
-        for (a in roles) for (b in roles) for (c in roles) {
-            val before = listOf(a, b, c)
-            if (Owner !in before) continue
-            for (target in before.indices) for (next in roles + null) {
-                val after = before.toMutableList()
-                if (next == null) after.removeAt(target) else after[target] = next
-                val allowed = preservesLastOwner(before.count { it == Owner }, before[target], next)
-                assertEquals(Owner in after, allowed, "$before -> $after")
+    test("three-role member transition matrix enforces manager rights, anti-self-edit, and single-owner protection") {
+        val roles = listOf(Owner, Admin, Member)
+        val managerRoles = setOf(Owner, Admin)
+        for (caller in roles) for (target in roles) for (sameUser in listOf(false, true)) for (next in roles + null) {
+            // Independent specification oracle from the three-role single-owner contract.
+            val expected = when {
+                caller !in managerRoles -> TenantTransitionOutcome.Forbidden
+                sameUser && caller == Owner && target == Owner && next != Owner -> TenantTransitionOutcome.OwnerProtected
+                sameUser -> TenantTransitionOutcome.Forbidden
+                target == Owner || next == Owner ->
+                    if (caller == Owner) TenantTransitionOutcome.OwnerProtected else TenantTransitionOutcome.Forbidden
+                else -> TenantTransitionOutcome.Allowed
             }
+            val actual = evaluateTenantMemberTransition(caller, target, next, sameUser)
+            assertEquals(expected, actual, "caller=$caller target=$target sameUser=$sameUser next=$next")
         }
     }
 
-    test("a deletion fence removes its owner from the next decision immediately") {
-        assertTrue(preservesLastOwner(2, Owner, null))
-        for (next in listOf<TenantRole?>(Member, null)) {
-            assertFalse(preservesLastOwner(1, Owner, next))
-            assertFalse(preservesLastOwner(0, Member, next))
+    test("ownership transfer is allowed only from Owner to another non-Owner member and preserves exactly one owner") {
+        val roles = listOf(Owner, Admin, Member)
+        for (caller in roles) for (target in roles) for (sameUser in listOf(false, true)) {
+            val expected = caller == Owner && !sameUser && target != Owner
+            assertEquals(expected, canTransferTenantOwnership(caller, target, sameUser),
+                "caller=$caller target=$target sameUser=$sameUser")
+            if (expected) {
+                val before = listOf(caller, target, Member)
+                val after = listOf(Admin, Owner, Member)
+                assertEquals(1, before.count { it == Owner })
+                assertEquals(1, after.count { it == Owner })
+                assertEquals(Admin, after[0])
+                assertEquals(Owner, after[1])
+            }
         }
     }
 }

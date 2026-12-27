@@ -5,6 +5,7 @@ import io.github.stream29.kodex.acp.contract.AcpClientConfig
 import io.github.stream29.kodex.agentschedule.contract.ManagedScheduleEntry
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRecord
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.app.sessioncatalog.contract.CatalogInvalidation
 import io.github.stream29.kodex.app.sessioncatalog.contract.CatalogReadQuery
 import io.github.stream29.kodex.app.sessioncatalog.contract.CatalogReadResult
 import io.github.stream29.kodex.app.sessioncatalog.contract.TabsQuery
@@ -20,6 +21,7 @@ import io.github.stream29.kodex.app.settings.contract.UpsertApiKeyProviderReques
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.BusinessErrorCode.*
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
+import io.github.stream29.kodex.identity.ResourceOwner
 import io.github.stream29.kodex.mcp.contract.McpManagedServerState
 import io.github.stream29.kodex.openai.ModelCatalogRefreshResult
 import io.github.stream29.kodex.openai.accountusage.CodexRateLimitResetOutcome
@@ -70,6 +72,14 @@ public object GlobalBusinessRoutes {
     public val updateMemberRole: BusinessHttpRoute<Unit, UpdateMemberRoleRequest, Unit> =
         g("G127", GlobalBusiness::updateMemberRole, "/tenant/members/role", Access, LAST_OWNER_PROTECTED)
             .command(noUrl, UpdateMemberRoleRequest.serializer(), W)
+    public val transferTenantOwnership: BusinessHttpRoute<Unit, TransferTenantOwnershipRequest, Unit> =
+        g("G144", GlobalBusiness::transferTenantOwnership, "/tenant/ownership/transfer", Access)
+            .command(noUrl, TransferTenantOwnershipRequest.serializer(), W)
+    public val transferResourceScope: BusinessHttpRoute<Unit, BusinessRequests.TransferResourceScope, ResourceOwner> =
+        g("G145", GlobalBusiness::transferResourceScope, "/resources/scope/transfer", Global,
+            INVALID_REQUEST, FORBIDDEN, CREDENTIAL_NOT_FOUND, INVALID_ENVIRONMENT_OR_DIRECTORY,
+            MCP_SERVER_NOT_FOUND, ACP_CLIENT_NOT_FOUND, RESOURCE_NAME_CONFLICT, CREDENTIAL_LABEL_CONFLICT)
+            .post(BusinessRequests.TransferResourceScope.serializer(), ResourceOwner.serializer(), W)
     public val removeMember: BusinessHttpRoute<Unit, RemoveMemberRequest, Unit> =
         g("G128", GlobalBusiness::removeMember, "/tenant/members/remove", Access, LAST_OWNER_PROTECTED)
             .command(noUrl, RemoveMemberRequest.serializer(), W)
@@ -112,11 +122,11 @@ public object GlobalBusinessRoutes {
         .watch(noUrl, ListSerializer(ProviderSummary.serializer()))
     public val upsertApiKeyProvider: BusinessHttpRoute<Unit, UpsertApiKeyProviderRequest, ProviderSummary> =
         g("G90", GlobalBusiness::upsertApiKeyProvider, "/providers/codex-api", Provider,
-        errors = arrayOf(INVALID_REQUEST, CREDENTIAL_NOT_FOUND, CREDENTIAL_LABEL_CONFLICT, PROVIDER_GENERATION_CONFLICT))
+        errors = arrayOf(INVALID_REQUEST, CREDENTIAL_NOT_FOUND, CREDENTIAL_LABEL_CONFLICT))
         .post(UpsertApiKeyProviderRequest.serializer(), ProviderSummary.serializer(), W)
     public val updateProvider: BusinessHttpRoute<Unit, UpdateProviderRequest, ProviderSummary> =
         g("G91", GlobalBusiness::updateProvider, "/providers/update", Provider,
-        errors = arrayOf(INVALID_REQUEST, CREDENTIAL_NOT_FOUND, CREDENTIAL_LABEL_CONFLICT, PROVIDER_GENERATION_CONFLICT))
+        errors = arrayOf(INVALID_REQUEST, CREDENTIAL_NOT_FOUND, CREDENTIAL_LABEL_CONFLICT))
         .post(UpdateProviderRequest.serializer(), ProviderSummary.serializer(), W)
     public val deleteProvider: BusinessHttpRoute<Unit, BusinessRequests.ProviderId, Boolean> =
         g("G92", GlobalBusiness::deleteProvider, "/providers/delete", Provider, CREDENTIAL_NOT_FOUND)
@@ -184,22 +194,24 @@ public object GlobalBusinessRoutes {
             .get(ListSerializer(McpManagedServerState.serializer()), QX)
     public val saveMcpServer: BusinessHttpRoute<Unit, SaveMcpServerRequest, Unit> =
         g("G140", GlobalBusiness::saveMcpServer, "/mcp/servers/save", McpServer,
-            RESOURCE_NAME_CONFLICT, INVALID_ENVIRONMENT_OR_DIRECTORY, MCP_SERVER_NOT_FOUND, OAUTH_BUSY)
+            RESOURCE_NAME_CONFLICT, INVALID_ENVIRONMENT_OR_DIRECTORY, MCP_SERVER_NOT_FOUND, MCP_SERVER_CONFLICT, OAUTH_BUSY)
             .command(noUrl, SaveMcpServerRequest.serializer(), W)
-    public val deleteMcpServer: BusinessHttpRoute<Unit, BusinessRequests.McpServer, Unit> =
-        g("G141", GlobalBusiness::deleteMcpServer, "/mcp/servers/delete", McpServer, MCP_SERVER_NOT_FOUND, OAUTH_BUSY)
-            .command(noUrl, BusinessRequests.McpServer.serializer(), W)
+    public val deleteMcpServer: BusinessHttpRoute<Unit, BusinessRequests.McpServerCommand, Unit> =
+        g("G141", GlobalBusiness::deleteMcpServer, "/mcp/servers/delete", McpServer,
+            MCP_SERVER_NOT_FOUND, MCP_SERVER_CONFLICT, OAUTH_BUSY)
+            .command(noUrl, BusinessRequests.McpServerCommand.serializer(), W)
     public val setMcpServerEnabled: BusinessHttpRoute<Unit, BusinessRequests.SetMcpServerEnabled, Unit> =
-        g("G142", GlobalBusiness::setMcpServerEnabled, "/mcp/servers/enabled", McpServer, MCP_SERVER_NOT_FOUND, OAUTH_BUSY)
+        g("G142", GlobalBusiness::setMcpServerEnabled, "/mcp/servers/enabled", McpServer,
+            INVALID_ENVIRONMENT_OR_DIRECTORY, MCP_SERVER_NOT_FOUND, MCP_SERVER_CONFLICT, OAUTH_BUSY)
             .command(noUrl, BusinessRequests.SetMcpServerEnabled.serializer(), W)
     public val loginMcpServer: BusinessHttpRoute<Unit, BusinessRequests.McpServer, OAuthAttemptStarted> =
         g("G143", GlobalBusiness::loginMcpServer, "/mcp/servers/login", McpServer,
             MCP_SERVER_NOT_FOUND, MCP_SERVER_DISABLED, OAUTH_BUSY, INVALID_OAUTH_TARGET)
             .post(BusinessRequests.McpServer.serializer(), OAuthAttemptStarted.serializer(), W, wait = 45.seconds)
-    public val reconnectMcpServer: BusinessHttpRoute<Unit, BusinessRequests.McpServer, Unit> =
+    public val reconnectMcpServer: BusinessHttpRoute<Unit, BusinessRequests.McpServerCommand, Unit> =
         g("G32", GlobalBusiness::reconnectMcpServer, "/mcp/servers/reconnect", McpServer,
         errors = arrayOf(MCP_SERVER_NOT_FOUND, MCP_SERVER_DISABLED))
-        .command(noUrl, BusinessRequests.McpServer.serializer(), W)
+        .command(noUrl, BusinessRequests.McpServerCommand.serializer(), W)
     public val logoutMcpServer: BusinessHttpRoute<Unit, BusinessRequests.McpServer, Unit> =
         g("G33", GlobalBusiness::logoutMcpServer, "/mcp/servers/logout", McpServer,
         errors = arrayOf(MCP_SERVER_NOT_FOUND, OAUTH_BUSY))
@@ -243,7 +255,7 @@ public object GlobalBusinessRoutes {
 
     public val followEnvironmentTerminalOutput: BusinessHttpRoute<BusinessParameters.TerminalFollow, Unit, EnvironmentTerminalOutputFrame> =
         g("G67", GlobalBusiness::followEnvironmentTerminalOutput, "/environments/terminals/{ref}/output/follow", EnvironmentTerminal,
-        errors = arrayOf(INVALID_REQUEST, SHELL_NOT_REGISTERED, OUTPUT_NOT_RETAINED, OFFSET_OUT_OF_RANGE))
+        errors = arrayOf(INVALID_REQUEST, SHELL_NOT_REGISTERED, OUTPUT_NOT_RETAINED, OFFSET_OUT_OF_RANGE, BUSY, UNAVAILABLE))
         .watch(terminalFollowUrl, EnvironmentTerminalOutputFrame.serializer(), BusinessRecovery.FiniteStream)
     public val killEnvironmentTerminal: BusinessHttpRoute<BusinessParameters.Terminal, Unit, Unit> =
         g("G70", GlobalBusiness::killEnvironmentTerminal, "/environments/terminals/{ref}/kill", EnvironmentTerminal,
@@ -282,6 +294,10 @@ public object GlobalBusinessRoutes {
     public val unifiedSessionCatalogNonce: BusinessHttpRoute<Unit, Unit, Long> =
         g("G87", GlobalBusiness::unifiedSessionCatalogNonce, "/session-catalog/changes", Global)
         .watch(noUrl, Long.serializer())
+    // Route ID G146 reserved for W76 scoped catalog invalidations (G144=#9050, G145=#9058).
+    public val sessionCatalogInvalidations: BusinessHttpRoute<Unit, Unit, CatalogInvalidation> =
+        g("G146", GlobalBusiness::sessionCatalogInvalidations, "/session-catalog/invalidations", Global)
+        .watch(noUrl, CatalogInvalidation.serializer())
 
     public val listSubagents: BusinessHttpRoute<BusinessParameters.Agent, SubagentsQuery, SubagentsSnapshot> =
         g("G106", GlobalBusiness::listSubagents, "/session-catalog/agents/{agentId}/subagents", Global,
@@ -338,7 +354,8 @@ public object GlobalBusinessRoutes {
     public val all: List<BusinessHttpRoute<*, *, *>> = listOf(
         listDeviceTokens, createDeviceToken, revokeDeviceToken, listPasskeys, deletePasskey, changeAccessPassword,
         logoutAllBrowserSessions, validateEnvironmentDirectory,
-        updateProfile, getTenant, updateTenantName, listTenantMembers, updateMemberRole, removeMember,
+        updateProfile, getTenant, updateTenantName, listTenantMembers, updateMemberRole, transferTenantOwnership,
+        transferResourceScope, removeMember,
         listTenantInvitations, createTenantInvitation, revokeTenantInvitation,
         getSharedSettings, getSharedSettingsFlow, compareAndSetUserSettings, compareAndSetTenantSettings,
         listUserNotificationHooks, saveUserNotificationHook, deleteUserNotificationHook,
@@ -356,7 +373,7 @@ public object GlobalBusinessRoutes {
         followEnvironmentTerminalOutput, killEnvironmentTerminal, listEnvironmentTerminalsFlow,
         listAllSchedules, updateSchedule,
         turnErrors,
-        readCatalog, readTabs, listTaskSessions, unifiedSessionCatalogNonce, listSubagents,
+        readCatalog, readTabs, listTaskSessions, unifiedSessionCatalogNonce, sessionCatalogInvalidations, listSubagents,
         listEnvironmentEntries, openEnvironmentFileLocally,
         listEnvironmentShells, upsertEnvironmentShell, deleteEnvironmentShell,
         refreshEnvironmentShells,

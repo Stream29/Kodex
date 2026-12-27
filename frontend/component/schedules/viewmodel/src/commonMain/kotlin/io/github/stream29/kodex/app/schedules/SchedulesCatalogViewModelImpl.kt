@@ -10,6 +10,7 @@ import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlin.time.Duration.Companion.milliseconds
 
 public actual fun createSchedulesCatalogViewModel(
     scope: CoroutineScope,
@@ -32,13 +33,30 @@ private class SchedulesCatalogViewModelImpl(
     private var collapsedSessions: Set<AgentId> = initialFolds?.collapsedSessions.orEmpty()
     private val manualFolds = createManualFoldPersistence<SchedulesCatalogManualFolds>()
     override val localFoldsPersistence = manualFolds.persistence
-    private val slot = observeQuery(
+    private val slot = port.invalidations?.let { source ->
+        observeScopedQuery(
+            commands, mutableState.subscriptionCount.map { if (it > 0) Unit else null },
+            source = source,
+            scopeOf = { CatalogScope.Schedules },
+            trailingWindow = 250.milliseconds,
+            onFailure = { _, failure ->
+                val message = "Could not subscribe to schedule updates: ${describeFrontendFailure(failure)}"
+                mutableState.update { it.copy(loading = false, loadError = message) }
+            },
+        ) { _, _, _: Unit?, _ ->
+            loadSchedules()
+        }
+    } ?: observeQuery(
         commands, mutableState.subscriptionCount.map { if (it > 0) Unit else null }, port.changes,
         onFailure = { _, failure ->
             val message = "Could not subscribe to schedule updates: ${describeFrontendFailure(failure)}"
             mutableState.update { it.copy(loading = false, loadError = message) }
         },
     ) { _, _, _: Unit? ->
+        loadSchedules()
+    }
+
+    private suspend fun loadSchedules() {
         actions.store.beginRead().use { read ->
             val sessions = port.list().groupBy { it.rootAgentId }
             currentCoroutineContext().ensureActive()

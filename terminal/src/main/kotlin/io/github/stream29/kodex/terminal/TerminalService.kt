@@ -11,6 +11,9 @@ import io.github.stream29.kodex.rpc.models.AgentCliHostKey
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalDetails
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalOutputFrame
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalOutputResult
+import io.github.stream29.kodex.rpc.models.TerminalCommandLifecycle
+import io.github.stream29.kodex.rpc.models.TerminalOutputIssue
+import io.github.stream29.kodex.rpc.models.toCommandLifecycle
 import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalSpawnRequest
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalSummary
@@ -44,13 +47,19 @@ public class TerminalService(
         }
     }
 
-    public suspend fun handleOutputPush(
-        ref: EnvironmentTerminalRef, environmentId: EnvironmentId, offset: ULong, deltaBytes: ByteArray,
-    ): TerminalHttpReportResult = terminalStore.acceptHttpReport(ref, environmentId, offset, deltaBytes, null)
-
-    public suspend fun handleExitedPush(
-        ref: EnvironmentTerminalRef, environmentId: EnvironmentId, offset: ULong, deltaBytes: ByteArray, exitCode: Int,
-    ): TerminalHttpReportResult = terminalStore.acceptHttpReport(ref, environmentId, offset, deltaBytes, exitCode)
+    public suspend fun handleMetadataReport(
+        ref: EnvironmentTerminalRef,
+        environmentId: EnvironmentId,
+        dispatchTicket: String,
+        totalByteCount: ULong,
+        exitCode: Int?,
+    ): TerminalHttpReportResult = terminalStore.acceptMetadataReport(
+        callerEnvironmentId = environmentId,
+        ref = ref,
+        dispatchTicket = dispatchTicket,
+        totalByteCount = totalByteCount,
+        exitCode = exitCode,
+    )
 
     public suspend fun isAlive(ref: EnvironmentTerminalRef): Boolean = terminalStore.get(ref)?.lifecycle == TerminalLifecycle.Running
 
@@ -67,31 +76,11 @@ public class TerminalService(
         val launch = shells.lowerLaunch(environmentId, body.shell, body.command)
         val resolvedName = body.name?.takeIf { it.isNotBlank() } ?: body.command
 
-        val ref: EnvironmentTerminalRef
-        val initialSummary: EnvironmentTerminalSummary
-        val dispatchTicket: String?
-        if (events != null) {
-            val ticket = Uuid.generateV7().toString()
-            dispatchTicket = ticket
-            val allocated = events.allocateRef(host)
-            ref = allocated.ref
-            initialSummary = terminalStore.claimDispatchTicket(
-                ref = ref,
-                dispatchTicket = ticket,
-                environmentId = environmentId,
-                agentId = host?.agentId,
-                rootAgentId = allocated.rootAgentId,
-                notifyOnExit = body.notifyOnExit,
-                name = resolvedName,
-                command = body.command,
-                cwd = body.cwd,
-                shell = launch.displayShellName,
-                ttlSeconds = body.ttlSeconds,
-            ) ?: throw TerminalRejected.Local(UNAVAILABLE, "Terminal dispatch ticket for ${ref.value} was frozen before dispatch.")
-        } else {
-            dispatchTicket = null
+        val dispatchTicket = Uuid.generateV7().toString()
+        val allocated = events?.allocateRef(host)
+        val ref = allocated?.ref ?: run {
             val creator = host?.agentId
-            ref = try {
+            try {
                 if (creator == null) {
                     EnvironmentTerminalRef.forCli(localCliTerminalClock.updateAndGet { Math.incrementExact(it) })
                 } else {
@@ -101,23 +90,26 @@ public class TerminalService(
             } catch (exhausted: ArithmeticException) {
                 throw TerminalRejected.Local(GENERATION_EXHAUSTED, "Terminal sequence is exhausted.", exhausted)
             }
-            initialSummary = terminalStore.createPendingRunning(
-                ref = ref,
-                environmentId = environmentId,
-                agentId = host?.agentId,
-                name = resolvedName,
-                command = body.command,
-                cwd = body.cwd,
-                shell = launch.displayShellName,
-                ttlSeconds = body.ttlSeconds,
-                notifyOnExit = body.notifyOnExit,
-            )
         }
+        val initialSummary = terminalStore.claimDispatchTicket(
+            ref = ref,
+            dispatchTicket = dispatchTicket,
+            environmentId = environmentId,
+            agentId = host?.agentId,
+            rootAgentId = allocated?.rootAgentId,
+            notifyOnExit = body.notifyOnExit,
+            name = resolvedName,
+            command = body.command,
+            cwd = body.cwd,
+            shell = launch.displayShellName,
+            ttlSeconds = body.ttlSeconds,
+        ) ?: throw TerminalRejected.Local(UNAVAILABLE, "Terminal dispatch ticket for ${ref.value} was frozen before dispatch.")
 
         val failureState = environments.spawn(
             environmentId, host,
             EnvironmentOperation.SpawnTerminal(
                 terminalId = ref,
+                dispatchTicket = dispatchTicket,
                 command = launch.command,
                 workingDirectory = body.cwd,
                 shellSpec = launch.directShell,
@@ -134,11 +126,24 @@ public class TerminalService(
             }
             throw TerminalRejected.Remote(TerminalOperation.Spawn, failureState)
         }
-        val decision = if (body.timeoutSeconds > 0L) {
-            checkNotNull(events).awaitExit(ref, body.timeoutSeconds)
-                .takeUnless { it == TerminalLifecycle.Running }
-        } else null
-        return buildTerminalOutputResult(terminalStore, ref, initialSummary, body.maxOutputTokens, decision)
+        if (body.timeoutSeconds == 0L) {
+            return EnvironmentTerminalOutputResult(
+                ref = initialSummary.ref,
+                environmentId = initialSummary.environmentId,
+                environmentName = terminalStore.environmentName(initialSummary.environmentId),
+                lifecycle = initialSummary.lifecycle.toCommandLifecycle(),
+                output = "",
+                nextOffset = 0uL,
+                totalByteCount = 0uL,
+                originalTokenCount = null,
+                truncated = false,
+                shell = initialSummary.shell,
+                outputIssue = TerminalOutputIssue.Unsampled,
+                countsSampled = true,
+            )
+        }
+        val awaited = checkNotNull(events).awaitExit(ref, body.timeoutSeconds)
+        return buildTerminalOutputResult(terminalStore, ref, initialSummary, body.maxOutputTokens, awaited)
     }
 
     public suspend fun list(environmentName: String?, agentId: AgentId? = null): List<EnvironmentTerminalSummary> =
@@ -162,10 +167,7 @@ public class TerminalService(
     public suspend fun follow(
         ref: EnvironmentTerminalRef,
         offset: ULong,
-    ): Flow<EnvironmentTerminalOutputFrame> {
-        read(ref, offset, 0u)
-        return terminalStore.followOutput(ref, offset)
-    }
+    ): Flow<EnvironmentTerminalOutputFrame> = terminalStore.openFollowOutput(ref, offset)
 
     public suspend fun write(
         host: AgentCliHostKey?,
@@ -197,13 +199,14 @@ public class TerminalService(
             ref = ref,
             environmentId = latest.summary.environmentId,
             environmentName = latest.summary.environmentName,
-            lifecycle = latest.summary.lifecycle,
+            lifecycle = latest.summary.lifecycle.toCommandLifecycle(),
             output = "",
             nextOffset = latest.totalByteCount,
             totalByteCount = latest.totalByteCount,
             originalTokenCount = null,
             truncated = false,
             shell = latest.summary.shell,
+            countsSampled = true,
         )
     }
 
@@ -224,29 +227,122 @@ private suspend fun buildTerminalOutputResult(
     ref: EnvironmentTerminalRef,
     fallback: EnvironmentTerminalSummary,
     maxOutputTokens: UInt?,
-    decision: TerminalLifecycle?,
+    awaited: TerminalCommandLifecycle,
 ): EnvironmentTerminalOutputResult {
-    val snapshot = store.readOutput(ref, 0uL, UInt.MAX_VALUE) as? TerminalReadResult.Chunk
-    val summary = snapshot?.record?.summary ?: fallback
-    val slice = snapshot?.slice
-    val rawText = slice?.renderedBytes()?.decodeToString().orEmpty()
-    val tokenBudget = maxOutputTokens?.toLong() ?: SpawnTerminalDefaultMaxOutputTokens
-    val formatted = rawText.truncateSpawnTerminalOutputToTokenBudget(tokenBudget)
-    val totalBytes = slice?.totalByteCount ?: 0uL
-    val approxTokens = maxOf(formatted.originalTokenCount, ((totalBytes + 3uL) / 4uL).toLong())
-        .coerceAtMost(UInt.MAX_VALUE.toLong())
-        .toUInt()
-    val truncated = (slice?.omittedByteCount ?: 0uL) > 0uL || formatted.text != rawText
-    return EnvironmentTerminalOutputResult(
+    var latestRecord: TerminalRecord? = null
+    var lifecycle: TerminalCommandLifecycle = awaited
+    if (awaited == TerminalCommandLifecycle.Running) {
+        latestRecord = store.getRecord(ref)
+        lifecycle = when {
+            latestRecord == null -> TerminalCommandLifecycle.Unknown
+            latestRecord.summary.lifecycle != TerminalLifecycle.Running -> latestRecord.summary.lifecycle.toCommandLifecycle()
+            else -> TerminalCommandLifecycle.Running
+        }
+    }
+    val confirmedTerminal = lifecycle.takeUnless {
+        it == TerminalCommandLifecycle.Running || it == TerminalCommandLifecycle.Unknown
+    }
+    fun unsampledResult(
+        summary: EnvironmentTerminalSummary,
+        totalBytes: ULong,
+        issue: TerminalOutputIssue,
+    ): EnvironmentTerminalOutputResult = EnvironmentTerminalOutputResult(
         ref = summary.ref,
         environmentId = summary.environmentId,
         environmentName = store.environmentName(summary.environmentId),
-        lifecycle = decision ?: summary.lifecycle,
-        output = formatted.text,
-        nextOffset = slice?.nextOffset ?: totalBytes,
+        lifecycle = lifecycle,
+        output = "",
+        nextOffset = 0uL,
         totalByteCount = totalBytes,
-        originalTokenCount = approxTokens,
-        truncated = truncated,
+        originalTokenCount = null,
+        truncated = false,
         shell = summary.shell,
+        outputIssue = issue,
+        countsSampled = true,
     )
+    if (lifecycle == TerminalCommandLifecycle.Disconnected) {
+        val rec = latestRecord ?: store.getRecord(ref)
+        return unsampledResult(rec?.summary ?: fallback, rec?.totalByteCount ?: 0uL, TerminalOutputIssue.Lost)
+    }
+    val read = try {
+        store.readOutput(ref, 0uL, UInt.MAX_VALUE)
+    } catch (rejected: TerminalRejected) {
+        val issue = when (rejected) {
+            is TerminalRejected.Local -> when (rejected.reason) {
+                OUTPUT_INCOMPLETE -> TerminalOutputIssue.Incomplete
+                OUTPUT_NOT_RETAINED -> TerminalOutputIssue.Lost
+                SHELL_NOT_REGISTERED -> {
+                    if (confirmedTerminal == null) lifecycle = TerminalCommandLifecycle.Unknown
+                    if (confirmedTerminal != null) TerminalOutputIssue.Lost else TerminalOutputIssue.Unavailable
+                }
+                else -> TerminalOutputIssue.Unavailable
+            }
+            is TerminalRejected.Remote,
+            is TerminalRejected.Closed,
+            -> TerminalOutputIssue.Unavailable
+        }
+        val rec = latestRecord ?: if (rejected is TerminalRejected.Local && rejected.reason == SHELL_NOT_REGISTERED) {
+            null
+        } else {
+            store.getRecord(ref)
+        }
+        if (lifecycle == TerminalCommandLifecycle.Running && rec != null && rec.summary.lifecycle != TerminalLifecycle.Running) {
+            lifecycle = rec.summary.lifecycle.toCommandLifecycle()
+        }
+        return unsampledResult(rec?.summary ?: fallback, rec?.totalByteCount ?: 0uL, issue)
+    }
+    return when (read) {
+        TerminalReadResult.NotRetained -> {
+            val rec = latestRecord ?: store.getRecord(ref)
+            if (lifecycle == TerminalCommandLifecycle.Running && rec != null && rec.summary.lifecycle != TerminalLifecycle.Running) {
+                lifecycle = rec.summary.lifecycle.toCommandLifecycle()
+            }
+            unsampledResult(rec?.summary ?: fallback, rec?.totalByteCount ?: 0uL, TerminalOutputIssue.Lost)
+        }
+        TerminalReadResult.NotFound -> {
+            if (confirmedTerminal == null) lifecycle = TerminalCommandLifecycle.Unknown
+            unsampledResult(
+                latestRecord?.summary ?: fallback,
+                latestRecord?.totalByteCount ?: 0uL,
+                if (confirmedTerminal != null) TerminalOutputIssue.Lost else TerminalOutputIssue.Unavailable,
+            )
+        }
+        is TerminalReadResult.OffsetOutOfRange -> {
+            val rec = latestRecord ?: store.getRecord(ref)
+            unsampledResult(rec?.summary ?: fallback, read.totalByteCount, TerminalOutputIssue.Unavailable)
+        }
+        is TerminalReadResult.Chunk -> {
+            val summary = read.record.summary
+            val slice = read.slice
+            if (confirmedTerminal == null && summary.lifecycle != TerminalLifecycle.Running) {
+                lifecycle = summary.lifecycle.toCommandLifecycle()
+            }
+            val issue = when {
+                read.incomplete -> TerminalOutputIssue.Incomplete
+                confirmedTerminal != null && summary.lifecycle == TerminalLifecycle.Running -> TerminalOutputIssue.Incomplete
+                else -> null
+            }
+            val rawText = slice.renderedBytes().decodeToString()
+            val tokenBudget = maxOutputTokens?.toLong() ?: SpawnTerminalDefaultMaxOutputTokens
+            val formatted = rawText.truncateSpawnTerminalOutputToTokenBudget(tokenBudget)
+            val totalBytes = slice.totalByteCount
+            val approxTokens = maxOf(formatted.originalTokenCount, ((totalBytes + 3uL) / 4uL).toLong())
+                .coerceAtMost(UInt.MAX_VALUE.toLong())
+                .toUInt()
+            val truncated = slice.omittedByteCount > 0uL || formatted.text != rawText
+            EnvironmentTerminalOutputResult(
+                ref = summary.ref,
+                environmentId = summary.environmentId,
+                environmentName = store.environmentName(summary.environmentId),
+                lifecycle = lifecycle,
+                output = formatted.text,
+                nextOffset = slice.nextOffset,
+                totalByteCount = totalBytes,
+                originalTokenCount = approxTokens,
+                truncated = truncated,
+                shell = summary.shell,
+                outputIssue = issue,
+            )
+        }
+    }
 }

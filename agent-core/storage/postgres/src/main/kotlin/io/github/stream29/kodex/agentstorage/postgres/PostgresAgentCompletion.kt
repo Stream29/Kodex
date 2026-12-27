@@ -17,7 +17,6 @@ import org.jetbrains.exposed.v1.core.and
 import org.jetbrains.exposed.v1.core.eq
 import org.jetbrains.exposed.v1.jdbc.JdbcTransaction
 import org.jetbrains.exposed.v1.jdbc.select
-import java.sql.Connection
 
 internal data class EffectiveCompletion(
     val state: AgentState.Completed,
@@ -90,9 +89,5 @@ public fun JdbcTransaction.enqueueAgentTurnWakeup(
     agent: AgentId,
     command: TurnControl,
 ) {
-    val jdbc = connection.connection as Connection
-    val schema = checkNotNull(jdbc.schema?.takeIf(String::isNotBlank)) {
-        "Active JDBC schema is required for enqueueAgentTurnWakeup."
-    }
-    PostgresEventLedger(this, schema).enqueueDirectWakeup(agent, command)
+    PostgresEventLedger(this).enqueueDirectWakeup(agent, command)
 }

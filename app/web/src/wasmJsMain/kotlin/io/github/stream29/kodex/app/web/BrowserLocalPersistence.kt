@@ -1365,19 +1365,21 @@ internal class BrowserLocalPersistenceController(
     }
 
     internal suspend fun hasUnsentDrafts(): Boolean {
-        if (sampleDrafts().values.any { it.content.text.isNotBlank() }) return true
-        val persistedEntries = try {
-            store.getNamespace(backendScope, DraftsStorageNamespace)
+        fun hasLiveDraft() = sampleDrafts().values.any { it.content.text.isNotBlank() }
+        if (hasLiveDraft()) return true
+        val storedDraft = try {
+            store.getNamespace(backendScope, DraftsStorageNamespace).values.any { raw ->
+                decodeDraftEnvelope(raw).isNotBlank()
+            }
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: Throwable) {
             currentCoroutineContext().ensureActive()
             logWarning("Could not inspect stored drafts before sign-out: ${failure.diagnosticSummary()}")
-            return false
+            false
         }
-        return persistedEntries.values.any { raw ->
-            decodeDraftEnvelope(raw).isNotBlank()
-        }
+        // Editors keep accepting input while the namespace read is suspended, even if it fails.
+        return hasLiveDraft() || storedDraft
     }
 
     internal suspend fun clearAllLocalBrowserData(): ClientLocalStoreDurability {
@@ -1632,7 +1634,7 @@ internal class BrowserLocalPersistenceController(
             )?.let { mode -> preview.restoreDefaultDocumentMode(mode, onlyIfUntouched = true) }
         }
         preview.localDocumentModePersistence.collect { mode ->
-            if (mode == null || closed) return@collect
+            if (closed) return@collect
             nonBlockingChannel.scheduleWrite(
                 channelKey = "backend:$PreviewModeStorageNamespace/$PreviewModeStorageKey",
                 storageScope = backendScope,

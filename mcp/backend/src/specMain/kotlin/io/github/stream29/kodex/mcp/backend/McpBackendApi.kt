@@ -20,6 +20,25 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.io.files.Path
 
+/** One HTTP lifetime within a stable server ID. Independent of the editor's row version. */
+public data class McpHttpBinding(public val epoch: Long, public val name: String)
+
+/** Each HTTP configuration and its binding must come from the same snapshot. */
+public interface BoundMcpSettings : McpSettings {
+    public val httpBindings: Map<String, McpHttpBinding>
+}
+
+/** Creation binding of a raw publication, absent for unbound services and other transports. */
+public expect val McpClient.httpBinding: McpHttpBinding?
+
+/** True for local HTTP clients (including auth-blocked HTTP), regardless of whether a binding is attached. */
+public expect val McpClient.isHttpClient: Boolean
+
+/** Compares the connection inputs, excluding enablement, presentation and rotating tokens. */
+public expect fun McpServerConfiguration.StreamableHttp.sameConnectionAs(
+    other: McpServerConfiguration.StreamableHttp,
+): Boolean
+
 /** Coordinates configuration writes and OAuth with runtime management. */
 public interface McpBackendManager : McpManager {
     public suspend fun prepareLogin(

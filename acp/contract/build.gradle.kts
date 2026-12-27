@@ -8,14 +8,24 @@ plugins {
 }
 
 kotlin {
+    compilerOptions {
+        freeCompilerArgs.add("-Xexpect-actual-classes")
+    }
+
     sourceSets {
         named("specMain").dependencies {
             api(project(":agent-core-identity"))
+            api(libs.atomicfu)
+            implementation(project(":utils-diagnostics"))
             api(libs.kotlinx.coroutines.core)
             api(libs.kotlinx.serialization.core)
             api(libs.kotlinx.serialization.json)
         }
+        commonMain.dependencies {
+            implementation(libs.kotlin.logging)
+        }
         commonTest.dependencies {
+            implementation(libs.kotlinx.coroutines.test)
             implementation(libs.kotlinx.serialization.json)
         }
     }

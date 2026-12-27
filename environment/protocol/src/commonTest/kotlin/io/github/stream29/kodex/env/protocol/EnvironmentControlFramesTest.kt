@@ -21,36 +21,34 @@ class EnvironmentControlFramesTest {
     private fun fields(wire: String) = EnvironmentControlJson.parseToJsonElement(wire).jsonObject
 
     @Test
-    fun acpBridgeCommandIsRequiredButArgsAndEnvironmentAreOptional() {
-        val open = EnvironmentControlFrame.AcpBridgeOpen(ConnectionGeneration(1L), "bridge", "acp-client")
-        val wire = EnvironmentControlJson.encodeToString<EnvironmentControlFrame>(open)
+    fun acpLocalProbeCommandAndCwdAreRequiredButArgsAreOptional() {
+        val probe = EnvironmentControlFrame.AcpLocalProbe(ConnectionGeneration(1L), "probe-1", "acp-client", cwd = "/tmp")
+        val wire = EnvironmentControlJson.encodeToString<EnvironmentControlFrame>(probe)
         assertEquals(JsonPrimitive("acp-client"), fields(wire)["command"])
-        assertEquals(open, EnvironmentControlJson.decodeFromString<EnvironmentControlFrame>(wire))
+        assertEquals(probe, EnvironmentControlJson.decodeFromString<EnvironmentControlFrame>(wire))
         assertEquals(
-            open,
+            probe,
             EnvironmentControlJson.decodeFromString<EnvironmentControlFrame>(
-                """{"frame_type":"acp_bridge_open","generation":1,"bridgeId":"bridge","command":"acp-client"}""",
+                """{"frame_type":"acp_local_probe","generation":1,"probeId":"probe-1","command":"acp-client","cwd":"/tmp"}""",
             ),
         )
 
-        val custom = open.copy(
+        val custom = probe.copy(
             command = "custom-client",
             args = listOf("acp", "two words"),
-            environment = mapOf("KODEX_BACKEND_TOKEN" to "test-secret", "KODEX_ACP_SESSION_ID" to "42"),
         )
         val customWire = EnvironmentControlJson.encodeToString<EnvironmentControlFrame>(custom)
         val customFields = fields(customWire)
         assertEquals(JsonPrimitive("custom-client"), customFields["command"])
         assertEquals(EnvironmentControlJson.parseToJsonElement("""["acp","two words"]"""), customFields["args"])
         assertEquals(custom, EnvironmentControlJson.decodeFromString<EnvironmentControlFrame>(customWire))
-        assertFalse("test-secret" in custom.toString())
     }
 
     @Test
-    fun acpBridgeRejectsMissingNullAndBlankCommands() {
+    fun acpLocalProbeRejectsMissingNullAndBlankCommands() {
         for (payload in listOf(
-            """{"frame_type":"acp_bridge_open","generation":1,"bridgeId":"bridge"}""",
-            """{"frame_type":"acp_bridge_open","generation":1,"bridgeId":"bridge","command":null}""",
+            """{"frame_type":"acp_local_probe","generation":1,"probeId":"probe-1","cwd":"/tmp"}""",
+            """{"frame_type":"acp_local_probe","generation":1,"probeId":"probe-1","command":null,"cwd":"/tmp"}""",
         )) {
             assertFailsWith<SerializationException> {
                 EnvironmentControlJson.decodeFromString<EnvironmentControlFrame>(payload)
@@ -58,12 +56,12 @@ class EnvironmentControlFramesTest {
         }
         for (command in listOf("", " \t")) {
             assertFailsWith<IllegalArgumentException> {
-                EnvironmentControlFrame.AcpBridgeOpen(ConnectionGeneration(1L), "bridge", command)
+                EnvironmentControlFrame.AcpLocalProbe(ConnectionGeneration(1L), "probe-1", command, cwd = "/tmp")
             }
             val encodedCommand = EnvironmentControlJson.encodeToString(command)
             assertFailsWith<IllegalArgumentException> {
                 EnvironmentControlJson.decodeFromString<EnvironmentControlFrame>(
-                    """{"frame_type":"acp_bridge_open","generation":1,"bridgeId":"bridge","command":$encodedCommand}""",
+                    """{"frame_type":"acp_local_probe","generation":1,"probeId":"probe-1","command":$encodedCommand,"cwd":"/tmp"}""",
                 )
             }
         }
@@ -137,6 +135,7 @@ class EnvironmentControlFramesTest {
                 agentId = AgentId(7),
                 operation = EnvironmentOperation.SpawnTerminal(
                     terminalId = EnvironmentTerminalRef("AAAAAAAAAAAAAAAAAAAAAA"),
+                    dispatchTicket = "frame-ticket",
                     command = "git status",
                     workingDirectory = "/home/user/repo",
                     shellSpec = ResolvedShellSpec(
@@ -164,11 +163,6 @@ class EnvironmentControlFramesTest {
                     result = EnvironmentOperationResult.SpawnTerminalStarted,
                 ),
             ),
-            EnvironmentControlFrame.AcpBridgeOpen(
-                generation = gen,
-                bridgeId = "bridge-1",
-                command = "acp-client",
-            ),
             EnvironmentControlFrame.AcpBridgeClose(
                 generation = gen,
                 bridgeId = "bridge-1",
@@ -183,10 +177,17 @@ class EnvironmentControlFramesTest {
                 bridgeId = "bridge-1",
                 state = AcpBridgeState.Exited(exitCode = 1, message = "agy exited"),
             ),
-            EnvironmentControlFrame.AcpBridgeAck(
+            EnvironmentControlFrame.AcpLocalProbe(
                 generation = gen,
-                bridgeId = "bridge-1",
-                ackedChunks = 64L,
+                probeId = "probe-1",
+                command = "acp-client",
+                args = listOf("--stdio"),
+                cwd = "/work",
+            ),
+            EnvironmentControlFrame.AcpLocalProbeResult(
+                generation = gen,
+                probeId = "probe-1",
+                outcome = AcpLocalProbeOutcome.Succeeded(emptyList()),
             ),
         )
 
@@ -212,6 +213,7 @@ class EnvironmentControlFramesTest {
         val operations: List<EnvironmentOperation> = listOf(
             EnvironmentOperation.SpawnTerminal(
                 terminalId = terminalRef,
+                dispatchTicket = "operation-ticket",
                 command = "console.log(process.env.KODEX_CMD)",
                 workingDirectory = "/repo",
                 shellSpec = ResolvedShellSpec("node", ShellKind.Node, "/usr/bin/node"),
@@ -257,7 +259,7 @@ class EnvironmentControlFramesTest {
 
     @Test
     fun spawnTerminalDefaultsToAnEmptyCommandEnvironment() {
-        val wire = """{"frame_type":"spawn_terminal","terminalId":"cli:1","command":"echo ok","workingDirectory":"/","shellSpec":{"name":"sh","kind":"sh","executable":"/bin/sh"}}"""
+        val wire = """{"frame_type":"spawn_terminal","terminalId":"cli:1","dispatchTicket":"wire-ticket","command":"echo ok","workingDirectory":"/","shellSpec":{"name":"sh","kind":"sh","executable":"/bin/sh"}}"""
         val operation = EnvironmentControlJson.decodeFromString<EnvironmentOperation>(wire) as EnvironmentOperation.SpawnTerminal
         assertEquals(emptyMap(), operation.env)
         val custom = operation.copy(env = mapOf("KODEX_CMD" to "echo original"))
@@ -467,62 +469,52 @@ class EnvironmentControlFramesTest {
     }
 
     @Test
-    fun acpBridgeAckRoundTripsAndEnforcesPositiveCreditsAndBridgeId() {
+    fun acpLocalProbeRoundTripsAndRejectsInvalidArguments() {
         assertEquals(64, AcpStreamCreditWindowChunks)
-        val ack = EnvironmentControlFrame.AcpBridgeAck(
+        assertEquals(25_000L, MaxAcpLocalProbeTimeoutMillis)
+        val probe = EnvironmentControlFrame.AcpLocalProbe(
             generation = ConnectionGeneration(2L),
-            bridgeId = "bridge-credit-1",
-            ackedChunks = 17L,
+            probeId = "probe-1",
+            command = "agy",
+            args = listOf("--secret", "token-value"),
+            cwd = "/tmp",
         )
-        val wire = EnvironmentControlJson.encodeToString<EnvironmentControlFrame>(ack)
+        assertFalse("token-value" in probe.toString())
+        val wire = EnvironmentControlJson.encodeToString<EnvironmentControlFrame>(probe)
         val encoded = fields(wire)
-        assertEquals(JsonPrimitive("acp_bridge_ack"), encoded["frame_type"])
-        assertEquals(JsonPrimitive(2), encoded["generation"])
-        assertEquals(JsonPrimitive("bridge-credit-1"), encoded["bridgeId"])
-        assertEquals(JsonPrimitive(17), encoded["ackedChunks"])
-        assertEquals(ack, EnvironmentControlJson.decodeFromString<EnvironmentControlFrame>(wire))
+        assertEquals(JsonPrimitive("acp_local_probe"), encoded["frame_type"])
+        assertEquals(probe, EnvironmentControlJson.decodeFromString<EnvironmentControlFrame>(wire))
 
-        for (blankId in listOf("", " ", "\t\n")) {
-            assertFailsWith<IllegalArgumentException> {
-                EnvironmentControlFrame.AcpBridgeAck(ConnectionGeneration(1L), blankId, 1L)
-            }
-            val encodedId = EnvironmentControlJson.encodeToString(blankId)
-            assertFailsWith<IllegalArgumentException> {
-                EnvironmentControlJson.decodeFromString<EnvironmentControlFrame>(
-                    """{"frame_type":"acp_bridge_ack","generation":1,"bridgeId":$encodedId,"ackedChunks":1}""",
-                )
-            }
+        val failed = EnvironmentControlFrame.AcpLocalProbeResult(
+            generation = ConnectionGeneration(2L),
+            probeId = "probe-1",
+            outcome = AcpLocalProbeOutcome.Failed("init", "secret-diagnostic", retryable = false),
+        )
+        assertFalse("secret-diagnostic" in failed.toString())
+        val failedWire = EnvironmentControlJson.encodeToString<EnvironmentControlFrame>(failed)
+        assertEquals(failed, EnvironmentControlJson.decodeFromString<EnvironmentControlFrame>(failedWire))
+
+        assertFailsWith<IllegalArgumentException> {
+            EnvironmentControlFrame.AcpLocalProbe(ConnectionGeneration(1L), " ", "agy", cwd = "/tmp")
         }
-
-        for (invalidAcked in listOf(0L, -1L, Long.MIN_VALUE)) {
-            assertFailsWith<IllegalArgumentException> {
-                EnvironmentControlFrame.AcpBridgeAck(ConnectionGeneration(1L), "bridge-1", invalidAcked)
-            }
-            assertFailsWith<IllegalArgumentException> {
-                EnvironmentControlJson.decodeFromString<EnvironmentControlFrame>(
-                    """{"frame_type":"acp_bridge_ack","generation":1,"bridgeId":"bridge-1","ackedChunks":$invalidAcked}""",
-                )
-            }
+        assertFailsWith<IllegalArgumentException> {
+            EnvironmentControlFrame.AcpLocalProbe(ConnectionGeneration(1L), "p1", "agy", args = listOf("a\u0000b"), cwd = "/tmp")
         }
-
-        for (payload in listOf(
-            """{"frame_type":"acp_bridge_ack","generation":1,"bridgeId":"bridge-1"}""",
-            """{"frame_type":"acp_bridge_ack","generation":1,"ackedChunks":1}""",
-            """{"frame_type":"acp_bridge_ack","generation":1,"bridgeId":null,"ackedChunks":1}""",
-            """{"frame_type":"acp_bridge_ack","generation":1,"bridgeId":"bridge-1","ackedChunks":null}""",
-        )) {
-            assertFailsWith<SerializationException> {
-                EnvironmentControlJson.decodeFromString<EnvironmentControlFrame>(payload)
-            }
+        assertFailsWith<IllegalArgumentException> {
+            EnvironmentControlFrame.AcpLocalProbe(ConnectionGeneration(1L), "p1", "agy", cwd = "/tmp", timeoutMillis = 25_001L)
         }
     }
 
     @Test
-    fun legacyAcpStreamChunkJsonIsRejected() {
-        assertFailsWith<SerializationException> {
-            EnvironmentControlJson.decodeFromString<EnvironmentControlFrame>(
-                """{"frame_type":"acp_stream_chunk","generation":1,"bridgeId":"b1","dataBase64":"YWFh"}""",
-            )
+    fun legacyAcpFramesJsonIsRejected() {
+        for (legacy in listOf(
+            """{"frame_type":"acp_stream_chunk","generation":1,"bridgeId":"b1","dataBase64":"YWFh"}""",
+            """{"frame_type":"acp_bridge_open","generation":1,"bridgeId":"b1","command":"agy"}""",
+            """{"frame_type":"acp_bridge_ack","generation":1,"bridgeId":"b1","ackedChunks":1}""",
+        )) {
+            assertFailsWith<SerializationException> {
+                EnvironmentControlJson.decodeFromString<EnvironmentControlFrame>(legacy)
+            }
         }
     }
 }

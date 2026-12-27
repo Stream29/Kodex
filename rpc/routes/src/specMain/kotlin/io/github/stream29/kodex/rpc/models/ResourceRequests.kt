@@ -20,15 +20,19 @@ public data class CompareAndSetTenantSettingsRequest(
     public val tenantContextDirs: List<String>,
 )
 
-/** Look up by the original name and match the ID before applying a rename or retaining secrets. */
+/** Resolve the original name in the authorized scope and reject a same-name replacement. */
 @Serializable
-public data class McpServerEditTarget(public val serverName: String, public val serverId: String)
+public data class McpServerTarget(public val serverName: String, public val serverId: String)
 
-/** A missing target means create only. */
+/** Match the original server identity and durable row generation captured when opening an editor. */
+@Serializable
+public data class McpServerExpectation(public val target: McpServerTarget, public val generation: Long)
+
+/** A missing expected baseline means create only. */
 @Serializable
 public class SaveMcpServerRequest(
     public val draft: McpServerDraft,
-    public val expected: McpServerEditTarget? = null,
+    public val expected: McpServerExpectation? = null,
     public val scope: ResourceScope? = null,
 )
 

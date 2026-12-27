@@ -31,6 +31,7 @@ import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
+import io.github.stream29.kodex.app.web.renderer.ui.warning
 import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.FrontendToast
 import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.FrontendToastSeverity
 
@@ -59,7 +60,7 @@ private fun ToastList(toasts: List<FrontendToast>, dismiss: (Long) -> Unit, modi
         for (toast in toasts) key(toast.id) {
             val accent = when (toast.severity) {
                 FrontendToastSeverity.Info -> colors.primary
-                FrontendToastSeverity.Warning -> colors.tertiary
+                FrontendToastSeverity.Warning -> colors.warning
                 FrontendToastSeverity.Error -> colors.error
             }
             Surface(

@@ -1,0 +1,1 @@
+ALTER TABLE cloud_mcp_servers ADD COLUMN http_epoch BIGINT NOT NULL DEFAULT 0;

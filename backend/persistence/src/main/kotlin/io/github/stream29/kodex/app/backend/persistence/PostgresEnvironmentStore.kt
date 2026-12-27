@@ -9,15 +9,18 @@ import io.github.stream29.kodex.env.protocol.ConnectionGeneration
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.OsPlatform
 import io.github.stream29.kodex.env.protocol.normalizeOptionalEnvironmentDisplayName
+import io.github.stream29.kodex.environment.host.EnvironmentScopeTransferResult
 import io.github.stream29.kodex.environment.host.EnvironmentStore
 import io.github.stream29.kodex.environment.host.PersistedEnvironmentRecord
 import io.github.stream29.kodex.eventbus.postgres.instantWithTimeZone
 import io.github.stream29.kodex.identity.ResourceOwner
+import io.github.stream29.kodex.identity.ResourceScope
 import io.github.stream29.kodex.identity.UserContext
 import io.github.stream29.kodex.identity.UserId
 import io.github.stream29.kodex.identity.canWriteBy
 import io.github.stream29.kodex.identity.isDownwardClosedReference
 import io.github.stream29.kodex.identity.isVisibleTo
+import io.github.stream29.kodex.identity.resolveResourceScopeTransfer
 import io.github.stream29.kodex.shell.withDetectedShells
 import io.github.stream29.kodex.utils.shellclient.AutoDetectedShell
 import kotlin.time.Clock
@@ -29,6 +32,7 @@ import org.jetbrains.exposed.v1.core.Table
 import org.jetbrains.exposed.v1.core.and
 import org.jetbrains.exposed.v1.core.eq
 import org.jetbrains.exposed.v1.core.isNull
+import org.jetbrains.exposed.v1.core.or
 import org.jetbrains.exposed.v1.core.plus
 import org.jetbrains.exposed.v1.jdbc.JdbcTransaction
 import org.jetbrains.exposed.v1.jdbc.select
@@ -133,6 +137,39 @@ public class PostgresEnvironmentStore(
         }
     }
 
+    override fun transferEnvironmentScope(
+        caller: UserContext,
+        environmentId: EnvironmentId,
+        targetScope: ResourceScope,
+    ): EnvironmentScopeTransferResult = try {
+        database.transaction {
+            if (!hasScopeTransferAuthority(caller)) return@transaction EnvironmentScopeTransferResult.Forbidden
+            val row = env.select(env.ownerKind, env.tenantId, env.userId)
+                .where { (env.environmentId eq environmentId.value) and env.revokedAt.isNull() }
+                .forUpdate().singleOrNull()
+                ?: return@transaction EnvironmentScopeTransferResult.NotFound
+            val currentOwner = row.environmentOwner()
+            val nextOwner = resolveResourceScopeTransfer(caller, currentOwner, targetScope)
+                ?: return@transaction EnvironmentScopeTransferResult.Forbidden
+            if (nextOwner == currentOwner) {
+                return@transaction EnvironmentScopeTransferResult.Transferred(currentOwner, changed = false)
+            }
+            val updated = env.update({
+                (env.environmentId eq environmentId.value) and env.revokedAt.isNull() and
+                    (env.ownerKind eq currentOwner.dbKind) and (env.tenantId eq currentOwner.dbTenantId!!) and
+                    (env.userId eq currentOwner.dbUserId)
+            }) {
+                it[ownerKind] = nextOwner.dbKind
+                it[userId] = nextOwner.dbUserId
+                it[nextConnectionGeneration] = env.nextConnectionGeneration + 1L
+            }
+            check(updated == 1)
+            EnvironmentScopeTransferResult.Transferred(nextOwner, changed = true)
+        }
+    } catch (failure: PostgresFailure) {
+        if (failure.kind == PostgresErrorKind.UniqueViolation) EnvironmentScopeTransferResult.NameConflict else throw failure
+    }
+
     private fun current(environmentId: EnvironmentId, generation: ConnectionGeneration) =
         (env.environmentId eq environmentId.value) and env.revokedAt.isNull() and
             (env.nextConnectionGeneration eq generation.value)
@@ -155,6 +192,13 @@ public class PostgresEnvironmentStore(
 
     override fun listEnvironments(): List<PersistedEnvironmentRecord> = database.transaction {
         env.select(fields).orderBy(env.createdAt to SortOrder.ASC, env.environmentId to SortOrder.ASC).map(::record)
+    }
+
+    /** Lists revoked and active environments visible to [caller] without taking a user row lock. */
+    public fun listVisibleEnvironments(caller: UserContext): List<PersistedEnvironmentRecord> = database.transaction {
+        env.select(fields).where {
+            (env.tenantId eq caller.tenantId.value) and ((env.userId eq caller.userId.value) or env.userId.isNull())
+        }.orderBy(env.createdAt to SortOrder.ASC, env.environmentId to SortOrder.ASC).map(::record)
     }
 
     override fun bindEnvironment(caller: UserContext, environmentId: EnvironmentId): PersistedEnvironmentRecord? = database.transaction {

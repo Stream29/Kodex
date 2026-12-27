@@ -1,11 +1,24 @@
 package io.github.stream29.kodex.app.backend.persistence
 
+import io.github.stream29.kodex.auth.BrowserAuthMethod
+import io.github.stream29.kodex.env.protocol.TokenRole
 import io.github.stream29.kodex.eventbus.postgres.instantWithTimeZone
 import io.github.stream29.kodex.identity.TenantRole
+import kotlin.time.Instant
+import org.jetbrains.exposed.v1.core.Expression
+import org.jetbrains.exposed.v1.core.Op
 import org.jetbrains.exposed.v1.core.Table
+import org.jetbrains.exposed.v1.core.and
+import org.jetbrains.exposed.v1.core.eq
+import org.jetbrains.exposed.v1.core.greater
+import org.jetbrains.exposed.v1.core.inList
+import org.jetbrains.exposed.v1.core.isNull
+import org.jetbrains.exposed.v1.core.leftJoin
+import org.jetbrains.exposed.v1.core.or
 
 internal fun tenantRole(value: String): TenantRole = when (value) {
     "owner" -> TenantRole.Owner
+    "admin" -> TenantRole.Admin
     "member" -> TenantRole.Member
     else -> error("Invalid tenant role")
 }
@@ -15,6 +28,7 @@ internal object AuthTenants : Table("tenants") {
     val name = text("name")
     val createdAt = instantWithTimeZone("created_at")
     val updatedAt = instantWithTimeZone("updated_at")
+    val deletingAt = instantWithTimeZone("deleting_at").nullable()
     override val primaryKey = PrimaryKey(tenantId)
 }
 
@@ -28,6 +42,8 @@ internal object AuthUsers : Table("users") {
     val deletingAt = instantWithTimeZone("deleting_at").nullable()
     val createdAt = instantWithTimeZone("created_at")
     override val primaryKey = PrimaryKey(userId)
+
+    fun isActive() = deletingAt.isNull()
 }
 
 internal object AuthInvitations : Table("tenant_invitations") {
@@ -81,6 +97,19 @@ internal object AuthSessions : Table("cloud_browser_sessions") {
     val revokedAt = instantWithTimeZone("revoked_at").nullable()
     val lastSeenAt = instantWithTimeZone("last_seen_at").nullable()
     override val primaryKey = PrimaryKey(sessionIdHash)
+
+    private val tokenlessMethods = BrowserAuthMethod.entries
+        .filterNot { it == BrowserAuthMethod.DeviceToken }.map { it.wireName }
+
+    fun withToken() = leftJoin(AuthTokens, { tokenId }, { tokenId })
+
+    fun eligibleAt(sessionNow: Expression<Instant>, tokenNow: Expression<Instant>): Op<Boolean> {
+        val tokenless = (authMethod inList tokenlessMethods) and tokenId.isNull()
+        val device = (authMethod eq BrowserAuthMethod.DeviceToken.wireName) and
+            (AuthTokens.userId eq userId) and (AuthTokens.role eq TokenRole.FrontendClient.name) and
+            AuthTokens.revokedAt.isNull() and (AuthTokens.expiresAt.isNull() or (AuthTokens.expiresAt greater tokenNow))
+        return revokedAt.isNull() and (expiresAt greater sessionNow) and (tokenless or device)
+    }
 }
 
 internal object AuthEnvironments : Table("cloud_environments") {

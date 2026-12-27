@@ -48,7 +48,6 @@ import io.github.stream29.kodex.app.session.contract.AgentTabRole
 import io.github.stream29.kodex.app.tui.components.TuiPopupHost
 import io.github.stream29.kodex.app.tui.components.TuiTheme
 import io.github.stream29.kodex.app.tui.components.TuiButton
-import io.github.stream29.kodex.app.tui.components.rememberTuiDropdownState
 import io.github.stream29.kodex.app.tui.components.rememberScrollState
 import io.github.stream29.kodex.app.tui.components.verticalScroll
 import io.github.stream29.kodex.app.tui.components.wrapToTerminalWidth
@@ -58,7 +57,6 @@ import io.github.stream29.kodex.frontend.component.sessioncatalog.view.sessionca
 import io.github.stream29.kodex.frontend.component.sessioncatalog.view.sessioncatalog.TasksCatalogContent
 import io.github.stream29.kodex.app.tui.renderer.sessioncatalog.rememberMosaicSessionGroupsRenderer
 import io.github.stream29.kodex.cli.sessiontabbar.MosaicApplicationTabBar
-import io.github.stream29.kodex.cli.sessiontabbar.MosaicAccountMenu
 import io.github.stream29.kodex.cli.settings.NewLineKey
 import io.github.stream29.kodex.cli.settings.ToolWindowId
 import io.github.stream29.kodex.cli.settings.ToolWindowSide
@@ -172,10 +170,6 @@ public actual fun SessionTreeCliScreen(
     val activeNewSession = if (navigation.selection == ApplicationTabSelection.NewSession) viewModel.newSession else null
     val runtimeConfiguration = selectedAgent?.runtimeConfiguration ?: activeNewSession?.runtimeConfiguration
     val runtimeDropdowns = RuntimeConfigurationDropdowns.remember(runtimeConfiguration) { cancelSidebarResizes() }
-    val identity by viewModel.identity.collectAsState()
-    val accountMenu = key(identity.userId, identity.tenantId, identity.role, popup == ApplicationPopupState.Closed) {
-        rememberTuiDropdownState { cancelSidebarResizes() }
-    }
 
     fun canResize(side: SessionSidebarSide, renderedWindow: ToolWindowId?): Boolean {
         val currentSettings = sidebarSettings.state.value
@@ -199,7 +193,7 @@ public actual fun SessionTreeCliScreen(
         }
         return width > SessionSidebarSplitterColumns && clampSessionSidebarResize(columns, opposite, width) != null &&
             viewModel.popup.value == ApplicationPopupState.Closed && overlays.menu == null &&
-            !runtimeDropdowns.model.expanded && !accountMenu.expanded
+            !runtimeDropdowns.model.expanded
     }
 
     fun openMenu(menu: ApplicationOverlayMenu) {
@@ -334,8 +328,10 @@ public actual fun SessionTreeCliScreen(
                     navigation = navigation,
                     tabs = tabProjection,
                     columns = columns,
-                    identity = identity,
-                    accountMenu = accountMenu,
+                    onOpenSettings = {
+                        cancelSidebarResizes()
+                        rootActions.openGlobalSettings()
+                    },
                     onOperationFailure = onOperationFailure,
                     onOpenTabMenu = { openMenu(ApplicationOverlayMenu.Tab(it)) },
                 )
@@ -664,9 +660,6 @@ public actual fun SessionTreeCliScreen(
                         }
                     },
                 )
-            }
-            if (popup == ApplicationPopupState.Closed) {
-                MosaicAccountMenu(identity, accountMenu, rootActions::openAccountSettings)
             }
             MosaicFrontendToasts(toasts, columns, rows, dismissToast)
             ApplicationPopupContent(

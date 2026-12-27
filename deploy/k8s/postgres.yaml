@@ -1,6 +1,7 @@
 # PostgreSQL 17 single-replica StatefulSet + headless Service.
 # Connection budget: max_connections=80 -> API x2 (2*(8+8)=32) + Worker x1 (8) = 40 steady,
-# API maxSurge=1 peak = 56, leaving 24 connections for replication, LISTEN, admin, and migrate Job.
+# +1 live API = 56; include terminating Pods (16/API, 8/Worker). No dedicated listener borrows.
+# Deduct reserved slots, admin and other clients. Run migration (10) only with applications stopped.
 apiVersion: v1
 kind: Service
 metadata:

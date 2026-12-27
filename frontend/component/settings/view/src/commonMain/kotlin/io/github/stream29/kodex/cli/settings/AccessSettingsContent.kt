@@ -2,7 +2,12 @@ package io.github.stream29.kodex.cli.settings
 
 import androidx.compose.runtime.*
 import io.github.stream29.kodex.app.settings.contract.AccessSettingsViewModel
-import io.github.stream29.kodex.app.settings.contract.AccessTokenReveal
+import io.github.stream29.kodex.app.settings.contract.AccessSettingsState
+import io.github.stream29.kodex.app.settings.contract.SettingsViewModel
+import io.github.stream29.kodex.app.environmentsettings.EnvironmentSettingsRoute
+import io.github.stream29.kodex.env.protocol.EnvironmentId
+import io.github.stream29.kodex.identity.ResourceOwner
+import io.github.stream29.kodex.identity.UserContext
 import io.github.stream29.kodex.frontend.component.widgets.ui.*
 import io.github.stream29.kodex.frontend.component.widgets.components.formatPopupTimestamp
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
@@ -16,46 +21,33 @@ import kotlin.time.Clock
 import kotlin.time.Instant
 
 @Composable
-internal fun AccessSettingsContent(
+internal fun DeviceTokens(
     viewModel: AccessSettingsViewModel,
-    renderer: AccessSettingsRenderer,
+    fields: SettingsRenderer,
     presentation: AccessPagePresentation,
-    revealingToken: Boolean,
-    allEnvironments: List<EnvironmentDescriptor>,
+    state: AccessSettingsState,
+    environment: EnvironmentDescriptor?,
 ) {
-    val state by viewModel.state.collectAsState()
-    val enabled = !state.busy && !state.refreshing && !revealingToken
-    val fields = renderer.fields
-    var passkeyLabel by remember(viewModel) { mutableStateOf("") }
-    var passkeyDraftRevision by remember(viewModel) { mutableLongStateOf(0L) }
-    var showRevokedTokens by remember(viewModel) { mutableStateOf(false) }
-    // Read-only raw environment index INCLUDING Revoked entries so historical tokens retain readable names.
-    val environmentIndex = remember(allEnvironments) {
-        allEnvironments.associateBy { it.environmentId.value }
-    }
-
+    val enabled = !state.busy && !state.refreshing && presentation.dialog == null
+    var showRevokedTokens by remember(presentation) { mutableStateOf(false) }
     val agent = presentation.role == AccessDeviceRole.Agent
-    fields.SectionHeader(if (agent) "Daemon agent tokens" else "Security") {
+    fields.SectionHeader(if (agent) "Daemon agent tokens" else "Personal access tokens") {
+        if (agent) fields.AccessAction(if (state.refreshing) "Refreshing…" else "Refresh", viewModel::refresh, enabled)
         fields.AccessAction(
-            label = if (state.refreshing) "Refreshing…" else "Refresh",
-            onClick = viewModel::refresh,
+            label = if (agent) "Create agent token" else "Create personal token",
+            onClick = { if (presentation.current()) presentation.dialog = AccessDialog.CreateToken() },
             enabled = enabled,
             role = UiActionRole.Secondary,
         )
     }
-    state.error?.let { UiProse(it, UiTextRole.Error) }
-    val zone = TimeZone.currentSystemDefault()
-
-    if (presentation.editable) {
-        fields.AccessAction(
-            label = if (agent) "Create agent token" else "Create personal frontend token",
-            onClick = { presentation.dialog = AccessDialog.CreateToken },
-            enabled = enabled && (!agent || allEnvironments.any { it.status != EnvironmentStatus.Revoked && !it.readOnly }),
-            role = UiActionRole.Secondary,
-        )
+    state.tokenError?.messageFor(presentation.revokeKey)?.let { UiProse(it, UiTextRole.Error) }
+    if (agent) {
+        state.error?.let { UiProse(it, UiTextRole.Error) }
+        if (state.refreshPending) UiText("Environment changed. Refresh the token list.", UiTextRole.Supporting)
     }
+    val zone = TimeZone.currentSystemDefault()
     when (val tokens = state.tokens?.filter { token ->
-        token.role == presentation.role && (!agent || token.environmentId in environmentIndex)
+        token.role == presentation.role && token.environmentId == presentation.environmentId?.value
     }) {
         null -> if (!state.refreshing) UiText("Device token metadata is unavailable.", UiTextRole.Supporting)
         else -> if (tokens.isEmpty()) UiText("No device tokens.", UiTextRole.Supporting) else {
@@ -71,11 +63,11 @@ internal fun AccessSettingsContent(
                             token = token,
                             now = now,
                             zone = zone,
-                            environmentIndex = environmentIndex,
+                            environment = environment,
                             fields = fields,
                             enabled = enabled,
                             presentation = presentation,
-                            onRevoke = if (presentation.editable) ({ viewModel.revokeToken(token.id) }) else null,
+                            onRevoke = { if (presentation.current()) viewModel.revokeToken(token.id, presentation.revokeKey) },
                         )
                     }
                 }
@@ -98,10 +90,10 @@ internal fun AccessSettingsContent(
                                 token = token,
                                 now = now,
                                 zone = zone,
-                                environmentIndex = environmentIndex,
+                                environment = environment,
                                 fields = fields,
                                 enabled = enabled,
-                                presentation = presentation,
+                                presentation = null,
                                 onRevoke = null,
                             )
                         }
@@ -110,8 +102,61 @@ internal fun AccessSettingsContent(
             }
         }
     }
+}
 
-    if (agent) return
+internal fun EnvironmentDescriptor.showsTokenHistoryFor(owner: ResourceOwner): Boolean =
+    this.owner == owner && !readOnly && status == EnvironmentStatus.Revoked
+
+@Composable
+internal fun EnvironmentTokenHistory(
+    viewModel: AccessSettingsViewModel, root: SettingsRootRenderer, state: AccessSettingsState,
+    owner: ResourceOwner, environments: Map<String, EnvironmentDescriptor>,
+) {
+    val fields = root.access.fields
+    var expanded by remember(state.mountKey) { mutableStateOf(false) }
+    val agents = state.tokens.orEmpty().filter { it.role == AccessDeviceRole.Agent }
+    val syncing = agents.count { it.environmentId !in environments }
+    val history = agents.filter { environments[it.environmentId]?.showsTokenHistoryFor(owner) == true }
+    state.error?.let { UiProse(it, UiTextRole.Error) }
+    if (syncing > 0 || state.refreshPending || state.error != null || history.isNotEmpty() && expanded) {
+        val message = when {
+            syncing > 0 -> "$syncing agent token(s) are syncing with the environment list."
+            state.refreshPending -> "Environment changed. Refresh the token list."
+            state.refreshing -> "Refreshing token history…"
+            else -> "Environment token history"
+        }
+        root.chrome.InfoStrip(message, false) {
+            fields.AccessAction("Refresh", viewModel::refresh, !state.busy && !state.refreshing)
+        }
+    }
+    if (history.isEmpty()) return
+    fields.AccessAction(
+        if (expanded) "Hide revoked environment tokens (${history.size})" else "Revoked environment tokens (${history.size})",
+        onClick = { expanded = !expanded; if (expanded) viewModel.refresh() },
+    )
+    if (expanded) {
+        val now = Clock.System.now()
+        val zone = TimeZone.currentSystemDefault()
+        for (token in history) key(token.id) {
+            DeviceTokenRow(token, now, zone, environments[token.environmentId], fields, true, presentation = null, onRevoke = null)
+        }
+    }
+}
+
+@Composable
+internal fun ProfileSecurity(
+    viewModel: AccessSettingsViewModel, renderer: AccessSettingsRenderer, presentation: AccessPagePresentation, state: AccessSettingsState,
+) {
+    val fields = renderer.fields
+    val enabled = !state.busy && !state.refreshing && presentation.dialog == null
+    val zone = TimeZone.currentSystemDefault()
+    fields.SectionHeader("Security") {
+        fields.AccessAction(if (state.refreshing) "Refreshing…" else "Refresh", viewModel::refresh, enabled)
+    }
+    state.error?.let { UiProse(it, UiTextRole.Error) }
+    fields.Item("Password", "Changing the password signs out all browsers. Device tokens and passkeys are not revoked.", enabled) {
+        fields.AccessAction("Change password", { presentation.dialog = AccessDialog.Password() }, enabled)
+    }
     fields.Section("Passkeys") {
         when (val passkeys = state.passkeys) {
             null -> if (!state.refreshing) UiText("Passkey metadata is unavailable.", UiTextRole.Supporting)
@@ -127,7 +172,7 @@ internal fun AccessSettingsContent(
                             fields.AccessAction("Delete", onClick = {
                                 presentation.dialog = AccessDialog.Confirm(
                                     "Delete passkey", "Delete “${safeLabel(passkey.label)}”?", "Delete",
-                                ) { viewModel.deletePasskey(passkey.id) }
+                                ) { if (presentation.current()) viewModel.deletePasskey(passkey.id) }
                             }, enabled = enabled, role = UiActionRole.Destructive)
                         }
                     }
@@ -135,46 +180,20 @@ internal fun AccessSettingsContent(
             }
         }
         if (renderer.hasPasskeyRegistration) {
-            val submitPasskey: () -> Unit = {
-                if (enabled && validLabel(passkeyLabel.trim())) {
-                    val submittedRevision = passkeyDraftRevision
-                    viewModel.registerPasskey(passkeyLabel, renderer::registerPasskey) {
-                        if (passkeyDraftRevision == submittedRevision) {
-                            passkeyDraftRevision++
-                            passkeyLabel = ""
-                        }
-                    }
-                }
-            }
-            fields.TextField(
-                token = viewModel,
-                label = "Passkey label",
-                value = passkeyLabel,
-                autoFocus = false,
-                enabled = enabled,
-                onSubmit = submitPasskey,
-                onChange = {
-                    passkeyDraftRevision++
-                    passkeyLabel = it
-                },
-            )
-            fields.AccessAction("Register passkey", onClick = submitPasskey, enabled = enabled && validLabel(passkeyLabel.trim()))
+            fields.AccessAction("Register passkey", { presentation.dialog = AccessDialog.Passkey() }, enabled)
         } else {
-            UiText("To register a passkey, sign in directly at the backend URL in a browser and open Access / Security.",
+            UiText("To register a passkey, sign in directly at the backend URL in a browser and open Settings > User > Profile > Security.",
                 UiTextRole.Supporting)
             viewModel.backendUrl?.let { renderer.CopyableText(it, "Copy backend URL") }
         }
     }
 
-    fields.Section("Password and browser sessions") {
-        UiText("Changing the password signs out all browsers. Device tokens and passkeys are not revoked.",
-            UiTextRole.Supporting)
-        fields.AccessAction("Change password", onClick = { presentation.dialog = AccessDialog.Password }, enabled = enabled)
+    fields.Item("Browser sessions", null, enabled) {
         fields.AccessAction("Log out all browsers", onClick = {
             presentation.dialog = AccessDialog.Confirm(
                 "Log out all browsers", "Sign out all browser sessions, including this one if connected directly?",
-                "Log out all browsers", viewModel::logoutAllBrowsers,
-            )
+                "Log out all browsers",
+            ) { if (presentation.current()) viewModel.logoutAllBrowsers() }
         }, enabled = enabled)
     }
 }
@@ -184,33 +203,18 @@ private fun DeviceTokenRow(
     token: AccessDeviceToken,
     now: Instant,
     zone: TimeZone,
-    environmentIndex: Map<String, EnvironmentDescriptor>,
+    environment: EnvironmentDescriptor?,
     fields: SettingsRenderer,
     enabled: Boolean,
-    presentation: AccessPagePresentation,
+    presentation: AccessPagePresentation?,
     onRevoke: (() -> Unit)?,
 ) {
-    val envId = token.environmentId
-    val resolvedEnv = envId?.let(environmentIndex::get)
     fields.Item(
         label = safeLabel(token.label),
-        supportingText = tokenDescription(token, now, zone, resolvedEnv),
+        supportingText = tokenDescription(token, now, zone, environment),
         enabled = enabled,
     ) {
-        if (envId != null && resolvedEnv == null) {
-            fields.AccessAction(
-                label = "Env ID",
-                onClick = {
-                    presentation.dialog = AccessDialog.InspectEnvironmentId(
-                        tokenLabel = safeLabel(token.label),
-                        environmentId = envId,
-                    )
-                },
-                enabled = true,
-                role = UiActionRole.Normal,
-            )
-        }
-        if (onRevoke != null && token.revokedAt == null) {
+        if (presentation != null && onRevoke != null && token.revokedAt == null) {
             fields.AccessAction("Revoke", onClick = {
                 presentation.dialog = AccessDialog.Confirm(
                     "Revoke device token",
@@ -224,11 +228,45 @@ private fun DeviceTokenRow(
 }
 
 internal class AccessPagePresentation(
-    val role: AccessDeviceRole,
+    private val settings: SettingsViewModel,
+    private val caller: UserContext,
+    private val mountKey: Any,
+    private val nav: SettingsNavState,
     val scope: ResourceScope,
-    val editable: Boolean,
+    val environmentId: EnvironmentId?,
 ) {
+    val role = if (environmentId == null) AccessDeviceRole.Frontend else AccessDeviceRole.Agent
+    val revokeKey = Any()
     var dialog by mutableStateOf<AccessDialog?>(null)
+    private var mounted = true
+
+    fun current(): Boolean {
+        val identity = settings.identity.value
+        if (!mounted || settings.navigation.value != nav || settings.access.state.value.mountKey !== mountKey ||
+            caller != UserContext(identity.userId, identity.tenantId, identity.role)) return false
+        if (environmentId == null) return nav.section == SettingsSectionId.Profile
+        val page = settings.global.environmentSettings
+        val state = page.state.value
+        if (!state.canWrite || (state.route as? EnvironmentSettingsRoute.Detail)?.environmentId != environmentId) return false
+        val owner = when (nav.scope) {
+            SettingsScope.User -> ResourceOwner.User(identity.userId, identity.tenantId)
+            SettingsScope.Tenant -> ResourceOwner.Tenant(identity.tenantId)
+        }
+        return page.allEnvironments.value.any {
+            it.environmentId == environmentId && it.owner == owner && !it.readOnly && it.status != EnvironmentStatus.Revoked
+        }
+    }
+
+    fun dismiss(expected: AccessDialog) {
+        if (dialog !== expected) return
+        if (expected is AccessDialog.CreateToken) settings.access.dismissTokenReveal(expected)
+        dialog = null
+    }
+
+    fun dispose() {
+        mounted = false
+        dialog?.let(::dismiss)
+    }
 }
 
 @Composable
@@ -243,41 +281,52 @@ public actual fun AccessSettingsRenderer.PasswordField(
 
 @Composable
 internal fun AccessDialogHost(
-    viewModel: AccessSettingsViewModel?,
+    viewModel: AccessSettingsViewModel,
     root: SettingsRootRenderer,
     presentation: AccessPagePresentation,
-    reveal: AccessTokenReveal?,
-    allEnvironments: List<EnvironmentDescriptor>,
+    environment: EnvironmentDescriptor?,
 ) {
     val renderer = root.access
     val fields = renderer.fields
-    val dismiss = { presentation.dialog = null }
-    when (val dialog = presentation.dialog) {
-        null -> Unit
-        AccessDialog.CreateToken -> if (viewModel != null && presentation.editable) {
-            CreateTokenModal(
-                viewModel = viewModel,
-                role = presentation.role,
-                scope = presentation.scope,
-                root = root,
-                fields = fields,
-                allEnvironments = allEnvironments,
-                onDismiss = dismiss,
-            )
-        }
-        is AccessDialog.InspectEnvironmentId -> root.Modal(
-            SettingsModalFrame.Access,
-            "Token environment ID",
-            dismiss,
-        ) {
-            UiText("Token: ${dialog.tokenLabel}", UiTextRole.Supporting)
-            UiText("This environment is no longer in the registered inventory.", UiTextRole.Supporting)
-            renderer.CopyableText(dialog.environmentId, "Copy environment ID")
-            UiActions {
-                fields.AccessAction("Close", dismiss, autoFocus = true, role = UiActionRole.Primary)
+    val dialog = presentation.dialog ?: return
+    val dismiss = { presentation.dismiss(dialog) }
+    val isCurrent = { presentation.dialog === dialog && presentation.current() }
+    if (!isCurrent()) return
+    when (dialog) {
+        is AccessDialog.CreateToken -> {
+            val issued = viewModel.tokenReveal.collectAsState().value
+            if (issued == null) {
+                CreateTokenModal(viewModel, presentation, dialog, root, fields, environment, dismiss)
+            } else if (issued.requestKey === dialog && issued === viewModel.tokenReveal.value) {
+                root.Modal(SettingsModalFrame.Access, "Device token created", dismiss) {
+                    UiText("This token is shown only once. Copy it now and keep it private.", UiTextRole.Supporting)
+                    renderer.CopyableText(issued.token, "Copy token")
+                    if (presentation.role == AccessDeviceRole.Frontend) {
+                        UiText("Run in a POSIX shell. The command contains the token; avoid saving it in shell history.", UiTextRole.Supporting)
+                    }
+                    if (viewModel.backendUrl == null) UiText("Replace <backend-url> with the backend URL before running.")
+                    renderer.CopyableText(issued.command, "Copy command")
+                    UiActions { fields.AccessAction("Done", dismiss, autoFocus = true, role = UiActionRole.Primary) }
+                }
             }
         }
-        AccessDialog.Password -> if (viewModel != null) root.Modal(SettingsModalFrame.Access, "Change password", {
+        is AccessDialog.Passkey -> root.Modal(SettingsModalFrame.Access, "Register passkey", {
+            if (!viewModel.state.value.busy) dismiss()
+        }) {
+            val state by viewModel.state.collectAsState()
+            var label by remember(dialog) { mutableStateOf("") }
+            val enabled = !state.busy && !state.refreshing && renderer.hasPasskeyRegistration
+            val submit: () -> Unit = {
+                if (isCurrent() && enabled && validLabel(label.trim())) viewModel.registerPasskey(label, renderer::registerPasskey, dismiss)
+            }
+            fields.TextField(dialog, "Passkey label", label, true, enabled, submit) { label = it }
+            state.error?.let { UiProse(it, UiTextRole.Error) }
+            UiActions {
+                fields.AccessAction("Cancel", { if (!viewModel.state.value.busy) dismiss() }, !state.busy)
+                fields.AccessAction("Register", submit, enabled && validLabel(label.trim()), role = UiActionRole.Primary)
+            }
+        }
+        is AccessDialog.Password -> root.Modal(SettingsModalFrame.Access, "Change password", {
             if (!viewModel.state.value.busy) dismiss()
         }) {
             val state by viewModel.state.collectAsState()
@@ -302,7 +351,7 @@ internal fun AccessDialogHost(
             UiActions {
                 fields.AccessAction("Cancel", { if (!viewModel.state.value.busy) dismiss() }, enabled = !state.busy)
                 fields.AccessAction(if (state.busy) "Changing password…" else "Change password", onClick = {
-                    if (!viewModel.state.value.busy && !viewModel.state.value.refreshing) {
+                    if (isCurrent() && !viewModel.state.value.busy && !viewModel.state.value.refreshing) {
                         error = null
                         viewModel.changePassword(current, replacement) { failure ->
                             if (failure == null) {
@@ -318,20 +367,12 @@ internal fun AccessDialogHost(
                     role = UiActionRole.Primary)
             }
         }
-        is AccessDialog.Confirm -> root.DestructiveConfirm(
-            fields, dialog.title, dialog.message, dialog.confirmLabel, dismiss, dialog.confirm,
-        )
-    }
-    if (viewModel != null) reveal?.let { issued ->
-        val close = viewModel::dismissTokenReveal
-        root.Modal(SettingsModalFrame.Access, "Device token created", close) {
-            UiText("This token is shown only once. Copy it now and keep it private.", UiTextRole.Supporting)
-            renderer.CopyableText(issued.token, "Copy token")
-            UiText("Run in a POSIX shell. The command contains the token; avoid saving it in shell history.",
-                UiTextRole.Supporting)
-            if (viewModel.backendUrl == null) UiText("Replace <backend-url> with the backend URL before running.")
-            renderer.CopyableText(issued.command, "Copy command")
-            UiActions { fields.AccessAction("Done", close, autoFocus = true, role = UiActionRole.Primary) }
+        is AccessDialog.Confirm -> {
+            var accepted = false
+            root.DestructiveConfirm(fields, dialog.title, dialog.message, dialog.confirmLabel, {
+                accepted = isCurrent()
+                dismiss()
+            }, { if (accepted) dialog.confirm() })
         }
     }
 }
@@ -339,52 +380,36 @@ internal fun AccessDialogHost(
 @Composable
 private fun CreateTokenModal(
     viewModel: AccessSettingsViewModel,
-    role: AccessDeviceRole,
-    scope: ResourceScope,
+    presentation: AccessPagePresentation,
+    dialog: AccessDialog.CreateToken,
     root: SettingsRootRenderer,
     fields: SettingsRenderer,
-    allEnvironments: List<EnvironmentDescriptor>,
+    environment: EnvironmentDescriptor?,
     onDismiss: () -> Unit,
 ) {
     val state by viewModel.state.collectAsState()
-    val selectableEnvironments = remember(allEnvironments) {
-        allEnvironments
-            .filter { it.status != EnvironmentStatus.Revoked && !it.readOnly }
-            .sortedWith(
-                compareBy<EnvironmentDescriptor>(
-                    { it.status != EnvironmentStatus.Online },
-                    { it.displayName.lowercase() },
-                    { it.environmentId.value },
-                ),
-            )
-    }
+    val role = presentation.role
     var label by remember { mutableStateOf("") }
-    var selectedEnvironmentKey by remember {
-        mutableStateOf(selectableEnvironments.firstOrNull()?.environmentId?.value.orEmpty())
-    }
     var expires by remember { mutableStateOf("") }
-    var submitted by remember { mutableStateOf(false) }
 
     val editable = !state.busy && !state.refreshing
-    val dismiss = { if (!state.busy) onDismiss() }
+    val dismiss = { if (!viewModel.state.value.busy && viewModel.tokenReveal.value == null) onDismiss() }
     val days = expires.trim().toIntOrNull()
     val validExpiry = expires.isBlank() || (days != null && days in 1..3650)
-    val valid = validLabel(label.trim()) && validExpiry &&
-        (role == AccessDeviceRole.Frontend || selectableEnvironments.any { it.environmentId.value == selectedEnvironmentKey })
+    val valid = validLabel(label.trim()) && validExpiry && environment?.environmentId == presentation.environmentId
     val submit: () -> Unit = {
         if (editable && valid) {
-            submitted = true
             viewModel.createToken(
                 CreateAccessDeviceToken(
                     label = label.trim(),
                     role = role,
-                    environmentId = selectedEnvironmentKey.takeIf { role == AccessDeviceRole.Agent },
-                    scope = scope.takeIf { role == AccessDeviceRole.Agent },
+                    environmentId = presentation.environmentId?.value,
+                    scope = presentation.scope.takeIf { role == AccessDeviceRole.Agent },
                     expiresInDays = days,
                 ),
-            ) {
-                onDismiss()
-            }
+                requestKey = dialog,
+                isCurrent = { presentation.dialog === dialog && presentation.current() },
+            )
         }
     }
 
@@ -413,17 +438,7 @@ private fun CreateTokenModal(
             onSubmit = submit,
             onChange = { label = it },
         )
-        if (role == AccessDeviceRole.Agent) {
-            fields.Choice(
-                fieldKey = "DeviceTokenEnvironment",
-                label = "Environment",
-                options = selectableEnvironments.map { UiChoiceOption(it.environmentId.value, it.settingsDisplayLabel()) },
-                selectedKey = selectedEnvironmentKey,
-                onSelect = { selectedEnvironmentKey = it },
-                enabled = editable,
-                supportingText = "Binds this agent token to the selected environment's stable ID.",
-            )
-        }
+        if (environment != null) UiText("Environment: ${environment.settingsDisplayLabel()}")
         fields.TextField(
             token = "modal-expiry-days",
             label = "Expires in days (optional)",
@@ -434,7 +449,7 @@ private fun CreateTokenModal(
             onChange = { expires = it },
         )
         if (!validExpiry) UiText("Enter a lifetime between 1 and 3650 days.", UiTextRole.Error)
-        if (submitted) state.error?.let { UiProse(it, UiTextRole.Error) }
+        state.tokenError?.messageFor(dialog)?.let { UiProse(it, UiTextRole.Error) }
     }
 }
 
@@ -448,9 +463,9 @@ private fun SettingsRenderer.AccessAction(
 ) = Action(label, onClick, enabled, autoFocus, role)
 
 internal sealed interface AccessDialog {
-    data object CreateToken : AccessDialog
-    data object Password : AccessDialog
-    class InspectEnvironmentId(val tokenLabel: String, val environmentId: String) : AccessDialog
+    class CreateToken : AccessDialog
+    class Password : AccessDialog
+    class Passkey : AccessDialog
     class Confirm(val title: String, val message: String, val confirmLabel: String, val confirm: () -> Unit) : AccessDialog
 }
 

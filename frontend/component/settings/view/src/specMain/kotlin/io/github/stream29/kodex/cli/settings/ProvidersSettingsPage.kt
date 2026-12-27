@@ -26,6 +26,7 @@ public expect fun ProvidersSettingsPage(
     viewModel: ProvidersSettingsViewModel,
     renderer: SettingsRenderer,
     loginAvailable: Boolean = true,
+    transferAction: ResourceScopeTransferAction? = null,
 ): Unit
 
 /**

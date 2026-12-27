@@ -11,7 +11,6 @@ import io.github.stream29.kodex.scheduler.contract.SchedulerEngine
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
 import org.jetbrains.exposed.v1.jdbc.JdbcTransaction
-import javax.sql.DataSource
 import kotlin.time.Instant
 
 /** Uses the current transaction's search path. The receiver must not escape [block]. */
@@ -43,9 +42,6 @@ public interface PgHandlers {
 public enum class SchedulerListenerStatus {
     Stopped,
     Polling,
-    Connecting,
-    Listening,
-    Reconnecting,
     External,
 }
 
@@ -54,38 +50,26 @@ public sealed interface SchedulerDiagnostic {
     public data class DeadLettered(public val record: DeadLetterRecord) : SchedulerDiagnostic
 }
 
-/** Instance-local LISTEN state for an engine created by [postgresScheduler]. */
+/** Instance-local wakeup source for an engine created by [postgresScheduler]. */
 public fun SchedulerEngine.schedulerDiagnostics(): StateFlow<SchedulerListenerStatus> =
     (this as? PostgresEngine)?.listenerStatus ?: error("Not a PostgreSQL scheduler")
 
-/** Empty, schema-scoped wake hints. Consumers must re-read authoritative database state. */
-public fun schedulerWakeupChannel(schema: String): String = schedulerChannel("ready", schema)
-
-/** Empty, schema-scoped dead-letter hints. Recover missed hints with [withJobDeadLetters]. */
-public fun schedulerDeadLetterChannel(schema: String): String = schedulerChannel("dead", schema)
-
 /**
- * Starts no work until [SchedulerEngine.run] is called. [transactions] must target [schema].
- * When [externalWakeups] is null, the engine borrows at most one connection from [connections]
- * and never closes the source; known small Hikari pools use polling and other sources must leave
- * a connection available for writes. When [externalWakeups] is provided, the internal LISTEN loop
- * is disabled (borrowing zero connections from [connections]) while periodic rescans remain active.
+ * Starts no work until [SchedulerEngine.run] is called. Periodic scans remain active with or
+ * without [externalWakeups]. Recover missed dead letters by paging [withJobDeadLetters] from
+ * the beginning on each inspection, not by treating callbacks as an audit log.
  *
  * [diagnostics] receives best-effort local observations, possibly concurrently; keep it non-blocking.
  * Dead letters are authoritative in storage, not in the callback.
  */
 public fun postgresScheduler(
     transactions: PgTransactionRunner,
-    connections: DataSource,
-    schema: String,
     options: EngineOptions,
     diagnostics: (SchedulerDiagnostic) -> Unit = {},
     externalWakeups: Flow<Unit>? = null,
     configure: PgHandlers.() -> Unit,
 ): SchedulerEngine = PostgresEngine(
     transactions = transactions,
-    connections = connections,
-    schema = schema,
     options = options,
     diagnostics = diagnostics,
     externalWakeups = externalWakeups,

@@ -93,6 +93,7 @@ internal class ApplicationViewModelImpl(
     private val initialWorkspaceSeed: WorkspaceLocalSeed? = null,
 ) : ApplicationViewModel {
     private val commandMutex = Mutex()
+    private var pendingOpen: PendingOpen? = null
     // Selecting New Session can leave the initial navigation snapshot unchanged.
     private var newSessionExplicitlySelected = false
     private val submissionGate = MutableStateFlow(false)
@@ -172,7 +173,7 @@ internal class ApplicationViewModelImpl(
         }, navigate = { source, target, relation, valid ->
             navigateFromAgent(target, relation) {
                 !closed.value && navigation.value.selectedTab === source && valid()
-            } != null
+            }
         })
     }
 
@@ -216,6 +217,22 @@ internal class ApplicationViewModelImpl(
         val tab = sessions.acquire(rootAgentId)
         selectOpened(tab)
         tab
+    }
+
+    override suspend fun beginSessionOpen(rootAgentId: AgentId): SessionOpenHandle = commandMutex.withLock {
+        currentCoroutineContext().ensureActive()
+        ensureOpen()
+        PendingOpen(rootAgentId).also { pendingOpen = it }
+    }
+
+    private inner class PendingOpen(val root: AgentId) : SessionOpenHandle {
+        override suspend fun tryOpen(valid: () -> Boolean): SessionOpenResult = guardedSelect(root, null) {
+            when {
+                pendingOpen !== this -> SessionOpenResult.Superseded
+                !valid() -> SessionOpenResult.Recheck
+                else -> null
+            }
+        }
     }
 
     override suspend fun restoreTabs(
@@ -277,6 +294,7 @@ internal class ApplicationViewModelImpl(
             returnLinks = parents,
             origin = if (changed) ApplicationNavigationOrigin.Command else current.origin,
         )
+        pendingOpen = null
         publishNavigation(next)
         return mutableNavigation.value
     }
@@ -377,26 +395,63 @@ internal class ApplicationViewModelImpl(
         agentId: AgentId,
         relation: Pair<AgentId, AgentId>?,
         valid: () -> Boolean,
-    ): ApplicationNavigationState? {
+    ): Boolean {
         val snapshot = navigation.value
+        return guardedSelect(agentId, relation) {
+            if (navigation.value === snapshot && valid() &&
+                (relation == null || isValidChildAncestry(relation.second, relation.first))
+            ) null else SessionOpenResult.Superseded
+        } == SessionOpenResult.Selected
+    }
+
+    private suspend fun guardedSelect(
+        agentId: AgentId,
+        relation: Pair<AgentId, AgentId>?,
+        rejection: () -> SessionOpenResult?,
+    ): SessionOpenResult {
+        val caller = currentCoroutineContext()
+        fun checkAdmission(): SessionOpenResult? {
+            caller.ensureActive()
+            ensureOpen()
+            return rejection()
+        }
+
+        var primary: Throwable? = null
+        suspend fun cleanup(action: suspend () -> Unit) {
+            try {
+                withContext(NonCancellable) { action() }
+            } catch (error: Throwable) {
+                primary = combineFailure(primary, error)
+            }
+        }
+
         var abandoned: AgentTabViewModel? = null
-        try {
-            return commandMutex.withLock {
-                ensureOpen()
-                fun canSelect() = navigation.value === snapshot && valid() &&
-                    (relation == null || isValidChildAncestry(relation.second, relation.first))
-                if (!canSelect()) return@withLock null
-                val tab = sessions.acquire(agentId)
-                if (canSelect()) return@withLock selectOpened(tab, relation)
-                if (navigation.value.tabs.none { it === tab }) {
-                    abandoned = tab
-                    withContext(NonCancellable) { sessions.release(tab) }
+        val result = commandMutex.withLock {
+            checkAdmission()?.let { return@withLock it }
+            val tab = sessions.acquire(agentId)
+            val rejected = try {
+                checkAdmission() ?: run {
+                    selectOpened(tab, relation)
+                    return@withLock SessionOpenResult.Selected
                 }
+            } catch (error: Throwable) {
+                primary = error
                 null
             }
-        } finally {
-            abandoned?.let { withContext(NonCancellable) { it.shutdown() } }
+            // Activation can throw after publication. Never release a published or reused tab.
+            if (navigation.value.tabs.none { it === tab }) {
+                abandoned = tab
+                cleanup { sessions.release(tab) }
+            }
+            rejected
         }
+        abandoned?.let { tab -> cleanup { tab.shutdown() } }
+        primary?.let { throw it }
+        if (result == SessionOpenResult.Recheck) {
+            caller.ensureActive()
+            ensureOpen()
+        }
+        return checkNotNull(result)
     }
 
     override suspend fun selectTab(target: AgentTabViewModel): Boolean = commandMutex.withLock {
@@ -404,6 +459,7 @@ internal class ApplicationViewModelImpl(
         val current = mutableNavigation.value
         val index = current.tabs.indexOfFirst { it === target }
         if (index < 0) return@withLock false
+        pendingOpen = null
         val selection = ApplicationTabSelection.SelectedTab(index)
         if (current.selection != selection) {
             publishNavigation(current.copy(selection = selection, origin = ApplicationNavigationOrigin.Command))
@@ -424,6 +480,7 @@ internal class ApplicationViewModelImpl(
             val next = if (current.selection == selection) current else
                 current.copy(selection = selection, origin = ApplicationNavigationOrigin.Command)
             newSessionExplicitlySelected = true
+            pendingOpen = null
             publishNavigation(next)
         }
     }
@@ -742,6 +799,12 @@ internal class ApplicationViewModelImpl(
                     sessions.releaseAll(partition.removed)
                 } catch (error: Throwable) {
                     primary = combineFailure(primary, error)
+                }
+                val candidate = pendingOpen
+                if (!initialNotFound && candidate != null &&
+                    partition.removed.any { it === current.selectedTab || it.agentId == candidate.root }
+                ) {
+                    pendingOpen = null
                 }
                 try {
                     publishNavigation(next)

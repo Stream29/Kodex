@@ -15,6 +15,7 @@ import io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry
 import io.github.stream29.kodex.app.settings.contract.ProviderSummary
 import io.github.stream29.kodex.app.settings.contract.SessionSettingsDataSource
 import io.github.stream29.kodex.app.settings.contract.SessionSettingsDataState
+import io.github.stream29.kodex.app.settings.contract.SettingsTransferTarget
 import io.github.stream29.kodex.cli.auth.KodexAuthLoginAttempt
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.eventing.state.SuspendMutableStateFlow
@@ -22,6 +23,7 @@ import io.github.stream29.kodex.mcp.contract.McpManagedServerState
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusiness
 import io.github.stream29.kodex.rpc.models.BackendSettings
 import io.github.stream29.kodex.rpc.models.OAuthTarget
+import io.github.stream29.kodex.identity.ResourceOwner
 import io.github.stream29.kodex.identity.ResourceScope
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.Flow
@@ -65,6 +67,10 @@ public expect class RpcGlobalEditor(
     override val effects: Flow<GlobalSettingsEffect>
     override val operationFailure: StateFlow<io.github.stream29.kodex.app.settings.contract.SettingsOperationFailure?>
     override fun dismissOperationFailure(): Unit
+    override suspend fun transferResourceScope(
+        target: SettingsTransferTarget,
+        targetScope: ResourceScope,
+    ): ResourceOwner
     override fun close(): Unit
 }
 

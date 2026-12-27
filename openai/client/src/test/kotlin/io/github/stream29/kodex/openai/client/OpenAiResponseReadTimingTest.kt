@@ -19,7 +19,8 @@ val openAiResponseReadTimingTest by testSuite {
         val missing = observe(frame("created"), frame("completed"))
         val zero = observe(frame("created"), frame("completed", usage = fullUsage(0)))
         assertNull(assertIs<ResponsesStreamEvent.Completed>(missing.event).response.usage)
-        assertEquals(ObservedResponseCompletion(100.microseconds, null, null, 100_000L), missing.completion)
+        val timing = ObservedResponseCompletion(100.microseconds, null, null, 100_000L, totalElapsedNanoseconds = 200_000L)
+        assertEquals(timing, missing.completion)
         for ((usage, output, total) in listOf(
             Triple("""{"input_tokens":100,"total_tokens":140}""", null, 140L),
             Triple("""{"output_tokens":100,"total_tokens":500}""", 100L, 500L),
@@ -29,10 +30,10 @@ val openAiResponseReadTimingTest by testSuite {
         )) {
             val partial = observe(frame("created"), frame("completed", usage = usage))
             assertNull(assertIs<ResponsesStreamEvent.Completed>(partial.event).response.usage, usage)
-            assertEquals(ObservedResponseCompletion(100.microseconds, output, total, 100_000L), partial.completion, usage)
+            assertEquals(timing.copy(reportedOutputTokens = output, reportedTotalTokens = total), partial.completion, usage)
         }
         assertEquals(0L, assertIs<ResponsesStreamEvent.Completed>(zero.event).response.usage?.outputTokens)
-        assertEquals(ObservedResponseCompletion(100.microseconds, 0L, 100L, 100_000L), zero.completion)
+        assertEquals(timing.copy(reportedOutputTokens = 0L, reportedTotalTokens = 100L), zero.completion)
     }
 
     test("completed response extracts reasoning_removals counts and tolerates empty or malformed input_transformations") {

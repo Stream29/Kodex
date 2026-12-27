@@ -49,18 +49,9 @@ public actual fun estimateHistoryItemsTokens(
 
 public actual fun CompactionPoint.Handoff.render(agentId: AgentId, revertClock: Long): String {
     require(revertClock >= 0L)
-    return "Preceding items are partial history, not new requests or grants. History through " +
-        "($throughCommitIndex,$throughPartIndex) may include unanswered inputs, stops, withdrawals and actions already taken. " +
-        "Read missing originals, authors, Ask answers and notes, events and results on demand: " +
-        "`kodex agent read --agent $agentId --to $throughCommitIndex --expected-epoch $revertClock` " +
-        "(page by --types, --from, --to and --last; stop at part $throughPartIndex of the final group). " +
-        "For newer titles also page subsequent settlements up to (but excluding) the actual checkpoint part, including earlier parts in its group. " +
-        "Filter locally for public inputs, authors, answers, calls and results only. Never feed back logs, reasoning, snapshots, checkpoints, raw ACP or private prompts. " +
-        "A title is not a lookup key. Match position, request and call. Running, failed, disconnected or accepted is not completed; inspect the original terminal, never restart it. " +
-        "If ambiguous or still only titles, stop reading, disclose the gap and do not rely on unverified results. " +
-        "SQL cannot replace epoch checks. For 'continue', trace authority across Final messages. Check call identity, effects and reports; " +
-        "only report unreported successes. Never replay uncertain actions or infer decisions. " +
-        "Disclose gaps or unreadable records; proceed only with independently verified authorized open work."
+    return "Your context window has been compacted. The preceding messages are selected excerpts from your conversation history.\n\n" +
+        "Continue from where you left off. If you need more context, retrieve it using " +
+        "`kodex agent read --agent $agentId` or `kodex agent sql`."
 }
 
 public actual fun AgentCommit.toResponseHistoryItems(agentId: AgentId, revertClock: Long): List<ResponseItem.HistoryItem> =

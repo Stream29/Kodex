@@ -36,6 +36,24 @@ public suspend fun authRevocationPublisher(redis: SharedRedisClient, namespace: 
     }
 }
 
+/** Publishes an `all` revocation hint so every replica runs `AuthRevocationScope.All` including WS re-verification. */
+public suspend fun authRevocationAllPublisher(redis: SharedRedisClient, namespace: String): () -> Unit {
+    val commands = redis.connectStrings().async()
+    val channel = authRevocationChannel(namespace)
+    fun report(failure: Throwable) {
+        logger.warn(credentialFailure("Publishing global auth revocation", failure)) {
+            "Revocation committed; other replicas will reverify on their next scheduled check."
+        }
+    }
+    return {
+        try {
+            commands.publish(channel, "all").whenComplete { _, failure -> if (failure != null) report(failure) }
+        } catch (failure: Exception) {
+            report(failure)
+        }
+    }
+}
+
 public suspend fun listenForAuthRevocations(
     bus: RedisPubSubBus,
     namespace: String,

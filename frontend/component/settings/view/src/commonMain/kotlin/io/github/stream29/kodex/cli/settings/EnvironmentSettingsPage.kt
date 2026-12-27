@@ -9,6 +9,7 @@ import io.github.stream29.kodex.app.environmentsettings.EnvironmentSettingsDialo
 import io.github.stream29.kodex.app.environmentsettings.EnvironmentSettingsRoute
 import io.github.stream29.kodex.app.environmentsettings.EnvironmentSettingsViewModel
 import io.github.stream29.kodex.app.environmentsettings.baseShellNames
+import io.github.stream29.kodex.app.settings.contract.SettingsTransferTarget
 import io.github.stream29.kodex.frontend.component.widgets.ui.SettingsRenderer
 import io.github.stream29.kodex.frontend.component.widgets.ui.TextInputCursorState
 import io.github.stream29.kodex.frontend.component.widgets.ui.UiAction
@@ -35,6 +36,7 @@ import kotlin.time.Instant
 public actual fun EnvironmentSettingsPage(
     viewModel: EnvironmentSettingsViewModel,
     renderer: SettingsRenderer,
+    transferAction: ResourceScopeTransferAction?,
 ) {
     val state = viewModel.state.collectAsState().value
     if (state.closed) return
@@ -63,13 +65,13 @@ public actual fun EnvironmentSettingsPage(
                         canWrite = state.canWrite && !environment.readOnly,
                         detail = route,
                         renderer = renderer,
-                        onBack = viewModel::navigateToOverview,
                         onEdit = { viewModel.edit(environment.environmentId) },
                         onDelete = { viewModel.requestDelete(environment.environmentId) },
                         onRefreshShells = { viewModel.refreshShells(environment.environmentId) },
                         onAddShell = { viewModel.addShell(environment.environmentId) },
                         onEditShell = { name -> viewModel.editShell(environment.environmentId, name) },
                         onDeleteShell = { name -> viewModel.requestDeleteShell(environment.environmentId, name) },
+                        transferAction = transferAction,
                     )
                 }
             }
@@ -181,27 +183,17 @@ private fun EnvironmentDetailPageContent(
     canWrite: Boolean,
     detail: EnvironmentSettingsRoute.Detail,
     renderer: SettingsRenderer,
-    onBack: () -> Unit,
     onEdit: () -> Unit,
     onDelete: () -> Unit,
     onRefreshShells: () -> Unit,
     onAddShell: () -> Unit,
     onEditShell: (String) -> Unit,
     onDeleteShell: (String) -> Unit,
+    transferAction: ResourceScopeTransferAction?,
 ) {
-    val title = environment.displayName.ifBlank { environment.environmentId.value }
     val shellsBusy = detail.loadingShells || detail.refreshingShells
     val catalog = detail.shellCatalog
     UiColumn {
-        renderer.Action(
-            label = "← Environments",
-            onClick = onBack,
-            enabled = true,
-            autoFocus = false,
-            role = UiActionRole.Normal,
-        )
-        UiText(title, UiTextRole.Title)
-
         renderer.Section("Overview") {
             EnvironmentDetail("Status", environment.status.environmentBadgeLabel())
             EnvironmentDetail("Platform", environment.osPlatform.settingsLabel())
@@ -223,6 +215,18 @@ private fun EnvironmentDetailPageContent(
                     autoFocus = false,
                     role = UiActionRole.Normal,
                 )
+                transferAction?.labelFor(environment.owner)?.let { transferLabel ->
+                    renderer.Action(
+                        label = transferLabel,
+                        onClick = {
+                            val label = environment.displayName.takeIf(String::isNotBlank) ?: environment.environmentId.value
+                            transferAction.request(label, SettingsTransferTarget.Environment(environment.environmentId), environment.owner)
+                        },
+                        enabled = true,
+                        autoFocus = false,
+                        role = UiActionRole.Secondary,
+                    )
+                }
                 renderer.Action(
                     label = "Remove",
                     onClick = onDelete,

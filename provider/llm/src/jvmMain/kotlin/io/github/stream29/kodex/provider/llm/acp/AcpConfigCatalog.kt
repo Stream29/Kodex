@@ -5,6 +5,9 @@ import io.github.stream29.kodex.acp.backend.filterVisibleAcpConfigOptions
 import io.github.stream29.kodex.acp.backend.isAgyCommand
 import io.github.stream29.kodex.acp.contract.AcpClientConfig
 import io.github.stream29.kodex.acp.contract.AcpConfigOption
+import io.github.stream29.kodex.acp.contract.AcpAttachFailure
+import io.github.stream29.kodex.acp.contract.AcpRpcException
+import io.github.stream29.kodex.acp.contract.InvalidParams
 import io.github.stream29.kodex.mcp.contract.formatMcpDiagnostic
 import io.github.stream29.kodex.mcp.contract.redactMcpDiagnostic
 import kotlinx.serialization.json.JsonNull
@@ -121,17 +124,6 @@ internal fun Throwable.addSuppressedIfSafe(candidate: Throwable) {
     if (suppressedExceptions.any { it === candidate }) return
     addSuppressed(candidate)
 }
-
-/**
- * Single two-state online attach/config failure type. Must NEVER be treated as a transport
- * disconnect, external-session missing, or recoverable Watchdog interruption.
- */
-internal class AcpAttachFailure(
-    val retryable: Boolean,
-    val stage: String,
-    message: String,
-    cause: Throwable? = null,
-) : IllegalStateException(redactMcpDiagnostic(message).withoutNul(), cause)
 
 internal fun formatAvailableChoices(values: List<String>, maxCount: Int = MaxDiagnosticChoiceCount): String {
     if (values.isEmpty()) return "[]"

@@ -140,7 +140,7 @@ internal fun CatalogEnvironmentHeaderRow(
             Spacer(Modifier.width(6.dp))
             Text(
                 count.toString(),
-                color = colors.outline,
+                color = colors.onSurfaceVariant,
                 style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
                 maxLines = 1,
             )

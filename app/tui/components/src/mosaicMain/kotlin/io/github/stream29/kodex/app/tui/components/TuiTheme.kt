@@ -34,6 +34,7 @@ public actual val LightTuiColorScheme: TuiColorScheme = TuiColorScheme(
     onError = Color.White,
     success = Color(0, 109, 61),
     onSuccess = Color.White,
+    warning = Color(128, 85, 0),
 )
 
 public actual val DarkTuiColorScheme: TuiColorScheme = TuiColorScheme(
@@ -60,6 +61,7 @@ public actual val DarkTuiColorScheme: TuiColorScheme = TuiColorScheme(
     onError = Color(105, 0, 5),
     success = Color(0, 227, 133),
     onSuccess = Color(0, 57, 29),
+    warning = Color(255, 207, 119),
 )
 
 public actual val DefaultTuiColorScheme: TuiColorScheme = TuiColorScheme(
@@ -86,6 +88,7 @@ public actual val DefaultTuiColorScheme: TuiColorScheme = TuiColorScheme(
     onError = Color.White,
     success = Color.Green,
     onSuccess = Color.White,
+    warning = Color.Yellow,
 )
 
 public actual fun tuiColorSchemeFor(theme: Terminal.Theme): TuiColorScheme = when (theme) {

@@ -4,6 +4,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentSessionType
 import io.github.stream29.kodex.eventbus.postgres.normalizeToPostgresMicros
 import io.github.stream29.kodex.identity.UserContext
+import io.github.stream29.kodex.scheduler.postgres.hintCatalogAfterCommit
 import org.jetbrains.exposed.v1.core.statements.UpdateBuilder
 import org.jetbrains.exposed.v1.jdbc.JdbcTransaction
 import java.sql.Connection
@@ -35,23 +36,44 @@ public fun JdbcTransaction.archiveActiveRoot(rootAgentId: AgentId, now: Instant)
         stmt.setObject(1, OffsetDateTime.ofInstant(now.normalizeToPostgresMicros().toJavaInstant(), ZoneOffset.UTC))
         stmt.setInt(2, rootAgentId.value)
         stmt.executeQuery().use { rs ->
-            if (rs.next()) rs.getObject(1, OffsetDateTime::class.java).toInstant().toKotlinInstant() else null
+            if (rs.next()) {
+                hintCatalogAfterCommit(CatalogHintKeys.rootLifecycle(rootAgentId, 'a', 'r'))
+                rs.getObject(1, OffsetDateTime::class.java).toInstant().toKotlinInstant()
+            } else {
+                null
+            }
         }
     }
 
 public fun JdbcTransaction.refreshScheduleSessionTypeInTx(agentId: AgentId) {
     val jdbc = connection.connection as Connection
-    jdbc.prepareStatement(
+    val (oldType, newType) = jdbc.prepareStatement(
         """
-        UPDATE agents SET session_type = CASE
-            WHEN EXISTS (SELECT 1 FROM schedules WHERE root_agent_id = ?) THEN 'Root.Scheduled'
+        WITH old AS (
+            SELECT agent_id, session_type FROM agents
+            WHERE agent_id = ? AND session_type IN ('Root.Active', 'Root.Scheduled')
+        )
+        UPDATE agents a
+        SET session_type = CASE
+            WHEN EXISTS (SELECT 1 FROM schedules WHERE root_agent_id = a.agent_id) THEN 'Root.Scheduled'
             ELSE 'Root.Active' END
-        WHERE agent_id = ? AND session_type IN ('Root.Active', 'Root.Scheduled')
+        FROM old
+        WHERE a.agent_id = old.agent_id
+        RETURNING old.session_type, a.session_type
         """.trimIndent(),
     ).use { stmt ->
         stmt.setInt(1, agentId.value)
-        stmt.setInt(2, agentId.value)
-        check(stmt.executeUpdate() == 1) { "Schedule target $agentId is not an active or scheduled session." }
+        stmt.executeQuery().use { rs ->
+            check(rs.next()) { "Schedule target $agentId is not an active or scheduled session." }
+            rs.getString(1) to rs.getString(2)
+        }
+    }
+    if (oldType != newType) {
+        val fromCode = CatalogHintKeys.lifecycleCode(PostgresSessionType.fromWireName(oldType))
+        val toCode = CatalogHintKeys.lifecycleCode(PostgresSessionType.fromWireName(newType))
+        if (fromCode != null && toCode != null) {
+            hintCatalogAfterCommit(CatalogHintKeys.rootLifecycle(agentId, fromCode, toCode))
+        }
     }
 }
 
@@ -64,4 +86,6 @@ public fun Connection.unarchiveAgentIfArchived(agentId: AgentId): Boolean =
     }
 
 public fun JdbcTransaction.unarchiveAgentIfArchived(agentId: AgentId): Boolean =
-    (connection.connection as Connection).unarchiveAgentIfArchived(agentId)
+    (connection.connection as Connection).unarchiveAgentIfArchived(agentId).also { changed ->
+        if (changed) hintCatalogAfterCommit(CatalogHintKeys.rootLifecycle(agentId, 'r', 'a'))
+    }

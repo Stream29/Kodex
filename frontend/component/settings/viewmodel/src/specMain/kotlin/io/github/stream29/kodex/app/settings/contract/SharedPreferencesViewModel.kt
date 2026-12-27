@@ -31,8 +31,10 @@ public data class SharedPreferenceOption(
     public val key: String,
     public val label: String,
     internal val patch: SharedSettingsPatch?,
+    public val source: String? = null,
 ) {
     public val enabled: Boolean get() = patch != null
+    public val displayLabel: String get() = if (source == null || key == "default") label else "$label ($source)"
 }
 
 public data class SharedPreferenceField(
@@ -40,7 +42,10 @@ public data class SharedPreferenceField(
     public val label: String,
     public val selectedKey: String,
     public val options: List<SharedPreferenceOption>,
-)
+) {
+    public val isOverridden: Boolean get() = selectedKey != "default"
+    public val canReset: Boolean get() = isOverridden && options.any { it.key == "default" && it.enabled }
+}
 
 public data class SharedPreferencesPage(
     public val layer: SharedPreferencesLayer,

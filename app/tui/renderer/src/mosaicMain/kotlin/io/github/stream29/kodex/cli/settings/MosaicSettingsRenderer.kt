@@ -354,20 +354,12 @@ internal class MosaicSettingsRenderer(
         token: Any,
         label: String,
         value: String,
-        onChange: (String) -> Unit,
-    ) {
-        PasswordField(token, label, value, autoFocus = false, onChange = onChange)
-    }
-
-    @Composable
-    override fun PasswordField(
-        token: Any,
-        label: String,
-        value: String,
         autoFocus: Boolean,
+        readOnly: Boolean,
+        isReadOnly: () -> Boolean,
         onChange: (String) -> Unit,
     ) {
-        key(token, label) { MosaicPasswordField(label, value, autoFocus = autoFocus, readOnly = false, onChange = onChange) }
+        key(token, label) { MosaicPasswordField(label, value, autoFocus, readOnly, onChange, isReadOnly = isReadOnly) }
     }
 
     @Composable

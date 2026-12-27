@@ -25,7 +25,7 @@ public data class McpServerRef(
 
     public fun bind(state: McpManagedServerState): McpManagedServerState? {
         if (state.serverName != serverId) return null
-        return state.copy(serverName = name, serverId = serverId, owner = owner)
+        return state.copy(serverName = name, serverId = serverId, owner = owner, editGeneration = generation)
     }
 
     public fun project(caller: UserContext, state: McpManagedServerState): McpManagedServerState? =
@@ -61,7 +61,7 @@ public data class McpServerRef(
 public fun McpManagedServerState.projectFor(caller: UserContext): McpManagedServerState? {
     val boundOwner = owner ?: return null
     if (serverId.isNullOrBlank() || boundOwner == ResourceOwner.Platform || !boundOwner.isVisibleTo(caller)) return null
-    if (boundOwner.canWriteBy(caller)) return this
+    if (boundOwner.canWriteBy(caller)) return if (readOnly && editGeneration != null) copy(editGeneration = null) else this
     return copy(
         readOnly = true, headerNames = emptyList(), oauth = null, streamableHttpUrl = null,
         description = "", stdioCommand = null,
@@ -69,5 +69,6 @@ public fun McpManagedServerState.projectFor(caller: UserContext): McpManagedServ
             McpAuthenticationState.Failed("Authentication failed.")
         } else authentication,
         connection = (connection as? McpClientState.Failed)?.copy(diagnostic = null) ?: connection,
+        editGeneration = null,
     )
 }

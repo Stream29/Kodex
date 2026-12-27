@@ -14,6 +14,7 @@ import io.github.stream29.kodex.app.backend.persistence.RedisEnvironmentCommandS
 import io.github.stream29.kodex.app.backend.persistence.RedisEnvironmentOwnerDirectory
 import io.github.stream29.kodex.app.backend.persistence.RedisEnvironmentTerminalStore
 import io.github.stream29.kodex.app.backend.persistence.RedisStdioMcpStore
+import io.github.stream29.kodex.app.backend.persistence.RedisTerminalOutputPullRelay
 import io.github.stream29.kodex.app.backend.persistence.revokeByEnvironment
 import io.github.stream29.kodex.backend.http.*
 import io.github.stream29.kodex.env.protocol.ConnectionGeneration
@@ -31,10 +32,16 @@ import io.github.stream29.kodex.environment.host.EnvironmentHubConfig
 import io.github.stream29.kodex.environment.host.InjectedEnvironment
 import io.github.stream29.kodex.environment.host.OnEnvironmentRevoked
 import io.github.stream29.kodex.environment.host.RemoteExecutionResult
+import io.github.stream29.kodex.environment.host.TerminalOutputPullWireResult
+import io.github.stream29.kodex.environment.host.pullTerminalOutput
+import io.github.stream29.kodex.env.protocol.DecodedTerminalOutputChunk
+import io.github.stream29.kodex.env.protocol.decodeTerminalOutputChunk
 import io.github.stream29.kodex.mcp.cloud.EnvironmentStdioMcpControl
 import io.github.stream29.kodex.mcp.cloud.StdioMcpDirectory
 import io.github.stream29.kodex.shell.ShellCatalogService
 import io.github.stream29.kodex.shell.ShellProbePort
+import io.github.stream29.kodex.terminal.TerminalOutputPullOutcome
+import io.github.stream29.kodex.terminal.TerminalOutputPullPort
 import io.github.stream29.kodex.terminal.TerminalStore
 import io.github.stream29.kodex.utils.redis.RedisBoundedByteStream
 import io.github.stream29.kodex.utils.redis.RedisPubSubBus
@@ -63,11 +70,15 @@ public class EnvironmentConnectionHub internal constructor(
     internal val bus: RedisPubSubBus,
     internal val namespace: String,
     internal val replicaId: String,
+    internal val enableTerminalOutputPull: Boolean = true,
 ) {
     private val job = SupervisorJob()
     private val scope = CoroutineScope(Dispatchers.Default + job)
     internal val owners = RedisEnvironmentOwnerDirectory(bus, redis, namespace, config.deadTimeoutMillis)
-    internal val acp: RedisAcpBridges = RedisAcpBridges(::currentChannel, owners, agentCliRegistry, scope, redis, bus, namespace, replicaId)
+    internal val acp: RedisAcpBridges = RedisAcpBridges(
+        ::currentChannel, owners, agentCliRegistry, scope, redis, bus, namespace, replicaId,
+        backendUrlProvider = backendUrlProvider,
+    )
     private val stateLock = Any()
     internal val stdioMcp: EnvironmentStdioMcpControl = EnvironmentStdioMcpControl(
         stateLock = stateLock,
@@ -95,7 +106,8 @@ public class EnvironmentConnectionHub internal constructor(
         replicaId = replicaId,
         config = config,
         clock = clock,
-        openAcp = acp::openLocal,
+        admitAcpPreparation = acp::admitLocalPreparation,
+        onAcpMonitorTick = acp::onMonitorTick,
         streams = CloudByteStreams(RedisBoundedByteStream(redis, bus, namespace, replicaId)),
         rateLimiter = auth.rateLimiter,
         newEnrollmentToken = { randomUrlSafeToken(24) },
@@ -104,6 +116,37 @@ public class EnvironmentConnectionHub internal constructor(
             override fun describe(failure: Throwable) = failure.businessDiagnostic()
         },
     )
+
+    private val pullRelay: RedisTerminalOutputPullRelay? = if (enableTerminalOutputPull) {
+        RedisTerminalOutputPullRelay(::currentChannel, redis, scope, namespace, replicaId).also {
+            channel.terminalPullRelay = it
+            it.start()
+        }
+    } else {
+        null
+    }
+
+    internal val terminalOutputPullPort: TerminalOutputPullPort? = if (enableTerminalOutputPull) {
+        TerminalOutputPullPort { environmentId, ref, dispatchTicket, offset, limit, observedTotal ->
+            when (val pulled = channel.pullTerminalOutput(environmentId, ref, dispatchTicket, offset, limit, observedTotal)) {
+                TerminalOutputPullWireResult.Busy -> TerminalOutputPullOutcome.Busy
+                TerminalOutputPullWireResult.InvalidCursor -> TerminalOutputPullOutcome.InvalidCursor
+                TerminalOutputPullWireResult.Unavailable -> TerminalOutputPullOutcome.Unavailable
+                is TerminalOutputPullWireResult.Succeeded -> when (val decoded = decodeTerminalOutputChunk(pulled.chunk)) {
+                    is DecodedTerminalOutputChunk.Chunk -> TerminalOutputPullOutcome.Chunk(
+                        slice = decoded.slice,
+                        sealed = decoded.sealed,
+                        sealIncomplete = decoded.sealIncomplete,
+                    )
+                    DecodedTerminalOutputChunk.NotRetained -> TerminalOutputPullOutcome.NotRetained
+                    is DecodedTerminalOutputChunk.OffsetOutOfRange -> TerminalOutputPullOutcome.OffsetOutOfRange(decoded.totalByteCount)
+                    is DecodedTerminalOutputChunk.Invalid -> TerminalOutputPullOutcome.Unavailable
+                }
+            }
+        }
+    } else {
+        null
+    }
 
     internal val usageProbe: AcpUsageProbePort = object : AcpUsageProbePort {
         override suspend fun isActive(id: EnvironmentId): Boolean = channel.activeGeneration(id) != null
@@ -149,6 +192,8 @@ public class EnvironmentConnectionHub internal constructor(
     public suspend fun closeAll() {
         withContext(NonCancellable) {
             try {
+                channel.terminalPullRelay = null
+                pullRelay?.close()
                 channel.closeAll()
             } finally {
                 job.cancelAndJoin()

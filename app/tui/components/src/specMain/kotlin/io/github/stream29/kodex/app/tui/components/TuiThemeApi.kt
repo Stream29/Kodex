@@ -41,6 +41,7 @@ public data class TuiColorScheme(
     public val onError: Color,
     public val success: Color,
     public val onSuccess: Color,
+    public val warning: Color,
 )
 
 /** Semantic terminal text roles. Terminal font family and size remain terminal-owned. */

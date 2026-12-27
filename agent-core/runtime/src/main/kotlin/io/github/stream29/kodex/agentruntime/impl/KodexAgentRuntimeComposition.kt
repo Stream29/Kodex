@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.agentruntime.impl
 
+import io.github.stream29.kodex.eventbus.contract.DynamicEventBody
 import io.github.stream29.kodex.eventbus.contract.awaitPayloadElement
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
@@ -124,6 +125,7 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlin.coroutines.ContinuationInterceptor
 import kotlin.coroutines.EmptyCoroutineContext
+import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Instant
 import kotlin.time.TimeSource
 import kotlin.uuid.Uuid
@@ -906,6 +908,9 @@ internal class TurnRunner(
                 throw RejectedControl(SwitchLlmRejection.InvalidState.name,
                     "Cannot change execution configuration while ordinary tools are pending.")
             }
+            val prefetched = prefetchSpawnTerminalsForReconfigure(
+                frozenPending.filterIsInstance<PendingSpawnTerminalAwait>(),
+            )
             val settled = mutableListOf<AgentCommit.CompletedTool>()
             val target = admission.resolve(previous, command.intent)
             val result = try {
@@ -919,6 +924,20 @@ internal class TurnRunner(
                 }
                 if (target.unchanged) return null
                 if (frozenPending.isNotEmpty()) {
+                    val exits = if (prefetched.isEmpty()) {
+                        emptyMap()
+                    } else {
+                        val merged = recoveryOperation { controls.refresh() }.terminalExits(epoch).toMutableMap()
+                        val missing = prefetched.values
+                            .filter { it.ref !in merged && !it.snapshot.isFinalExit }
+                            .mapTo(mutableSetOf()) { it.ref }
+                        if (storage is DynamicEventAgentStorage && missing.isNotEmpty()) {
+                            for ((ref, fact) in recoveryOperation { storage.readTerminalExits(missing) }) {
+                                fact.terminalExit()?.takeIf { it.terminalId == ref }?.let { merged[ref] = it }
+                            }
+                        }
+                        merged
+                    }
                     val now = dependencies.clock.now()
                     for (record in frozenPending) {
                         when (record) {
@@ -933,7 +952,11 @@ internal class TurnRunner(
                                 )
                             }
                             is PendingSpawnTerminalAwait -> {
-                                settled += prepareSpawnTerminalSettlementForReconfigure(record)
+                                settled += resolveSpawnTerminalSettlementForReconfigure(
+                                    record = record,
+                                    observation = prefetched.getValue(record),
+                                    exit = exits[record.terminalId],
+                                )
                             }
                             else -> error("Unexpected non-await pending record.")
                         }
@@ -1776,10 +1799,11 @@ internal class TurnRunner(
             preserveInterruptedTargets: Boolean = false,
             timedOut: (PendingAwaitRecord) -> Boolean,
         ): Set<EnvironmentTerminalRef> {
+            val batchDeadline = TimeSource.Monotonic.markNow() + TerminalObservationBatchBudgetMillis.milliseconds
             val prepared = events.filterIsInstance<PendingSpawnTerminalAwait>().associateWith { pending ->
                 host.requireActiveTurn()
-                spawnTerminalClient.observeTerminal(
-                    pending.terminalId, pending.arguments, pending.startedAt, timedOut(pending),
+                spawnTerminalClient.observeTerminalWithBudget(
+                    pending.terminalId, pending.arguments, pending.startedAt, batchDeadline, timedOut(pending),
                 )
             }
             val exits = if (prepared.isEmpty()) emptyMap() else recoveryOperation {
@@ -1863,48 +1887,38 @@ internal class TurnRunner(
             return settled
         }
 
-        private suspend fun prepareSpawnTerminalSettlement(
-            pending: PendingSpawnTerminalAwait,
-            didTimeOut: Boolean,
-            missingSnapshotMessage: String = "Terminal ${pending.terminalId.value} is no longer available.",
-        ): StableSpawnTerminal {
-            host.requireActiveTurn()
-            val terminalId = pending.terminalId
-            val snapshot = spawnTerminalClient.snapshotTerminal(
-                terminalId, pending.arguments.maxOutputTokens, pending.startedAt, didTimeOut,
-            )
-            return StableSpawnTerminal(
-                pending.callId, pending.itemId, pending.arguments,
-                if (snapshot != null) StableSpawnTerminalResult.Output(snapshot)
-                else StableSpawnTerminalResult.Failure(missingSnapshotMessage),
-            )
+        private suspend fun prefetchSpawnTerminalsForReconfigure(
+            pending: List<PendingSpawnTerminalAwait>,
+        ): Map<PendingSpawnTerminalAwait, TerminalObservation> {
+            if (pending.isEmpty()) return emptyMap()
+            val batchDeadline = TimeSource.Monotonic.markNow() + TerminalObservationBatchBudgetMillis.milliseconds
+            return pending.associateWith { record ->
+                host.requireActiveTurn()
+                spawnTerminalClient.observeTerminalWithBudget(
+                    record.terminalId, record.arguments, record.startedAt, batchDeadline,
+                ).also { observation ->
+                    observation.error?.let { failure ->
+                        logger.warn(failure) {
+                            "Could not snapshot terminal ${record.terminalId.value} while interrupting await for reconfigure."
+                        }
+                    }
+                }
+            }
         }
 
-        private suspend fun prepareSpawnTerminalSettlementForReconfigure(
-            pending: PendingSpawnTerminalAwait,
+        private fun resolveSpawnTerminalSettlementForReconfigure(
+            record: PendingSpawnTerminalAwait,
+            observation: TerminalObservation,
+            exit: DynamicEventBody.TerminalExited?,
         ): StableSpawnTerminal {
             val unknownMessage = "等待已中断，终端状态未知"
-            return try {
-                prepareSpawnTerminalSettlement(
-                    pending = pending,
-                    didTimeOut = false,
-                    missingSnapshotMessage = unknownMessage,
-                )
-            } catch (failure: Exception) {
-                if (failure is CancellationException ||
-                    failure is TurnInvalidException ||
-                    failure is TurnCancellingException ||
-                    failure.isProviderWriteOwnershipLost()
-                ) {
-                    throw failure
-                }
-                logger.warn(failure) {
-                    "Could not snapshot terminal ${pending.terminalId.value} while interrupting await for reconfigure."
-                }
-                StableSpawnTerminal(
-                    pending.callId, pending.itemId, pending.arguments, StableSpawnTerminalResult.Failure(unknownMessage),
-                )
-            }
+            val output = observation.output(dependencies.clock, exit)
+            return StableSpawnTerminal(
+                record.callId,
+                record.itemId,
+                record.arguments,
+                output ?: StableSpawnTerminalResult.Failure(unknownMessage),
+            )
         }
 
         private suspend fun disableTerminalNotificationsBestEffort(terminals: List<EnvironmentTerminalRef>) {
@@ -2082,14 +2096,15 @@ internal class TurnRunner(
             terminalsToDisableNotify: MutableList<EnvironmentTerminalRef>,
         ): List<AgentCommit> {
             val starts = storage.bindingStarts(frontier, pending)
+            val batchDeadline = TimeSource.Monotonic.markNow() + TerminalObservationBatchBudgetMillis.milliseconds
             val observations = mutableMapOf<PendingRecord, TerminalObservation>()
             for (record in pending) {
                 val observed = when (record) {
                     is PendingSpawnTerminal -> spawnTerminalClient.observeBinding(
-                        record, starts[record] ?: continue, closing = true,
+                        record, starts[record] ?: continue, closing = true, batchDeadline = batchDeadline,
                     )
-                    is PendingSpawnTerminalAwait -> spawnTerminalClient.observeTerminal(
-                        record.terminalId, record.arguments, record.startedAt,
+                    is PendingSpawnTerminalAwait -> spawnTerminalClient.observeTerminalWithBudget(
+                        record.terminalId, record.arguments, record.startedAt, batchDeadline,
                     )
                     else -> continue
                 }

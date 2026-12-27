@@ -116,6 +116,105 @@ val modelCatalogResolutionTest by testSuite {
         assertEquals(180_000L, cappedAutoModel.compactionThreshold(null))
     }
 
+    test("catalog windows constrain compaction independently of explicit limits and output tokens") {
+        val protocol = OpenAiResponsesProtocol.DeepSeekResponses
+        val sparse = testModelInfo("relay", contextWindow = null)
+        val reference = ExtraModelMetadata(contextWindow = 1_048_576L, maxOutputTokens = 393_216L)
+        val remote = sparse.copy(contextWindow = 1_048_576L)
+        val filled = projectCatalogModel(sparse, protocol, false, reference)
+        assertEquals(reference, filled.contribution)
+        for (row in listOf(remote, filled.model)) {
+            val projection = projectEffectiveModel(row, emptyList())
+            assertNull(projection.effective.autoCompactionTokenLimit)
+            assertEquals(996_147L, projection.effectiveContextWindow)
+            assertEquals(943_718L, projection.defaultCompaction.threshold)
+            assertEquals(CompactionRequestSource.Window, projection.defaultCompaction.source)
+            assertEquals(projection.defaultCompaction, projection.currentCompaction)
+            assertEquals(581_398L, row.contextWindowTokenStatus(362_320L, null).tokensUntilCompaction)
+        }
+        val maxOnly = projectCatalogModel(sparse.copy(maxContextWindow = 128_000L), protocol, false, reference)
+        assertNull(maxOnly.contribution?.contextWindow)
+        assertEquals(115_200L, maxOnly.model.compactionThreshold())
+        val explicit = projectCatalogModel(sparse.copy(autoCompactionTokenLimit = 980_000L), protocol, false, reference)
+        assertEquals(980_000L, explicit.model.autoCompactionTokenLimit)
+        assertEquals(943_718L, explicit.model.compactionThreshold())
+    }
+
+    test("session replaces the last matching limit without changing the provider default") {
+        val base = testModelInfo("relay", 1_048_576L).copy(autoCompactionTokenLimit = 700_000L)
+        val rules = listOf(
+            ProviderModelOverrideRule("*", autoCompactionTokenLimit = 500_000L),
+            ProviderModelOverrideRule("rel*", autoCompactionTokenLimit = 600_000L),
+            ProviderModelOverrideRule("relay", effectiveContextWindowPercent = 95L),
+        )
+        val projection = projectEffectiveModel(base, rules, 800_000L)
+        assertEquals(ModelFieldSource.Rule(1), projection.defaultCompaction.source)
+        assertEquals(600_000L, projection.defaultCompaction.threshold)
+        assertEquals(CompactionRequestSource.Session, projection.currentCompaction.source)
+        assertEquals(800_000L, projection.compactionThreshold)
+        assertEquals(projection.defaultCompaction, projectEffectiveModel(base, rules).currentCompaction)
+        val restored = projectEffectiveModel(base, emptyList()).currentCompaction
+        assertEquals(CompactionRequestSource.Model, restored.source)
+        assertEquals(700_000L, restored.threshold)
+    }
+
+    test("only explicit requests survive a window increase even when every bound was tied") {
+        val base = testModelInfo("relay", 200_000L).copy(effectiveContextWindowPercent = 90L)
+        val raised = ProviderModelOverrideRule("*", contextWindow = 500_000L)
+        val limit = ProviderModelOverrideRule("relay", autoCompactionTokenLimit = 180_000L)
+        val before = projectEffectiveModel(base, emptyList(), 180_000L)
+        assertEquals(180_000L, before.defaultCompaction.threshold)
+        assertNull(before.defaultCompaction.requestedLimit)
+        assertEquals(CompactionRequestSource.Window, before.defaultCompaction.source)
+        assertEquals(CompactionRequestSource.Session, before.currentCompaction.source)
+        val tied = setOf(CompactionConstraint.NinetyPercentOfContext, CompactionConstraint.EffectiveWindow)
+        assertEquals(tied, before.defaultCompaction.constraints)
+        assertEquals(tied + CompactionConstraint.RequestedLimit, before.currentCompaction.constraints)
+        assertTrue(before.warnings.isEmpty())
+        val after = projectEffectiveModel(base, listOf(raised), 180_000L)
+        assertEquals(450_000L, after.defaultCompaction.threshold)
+        assertEquals(180_000L, after.currentCompaction.threshold)
+        assertEquals(setOf(CompactionConstraint.RequestedLimit), after.currentCompaction.constraints)
+        val explicit = base.copy(autoCompactionTokenLimit = 180_000L)
+        val sameValue = projectEffectiveModel(explicit, listOf(raised, limit))
+        assertEquals(ModelFieldSource.Rule(1), sameValue.defaultCompaction.source)
+        assertEquals(180_000L, sameValue.defaultCompaction.threshold)
+        assertEquals(180_000L, projectEffectiveModel(explicit, listOf(raised)).defaultCompaction.threshold)
+    }
+
+    test("usable capacity clips the session request while unknown windows preserve only explicit limits") {
+        val base = testModelInfo("relay", 200_000L).copy(effectiveContextWindowPercent = 80L)
+        val clipped = projectEffectiveModel(base, emptyList(), 195_000L)
+        assertEquals(180_000L, clipped.autoCompactionTokenLimit)
+        assertEquals(160_000L, clipped.effectiveContextWindow)
+        assertEquals(195_000L, clipped.currentCompaction.requestedLimit)
+        assertEquals(160_000L, clipped.currentCompaction.threshold)
+        assertEquals(setOf(CompactionConstraint.EffectiveWindow), clipped.currentCompaction.constraints)
+        val sparse = testModelInfo("relay", contextWindow = null)
+        val independent = projectEffectiveModel(sparse.copy(autoCompactionTokenLimit = 50_000L), emptyList())
+        assertNull(independent.effectiveContextWindow)
+        assertEquals(50_000L, independent.compactionThreshold)
+        val unknown = projectEffectiveModel(sparse, emptyList()).currentCompaction
+        assertEquals(CompactionBudget(CompactionRequestSource.Unknown, null, null, emptySet()), unknown)
+        val session = projectEffectiveModel(sparse, emptyList(), 60_000L)
+        assertEquals(unknown, session.defaultCompaction)
+        assertEquals(60_000L, session.compactionThreshold)
+    }
+
+    test("floored compaction bounds and warnings remain exact across the positive Long range") {
+        val base = testModelInfo("relay", Long.MAX_VALUE)
+        val cap = 8_301_034_833_169_298_226L
+        assertEquals(8_762_203_435_012_037_016L, base.effectiveContextWindow())
+        assertEquals(Long.MAX_VALUE, base.copy(effectiveContextWindowPercent = 100L).effectiveContextWindow())
+        assertEquals(92_233_720_368_547_758L, base.copy(effectiveContextWindowPercent = 1L).compactionThreshold())
+        val projection = projectEffectiveModel(base, emptyList(), cap + 1L)
+        assertEquals(cap, projection.compactionThreshold)
+        assertEquals(setOf(CompactionConstraint.NinetyPercentOfContext), projection.currentCompaction.constraints)
+        assertEquals(setOf(ModelOverrideWarning.AutoLimitCappedAtNinetyPercent), projection.warnings)
+        assertTrue(projectEffectiveModel(base, emptyList(), cap).warnings.isEmpty())
+        assertEquals(0L, testModelInfo("tiny", 1L).compactionThreshold())
+    }
+
     test("projectEffectiveModel reports field provenance and all three warning types accurately") {
         val base = ModelInfo(
             slug = OpenAiModelId("gpt-6-sol"),

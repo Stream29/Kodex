@@ -36,11 +36,76 @@ import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.map
 import java.util.PriorityQueue
 import kotlin.time.Clock
 import kotlin.uuid.Uuid
 
 private const val TURN_ERROR_CHANNEL_CAPACITY: Int = 16
+private const val MAX_ACTIVE_AGENT_HINT_KEYS: Int = 256
+
+private class ActiveAgentHintBus {
+    private class Listener {
+        private val pending = LinkedHashSet<AgentId>()
+        private var overflow = true // Initial gap-covering signal.
+        val wake = Channel<Unit>(Channel.CONFLATED).also { it.trySend(Unit) }
+
+        fun add(ids: Collection<AgentId>) {
+            synchronized(this) {
+                if (!overflow) {
+                    pending.addAll(ids)
+                    if (pending.size > MAX_ACTIVE_AGENT_HINT_KEYS) {
+                        pending.clear()
+                        overflow = true
+                    }
+                }
+            }
+            wake.trySend(Unit)
+        }
+
+        fun drain(): Pair<Boolean, Set<AgentId>?> = synchronized(this) {
+            when {
+                overflow -> {
+                    overflow = false
+                    pending.clear()
+                    true to null
+                }
+                pending.isEmpty() -> false to null
+                else -> true to LinkedHashSet(pending).also { pending.clear() }
+            }
+        }
+
+        fun close() { wake.close() }
+    }
+
+    private val lock = Any()
+    private val listeners = mutableSetOf<Listener>()
+
+    fun flow(): Flow<Set<AgentId>?> = flow {
+        val listener = Listener()
+        synchronized(lock) { listeners.add(listener) }
+        try {
+            for (ignored in listener.wake) {
+                val (hasValue, batch) = listener.drain()
+                if (hasValue) emit(batch)
+            }
+        } finally {
+            synchronized(lock) { listeners.remove(listener) }
+            listener.close()
+        }
+    }
+
+    fun publish(ids: Collection<AgentId>) {
+        if (ids.isEmpty()) return
+        val snapshot = synchronized(lock) { listeners.toList() }
+        for (listener in snapshot) listener.add(ids)
+    }
+
+    fun close() {
+        val snapshot = synchronized(lock) { listeners.toList().also { listeners.clear() } }
+        snapshot.forEach(Listener::close)
+    }
+}
 
 private class Topic<T : Any>(
     private val capacity: Int = Channel.CONFLATED,
@@ -171,7 +236,7 @@ public class InMemoryTurnStore(
     private var closed = false
     private val agents = mutableMapOf<AgentId, AgentSlot>()
     private val errors = mutableMapOf<ResourceOwner.User, Topic<AgentTurnError>>()
-    private val activeAgentChanges = Topic<Unit>(Channel.CONFLATED, BufferOverflow.SUSPEND)
+    private val activeAgentChanges = ActiveAgentHintBus()
     private val watchdog = mutableMapOf<AgentId, Long>()
     private val admissions = mutableMapOf<AdmissionKey, Admission>()
     private val expirations = PriorityQueue(compareBy(Admission::expiresAt))
@@ -217,7 +282,7 @@ public class InMemoryTurnStore(
         slot.wakeupUntil = null
         watchdog[agentId] = deadline
         slot.states.publish(state)
-        activeAgentChanges.publish(Unit)
+        activeAgentChanges.publish(listOf(agentId))
         TurnLease(leaseId, deadline, leaseTtlMs)
     }
 
@@ -253,7 +318,7 @@ public class InMemoryTurnStore(
             slot.wakeupUntil = null
             watchdog[agentId] = deadline
             slot.states.publish(state)
-            activeAgentChanges.publish(Unit)
+            activeAgentChanges.publish(listOf(agentId))
             TurnLease(leaseId, deadline, leaseTtlMs)
         }
     }
@@ -278,7 +343,7 @@ public class InMemoryTurnStore(
         slot.active = null
         disarm(agentId, slot)
         slot.states.publish(TurnState.NotActive)
-        activeAgentChanges.publish(Unit)
+        activeAgentChanges.publish(listOf(agentId))
         true
     }
 
@@ -307,7 +372,7 @@ public class InMemoryTurnStore(
                 false
             }
             slot.states.publish(TurnState.NotActive)
-            activeAgentChanges.publish(Unit)
+            activeAgentChanges.publish(listOf(agentId))
             releasePhase to wake
         }
         if (wake) onWakeup?.invoke(agentId)
@@ -335,7 +400,12 @@ public class InMemoryTurnStore(
     override suspend fun getTurnState(agentId: AgentId): TurnState =
         access { liveState(agentId, nowMs()) ?: TurnState.NotActive }
 
-    override fun activeAgentInvalidations(): Flow<Unit> = subscribe { activeAgentChanges to Unit }
+    override fun activeAgentInvalidations(): Flow<Unit> = activeAgentIdInvalidations().map { }
+
+    override fun activeAgentIdInvalidations(): Flow<Set<AgentId>?> {
+        access {}
+        return activeAgentChanges.flow()
+    }
 
     override suspend fun listActiveAgents(agentIds: Collection<AgentId>?): Set<AgentId> = access {
         if (agentIds?.isEmpty() == true) return@access emptySet()
@@ -625,6 +695,12 @@ public class InMemoryTurnStore(
             .filter { it.value <= now }
             .sortedWith(compareBy({ it.value }, { it.key.value.toString() }))
             .take(limit.coerceAtLeast(0))
+        val evictedIds = buildList<AgentId> {
+            for ((agentId, _) in due) {
+                val slot = agents.getValue(agentId)
+                if (slot.active != null) add(agentId)
+            }
+        }
         val evicted = mutableListOf<AgentSlot>()
         val claims = due.map { (agentId, _) ->
             val slot = agents.getValue(agentId)
@@ -638,7 +714,7 @@ public class InMemoryTurnStore(
             entry
         }
         evicted.forEach { if (it.active == null) it.states.publish(TurnState.NotActive) }
-        if (evicted.isNotEmpty()) activeAgentChanges.publish(Unit)
+        if (evictedIds.isNotEmpty()) activeAgentChanges.publish(evictedIds)
         claims
     }
 

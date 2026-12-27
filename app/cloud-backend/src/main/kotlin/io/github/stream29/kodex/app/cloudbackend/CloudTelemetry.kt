@@ -1,6 +1,9 @@
 package io.github.stream29.kodex.app.cloudbackend
 
 import io.github.oshai.kotlinlogging.KotlinLogging
+import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
+import io.github.stream29.kodex.app.backend.persistence.PostgresCapacity
+import io.github.stream29.kodex.app.backend.persistence.readCapacity
 import io.github.stream29.kodex.auth.isLoopbackHost
 import io.ktor.server.application.Application
 import io.ktor.server.application.ApplicationCall
@@ -78,6 +81,8 @@ private class ActiveAgentsSnapshot(
     val observedAtEpochMs: Long,
 )
 
+private class CapacitySnapshot(val sizes: PostgresCapacity, val observedAtEpochMs: Long)
+
 private class HttpCallCompletion(private val telemetry: CloudTelemetry) {
     private val requestClass = AtomicReference(HttpRequestClass.Other)
     private val completed = AtomicBoolean(false)
@@ -135,6 +140,7 @@ internal class CloudTelemetry private constructor(
     resource: Resource,
     profilingEnabled: Boolean,
     otlpToken: String?,
+    pgCapacityEnabled: Boolean,
 ) : AutoCloseable {
     val openTelemetry: OpenTelemetry get() = sdk
     val tracer: Tracer = sdk.getTracer(SCOPE)
@@ -151,6 +157,18 @@ internal class CloudTelemetry private constructor(
         null
     }
     private val activeAgentsSnapshot = AtomicReference<ActiveAgentsSnapshot?>(null)
+    private val capacitySnapshot = AtomicReference<CapacitySnapshot?>(null)
+    private val capacityCallback = if (pgCapacityEnabled && serviceRole == ROLE_WORKER) {
+        val database = meter.gaugeBuilder("kodex.capacity.database").ofLongs().setUnit("By").buildObserver()
+        val commits = meter.gaugeBuilder("kodex.capacity.agent_commits").ofLongs().setUnit("By").buildObserver()
+        val observed = meter.gaugeBuilder("kodex.capacity.observed_at").setUnit("s").buildObserver()
+        meter.batchCallback({
+            val snapshot = capacitySnapshot.get() ?: return@batchCallback
+            database.record(snapshot.sizes.databaseBytes)
+            commits.record(snapshot.sizes.agentCommitsBytes)
+            observed.record(snapshot.observedAtEpochMs / 1000.0)
+        }, database, commits, observed)
+    } else null
     private val lastSampleWarnNanos = AtomicLong(System.nanoTime() - SAMPLE_WARN_INTERVAL_NANOS)
     private val agentsRunningGauge = meter.gaugeBuilder("kodex.agents.running")
         .ofLongs()
@@ -200,6 +218,7 @@ internal class CloudTelemetry private constructor(
         .setUnit("s").build()
     val modelCalls = meter.counterBuilder("kodex.model.calls").setUnit("{call}").build()
     val turns = meter.counterBuilder("kodex.turns").setUnit("{turn}").build()
+    private val webPushEvents = meter.counterBuilder("kodex.web_push.events").setUnit("{event}").build()
     val controlObserver = controlEnqueueObserver()
     val turnObserver = turnExecutionObserver()
     val transportObserver = modelTransportObserver()
@@ -222,6 +241,35 @@ internal class CloudTelemetry private constructor(
 
     fun recordHttpCompletion(requestClass: HttpRequestClass) {
         httpCompletions?.add(1L, requestClass.attributes, Context.root())
+    }
+
+    fun recordWebPush(outcome: WebPushOutcome) {
+        val attributes = Attributes.of(OtelAttributeKey.stringKey("outcome"), outcome.name.lowercase())
+        webPushEvents.add(1L, attributes, Context.root())
+    }
+
+    fun startCapacitySampling(scope: CoroutineScope, database: PostgresDatabase) {
+        if (capacityCallback == null) return
+        scope.launch(CoroutineName("kodex-otel-capacity-sampler")) {
+            var lastWarning = TimeSource.Monotonic.markNow() - 300.seconds
+            while (isActive) {
+                val started = TimeSource.Monotonic.markNow()
+                try {
+                    val sizes = withTimeoutOrNull(5.seconds) { database.readCapacity() }
+                    currentCoroutineContext().ensureActive()
+                    // Borrowing or JDBC cleanup can finish after the cooperative deadline.
+                    check(sizes != null && started.elapsedNow() < 5.seconds)
+                    capacitySnapshot.set(CapacitySnapshot(sizes, System.currentTimeMillis()))
+                } catch (failure: Exception) {
+                    currentCoroutineContext().ensureActive()
+                    if (lastWarning.elapsedNow() >= 300.seconds) {
+                        lastWarning = TimeSource.Monotonic.markNow()
+                        telemetryLogger.warn { "PG capacity sample failed (${failure.javaClass.simpleName})" }
+                    }
+                }
+                delay(60.seconds)
+            }
+        }
     }
 
     /** Samples deduplicated active agents off the request and export callbacks; failures leave the snapshot unchanged. */
@@ -315,6 +363,7 @@ internal class CloudTelemetry private constructor(
         runCleanupIsolated { sdk.sdkMeterProvider.shutdown().join(SHUTDOWN_TIMEOUT_SECONDS, TimeUnit.SECONDS) }
         runCleanupIsolated { profiling?.closeCallback() }
         runCleanupIsolated { activeAgentsCallback.close() }
+        runCleanupIsolated { capacityCallback?.close() }
         runCleanupIsolated { heartbeatGauge.close() }
     }
 
@@ -367,6 +416,7 @@ internal class CloudTelemetry private constructor(
             metricInterval: Duration = Duration.ofSeconds(10),
             profilingEnabled: Boolean = false,
             serviceRole: String = ROLE_ALL,
+            pgCapacityEnabled: Boolean = false,
         ): CloudTelemetry? {
             if (!enabled) return null
             val normalizedRole = serviceRole.trim().lowercase()
@@ -462,7 +512,9 @@ internal class CloudTelemetry private constructor(
                 val diagnostics = CloudTelemetryDiagnostics(diagnosticDirectory, dropped)
                 diagnosticsCleanup = { diagnostics.close() }
 
-                val instance = CloudTelemetry(sdk, diagnostics, normalizedRole, resource, profilingEnabled, bearerToken)
+                val instance = CloudTelemetry(
+                    sdk, diagnostics, normalizedRole, resource, profilingEnabled, bearerToken, pgCapacityEnabled,
+                )
                 current.set(instance)
                 return instance
             } catch (failure: Throwable) {

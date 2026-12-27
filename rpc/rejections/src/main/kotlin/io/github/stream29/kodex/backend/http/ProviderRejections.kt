@@ -8,10 +8,10 @@ public fun ProviderRejection.toBusinessRejected(): BusinessRejected = BusinessRe
     when (reason) {
         ProviderRejectionReason.CREDENTIAL_LABEL_CONFLICT -> BusinessErrorCode.CREDENTIAL_LABEL_CONFLICT
         ProviderRejectionReason.CREDENTIAL_NOT_FOUND -> BusinessErrorCode.CREDENTIAL_NOT_FOUND
+        ProviderRejectionReason.FORBIDDEN -> BusinessErrorCode.FORBIDDEN
         ProviderRejectionReason.INVALID_REQUEST -> BusinessErrorCode.INVALID_REQUEST
         ProviderRejectionReason.INVALID_SETTINGS -> BusinessErrorCode.INVALID_SETTINGS
         ProviderRejectionReason.OAUTH_BUSY -> BusinessErrorCode.OAUTH_BUSY
-        ProviderRejectionReason.PROVIDER_GENERATION_CONFLICT -> BusinessErrorCode.PROVIDER_GENERATION_CONFLICT
         ProviderRejectionReason.USAGE_RESET_NOT_AVAILABLE -> BusinessErrorCode.USAGE_RESET_NOT_AVAILABLE
     },
     BusinessEffect.NotApplied,

@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.mcp.contract
 
 import de.infix.testBalloon.framework.core.testSuite
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonObject
@@ -74,6 +75,26 @@ val mcpSharedModelsTest by testSuite {
         for (authentication in authentications) {
             val state = http.copy(authentication = authentication)
             assertEquals(state, Json.decodeFromString<McpManagedServerState>(Json.encodeToString(state)))
+        }
+    }
+
+    @OptIn(ExperimentalSerializationApi::class)
+    test("editGeneration omits null even with encodeDefaults and explicitNulls and preserves signed Long values") {
+        val strictJson = Json {
+            encodeDefaults = true
+            explicitNulls = true
+            ignoreUnknownKeys = false
+        }
+        for (codec in listOf(Json, strictJson)) {
+            val encoded = codec.encodeToString(http)
+            assertFalse("editGeneration" in codec.parseToJsonElement(encoded).jsonObject)
+            assertEquals(http, codec.decodeFromString<McpManagedServerState>(encoded))
+            for (generation in listOf(0L, 9_007_199_254_740_993L, -1L)) {
+                val versioned = http.copy(editGeneration = generation)
+                val versionedWire = codec.encodeToString(versioned)
+                assertTrue("editGeneration" in codec.parseToJsonElement(versionedWire).jsonObject)
+                assertEquals(versioned, codec.decodeFromString<McpManagedServerState>(versionedWire))
+            }
         }
     }
 }

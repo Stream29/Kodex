@@ -4,6 +4,25 @@ import kotlin.time.Instant
 
 public enum class ScheduleEditMode { At, DelaySeconds, Cron }
 
+public enum class ScheduleEditField {
+    Description,
+    Message,
+    At,
+    DelaySeconds,
+    Cron,
+}
+
+public data class ScheduleValidationError(
+    public val field: ScheduleEditField?,
+    public val message: String,
+)
+
+public class ScheduleDraftValidationException(
+    public val field: ScheduleEditField?,
+    message: String,
+    cause: Throwable? = null,
+) : IllegalArgumentException(message, cause)
+
 /** The validated draft delta is the exact edit submitted by either renderer. */
 public typealias ScheduleEditChanges = ScheduleMutation.Edit
 

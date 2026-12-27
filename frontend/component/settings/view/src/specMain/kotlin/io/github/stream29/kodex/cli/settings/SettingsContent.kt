@@ -4,14 +4,44 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.ProvidableCompositionLocal
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.staticCompositionLocalOf
-import io.github.stream29.kodex.app.sessionrename.contract.SessionRenameViewModel
 import io.github.stream29.kodex.app.settings.contract.GlobalSettingsEffect
+import io.github.stream29.kodex.app.settings.contract.SettingsTransferTarget
 import io.github.stream29.kodex.app.settings.contract.SettingsViewModel
 import io.github.stream29.kodex.frontend.component.widgets.ui.SettingsRenderer
 import io.github.stream29.kodex.frontend.component.widgets.ui.UiTextRole
-import io.github.stream29.kodex.app.workingdirectory.contract.WorkingDirectoryViewModel
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
+import io.github.stream29.kodex.identity.ResourceOwner
+import io.github.stream29.kodex.identity.ResourceScope
+import io.github.stream29.kodex.identity.UserContext
+import io.github.stream29.kodex.identity.resolveResourceScopeTransfer
 import kotlinx.coroutines.flow.StateFlow
+
+/** Host-provided intent to request a confirmed ownership transfer between private and tenant scopes. */
+public class ResourceScopeTransferAction(
+    public val caller: UserContext,
+    public val onRequest: (label: String, target: SettingsTransferTarget, targetScope: ResourceScope) -> Unit,
+) {
+    public fun targetScopeFor(owner: ResourceOwner?): ResourceScope? {
+        if (owner == null || !caller.role.canManageTenant) return null
+        val candidate = when (owner) {
+            is ResourceOwner.User -> if (owner.userId == caller.userId && owner.tenantId == caller.tenantId) ResourceScope.Tenant else null
+            is ResourceOwner.Tenant -> if (owner.tenantId == caller.tenantId) ResourceScope.User else null
+            ResourceOwner.Platform -> null
+        } ?: return null
+        return candidate.takeIf { resolveResourceScopeTransfer(caller, owner, it) != null }
+    }
+
+    public fun labelFor(owner: ResourceOwner?): String? = when (targetScopeFor(owner)) {
+        ResourceScope.Tenant -> "Share to tenant"
+        ResourceScope.User -> "Move to private"
+        null -> null
+    }
+
+    public fun request(label: String, target: SettingsTransferTarget, owner: ResourceOwner?) {
+        val targetScope = targetScopeFor(owner) ?: return
+        onRequest(label, target, targetScope)
+    }
+}
 
 /** Only a published workspace provides this action. Replace the instance to revoke outstanding confirmations. */
 public val LocalBrowserDataClear: ProvidableCompositionLocal<BrowserDataClearAction?> =
@@ -36,6 +66,19 @@ public sealed interface BrowserDataClearUi {
     public data class Stopped(public val reason: String, public val feedback: Feedback?) : BrowserDataClearUi
 }
 
+/** Profile projection only. The host owns draft checks and confirmation beyond Settings. */
+public data class BrowserSessionPresentation(
+    public val label: String?,
+    public val notice: String?,
+    public val pending: Boolean,
+    public val canRequest: Boolean,
+    public val failure: String?,
+    public val request: (() -> Unit)?,
+)
+
+public val LocalBrowserSession: ProvidableCompositionLocal<BrowserSessionPresentation?> =
+    compositionLocalOf { null }
+
 public data class LocalClientSignOut(
     public val notice: String,
     public val confirm: (() -> Unit)? = null,
@@ -56,12 +99,13 @@ public data class SettingsPageFields(
 public data class SettingsNavigationEntry(public val page: SettingsSectionId, public val label: String) {
     private val keywords: String = when (page) {
         SettingsSectionId.Profile ->
-            "identity security password passkeys browser sessions personal tokens PAT appearance theme local browser data cache clear sidebars local errors"
+            "identity security password passkeys browser sessions sign out personal tokens PAT appearance default document preview local browser data cache clear sidebars local errors"
         SettingsSectionId.Notifications -> "browser web push notification hooks alerts"
         SettingsSectionId.Members -> "tenant identity workspace name id people roles invite invitations rbac"
         SettingsSectionId.SharedSettings ->
-            "input new line key new session defaults model automatic session title web search image generation routing provider preferences context directories skills rules git root agents home"
-        SettingsSectionId.Resources -> "providers compaction environments daemon shell agent token ACP clients MCP"
+            "input new line key new session defaults default model reasoning effort service tier automatic session title " +
+                "web search image generation routing provider preferences custom context directories reset all skills rules git root agents home"
+        SettingsSectionId.Resources -> "providers compaction environments daemon agent tokens shells ACP clients MCP"
     }
 
     public fun matches(query: String): Boolean {
@@ -92,6 +136,7 @@ public data class SettingsHostCapabilities(
 
 /** Renderer state and component frames only; no Settings child ownership or page authority. */
 public interface SettingsRootRenderer {
+    public val chrome: SettingsChrome
     public val fields: SettingsPageFields
     public val mcp: McpDialogRenderer
     public val environments: EnvironmentDialogRenderer
@@ -100,17 +145,10 @@ public interface SettingsRootRenderer {
     @Composable
     public fun Frame(
         selectedPage: SettingsNavState,
-        navigation: List<SettingsNavigationEntry>,
-        onSelect: (SettingsNavState) -> Unit,
-        onDismiss: () -> Unit,
-        banner: @Composable () -> Unit,
-        content: @Composable () -> Unit,
-    )
-
-    @Composable
-    public fun Frame(
-        selectedPage: SettingsNavState,
         routeKey: Any,
+        userLabel: String,
+        tenantLabel: String,
+        detailTitle: String?,
         navigation: List<SettingsNavigationEntry>,
         onSelect: (SettingsNavState) -> Unit,
         onDismiss: () -> Unit,
@@ -141,8 +179,6 @@ public interface SettingsRootRenderer {
         footer: @Composable () -> Unit,
         content: @Composable () -> Unit,
     )
-    @Composable public fun Rename(viewModel: SessionRenameViewModel, onDismiss: () -> Unit)
-    @Composable public fun Directory(viewModel: WorkingDirectoryViewModel, onDismiss: () -> Unit)
 }
 
 public const val SettingsOperationFailureMessage: String =

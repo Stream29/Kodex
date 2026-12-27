@@ -5,7 +5,8 @@ import io.github.stream29.kodex.app.settings.contract.McpServerSettingsState
 import io.github.stream29.kodex.app.settings.contract.asMcpServerSettingsState
 import io.github.stream29.kodex.identity.ResourceScope
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusiness
-import io.github.stream29.kodex.rpc.models.McpServerEditTarget
+import io.github.stream29.kodex.rpc.models.McpServerExpectation
+import io.github.stream29.kodex.rpc.models.McpServerTarget
 import io.github.stream29.kodex.rpc.models.SaveMcpServerRequest
 import io.github.stream29.kodex.cli.auth.KodexAuthLoginAttempt
 import io.github.stream29.kodex.mcp.contract.*
@@ -32,10 +33,18 @@ internal class RpcMcpSettingsDependencies(
         }) { "The MCP server changed. Reopen its settings." }
     }
 
+    private fun captureTarget(server: McpServerSettingsState): McpServerTarget {
+        requireCurrent(server)
+        return McpServerTarget(server.serverName, checkNotNull(server.serverId))
+    }
+
     override fun captureEditor(server: McpServerSettingsState?, scope: ResourceScope): McpEditHandle {
         val expected = server?.let {
             requireCurrent(it)
-            McpServerEditTarget(it.serverName, checkNotNull(it.serverId))
+            val generation = checkNotNull(it.editGeneration) {
+                "The MCP server version is unavailable. Reopen its settings."
+            }
+            McpServerExpectation(McpServerTarget(it.serverName, checkNotNull(it.serverId)), generation)
         }
         val initial = server?.editorDraft()
         return object : McpEditHandle {
@@ -56,15 +65,14 @@ internal class RpcMcpSettingsDependencies(
     }
 
     override fun captureServer(server: McpServerSettingsState, scope: ResourceScope): McpServerHandle {
-        requireCurrent(server)
+        val target = captureTarget(server)
         return object : McpServerHandle {
-            override val serverName: String = server.serverName
             private var released = false
             override suspend fun delete() {
                 check(!released) { "The MCP target is no longer active." }
                 write {
                     requireCurrent(server)
-                    rpc.deleteMcpServer(serverName, scope)
+                    rpc.deleteMcpServer(target, scope)
                 }
                 released = true
             }
@@ -72,7 +80,7 @@ internal class RpcMcpSettingsDependencies(
                 check(!released) { "The MCP target is no longer active." }
                 write {
                     requireCurrent(server)
-                    rpc.setMcpServerEnabled(serverName, enabled, scope)
+                    rpc.setMcpServerEnabled(target, enabled, scope)
                 }
                 released = true
             }
@@ -98,14 +106,15 @@ internal class RpcMcpSettingsDependencies(
     }
     override suspend fun defaultOAuthRedirectUri(): String = rpc.getMcpOAuthRedirectUri().redirectUri
     override suspend fun reconnect(server: McpServerSettingsState, scope: ResourceScope) {
-        requireCurrent(server)
-        rpc.reconnectMcpServer(server.serverName, scope)
+        rpc.reconnectMcpServer(captureTarget(server), scope)
     }
     override suspend fun logout(server: McpServerSettingsState, scope: ResourceScope) {
         requireCurrent(server)
         rpc.logoutMcpServer(server.serverName, scope)
     }
     override fun reportFailure(failure: Throwable) { global.reportOperationFailure("MCP settings operation failed", failure) }
+    override fun captureWriteFailure(operation: String): (Throwable, McpWriteFailureTarget) -> Unit =
+        global.captureMcpWriteFailure(operation)
 }
 
 private fun McpServerSettingsState.editorDraft(): McpServerDraft = when (transport) {

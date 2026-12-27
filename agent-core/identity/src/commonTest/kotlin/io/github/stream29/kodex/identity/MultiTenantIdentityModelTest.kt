@@ -33,10 +33,15 @@ val multiTenantIdentityModelTest by testSuite {
     }
 
     test("tenant role changes write rights but never reveals a peer or another tenant") {
+        assertEquals(mapOf(
+            TenantRole.Owner to true,
+            TenantRole.Admin to true,
+            TenantRole.Member to false,
+        ), TenantRole.entries.associateWith { it.canManageTenant })
         for (role in TenantRole.entries) {
             val caller = UserContext(u, w, role)
             assertEquals(listOf(Platform, tenant, self), owners.filter { it.isVisibleTo(caller) })
-            val writable = if (role == TenantRole.Owner) listOf(tenant, self) else listOf(self)
+            val writable = if (role == TenantRole.Owner || role == TenantRole.Admin) listOf(tenant, self) else listOf(self)
             assertEquals(writable, owners.filter { it.canWriteBy(caller) })
         }
     }
@@ -51,17 +56,47 @@ val multiTenantIdentityModelTest by testSuite {
         }
     }
 
-    test("only an owner approving a daemon can request tenant scope; AgentCli is never issued") {
+    test("only an owner or admin approving a daemon can request tenant scope; AgentCli is never issued") {
         val scopes = listOf(null, ResourceScope.User, ResourceScope.Tenant)
         for (role in TenantRole.entries) {
             val caller = UserContext(u, w, role)
             val approvals = mapOf(
                 TokenRole.FrontendClient to listOf(self, self, null),
-                TokenRole.EnvironmentAgent to listOf(self, self, tenant.takeIf { role == TenantRole.Owner }),
+                TokenRole.EnvironmentAgent to listOf(self, self, tenant.takeIf { role == TenantRole.Owner || role == TenantRole.Admin }),
                 TokenRole.AgentCli to listOf(null, null, null),
             )
             for (token in TokenRole.entries) {
                 assertEquals(approvals.getValue(token), scopes.map { resolveDeviceAuthOwner(token, caller, it) })
+            }
+        }
+    }
+
+    test("resource scope transfer is involutive, idempotent and strictly closed on caller private and tenant owners") {
+        val transferable = setOf(self, tenant)
+        for (role in TenantRole.entries) {
+            val caller = UserContext(u, w, role)
+            for (source in owners) {
+                for (target in ResourceScope.entries) {
+                    val expected = when {
+                        !role.canManageTenant -> null
+                        source !in transferable -> null
+                        target == ResourceScope.User -> self
+                        else -> tenant
+                    }
+                    assertEquals(expected, resolveResourceScopeTransfer(caller, source, target), "$role $source -> $target")
+                }
+            }
+            if (role.canManageTenant) {
+                // Idempotence on both fixed points.
+                assertEquals(self, resolveResourceScopeTransfer(caller, self, ResourceScope.User))
+                assertEquals(tenant, resolveResourceScopeTransfer(caller, tenant, ResourceScope.Tenant))
+                // Involution across both directions.
+                val shared = resolveResourceScopeTransfer(caller, self, ResourceScope.Tenant)
+                assertEquals(tenant, shared)
+                assertEquals(self, resolveResourceScopeTransfer(caller, shared!!, ResourceScope.User))
+                val privatized = resolveResourceScopeTransfer(caller, tenant, ResourceScope.User)
+                assertEquals(self, privatized)
+                assertEquals(tenant, resolveResourceScopeTransfer(caller, privatized!!, ResourceScope.Tenant))
             }
         }
     }

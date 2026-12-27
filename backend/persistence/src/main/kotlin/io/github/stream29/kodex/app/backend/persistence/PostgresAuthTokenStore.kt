@@ -29,13 +29,13 @@ import io.github.stream29.kodex.environment.host.ActiveConnectionAuthCheck
 import io.github.stream29.kodex.identity.ResourceOwner
 import io.github.stream29.kodex.identity.ResourceScope
 import io.github.stream29.kodex.identity.TenantId
-import io.github.stream29.kodex.identity.TenantRole
 import io.github.stream29.kodex.identity.UserContext
 import io.github.stream29.kodex.identity.UserId
 import java.sql.Connection
 import kotlin.time.Clock
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.minutes
+import kotlin.time.Duration.Companion.nanoseconds
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.Instant
 import kotlinx.coroutines.CancellationException
@@ -43,22 +43,28 @@ import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
+import org.jetbrains.exposed.v1.core.Column
+import org.jetbrains.exposed.v1.core.Expression
+import org.jetbrains.exposed.v1.core.QueryBuilder
+import org.jetbrains.exposed.v1.core.QueryParameter
 import org.jetbrains.exposed.v1.core.ResultRow
 import org.jetbrains.exposed.v1.core.SortOrder
 import org.jetbrains.exposed.v1.core.and
 import org.jetbrains.exposed.v1.core.eq
 import org.jetbrains.exposed.v1.core.greater
 import org.jetbrains.exposed.v1.core.inList
+import org.jetbrains.exposed.v1.core.innerJoin
 import org.jetbrains.exposed.v1.core.isNotNull
 import org.jetbrains.exposed.v1.core.isNull
 import org.jetbrains.exposed.v1.core.leftJoin
 import org.jetbrains.exposed.v1.core.lessEq
 import org.jetbrains.exposed.v1.core.or
 import org.jetbrains.exposed.v1.jdbc.JdbcTransaction
-import org.jetbrains.exposed.v1.jdbc.andWhere
+import org.jetbrains.exposed.v1.jdbc.UnionAll
 import org.jetbrains.exposed.v1.jdbc.deleteWhere
 import org.jetbrains.exposed.v1.jdbc.insert
 import org.jetbrains.exposed.v1.jdbc.select
+import org.jetbrains.exposed.v1.jdbc.unionAll
 import org.jetbrains.exposed.v1.jdbc.update
 import org.jetbrains.exposed.v1.jdbc.updateReturning
 
@@ -74,7 +80,9 @@ public class PostgresAuthTokenStore(
     private val sessions = AuthSessions
     private val env = AuthEnvironments
     private val tokenFields = tokens.columns - tokens.tokenHash
-    private val sessionFields = tokenFields + with(sessions) { listOf(userId, tokenId, authMethod, expiresAt, revokedAt, lastSeenAt) }
+    private val createdAtOutputOrder = unqualifiedColumn(tokens.createdAt)
+    private val tokenIdOutputOrder = unqualifiedColumn(tokens.tokenId)
+    private val sessionFields = (tokenFields - tokens.userId) + with(sessions) { listOf(userId, authMethod, expiresAt, lastSeenAt) }
 
     public val ioDispatcher: CoroutineDispatcher get() = database.ioDispatcher
 
@@ -193,16 +201,23 @@ public class PostgresAuthTokenStore(
     override fun issueSession(tx: AuthTransaction, method: BrowserAuthMethod, ttlSeconds: Long): String =
         insertBrowserSession(tx, null, method, ttlSeconds)
 
-    private fun managedTokens(caller: UserContext) = tokens.leftJoin(env, { boundEnvironmentId }, { environmentId })
-        .select(tokenFields).where {
-            val owned = if (caller.role == TenantRole.Owner) (env.userId eq caller.userId.value) or env.userId.isNull()
-                else env.userId eq caller.userId.value
-            (tokens.userId eq caller.userId.value) or ((env.tenantId eq caller.tenantId.value) and owned)
+    private fun managedTokens(caller: UserContext, tokenId: String? = null): UnionAll {
+        val personal = tokens.select(tokenFields).where {
+            val own = tokens.userId eq caller.userId.value
+            if (tokenId == null) own else own and (tokens.tokenId eq tokenId)
         }
+        val environment = tokens.innerJoin(env, { boundEnvironmentId }, { environmentId }).select(tokenFields).where {
+            val owned = if (caller.role.canManageTenant) (env.userId eq caller.userId.value) or env.userId.isNull()
+                else env.userId eq caller.userId.value
+            val scoped = (env.tenantId eq caller.tenantId.value) and owned
+            if (tokenId == null) scoped else scoped and (tokens.tokenId eq tokenId)
+        }
+        return personal.unionAll(environment)
+    }
 
     override fun listTokens(caller: UserContext): List<DeviceTokenRecord> = database.transaction {
         managedTokens(lockCaller(caller))
-            .orderBy(tokens.createdAt to SortOrder.DESC, tokens.tokenId to SortOrder.ASC)
+            .orderBy(createdAtOutputOrder to SortOrder.DESC, tokenIdOutputOrder to SortOrder.ASC)
             .map(::record)
     }
 
@@ -238,7 +253,7 @@ public class PostgresAuthTokenStore(
         val id = tokenId.trim()
         if (id.isEmpty()) return false
         return database.transaction {
-            if (managedTokens(lockCaller(caller)).andWhere { tokens.tokenId eq id }.empty()) return@transaction false
+            if (managedTokens(lockCaller(caller), tokenId = id).empty()) return@transaction false
             val now = clock.now()
             val changed = tokens.update({ (tokens.tokenId eq id) and tokens.revokedAt.isNull() }) {
                 it[revokedAt] = now
@@ -316,25 +331,21 @@ public class PostgresAuthTokenStore(
     override fun lookupBrowserSession(hash: String): VerifiedBrowserSession? {
         return database.transaction {
             val now = clock.now()
-            val row = sessions.leftJoin(tokens, { tokenId }, { tokenId })
+            // Session parameters round to microseconds; token expiry used to compare against the exact instant.
+            val tokenNow = now - (now.nanosecondsOfSecond % 1_000).nanoseconds
+            val row = sessions.withToken()
                 .select(sessionFields)
                 .where {
-                    (sessions.sessionIdHash eq hash) and sessions.revokedAt.isNull() and (sessions.expiresAt greater now)
+                    (sessions.sessionIdHash eq hash) and sessions.eligibleAt(
+                        QueryParameter(now, sessions.expiresAt.columnType),
+                        QueryParameter(tokenNow, tokens.expiresAt.columnType),
+                    )
                 }.singleOrNull() ?: return@transaction null
             val method = BrowserAuthMethod.entries.firstOrNull { it.wireName == row[sessions.authMethod] }
                 ?: return@transaction null
-            val tokenId = row[sessions.tokenId]
             val user = activeUser(UserId(row[sessions.userId])) ?: return@transaction null
-            if ((tokenId != null) != (method == BrowserAuthMethod.DeviceToken)) return@transaction null
-            val token = if (tokenId != null) {
-                if (row.getOrNull(tokens.tokenId) == null || row[tokens.userId] != user.userId.value) return@transaction null
-                record(row).also {
-                    if (!it.acceptsBrowserSession(now)) return@transaction null
-                    touchToken(it, now)
-                }
-            } else {
-                null
-            }
+            val token = row.getOrNull(tokens.tokenId)?.let { record(row) }
+            if (token != null) touchToken(token, now)
             val cutoff = now - touchInterval
             if (row[sessions.lastSeenAt]?.let { it > cutoff } != true) {
                 sessions.update({
@@ -376,6 +387,12 @@ public class PostgresAuthTokenStore(
                     "Periodic authentication cleanup failed."
                 }
             }
+        }
+    }
+
+    private fun unqualifiedColumn(column: Column<*>): Expression<Any?> = object : Expression<Any?>() {
+        override fun toQueryBuilder(queryBuilder: QueryBuilder) {
+            queryBuilder.append(column.name)
         }
     }
 

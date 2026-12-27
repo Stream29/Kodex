@@ -36,6 +36,7 @@ public actual fun HistorySpawnTerminalContent(event: StableSpawnTerminal, render
                     output.shell?.takeIf(String::isNotEmpty)?.let { add("shell=$it") }
                     output.status?.takeUnless { it == TerminalExecutionStatus.Exited && output.exitCode != null }
                         ?.let { add("status=${it.name.lowercase()}") }
+                    output.outputIssue?.let { add("output_issue=${it.name.lowercase()}") }
                     if (output.timedOut) add("timed_out=true")
                     output.exitCode?.let { add("exit_code=$it") }
                     add("wall_time=${output.wallTimeSeconds}s")

@@ -1,13 +1,50 @@
 package io.github.stream29.kodex.provider.llm.acp
 
+import io.github.stream29.kodex.acp.backend.AcpClientConfigService
+import io.github.stream29.kodex.acp.backend.AcpEnvironmentBridgeProvider
+import io.github.stream29.kodex.acp.backend.AcpEnvironmentDescriptor
 import io.github.stream29.kodex.acp.backend.AcpEnvironmentOfflineException
+import io.github.stream29.kodex.acp.backend.AcpLaunchKey
+import io.github.stream29.kodex.acp.backend.AcpLocalCallClient
 import io.github.stream29.kodex.acp.backend.launchKey
+import io.github.stream29.kodex.acp.backend.projectionHash
+import io.github.stream29.kodex.acp.backend.requireOnlineEnvironment
+import io.github.stream29.kodex.acp.contract.AcpConfigOption
+import io.github.stream29.kodex.acp.contract.AcpPromptCommit
+import io.github.stream29.kodex.acp.contract.AcpPromptCommitIntent
 import io.github.stream29.kodex.acp.contract.isAgyCommand
+import io.github.stream29.kodex.agentruntime.contract.AcpTurn
+import io.github.stream29.kodex.env.protocol.AcpCallIdentity
+import io.github.stream29.kodex.env.protocol.AcpLocalAcquireMode
+import io.github.stream29.kodex.env.protocol.AcpLocalAcquireOutcome
+import io.github.stream29.kodex.env.protocol.AcpLocalLeaseOrigin
+import io.github.stream29.kodex.env.protocol.AcpLocalTarget
+import io.github.stream29.kodex.env.protocol.ConnectionGeneration
+import io.github.stream29.kodex.env.protocol.EnvironmentId
+import io.github.stream29.kodex.env.protocol.ExecutionCallId
+import io.github.stream29.kodex.env.protocol.MaxAcpCredentialTtlMillis
+import io.github.stream29.kodex.identity.UserContext
+import io.github.stream29.kodex.identity.userContextElement
+import java.util.UUID
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.distinctUntilChangedBy
+import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.isActive
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
 
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.acp.contract.AcpClientConfig
 import io.github.stream29.kodex.acp.contract.AcpContextUsage
+import io.github.stream29.kodex.acp.contract.AcpAttachFailure
+import io.github.stream29.kodex.acp.contract.AcpPromptNotAttemptedException
+import io.github.stream29.kodex.acp.contract.AcpRpcException
+import io.github.stream29.kodex.acp.contract.AcpTransportClosedException
+import io.github.stream29.kodex.acp.contract.AcpV1PromptResult
+import io.github.stream29.kodex.acp.contract.AcpV1SessionUpdate
+import io.github.stream29.kodex.acp.contract.isExternalMissingError
+import io.github.stream29.kodex.acp.contract.withoutAcpNul
 import io.github.stream29.kodex.agentcontext.prefix.render.renderAcp
 import io.github.stream29.kodex.agentruntime.contract.AcpBridgeKey
 import io.github.stream29.kodex.agentruntime.contract.RecoverableTurnInterruptionException
@@ -156,16 +193,129 @@ private fun isTransientAgyAlert(segmentAlert: String): Boolean =
 
 private class AgyAlertResumeUnavailable(alert: String, cause: Throwable? = null) : IllegalStateException(alert, cause)
 
-/** ACP Turn execution; bridge residency belongs to the registry. */
+/** Stateless Worker-side ACP Turn execution delegating processes and stdio to Daemon. */
 internal class AcpLlmProvider(
     private val agentId: AgentId,
-    private val registry: DefaultAcpBridgeRegistry,
+    private val configService: AcpClientConfigService,
+    private val envProvider: AcpEnvironmentBridgeProvider,
+    private val callClient: AcpLocalCallClient,
+    private val activeOwner: suspend (AgentId) -> UserContext?,
+    private val injectKodexSystemPrompt: Boolean = true,
     private val readHistoryBound: (suspend (AgentId, MainTrackFrontier) -> Long)? = null,
-    private val timeSource: TimeSource.WithComparableMarks = registry.timeSource,
+    private val timeSource: TimeSource.WithComparableMarks = TimeSource.Monotonic,
 ) : LlmProtocol {
+    private val adapter = DaemonAcpCallAdapter(callClient, timeSource)
     private var agyAlertRetries = 0
 
     override val replay: SwitchCodec get() = AcpSwitchCodec
+
+    private suspend fun resolveClient(key: AcpBridgeKey): AcpClientConfig {
+        val owner = activeOwner(key.agentId) ?: throw AcpClientUnavailableException(key.clientConfigId)
+        val client = configService.bindClientConfig(owner, key.clientConfigId)
+            ?: throw AcpClientUnavailableException(key.clientConfigId)
+        if (client.environmentId != key.cwd.environmentId) {
+            throw AcpClientUnavailableException(
+                key.clientConfigId,
+                "ACP client '${key.clientConfigId}' is not bound to environment '${key.cwd.environmentId}'.",
+            )
+        }
+        return client
+    }
+
+    private fun isEnvironmentOnline(client: AcpClientConfig): Boolean =
+        envProvider.resolveEnvironmentById(client.environmentId)?.online == true
+
+    private suspend fun awaitEnvironmentAvailable(
+        key: AcpBridgeKey,
+        requireActiveTurn: suspend () -> Unit,
+        currentControlsVersion: suspend () -> Long,
+        observeControlsVersion: () -> Flow<Long>,
+        baselineControlsVersion: Long? = null,
+    ): AcpEnvironmentWaitResult {
+        currentCoroutineContext().ensureActive()
+        requireActiveTurn()
+        val client = resolveClient(key)
+        val envId = client.environmentId
+        if (envProvider.resolveEnvironmentById(envId)?.online == true) {
+            return AcpEnvironmentWaitResult.AlreadyOnline
+        }
+        val baseline = baselineControlsVersion ?: currentControlsVersion()
+        return coroutineScope {
+            val outcome = CompletableDeferred<AcpEnvironmentWaitResult>()
+            val catalogSignals = Channel<Long?>(Channel.CONFLATED)
+            val deletionHook = configService.onClientDeleted { deletedId ->
+                if (deletedId == key.clientConfigId) catalogSignals.trySend(null)
+            }
+            val envWatcher = launch(start = CoroutineStart.UNDISPATCHED) {
+                envProvider.observeEnvironments()
+                    .map { list -> list.firstOrNull { it.environmentId == envId } }
+                    .distinctUntilChangedBy { desc -> desc?.let { it.online to it.generation } }
+                    .collect { desc ->
+                        if (desc?.online == true) {
+                            try {
+                                requireActiveTurn()
+                                resolveClient(key)
+                                outcome.complete(AcpEnvironmentWaitResult.EnvironmentOnline)
+                            } catch (cancelled: CancellationException) {
+                                throw cancelled
+                            } catch (failure: Exception) {
+                                outcome.completeExceptionally(failure)
+                            }
+                        }
+                    }
+            }
+            val controlsWatcher = launch(start = CoroutineStart.UNDISPATCHED) {
+                observeControlsVersion().collect { version ->
+                    if (version > baseline) outcome.complete(AcpEnvironmentWaitResult.ControlsChanged)
+                }
+            }
+            val catalogWatcher = launch(start = CoroutineStart.UNDISPATCHED) {
+                configService.streamCatalogNonce().drop(1).collect { catalogSignals.trySend(it) }
+            }
+            val verifier = launch(start = CoroutineStart.UNDISPATCHED) {
+                for (ignored in catalogSignals) {
+                    try {
+                        resolveClient(key)
+                    } catch (unavailable: AcpClientUnavailableException) {
+                        outcome.completeExceptionally(unavailable)
+                        return@launch
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        // Ignore transient lookup failures.
+                    }
+                }
+            }
+            try {
+                if (!outcome.isCompleted) {
+                    requireActiveTurn()
+                    resolveClient(key)
+                    if (envProvider.resolveEnvironmentById(envId)?.online == true) {
+                        outcome.complete(AcpEnvironmentWaitResult.EnvironmentOnline)
+                    } else if (currentControlsVersion() > baseline) {
+                        outcome.complete(AcpEnvironmentWaitResult.ControlsChanged)
+                    }
+                }
+                outcome.await()
+            } finally {
+                deletionHook.close()
+                catalogSignals.close()
+                envWatcher.cancel()
+                controlsWatcher.cancel()
+                catalogWatcher.cancel()
+                verifier.cancel()
+            }
+        }
+    }
+
+    private fun requireExpectedGeneration(client: AcpClientConfig, expectedGeneration: Long?): Long {
+        val env = envProvider.requireOnlineEnvironment(client.environmentId)
+        val gen = env.generation ?: error("Online environment '${client.environmentId}' is missing connection generation.")
+        if (expectedGeneration != null && gen != expectedGeneration) {
+            throw AcpEnvironmentOfflineException(client.environmentId, "The ACP environment connection changed.")
+        }
+        return gen
+    }
 
     internal suspend fun <T> withReconfiguredOptions(
         previous: KodexAgentSettings,
@@ -181,8 +331,42 @@ internal class AcpLlmProvider(
         val old = previous.acpRunner
         val next = target.acpRunner
         if (old.providerConfig.configOverrides == next.providerConfig.configOverrides) return commit {}
-        return registry.withLiveConfigOptions(
-            target.bridgeKey(), continuation.externalSessionId, old, next, beforeWrite, commit,
+        val key = target.bridgeKey()
+        val client = resolveClient(key)
+        val env = envProvider.resolveEnvironmentById(client.environmentId)
+        val gen = env?.takeIf { it.online }?.generation ?: return commit {}
+        val launchHash = AcpLaunchKey(client.environmentId, client.command, client.args).projectionHash()
+        val existing = callClient.lookupLiveBinding(
+            agentId, client.environmentId, gen, client.id, target.cwd.path, launchHash, continuation.externalSessionId,
+        ) ?: return commit {}
+        val (call, existingBinding) = existing
+        val localTarget = AcpLocalTarget(
+            call = call,
+            command = client.command,
+            args = client.args,
+            systemPromptAppend = null,
+        )
+        val acquired = adapter.acquire(
+            localTarget,
+            AcpLocalAcquireMode.Reuse(continuation.externalSessionId, existingBinding.attachmentGeneration),
+        )
+        if (acquired !is AcpLocalAcquireOutcome.Acquired) return commit {}
+        val held = HeldLocalAcpSession(
+            binding = acquired.binding,
+            client = client,
+            origin = acquired.origin,
+            configOptions = acquired.configOptions,
+            configRev = acquired.configRev,
+            nativeCompact = acquired.nativeCompact,
+        )
+        return adapter.withLiveConfigOptions(
+            held = held,
+            previous = old,
+            target = next,
+            isAgy = isAgyCommand(client.command),
+            isEnvStillOnline = { envProvider.resolveEnvironmentById(client.environmentId)?.let { it.online && it.generation == gen } == true },
+            beforeWrite = beforeWrite,
+            commit = commit,
         )
     }
 
@@ -194,7 +378,7 @@ internal class AcpLlmProvider(
         host.requireActiveTurn()
         val key = settings.bridgeKey()
         val waitResult = try {
-            registry.awaitEnvironmentAvailable(
+            awaitEnvironmentAvailable(
                 key = key,
                 requireActiveTurn = host::requireActiveTurn,
                 currentControlsVersion = host::currentControlsVersion,
@@ -268,9 +452,8 @@ internal class AcpLlmProvider(
 
     private suspend fun <T> runPreemptible(
         host: ModelRequest,
-        handle: AcpBridgeHandle,
         client: AcpClientConfig,
-        requireCurrent: () -> Unit,
+        expectedGeneration: Long,
         checkPreemption: Boolean,
         block: suspend () -> T,
     ): PreemptibleOutcome<T> {
@@ -279,8 +462,7 @@ internal class AcpLlmProvider(
         }
         currentCoroutineContext().ensureActive()
         host.requireActiveTurn()
-        requireCurrent()
-        handle.requireExpectedGeneration(client)
+        requireExpectedGeneration(client, expectedGeneration)
         if (host.hasValidPreemptingControl()) return PreemptibleOutcome.Preempted
 
         return coroutineScope {
@@ -293,14 +475,11 @@ internal class AcpLlmProvider(
                     val stillValid = try {
                         currentCoroutineContext().ensureActive()
                         host.requireActiveTurn()
-                        requireCurrent()
-                        handle.requireExpectedGeneration(client)
+                        requireExpectedGeneration(client, expectedGeneration)
                         host.hasValidPreemptingControl()
                     } catch (cancelled: CancellationException) {
                         throw cancelled
                     } catch (_: Exception) {
-                        // Lease loss, registry retirement, disconnect, or generation change must NOT
-                        // be converted into preemption deferral.
                         return@collect
                     }
                     if (stillValid && preempted.compareAndSet(false, true)) {
@@ -329,12 +508,9 @@ internal class AcpLlmProvider(
             try {
                 PreemptibleOutcome.Completed(started.await().getOrThrow())
             } catch (cancelled: CancellationException) {
-                // Parent cancel, Stop, lease loss, registry retirement, and offline/generation change
-                // always take precedence over preemption deferral.
                 currentCoroutineContext().ensureActive()
                 host.requireActiveTurn()
-                requireCurrent()
-                handle.requireExpectedGeneration(client)
+                requireExpectedGeneration(client, expectedGeneration)
                 if (preempted.get() && cancelled.isAcpAttachPreemptedCancellation()) {
                     PreemptibleOutcome.Preempted
                 } else {
@@ -351,110 +527,170 @@ internal class AcpLlmProvider(
 
     private suspend fun attachWithRecovery(
         host: ModelRequest,
-        handle: AcpBridgeHandle,
         client: AcpClientConfig,
+        expectedGeneration: Long,
         settings: KodexAgentSettings,
         expectedExternalSessionId: String?,
         historyPrompt: String?,
         systemPromptAppend: String,
         checkPreemption: Boolean,
-        requireCurrent: () -> Unit,
         activity: AttachRecoveryActivity,
-    ): AcpAttachResult? {
+        operation: String = "attach",
+    ): Pair<AcpAttachResult, HeldLocalAcpSession?>? {
+        val turnLease = checkNotNull(currentCoroutineContext()[AcpTurn]?.takeIf { it.agentId == agentId }).lease
+        val isAgy = isAgyCommand(client.command)
+        val launchHash = AcpLaunchKey(client.environmentId, client.command, client.args).projectionHash()
+        val systemPromptArg = systemPromptAppend.takeIf { injectKodexSystemPrompt && it.isNotBlank() }
+
         while (true) {
             currentCoroutineContext().ensureActive()
             host.requireActiveTurn()
-            requireCurrent()
-            handle.requireExpectedGeneration(client)
+            requireExpectedGeneration(client, expectedGeneration)
             if (checkPreemption && host.hasValidPreemptingControl()) return null
 
-            val attemptTimeout = activity.nextAttemptTimeout()
             activity.recordAttempt()
-
-            val createdResult = AtomicReference<AcpAttachResult.Created?>(null)
+            var heldForCleanup: HeldLocalAcpSession? = null
             var handedOff = false
             val retryFailure: AcpAttachFailure = try {
                 val attachOutcome = runPreemptible(
                     host = host,
-                    handle = handle,
                     client = client,
-                    requireCurrent = requireCurrent,
+                    expectedGeneration = expectedGeneration,
                     checkPreemption = checkPreemption,
                 ) {
-                    handle.ensureAttached(
-                        clientConfig = client,
-                        cwd = settings.cwd.path,
-                        expectedExternalSessionId = expectedExternalSessionId,
-                        configOverrides = settings.acpRunner.providerConfig.configOverrides,
-                        frozenDefaultModel = settings.acpRunner.frozenDefaultModel,
-                        newSessionHistoryPrompt = historyPrompt,
-                        systemPromptAppend = systemPromptAppend,
-                        coldAttachTimeout = attemptTimeout,
-                        activityDeadline = activity.deadline,
-                    ).also { attachedResult ->
-                        if (attachedResult is AcpAttachResult.Created) {
-                            createdResult.set(attachedResult)
+                    val existing = if (expectedExternalSessionId != null) {
+                        callClient.lookupLiveBinding(
+                            agentId, client.environmentId, expectedGeneration,
+                            client.id, settings.cwd.path, launchHash, expectedExternalSessionId,
+                        )
+                    } else null
+
+                    val acquireResult = if (existing != null) {
+                        val (call, binding) = existing
+                        val target = AcpLocalTarget(call, client.command, client.args, systemPromptArg)
+                        val reused = adapter.acquire(target, AcpLocalAcquireMode.Reuse(expectedExternalSessionId!!, binding.attachmentGeneration))
+                        if (reused === AcpLocalAcquireOutcome.NeedsProcess || reused === AcpLocalAcquireOutcome.Stale) {
+                            val freshCall = AcpCallIdentity(
+                                agentId, turnLease.value, ExecutionCallId(UUID.randomUUID().toString()),
+                                EnvironmentId(client.environmentId), ConnectionGeneration(expectedGeneration),
+                                UUID.randomUUID().toString(), "${agentId.value}.${UUID.randomUUID()}",
+                                client.id, settings.cwd.path,
+                            )
+                            val freshTarget = AcpLocalTarget(freshCall, client.command, client.args, systemPromptArg)
+                            adapter.acquire(
+                                freshTarget,
+                                AcpLocalAcquireMode.Open(expectedExternalSessionId, historyPrompt, MaxAcpCredentialTtlMillis),
+                            )
+                        } else reused
+                    } else {
+                        val freshCall = AcpCallIdentity(
+                            agentId, turnLease.value, ExecutionCallId(UUID.randomUUID().toString()),
+                            EnvironmentId(client.environmentId), ConnectionGeneration(expectedGeneration),
+                            UUID.randomUUID().toString(), "${agentId.value}.${UUID.randomUUID()}",
+                            client.id, settings.cwd.path,
+                        )
+                        val freshTarget = AcpLocalTarget(freshCall, client.command, client.args, systemPromptArg)
+                        adapter.acquire(
+                            freshTarget,
+                            AcpLocalAcquireMode.Open(expectedExternalSessionId, historyPrompt, MaxAcpCredentialTtlMillis),
+                        )
+                    }
+
+                    when (acquireResult) {
+                        is AcpLocalAcquireOutcome.Acquired -> {
+                            val held = HeldLocalAcpSession(
+                                binding = acquireResult.binding,
+                                client = client,
+                                origin = acquireResult.origin,
+                                configOptions = acquireResult.configOptions,
+                                configRev = acquireResult.configRev,
+                                nativeCompact = acquireResult.nativeCompact,
+                            )
+                            heldForCleanup = held
+                            val includeDefaults = acquireResult.origin == AcpLocalLeaseOrigin.Created
+                            adapter.applyConfigPlan(
+                                held = held,
+                                operation = operation,
+                                configOverrides = settings.acpRunner.providerConfig.configOverrides,
+                                frozenDefaultModel = settings.acpRunner.frozenDefaultModel,
+                                includeDefaults = includeDefaults,
+                                includeAgyFixedMode = isAgy && includeDefaults,
+                                isAgy = isAgy,
+                                requireActiveModelAtEnd = isAgy,
+                                isEnvStillOnline = {
+                                    envProvider.resolveEnvironmentById(client.environmentId)
+                                        ?.let { it.online && it.generation == expectedGeneration } == true
+                                },
+                            )
+                            if (held.configOptions.isNotEmpty() && !(isAgy && listModels(held.configOptions).isEmptyCatalog)) {
+                                activeOwner(agentId)?.let { owner ->
+                                    runCatching { configService.cacheClientConfigOptions(owner, client, held.configOptions) }
+                                }
+                            }
+                            held.toAttachResult(acquireResult) to held
                         }
+                        AcpLocalAcquireOutcome.ExternalMissing ->
+                            AcpAttachResult.ExternalMissing(
+                                expectedExternalSessionId.orEmpty(),
+                                AcpRpcException("-32002", "Session not found: $expectedExternalSessionId"),
+                            ) to null
+                        AcpLocalAcquireOutcome.EmptyAgyCatalog -> throw buildEmptyModelCatalogFailure(
+                            operation, client, expectedExternalSessionId, listModels(null), retryable = true,
+                        )
+                        AcpLocalAcquireOutcome.Disconnected ->
+                            throw AcpEnvironmentOfflineException(client.environmentId)
+                        AcpLocalAcquireOutcome.Busy ->
+                            throw buildAttachFailure(operation, "acquire", client, "ACP process slot is busy.", retryable = true)
+                        AcpLocalAcquireOutcome.Stale ->
+                            throw RecoverableTurnInterruptionException("ACP attachment identity became stale during acquire.")
+                        AcpLocalAcquireOutcome.NeedsProcess ->
+                            throw buildAttachFailure(operation, "acquire", client, "ACP process is unavailable.", retryable = true)
+                        is AcpLocalAcquireOutcome.Failed ->
+                            throw buildAttachFailure(
+                                operation, acquireResult.stage, client, acquireResult.message, retryable = acquireResult.retryable,
+                            )
                     }
                 }
                 when (attachOutcome) {
                     PreemptibleOutcome.Preempted -> return null
                     is PreemptibleOutcome.Completed -> {
-                        val result = attachOutcome.value
+                        val (result, held) = attachOutcome.value
                         currentCoroutineContext().ensureActive()
                         host.requireActiveTurn()
-                        requireCurrent()
                         if (result !is AcpAttachResult.ExternalMissing) {
-                            handle.requireExpectedGeneration(client)
-                            handle.requireAttachmentReady(client, settings.cwd, result.externalSessionId)
+                            requireExpectedGeneration(client, expectedGeneration)
                         }
-                        if (checkPreemption && host.hasValidPreemptingControl()) {
-                            return null
-                        }
+                        if (checkPreemption && host.hasValidPreemptingControl()) return null
                         handedOff = true
-                        return result
+                        return result to held
                     }
                 }
             } catch (failure: AcpAttachFailure) {
                 failure
             } finally {
                 if (!handedOff) {
-                    createdResult.get()?.let { created ->
-                        val id = handle.currentAttachmentIdentity(created.externalSessionId)
-                        handle.closeAttachmentIfMatches(id, planned = true)
+                    heldForCleanup?.let { held ->
+                        withContext(NonCancellable) {
+                            adapter.release(held.binding, retireAfterUse = held.origin == AcpLocalLeaseOrigin.Created)
+                            adapter.clearSettledCall(held.binding.call)
+                        }
                     }
                 }
             }
 
             currentCoroutineContext().ensureActive()
             host.requireActiveTurn()
-            requireCurrent()
-            handle.requireExpectedGeneration(client)
-            if (!activity.tryConsumeRetry(retryFailure)) {
-                throw activity.terminate(retryFailure)
-            }
-            if (checkPreemption && host.hasValidPreemptingControl()) {
-                return null
-            }
-            val backoffOutcome = runPreemptible(
-                host = host,
-                handle = handle,
-                client = client,
-                requireCurrent = requireCurrent,
-                checkPreemption = checkPreemption,
-            ) {
+            requireExpectedGeneration(client, expectedGeneration)
+            if (!activity.tryConsumeRetry(retryFailure)) throw activity.terminate(retryFailure)
+            if (checkPreemption && host.hasValidPreemptingControl()) return null
+            val backoffOutcome = runPreemptible(host, client, expectedGeneration, checkPreemption) {
                 delay(AgyColdAttachRetryBackoff)
             }
-            if (backoffOutcome is PreemptibleOutcome.Preempted) {
-                return null
-            }
+            if (backoffOutcome is PreemptibleOutcome.Preempted) return null
             currentCoroutineContext().ensureActive()
             host.requireActiveTurn()
-            requireCurrent()
-            handle.requireExpectedGeneration(client)
-            if (checkPreemption && host.hasValidPreemptingControl()) {
-                return null
-            }
+            requireExpectedGeneration(client, expectedGeneration)
+            if (checkPreemption && host.hasValidPreemptingControl()) return null
         }
     }
 
@@ -539,7 +775,7 @@ internal class AcpLlmProvider(
 
             val key = settings.bridgeKey()
             when (
-                registry.awaitEnvironmentAvailable(
+                awaitEnvironmentAvailable(
                     key = key,
                     requireActiveTurn = host::requireActiveTurn,
                     currentControlsVersion = host::currentControlsVersion,
@@ -552,231 +788,249 @@ internal class AcpLlmProvider(
                 AcpEnvironmentWaitResult.ControlsChanged,
                 -> return RequestFinish.YieldedAfterWait
             }
-            return registry.withBridgeChecked(key) { handle, client, requireCurrent ->
-                currentCoroutineContext().ensureActive()
-                host.requireActiveTurn()
-                requireCurrent()
-                handle.requireExpectedGeneration(client)
-                if (host.hasValidPreemptingControl()) return@withBridgeChecked RequestFinish.Deferred
+            val client = resolveClient(key)
+            val expectedGeneration = requireExpectedGeneration(client, null)
+            currentCoroutineContext().ensureActive()
+            host.requireActiveTurn()
+            if (host.hasValidPreemptingControl()) return RequestFinish.Deferred
 
-                val systemPromptAppend = prefix.resolve(settings, includeWorkspaceDocs = false).renderAcp()
+            val systemPromptAppend = prefix.resolve(settings, includeWorkspaceDocs = false).renderAcp()
+            val isAgy = isAgyCommand(client.command)
+            val activity = AttachRecoveryActivity(client = client, timeSource = timeSource, isAgy = isAgy)
 
-                val isAgy = isAgyCommand(client.command)
-                val activity = AttachRecoveryActivity(client = client, timeSource = timeSource, isAgy = isAgy)
-
-                val restored = if (hotActive != null) {
-                    val resumeResult = attachWithRecovery(
-                        host = host,
-                        handle = handle,
-                        client = client,
-                        settings = settings,
-                        expectedExternalSessionId = hotActive.cursor.externalSessionId,
-                        historyPrompt = null,
-                        systemPromptAppend = systemPromptAppend,
-                        checkPreemption = true,
-                        requireCurrent = requireCurrent,
-                        activity = activity,
-                    ) ?: return@withBridgeChecked RequestFinish.Deferred
-                    if (resumeResult is AcpAttachResult.ExternalMissing) {
-                        resumeResult.logMissing()
-                        resumeResult.keepCause {
-                            currentCoroutineContext().ensureActive()
-                            host.requireActiveTurn()
-                            requireCurrent()
-                            handle.requireExpectedGeneration(client)
-                            val latestFrontier = host.currentFrontier()
-                            val latestSettings = host.storage.acpSettingsAt(latestFrontier)
-                            val latestActive = host.storage.activeAcpContinuationWithIndex(latestSettings, latestFrontier)
-                            if (latestActive == null ||
-                                latestActive.commitIndex != hotActive.commitIndex ||
-                                latestActive.partIndex != hotActive.partIndex ||
-                                latestActive.cursor != hotActive.cursor
-                            ) {
-                                return@withBridgeChecked RequestFinish.Deferred
-                            }
-                            try {
-                                host.commit(
-                                    latestFrontier,
-                                    listOf(Continuation.Invalid(ExternalMissing, hotActive.cursor.lastDispatchedCommitIndex)),
-                                )
-                            } catch (mismatch: MainTrackFrontierMismatchException) {
-                                if (mismatch.isProviderWriteOwnershipLost()) throw mismatch
-                                return@withBridgeChecked RequestFinish.Deferred
-                            }
-                            frozenFrontier = host.currentFrontier()
-                        }
-                    }
-                    resumeResult
-                } else {
-                    null
-                }
-                val attached = when (restored) {
-                    null -> {
-                        attachWithRecovery(
-                            host = host,
-                            handle = handle,
-                            client = client,
-                            settings = settings,
-                            expectedExternalSessionId = null,
-                            historyPrompt = checkNotNull(coldPlan).historyInstruction,
-                            systemPromptAppend = systemPromptAppend,
-                            checkPreemption = true,
-                            requireCurrent = requireCurrent,
-                            activity = activity,
-                        ) ?: return@withBridgeChecked RequestFinish.Deferred
-                    }
-                    is AcpAttachResult.ExternalMissing -> restored.keepCause {
+            var activeHeld: HeldLocalAcpSession? = null
+            val restored = if (hotActive != null) {
+                val (resumeResult, resumeHeld) = attachWithRecovery(
+                    host = host,
+                    client = client,
+                    expectedGeneration = expectedGeneration,
+                    settings = settings,
+                    expectedExternalSessionId = hotActive.cursor.externalSessionId,
+                    historyPrompt = null,
+                    systemPromptAppend = systemPromptAppend,
+                    checkPreemption = true,
+                    activity = activity,
+                ) ?: return RequestFinish.Deferred
+                activeHeld = resumeHeld
+                if (resumeResult is AcpAttachResult.ExternalMissing) {
+                    resumeResult.logMissing()
+                    resumeResult.keepCause {
                         currentCoroutineContext().ensureActive()
                         host.requireActiveTurn()
-                        requireCurrent()
-                        handle.requireExpectedGeneration(client)
-                        if (host.hasValidPreemptingControl()) return@withBridgeChecked RequestFinish.Deferred
-                        val refreshedCold = planColdStart(frozenFrontier)
-                        coldPlan = refreshedCold
-                        businessParts = buildBusinessParts(refreshedCold.directParts, turn)
-                            ?: return@withBridgeChecked RequestFinish.Skipped
-                        attachWithRecovery(
-                            host = host,
-                            handle = handle,
-                            client = client,
-                            settings = settings,
-                            expectedExternalSessionId = null,
-                            historyPrompt = refreshedCold.historyInstruction,
-                            systemPromptAppend = systemPromptAppend,
-                            checkPreemption = true,
-                            requireCurrent = requireCurrent,
-                            activity = activity,
-                        ) ?: return@withBridgeChecked RequestFinish.Deferred
+                        requireExpectedGeneration(client, expectedGeneration)
+                        val latestFrontier = host.currentFrontier()
+                        val latestSettings = host.storage.acpSettingsAt(latestFrontier)
+                        val latestActive = host.storage.activeAcpContinuationWithIndex(latestSettings, latestFrontier)
+                        if (latestActive == null ||
+                            latestActive.commitIndex != hotActive.commitIndex ||
+                            latestActive.partIndex != hotActive.partIndex ||
+                            latestActive.cursor != hotActive.cursor
+                        ) {
+                            return RequestFinish.Deferred
+                        }
+                        try {
+                            host.commit(
+                                latestFrontier,
+                                listOf(Continuation.Invalid(ExternalMissing, hotActive.cursor.lastDispatchedCommitIndex)),
+                            )
+                        } catch (mismatch: MainTrackFrontierMismatchException) {
+                            if (mismatch.isProviderWriteOwnershipLost()) throw mismatch
+                            return RequestFinish.Deferred
+                        }
+                        frozenFrontier = host.currentFrontier()
                     }
-                    else -> restored
                 }
-                val created = attached is AcpAttachResult.Created
-                val attachedIdentity = handle.currentAttachmentIdentity(attached.externalSessionId)
-                var anyPromptSendEntered = false
-                try {
-                    val (expectedModelTarget, expectedModelSource) = resolveExpectedAcpModel(
-                        configOverrides = settings.acpRunner.providerConfig.configOverrides,
-                        frozenDefaultModel = settings.acpRunner.frozenDefaultModel,
-                        clientDefaults = client.defaults,
-                        allowRuntimeDefault = created,
-                    )
-                    val previousWatermark = hotActive?.cursor?.lastDispatchedCommitIndex
-                    val hasNewInboundForWatermark = if (created) {
-                        true
-                    } else {
-                        val prevW = checkNotNull(previousWatermark)
-                        prevW < frozenFrontier.mainTrackIndex &&
-                            host.storage.countCommitsIn(
-                                (prevW + 1)..frozenFrontier.mainTrackIndex,
-                                setOf(CommitType.IndexEventSteer, CommitType.WorkEvent),
-                                frozenFrontier.revertClock,
-                            ) > 0
-                    }
-                    val nextWatermark = if (created || hasNewInboundForWatermark) {
-                        frozenFrontier.mainTrackIndex
-                    } else {
-                        checkNotNull(previousWatermark)
-                    }
-                    val rollbackTargetWatermark = if (created) {
-                        checkNotNull(coldPlan).directRangeLeftExclusive
-                    } else {
-                        checkNotNull(previousWatermark)
-                    }
-                    val cursor = Continuation.Acp(
-                        clientConfigId = client.id,
-                        cwd = settings.cwd,
-                        externalSessionId = attached.externalSessionId,
-                        lastDispatchedCommitIndex = nextWatermark,
-                        waitingForAskIds = emptySet(),
-                    )
-                    val continuation = cursor
-                    val fallbackParts = handle.pendingPromptPrefix(attachedIdentity)
-                    val parts = buildList<AcpPromptPart> {
-                        addAll(fallbackParts)
-                        addAll(businessParts)
-                        // ACP has no zero-input continuation API. A cold history handoff already
-                        // tells the model to continue; a hot cursor without business input does not.
-                        if (businessParts.isEmpty() && turn.resumeRequested &&
-                            !(created && coldPlan?.historyInstruction != null && isNotEmpty())
-                        ) add(AcpPromptPart.Text("Continue."))
-                    }
-                    // Never publish a stream or send a prompt for a turn that lost ownership on attach.
+                resumeResult
+            } else {
+                null
+            }
+            val attached = when (restored) {
+                null -> {
+                    val (createdResult, createdHeld) = attachWithRecovery(
+                        host = host,
+                        client = client,
+                        expectedGeneration = expectedGeneration,
+                        settings = settings,
+                        expectedExternalSessionId = null,
+                        historyPrompt = checkNotNull(coldPlan).historyInstruction,
+                        systemPromptAppend = systemPromptAppend,
+                        checkPreemption = true,
+                        activity = activity,
+                    ) ?: return RequestFinish.Deferred
+                    activeHeld = createdHeld
+                    createdResult
+                }
+                is AcpAttachResult.ExternalMissing -> restored.keepCause {
                     currentCoroutineContext().ensureActive()
                     host.requireActiveTurn()
-                    requireCurrent()
-                    handle.requireExpectedGeneration(client)
-                    handle.requireAttachmentReady(client, settings.cwd, attached.externalSessionId)
-                    if (host.hasValidPreemptingControl()) {
-                        return@withBridgeChecked RequestFinish.Deferred
-                    }
-                    var resumeAfterAlert: String? = null
-                    var executionResult: PromptExecutionOutcome
-                    while (true) {
-                        val priorAlert = resumeAfterAlert
-                        executionResult = host.withStreamingOutput(openOnEntry = false) {
-                            PromptOutput(
-                                agentId = agentId,
-                                host = host,
-                                handle = handle,
-                                client = client,
-                                registry = registry,
-                                requireCurrent = requireCurrent,
-                                sink = this,
-                                continuation = continuation,
-                                isAgy = isAgy,
-                                created = priorAlert == null && created,
-                                onWireSendEntered = {
-                                    anyPromptSendEntered = true
-                                    if (priorAlert == null) handle.markPromptPrefixSent(attachedIdentity, fallbackParts)
-                                },
-                                attachedIdentity = attachedIdentity,
-                                expectedModelTarget = expectedModelTarget,
-                                expectedModelSource = expectedModelSource,
-                                frozenFrontier = frozenFrontier,
-                                previousWatermark = if (priorAlert == null) previousWatermark else nextWatermark,
-                                rollbackTargetWatermark = if (priorAlert == null) rollbackTargetWatermark else nextWatermark,
-                                recoveryScope = promptScope,
-                                initialRecoveryState = currentRecoveryState,
-                                resumeAfterAlert = priorAlert,
-                            ).execute(
-                                if (priorAlert == null) parts
-                                else listOf(AcpPromptPart.Text(AcpInterruptedWorkContinuationPrompt)),
-                            )
-                        }
-                        // Pre-send retirement preserves handed-over asks; dirty quarantine withdraws E's unanswered native asks.
-                        val alert = executionResult.transientAlert ?: break
-
-                        host.requireActiveTurn()
-                        if (host.hasValidPreemptingControl()) return@withBridgeChecked RequestFinish.Continue
-                        if (executionResult.disconnectedUnexpectedly) throw AgyAlertResumeUnavailable(alert)
-                        if (agyAlertRetries >= AgyAlertRetryDelaysMs.size) throw IllegalStateException(alert)
-                        val retry = ++agyAlertRetries
-                        host.append(listOf(StableRetry(retry, alert)))
-                        val wait = try {
-                            runPreemptible(host, handle, client, requireCurrent, checkPreemption = true) {
-                                delay(AgyAlertRetryDelaysMs[retry - 1])
-                            }
-                        } catch (unavailable: RecoverableTurnInterruptionException) {
-                            host.requireActiveTurn()
-                            if (host.hasValidPreemptingControl()) return@withBridgeChecked RequestFinish.Continue
-                            throw AgyAlertResumeUnavailable(alert, unavailable)
-                        }
-                        if (wait is PreemptibleOutcome.Preempted) return@withBridgeChecked RequestFinish.Continue
-                        currentRecoveryState = host.storage.readAcpScopedRecoveryState(
-                            frontier = host.currentFrontier(),
-                            scope = promptScope,
-                            fromCommitIndex = promptBoundaryIndex,
-                        )
-                        resumeAfterAlert = alert
-                    }
-                    if (resumeAfterAlert != null && executionResult.finish == RequestFinish.Deferred) {
-                        RequestFinish.Continue // The initial prompt already ran.
-                    } else executionResult.finish
-                } finally {
-                    if (created && !anyPromptSendEntered) {
+                    requireExpectedGeneration(client, expectedGeneration)
+                    if (host.hasValidPreemptingControl()) return RequestFinish.Deferred
+                    val refreshedCold = planColdStart(frozenFrontier)
+                    coldPlan = refreshedCold
+                    businessParts = buildBusinessParts(refreshedCold.directParts, turn)
+                        ?: return RequestFinish.Skipped
+                    val (createdResult, createdHeld) = attachWithRecovery(
+                        host = host,
+                        client = client,
+                        expectedGeneration = expectedGeneration,
+                        settings = settings,
+                        expectedExternalSessionId = null,
+                        historyPrompt = refreshedCold.historyInstruction,
+                        systemPromptAppend = systemPromptAppend,
+                        checkPreemption = true,
+                        activity = activity,
+                    ) ?: return RequestFinish.Deferred
+                    activeHeld = createdHeld
+                    createdResult
+                }
+                else -> restored
+            }
+            var held = checkNotNull(activeHeld)
+            val created = attached is AcpAttachResult.Created
+            var anyPromptSendEntered = false
+            var releaseRetired = false
+            var settledCallForCleanup = false
+            try {
+                val (expectedModelTarget, expectedModelSource) = resolveExpectedAcpModel(
+                    configOverrides = settings.acpRunner.providerConfig.configOverrides,
+                    frozenDefaultModel = settings.acpRunner.frozenDefaultModel,
+                    clientDefaults = client.defaults,
+                    allowRuntimeDefault = created,
+                )
+                val previousWatermark = hotActive?.cursor?.lastDispatchedCommitIndex
+                val hasNewInboundForWatermark = if (created) {
+                    true
+                } else {
+                    val prevW = checkNotNull(previousWatermark)
+                    prevW < frozenFrontier.mainTrackIndex &&
+                        host.storage.countCommitsIn(
+                            (prevW + 1)..frozenFrontier.mainTrackIndex,
+                            setOf(CommitType.IndexEventSteer, CommitType.WorkEvent),
+                            frozenFrontier.revertClock,
+                        ) > 0
+                }
+                val nextWatermark = if (created || hasNewInboundForWatermark) {
+                    frozenFrontier.mainTrackIndex
+                } else {
+                    checkNotNull(previousWatermark)
+                }
+                val rollbackTargetWatermark = if (created) {
+                    checkNotNull(coldPlan).directRangeLeftExclusive
+                } else {
+                    checkNotNull(previousWatermark)
+                }
+                val cursor = Continuation.Acp(
+                    clientConfigId = client.id,
+                    cwd = settings.cwd,
+                    externalSessionId = attached.externalSessionId,
+                    lastDispatchedCommitIndex = nextWatermark,
+                    waitingForAskIds = emptySet(),
+                )
+                val continuation = cursor
+                val parts = buildList<AcpPromptPart> {
+                    addAll(businessParts)
+                    // ACP has no zero-input continuation API. A cold history handoff already
+                    // tells the model to continue; a hot cursor without business input does not.
+                    if (businessParts.isEmpty() && turn.resumeRequested &&
+                        !(created && coldPlan?.historyInstruction != null)
+                    ) add(AcpPromptPart.Text("Continue."))
+                }
+                currentCoroutineContext().ensureActive()
+                host.requireActiveTurn()
+                requireExpectedGeneration(client, expectedGeneration)
+                if (host.hasValidPreemptingControl()) {
+                    return RequestFinish.Deferred
+                }
+                var resumeAfterAlert: String? = null
+                var executionResult: PromptExecutionOutcome
+                while (true) {
+                    val priorAlert = resumeAfterAlert
+                    if (priorAlert != null) {
+                        val previousHeld = held
                         withContext(NonCancellable) {
-                            handle.closeAttachmentIfMatches(attachedIdentity, planned = true)
+                            adapter.release(previousHeld.binding, retireAfterUse = false)
+                            adapter.clearSettledCall(previousHeld.binding.call)
                         }
+                        val (reacquiredResult, reacquiredHeld) = attachWithRecovery(
+                            host = host,
+                            client = client,
+                            expectedGeneration = expectedGeneration,
+                            settings = settings,
+                            expectedExternalSessionId = continuation.externalSessionId,
+                            historyPrompt = null,
+                            systemPromptAppend = systemPromptAppend,
+                            checkPreemption = true,
+                            activity = AttachRecoveryActivity(client, timeSource, isAgy),
+                        ) ?: return RequestFinish.Continue
+                        if (reacquiredResult !is AcpAttachResult.Reused || reacquiredHeld == null) {
+                            throw AgyAlertResumeUnavailable(priorAlert)
+                        }
+                        held = reacquiredHeld
+                    }
+                    var retireThisAttempt = false
+                    executionResult = host.withStreamingOutput(openOnEntry = false) {
+                        PromptOutput(
+                            agentId = agentId,
+                            host = host,
+                            adapter = adapter,
+                            held = held,
+                            client = client,
+                            isEnvironmentOnline = { isEnvironmentOnline(client) },
+                            requireExpectedGeneration = { requireExpectedGeneration(client, expectedGeneration) },
+                            sink = this,
+                            continuation = continuation,
+                            isAgy = isAgy,
+                            onWireSendEntered = { anyPromptSendEntered = true },
+                            onRetireRequested = { retireThisAttempt = true },
+                            expectedModelTarget = expectedModelTarget,
+                            expectedModelSource = expectedModelSource,
+                            frozenFrontier = frozenFrontier,
+                            previousWatermark = if (priorAlert == null) previousWatermark else nextWatermark,
+                            rollbackTargetWatermark = if (priorAlert == null) rollbackTargetWatermark else nextWatermark,
+                            recoveryScope = promptScope,
+                            initialRecoveryState = currentRecoveryState,
+                            resumeAfterAlert = priorAlert,
+                        ).execute(
+                            if (priorAlert == null) parts
+                            else listOf(AcpPromptPart.Text(AcpInterruptedWorkContinuationPrompt)),
+                        )
+                    }
+                    if (retireThisAttempt) releaseRetired = true
+                    settledCallForCleanup = true
+                    val alert = executionResult.transientAlert ?: break
+
+                    host.requireActiveTurn()
+                    if (host.hasValidPreemptingControl()) return RequestFinish.Continue
+                    if (executionResult.disconnectedUnexpectedly) throw AgyAlertResumeUnavailable(alert)
+                    if (agyAlertRetries >= AgyAlertRetryDelaysMs.size) throw IllegalStateException(alert)
+                    val retry = ++agyAlertRetries
+                    host.append(listOf(StableRetry(retry, alert)))
+                    val wait = try {
+                        runPreemptible(host, client, expectedGeneration, checkPreemption = true) {
+                            delay(AgyAlertRetryDelaysMs[retry - 1])
+                        }
+                    } catch (unavailable: RecoverableTurnInterruptionException) {
+                        host.requireActiveTurn()
+                        if (host.hasValidPreemptingControl()) return RequestFinish.Continue
+                        throw AgyAlertResumeUnavailable(alert, unavailable)
+                    }
+                    if (wait is PreemptibleOutcome.Preempted) return RequestFinish.Continue
+                    currentRecoveryState = host.storage.readAcpScopedRecoveryState(
+                        frontier = host.currentFrontier(),
+                        scope = promptScope,
+                        fromCommitIndex = promptBoundaryIndex,
+                    )
+                    resumeAfterAlert = alert
+                }
+                return if (resumeAfterAlert != null && executionResult.finish == RequestFinish.Deferred) {
+                    RequestFinish.Continue
+                } else executionResult.finish
+            } finally {
+                withContext(NonCancellable) {
+                    val shouldRetire = releaseRetired || (created && !anyPromptSendEntered)
+                    adapter.release(held.binding, retireAfterUse = shouldRetire)
+                    if (settledCallForCleanup || !anyPromptSendEntered) {
+                        adapter.clearSettledCall(held.binding.call)
                     }
                 }
             }
@@ -794,16 +1048,16 @@ internal class AcpLlmProvider(
     private class PromptOutput(
         private val agentId: AgentId,
         private val host: ModelRequest,
-        private val handle: AcpBridgeHandle,
+        private val adapter: DaemonAcpCallAdapter,
+        private val held: HeldLocalAcpSession,
         private val client: AcpClientConfig,
-        private val registry: DefaultAcpBridgeRegistry,
-        private val requireCurrent: () -> Unit,
+        private val isEnvironmentOnline: () -> Boolean,
+        private val requireExpectedGeneration: () -> Long,
         private val sink: ProviderStreamSink,
         private val continuation: Continuation.Acp,
         private val isAgy: Boolean,
-        private val created: Boolean,
         private val onWireSendEntered: () -> Unit,
-        private val attachedIdentity: Any?,
+        private val onRetireRequested: () -> Unit,
         private val expectedModelTarget: String?,
         private val expectedModelSource: AcpConfigOptionSource?,
         private val frozenFrontier: MainTrackFrontier,
@@ -852,12 +1106,9 @@ internal class AcpLlmProvider(
         @Volatile private var committedCursor: AcpCommittedCursorCoordinate? = null
         private var cursorCommitBeforeFrontier: MainTrackFrontier? = null
 
-        private fun requireResumeAttachment() {
-            if (resumeAfterAlert != null &&
-                (attachedIdentity == null || handle.currentAttachmentIdentity(cursor.externalSessionId) !== attachedIdentity)
-            ) {
-                throw AgyAlertResumeUnavailable(resumeAfterAlert)
-            }
+        private suspend fun retireAttachmentUrgently() {
+            onRetireRequested()
+            adapter.release(held.binding, retireAfterUse = true)
         }
 
         private suspend fun durablyQuarantine() {
@@ -901,82 +1152,79 @@ internal class AcpLlmProvider(
         private suspend fun executePrompt(parts: List<AcpPromptPart>): PromptExecutionOutcome {
             var sendEntered = false
 
-            // Phase 1: run the prompt RPC and drain every pre-cutoff update in wire order.
+            val initialFrontierForIntent = if (resumeAfterAlert == null) frozenFrontier else host.currentFrontier()
+            val commitIntent = AcpPromptCommitIntent(
+                revertClock = initialFrontierForIntent.revertClock.value,
+                turnClock = initialFrontierForIntent.turnClock.value,
+                mainTrackIndex = initialFrontierForIntent.mainTrackIndex,
+                lastDispatchedCommitIndex = cursor.lastDispatchedCommitIndex ?: initialFrontierForIntent.mainTrackIndex,
+                rollbackTargetWatermark = rollbackTargetWatermark.coerceIn(
+                    0L,
+                    cursor.lastDispatchedCommitIndex ?: initialFrontierForIntent.mainTrackIndex,
+                ),
+            )
             val rpcResult: Result<AcpPromptOutcome> = try {
                 val outcome = coroutineScope {
-                    // The resident RPC reader must not perform host writes or inherit their
-                    // cancellation. Only the structured consumer can mutate prompt state.
                     val updates = Channel<AcpV1SessionUpdate>(Channel.UNLIMITED)
                     val prompt = async {
                         try {
-                            val outcome = handle.prompt(
-                                externalSessionId = cursor.externalSessionId,
+                            val outcome = adapter.executePrompt(
+                                binding = held.binding,
                                 parts = parts,
-                                preemptingControlChanges = host.observePreemptingControl(),
-                                beforeSendFinalCheck = {
+                                commitIntent = commitIntent,
+                                beforeCommitCheck = {
                                     currentCoroutineContext().ensureActive()
                                     host.requireActiveTurn()
-                                    requireCurrent()
-                                    handle.requireExpectedGeneration(client)
-                                    if (host.hasValidPreemptingControl()) return@prompt false
-                                    requireResumeAttachment()
-                                    handle.requireTransportReady(cursor.externalSessionId)
-                                    handle.requireAgyReadyBeforeSend(
-                                        client = client,
-                                        externalSessionId = cursor.externalSessionId,
-                                        expectedModelTarget = expectedModelTarget,
-                                        expectedModelSource = expectedModelSource,
-                                        operation = "prompt",
-                                    )
+                                    requireExpectedGeneration()
+                                    if (host.hasValidPreemptingControl()) return@executePrompt false
+                                    if (isAgy) {
+                                        requireAgyActiveModelReady(
+                                            client = client,
+                                            externalSessionId = cursor.externalSessionId,
+                                            observedOptions = held.configOptions,
+                                            expectedModelTarget = expectedModelTarget,
+                                            expectedModelSource = expectedModelSource,
+                                            operation = "prompt",
+                                        )
+                                    }
                                     true
                                 },
-                                beforeWireSend = {
-                                    requireCurrent()
-                                    handle.requireExpectedGeneration(client)
-                                    requireResumeAttachment()
-                                    handle.requireTransportReady(cursor.externalSessionId)
-                                    handle.requireAgyReadyBeforeSend(client, cursor.externalSessionId,
-                                        expectedModelTarget, expectedModelSource, operation = "prompt")
+                                commitCursor = {
+                                    requireExpectedGeneration()
                                     host.requireActiveTurn()
                                     if (host.hasValidPreemptingControl()) throw PromptPreempted()
-                                    val frontier = if (resumeAfterAlert == null) frozenFrontier else host.currentFrontier()
+                                    val frontier = initialFrontierForIntent
                                     cursorCommitBeforeFrontier = frontier
                                     try {
                                         val committedIndex = host.commit(frontier, listOf(cursor))
-                                        committedCursor = AcpCommittedCursorCoordinate(
-                                            commitIndex = committedIndex,
-                                            partIndex = 0,
-                                            cursor = cursor,
-                                        )
+                                        AcpCommittedCursorCoordinate(committedIndex, 0, cursor).also {
+                                            committedCursor = it
+                                        }.let { coord -> AcpPromptCommit(commitIntent, coord.commitIndex, coord.partIndex) }
                                     } catch (mismatch: MainTrackFrontierMismatchException) {
-                                        if (mismatch.isProviderWriteOwnershipLost()) {
-                                            AcpProviderLogger.warn(mismatch) {
-                                                "ACP prompt cursor commit lost write ownership before wire send: " +
-                                                    "agentId=${agentId.value}, externalSessionId=${cursor.externalSessionId}, " +
-                                                    "expectedTurnClock=${mismatch.expectedTurnClock.value}, " +
-                                                    "expectedMainTrackIndex=${mismatch.expectedMainTrackIndex}, " +
-                                                    "actual=${mismatch.actual}, stopped=${mismatch.stopped}, " +
-                                                    "resumeAfterAlert=${resumeAfterAlert != null}"
-                                            }
-                                            throw mismatch
-                                        }
+                                        if (mismatch.isProviderWriteOwnershipLost()) throw mismatch
                                         host.requireActiveTurn()
-                                        AcpProviderLogger.warn(mismatch) {
-                                            "ACP prompt cursor commit observed same-clock main-track frontier drift before wire send; deferring to safepoint: " +
-                                                "agentId=${agentId.value}, externalSessionId=${cursor.externalSessionId}, " +
-                                                "expectedTurnClock=${mismatch.expectedTurnClock.value}, " +
-                                                "expectedMainTrackIndex=${mismatch.expectedMainTrackIndex}, " +
-                                                "actual=${mismatch.actual}, stopped=${mismatch.stopped}, " +
-                                                "resumeAfterAlert=${resumeAfterAlert != null}"
-                                        }
                                         throw PromptFrontierDrifted()
+                                    } catch (writeFailure: Exception) {
+                                        if (writeFailure is CancellationException || writeFailure.isWriteFenceLoss()) {
+                                            throw writeFailure
+                                        }
+                                        // Lost receipt: verify unique new main-track Continuation before authorizing send.
+                                        val verified = resolveCommittedCursorForRollback()
+                                            ?: throw writeFailure
+                                        AcpPromptCommit(commitIntent, verified.commitIndex, verified.partIndex)
                                     }
                                 },
-                                onSendEntered = {
+                                preemptingControlChanges = host.observePreemptingControl(),
+                                onWireSendEntered = {
                                     sendEntered = true
                                     onWireSendEntered()
                                 },
                                 onUpdate = { updates.trySend(it) },
+                                onConfigObserved = { options ->
+                                    held.configOptions = options
+                                    adapter.publishConfig(held)
+                                },
+                                onCompactSupport = { supported -> held.nativeCompact = supported },
                                 onQuarantineRequired = { durablyQuarantine() },
                                 canSendStopCancel = host::holdsTurnLease,
                                 canPreempt = { host.hasValidPreemptingControl() },
@@ -991,8 +1239,6 @@ internal class AcpLlmProvider(
                         }
                     }
                     try {
-                        // The reader dispatches notifications in wire order before sealing the gate.
-                        // Process all pre-cutoff updates before interpreting the outcome.
                         for (update in updates) applyUpdate(update)
                         prompt.await().getOrThrow()
                     } finally {
@@ -1037,7 +1283,7 @@ internal class AcpLlmProvider(
                             } catch (quarantineFailure: Exception) {
                                 withContext(NonCancellable) {
                                     quarantineFailure.suppressCleanup {
-                                        handle.closeAttachmentIfMatches(attachedIdentity, planned = true)
+                                        retireAttachmentUrgently()
                                     }
                                 }
                                 throw quarantineFailure
@@ -1063,11 +1309,7 @@ internal class AcpLlmProvider(
                             if (needsDirtyQuarantine || urgentPlannedClose) {
                                 withContext(NonCancellable) {
                                     try {
-                                        handle.closeAttachmentIfMatches(
-                                            expectedIdentity = attachedIdentity,
-                                            planned = true,
-                                            urgent = urgentPlannedClose,
-                                        )
+                                        retireAttachmentUrgently()
                                     } catch (closeFailure: Exception) {
                                         if (finishFailure != null) {
                                             finishFailure.addSuppressedIfSafe(closeFailure)
@@ -1123,9 +1365,9 @@ internal class AcpLlmProvider(
 
             val failure = rpcResult.exceptionOrNull() as Exception
             if (failure is AcpCancelWriteFailedException) {
-                val envOnline = registry.isEnvironmentOnline(client)
+                val envOnline = isEnvironmentOnline()
                 val underlyingDisconnect = !envOnline ||
-                    failure.cause?.let { it is AcpTransportClosedException || AcpBridgeHandle.isDisconnectError(it) } == true
+                    failure.cause?.let { it is AcpTransportClosedException || AcpProviderSupport.isDisconnectError(it) } == true
                 return handleTimedOutOrCancelWriteFailure(
                     disconnectedUnexpectedly = underlyingDisconnect,
                     cause = failure,
@@ -1172,11 +1414,7 @@ internal class AcpLlmProvider(
                         }
                     } finally {
                         failure.suppressCleanup {
-                            handle.closeAttachmentIfMatches(
-                                expectedIdentity = attachedIdentity,
-                                planned = true,
-                                urgent = true,
-                            )
+                            retireAttachmentUrgently()
                         }
                     }
                 }
@@ -1194,14 +1432,14 @@ internal class AcpLlmProvider(
             val disconnected = failure !is AcpCancelTimeoutException &&
                 failure !is AcpAttachFailure && (
                     failure is RecoverableTurnInterruptionException ||
-                        (!failure.isProviderWriteOwnershipLost() && AcpBridgeHandle.isDisconnectError(failure))
+                        (!failure.isProviderWriteOwnershipLost() && AcpProviderSupport.isDisconnectError(failure))
                     )
             val shouldCloseBridge = if (sendEntered) {
                 disconnected
             } else {
-                !created && disconnected && (
+                disconnected && (
                     failure is AcpEnvironmentOfflineException ||
-                        AcpBridgeHandle.isDisconnectError(failure)
+                        AcpProviderSupport.isDisconnectError(failure)
                     )
             }
             withContext(NonCancellable) {
@@ -1218,7 +1456,7 @@ internal class AcpLlmProvider(
                     }
                 } finally {
                     if (shouldCloseBridge) {
-                        failure.suppressCleanup { handle.closeAttachmentIfMatches(attachedIdentity, planned = false) }
+                        failure.suppressCleanup { retireAttachmentUrgently() }
                     }
                 }
             }
@@ -1391,7 +1629,7 @@ internal class AcpLlmProvider(
             disconnectedUnexpectedly: Boolean,
             cause: Throwable?,
         ): PromptExecutionOutcome {
-            val offline = disconnectedUnexpectedly || !registry.isEnvironmentOnline(client)
+            val offline = disconnectedUnexpectedly || !isEnvironmentOnline()
             if (offline) {
                 val disconnectError = RecoverableTurnInterruptionException(
                     "ACP environment disconnected during cancellation of session '${cursor.externalSessionId}'.",
@@ -1400,17 +1638,11 @@ internal class AcpLlmProvider(
                 withContext(NonCancellable) {
                     val quarantineFailure = disconnectError.suppressCleanup { durablyQuarantine() }
                     settleInterruptedOutput(disconnectError, cause = quarantineFailure ?: disconnectError)
-                    disconnectError.suppressCleanup {
-                        handle.closeAttachmentIfMatches(attachedIdentity, planned = false)
-                    }
+                    disconnectError.suppressCleanup { retireAttachmentUrgently() }
                 }
                 throw disconnectError
             }
-            // Online 8 s budget exhaustion (or online cancel write failure):
-            // 1) Ensure attachment retired (planned), 2) hold L, 3) durably quarantine, 4) settle output/tools.
-            withContext(NonCancellable) {
-                handle.closeAttachmentIfMatches(attachedIdentity, planned = true)
-            }
+            withContext(NonCancellable) { retireAttachmentUrgently() }
             host.requireActiveTurn()
             durablyQuarantine()
             retirePendingTools(
@@ -1871,7 +2103,7 @@ internal class AcpLlmProvider(
                 applyToolUpdate(update.updateType, callId, update.updateObject)
                 return
             }
-            val obj = update.updateObject.withoutNul()
+            val obj = update.updateObject.withoutAcpNul()
             when (update.updateType) {
                 "agent_thought_chunk" -> {
                     val delta = (obj["content"] as? JsonObject)?.stringField("text").orEmpty()
@@ -2029,7 +2261,7 @@ internal class AcpLlmProvider(
                 }
             }
 
-            val tool = AcpToolProjection(callId.withoutNul(), merged.withoutNul())
+                val tool = AcpToolProjection(callId.withoutNul(), merged.withoutAcpNul())
             if (status in ActiveToolStatuses) {
                 val next = tool.pending(status)
                 outputWriteMutex.withLock {
@@ -2152,8 +2384,7 @@ internal class AcpLlmProvider(
         }
 
         private fun observedConfigPatch(): SettingsPatch? {
-            val options = handle.currentSessionConfig(cursor.clientConfigId, cursor.cwd, client.launchKey())
-                ?.takeIf { it.matchesContinuation(cursor) }?.options ?: return null
+            val options = held.configOptions.takeIf { it.isNotEmpty() } ?: return null
             return { current -> current.copy(runner = current.acpRunner.copy(lastKnownConfigOptions = options)) }
         }
 
@@ -2244,137 +2475,143 @@ internal class AcpLlmProvider(
             if (active == null) return commitCheckpoint(null)
             val systemPromptAppend = prefix.resolve(settings, includeWorkspaceDocs = false).renderAcp()
             val key = settings.bridgeKey()
-            return registry.withBridgeChecked(key) { handle, client, requireCurrent ->
-                var hotMissingOutcome: NativeCompactOutcome.HotExternalMissing? = null
-                val committed = try {
-                    host.requireActiveTurn()
-                    requireCurrent()
-                    val activity = AttachRecoveryActivity(
-                        client = client,
-                        timeSource = timeSource,
-                        isAgy = isAgyCommand(client.command),
-                    )
-                    val attached = attachWithRecovery(
-                        host = host,
-                        handle = handle,
-                        client = client,
-                        settings = settings,
-                        expectedExternalSessionId = active.externalSessionId,
-                        historyPrompt = null,
-                        systemPromptAppend = systemPromptAppend,
-                        checkPreemption = false,
-                        requireCurrent = requireCurrent,
-                        activity = activity,
-                    ) ?: error("Compaction attach unexpectedly deferred.")
-                    if (attached is AcpAttachResult.ExternalMissing) {
-                        attached.logMissing()
-                        attached.keepCause {
-                            commitCheckpoint(null, invalidationReason = ExternalMissing)
-                        }
-                    } else if (handle.supportsNativeCompact) {
-                        currentCoroutineContext().ensureActive()
-                        host.requireActiveTurn()
-                        requireCurrent()
-                        handle.requireExpectedGeneration(client)
-                        val attachedIdentity = handle.currentAttachmentIdentity(attached.externalSessionId)
-                        val (expectedModelTarget, expectedModelSource) = resolveExpectedAcpModel(
-                            configOverrides = settings.acpRunner.providerConfig.configOverrides,
-                            frozenDefaultModel = settings.acpRunner.frozenDefaultModel,
-                            clientDefaults = client.defaults,
-                            allowRuntimeDefault = false,
-                        )
-                        val compactOutcome = try {
-                            NativeCompactOutcome.Completed(
-                                handle.compactNative(
-                                    externalSessionId = attached.externalSessionId,
-                                    expectedModelTarget = expectedModelTarget,
-                                    expectedModelSource = expectedModelSource,
-                                ),
-                            )
-                        } catch (rpcFailure: AcpRpcException) {
-                            if (rpcFailure.isExternalSessionMissing()) {
-                                NativeCompactOutcome.HotExternalMissing(attachedIdentity, rpcFailure)
-                            } else {
-                                throw rpcFailure
-                            }
-                        }
-                        when (compactOutcome) {
-                            is NativeCompactOutcome.Completed -> {
-                                check(compactOutcome.result.stopReason == "end_turn") {
-                                    "ACP /compact stopped with reason: ${compactOutcome.result.stopReason.withoutNul()}"
-                                }
-                                commitCheckpoint(active, compactOutcome.result.usage)
-                            }
-                            is NativeCompactOutcome.HotExternalMissing -> {
-                                hotMissingOutcome = compactOutcome
-                                null
-                            }
-                        }
-                    } else {
-                        commitCheckpoint(null).also { withContext(NonCancellable) { handle.closeBridge() } }
-                    }
-                } catch (failure: Exception) {
-                    withContext(NonCancellable) { failure.suppressCleanup { handle.closeBridge() } }
-                    if (failure !is AcpAttachFailure &&
-                        !failure.isProviderWriteOwnershipLost() &&
-                        AcpBridgeHandle.isDisconnectError(failure)
-                    ) throw RecoverableTurnInterruptionException(
-                        "ACP disconnected during compaction: ${failure.acpDiagnostic()}", failure,
-                    )
-                    throw failure
-                }
-                if (committed != null) return@withBridgeChecked committed
-
-                val missing = checkNotNull(hotMissingOutcome)
-                val failureReason = missing.failure.acpDiagnostic()
-                val decision = decideAcpBoundedRecovery(
-                    previousState = initialRecoveryState,
-                    observedRealProgressInAttempt = false,
-                    reason = failureReason,
+            val client = resolveClient(key)
+            val expectedGeneration = requireExpectedGeneration(client, null)
+            var hotMissingOutcome: NativeCompactOutcome.HotExternalMissing? = null
+            var heldForCompact: HeldLocalAcpSession? = null
+            var retireCompact = false
+            val committed = try {
+                host.requireActiveTurn()
+                val activity = AttachRecoveryActivity(
+                    client = client,
+                    timeSource = timeSource,
+                    isAgy = isAgyCommand(client.command),
                 )
-                val retryCommit = decision.toRetryCommit(compactScope)
-                var ownershipLoss: Exception? = null
-                withContext(NonCancellable) {
-                    try {
-                        if (retryCommit != null) {
-                            try {
-                                host.append(listOf(retryCommit))
-                            } catch (persistError: Exception) {
-                                if (persistError.isWriteFenceLoss()) {
-                                    ownershipLoss = persistError
-                                } else {
-                                    val reconciled = try {
-                                        val latest = host.storage.readAcpScopedRecoveryState(
-                                            host.currentFrontier(),
-                                            compactScope,
-                                        )
-                                        latest.attempt == retryCommit.attempt && latest.lastReason == retryCommit.message
-                                    } catch (_: Exception) {
-                                        false
-                                    }
-                                    if (!reconciled) {
-                                        missing.failure.addSuppressedIfSafe(persistError)
-                                    }
-                                }
-                            }
+                val (attached, held) = attachWithRecovery(
+                    host = host,
+                    client = client,
+                    expectedGeneration = expectedGeneration,
+                    settings = settings,
+                    expectedExternalSessionId = active.externalSessionId,
+                    historyPrompt = null,
+                    systemPromptAppend = systemPromptAppend,
+                    checkPreemption = false,
+                    activity = activity,
+                    operation = "compact",
+                ) ?: error("Compaction attach unexpectedly deferred.")
+                heldForCompact = held
+                if (attached is AcpAttachResult.ExternalMissing) {
+                    attached.logMissing()
+                    attached.keepCause {
+                        commitCheckpoint(null, invalidationReason = ExternalMissing)
+                    }
+                } else if (held != null && held.nativeCompact) {
+                    currentCoroutineContext().ensureActive()
+                    host.requireActiveTurn()
+                    requireExpectedGeneration(client, expectedGeneration)
+                    val watermark = active.lastDispatchedCommitIndex ?: frontier.mainTrackIndex
+                    val compactIntent = AcpPromptCommitIntent(
+                        revertClock = frontier.revertClock.value,
+                        turnClock = frontier.turnClock.value,
+                        mainTrackIndex = frontier.mainTrackIndex,
+                        lastDispatchedCommitIndex = watermark.coerceIn(0L, frontier.mainTrackIndex),
+                        rollbackTargetWatermark = watermark.coerceIn(0L, frontier.mainTrackIndex),
+                    )
+                    val compactCommit = AcpPromptCommit(compactIntent, frontier.mainTrackIndex + 1L, 0)
+                    val compactOutcome = try {
+                        NativeCompactOutcome.Completed(
+                            adapter.executeNativeCompact(
+                                binding = held.binding,
+                                commitIntent = compactIntent,
+                                commit = compactCommit,
+                                onConfigObserved = { options ->
+                                    held.configOptions = options
+                                    adapter.publishConfig(held)
+                                },
+                            ),
+                        )
+                    } catch (rpcFailure: AcpRpcException) {
+                        if (rpcFailure.isExternalSessionMissing()) {
+                            NativeCompactOutcome.HotExternalMissing(held.binding, rpcFailure)
+                        } else {
+                            throw rpcFailure
                         }
-                    } finally {
-                        missing.failure.suppressCleanup {
-                            handle.closeAttachmentIfMatches(
-                                expectedIdentity = missing.attachedIdentity,
-                                planned = true,
-                                urgent = true,
-                            )
+                    }
+                    when (compactOutcome) {
+                        is NativeCompactOutcome.Completed -> {
+                            check(compactOutcome.result.stopReason == "end_turn") {
+                                "ACP /compact stopped with reason: ${compactOutcome.result.stopReason.withoutNul()}"
+                            }
+                            commitCheckpoint(active, compactOutcome.result.usage)
+                        }
+                        is NativeCompactOutcome.HotExternalMissing -> {
+                            hotMissingOutcome = compactOutcome
+                            retireCompact = true
+                            null
+                        }
+                    }
+                } else {
+                    retireCompact = true
+                    commitCheckpoint(null)
+                }
+            } catch (failure: Exception) {
+                retireCompact = true
+                if (failure !is AcpAttachFailure &&
+                    !failure.isProviderWriteOwnershipLost() &&
+                    AcpProviderSupport.isDisconnectError(failure)
+                ) throw RecoverableTurnInterruptionException(
+                    "ACP disconnected during compaction: ${failure.acpDiagnostic()}", failure,
+                )
+                throw failure
+            } finally {
+                heldForCompact?.let { held ->
+                    withContext(NonCancellable) {
+                        adapter.release(held.binding, retireAfterUse = retireCompact)
+                        adapter.clearSettledCall(held.binding.call)
+                    }
+                }
+            }
+            if (committed != null) return committed
+
+            val missing = checkNotNull(hotMissingOutcome)
+            val failureReason = missing.failure.acpDiagnostic()
+            val decision = decideAcpBoundedRecovery(
+                previousState = initialRecoveryState,
+                observedRealProgressInAttempt = false,
+                reason = failureReason,
+            )
+            val retryCommit = decision.toRetryCommit(compactScope)
+            var ownershipLoss: Exception? = null
+            withContext(NonCancellable) {
+                if (retryCommit != null) {
+                    try {
+                        host.append(listOf(retryCommit))
+                    } catch (persistError: Exception) {
+                        if (persistError.isWriteFenceLoss()) {
+                            ownershipLoss = persistError
+                        } else {
+                            val reconciled = try {
+                                val latest = host.storage.readAcpScopedRecoveryState(
+                                    host.currentFrontier(),
+                                    compactScope,
+                                )
+                                latest.attempt == retryCommit.attempt && latest.lastReason == retryCommit.message
+                            } catch (_: Exception) {
+                                false
+                            }
+                            if (!reconciled) {
+                                missing.failure.addSuppressedIfSafe(persistError)
+                            }
                         }
                     }
                 }
-                ownershipLoss?.let { throw it }
-                when (decision) {
-                    is AcpBoundedRecoveryDecision.Recover ->
-                        throw RecoverableTurnInterruptionException(decision.reason, missing.failure)
-                    is AcpBoundedRecoveryDecision.Exhausted ->
-                        throw IllegalStateException(decision.reason, missing.failure)
-                }
+            }
+            ownershipLoss?.let { throw it }
+            when (decision) {
+                is AcpBoundedRecoveryDecision.Recover ->
+                    throw RecoverableTurnInterruptionException(decision.reason, missing.failure)
+                is AcpBoundedRecoveryDecision.Exhausted ->
+                    throw IllegalStateException(decision.reason, missing.failure)
             }
         } catch (failure: Exception) {
             throw failure
@@ -2759,7 +2996,7 @@ private fun AcpAttachResult.ExternalMissing.logMissing() {
 }
 
 private fun Exception.isExternalSessionMissing(): Boolean =
-    this is AcpRpcException && AcpBridgeHandle.isExternalMissingError(this)
+    this is AcpRpcException && isExternalMissingError()
 
 private fun Throwable.acpDiagnostic(): String = formatMcpDiagnostic(this).withoutNul()
 

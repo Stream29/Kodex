@@ -29,6 +29,7 @@ private class ComposeMcpDialogs(
     override fun Editor(
         editor: McpSettingsDialog.Editing,
         environments: List<EnvironmentDescriptor>,
+        isReadOnly: () -> Boolean,
         onDraftChange: ((McpEditorDraft) -> McpEditorDraft) -> Unit,
         onDismiss: () -> Unit,
         onSave: () -> Unit,
@@ -37,6 +38,7 @@ private class ComposeMcpDialogs(
             editor,
             rememberComposeSettingsRenderer(),
             environments,
+            isReadOnly,
             onDraftChange,
             onDismiss,
             onSave,

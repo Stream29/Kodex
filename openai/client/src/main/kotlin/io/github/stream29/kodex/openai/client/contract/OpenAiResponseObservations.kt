@@ -27,9 +27,12 @@ public data class ObservedResponseCompletion(
     public val ttftNanoseconds: Long? = null,
     /** Server-reported counts of stripped reasoning items by bounded reason (`null` if unreported). */
     public val reasoningRemovals: Map<String, Long>? = null,
+    /** Successful attempt: send invocation to receipt of response.completed. */
+    public val totalElapsedNanoseconds: Long? = null,
 ) {
     init {
         require(ttftNanoseconds == null || ttftNanoseconds > 0) { "ttftNanoseconds must be positive." }
+        require(totalElapsedNanoseconds == null || totalElapsedNanoseconds > 0)
     }
 }
 

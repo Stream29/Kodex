@@ -3,7 +3,9 @@ package io.github.stream29.kodex.app.backend.persistence
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.agentruntime.contract.AcpBridgeRegistry
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.postgres.CatalogHintKeys
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
+import io.github.stream29.kodex.scheduler.postgres.hintCatalogAfterCommit
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.agentturn.contract.TurnStore
 import io.github.stream29.kodex.agentturn.redis.RedisTurnStoreHandle
@@ -13,8 +15,6 @@ import io.github.stream29.kodex.auth.RemovalFence
 import io.github.stream29.kodex.eventbus.contract.DynamicEventBody
 import io.github.stream29.kodex.eventbus.contract.DynamicEventRecordPayload
 import io.github.stream29.kodex.eventbus.postgres.PostgresEventLedger
-import io.github.stream29.kodex.eventbus.postgres.pgNotifyChannel
-import io.github.stream29.kodex.eventbus.postgres.sessionCatalogChannel
 import java.time.ZoneOffset
 import kotlin.time.Clock
 import kotlin.time.Duration.Companion.seconds
@@ -33,7 +33,7 @@ public class CloudMembershipRuntime(
     private val turns: TurnStore,
     private val credentials: AgentCliCredentialRegistry,
     private val bridges: AcpBridgeRegistry,
-    private val catalog: PostgresUnifiedSessionCatalog,
+    private val refreshCatalog: suspend () -> Unit,
     private val disconnectRevoked: suspend () -> Unit,
 ) : MembershipRuntime, MemberDeletionEffects {
     // A competing recovery must not delete the account and allow reuse of its ID between
@@ -94,13 +94,13 @@ public class CloudMembershipRuntime(
     override fun settle(
         tx: JdbcTransaction, fence: RemovalFence, agents: Set<AgentId>, pendingTargets: List<String>,
     ): suspend () -> Unit {
-        val ledger = PostgresEventLedger(tx, database.schema, fence.owner.tenantId)
+        val ledger = PostgresEventLedger(tx, fence.owner.tenantId)
         val deleted = DynamicEventRecordPayload(body = DynamicEventBody.TargetDeleted)
         val now = Clock.System.now()
         for (target in pendingTargets) check(ledger.emit(target, deleted, now))
-        tx.pgNotifyChannel(sessionCatalogChannel(database.schema))
+        tx.hintCatalogAfterCommit(CatalogHintKeys.memberRemoved(fence.owner.tenantId, fence.owner.userId))
         return {
-            catalog.bumpChangesNonce()
+            refreshCatalog()
             for (agent in agents) {
                 try {
                     withTimeout(2.seconds) { (turns as? RedisTurnStoreHandle)?.clearDeletedAgentWork(agent) }

@@ -29,7 +29,6 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
-import javax.sql.DataSource
 import kotlin.time.Duration
 
 private val logger = KotlinLogging.logger {}
@@ -37,24 +36,15 @@ private const val ExpiredBatchSize = 64
 
 internal class PostgresEngine(
     private val transactions: PgTransactionRunner,
-    connections: DataSource,
-    schema: String,
     private val options: EngineOptions,
     private val diagnostics: (SchedulerDiagnostic) -> Unit,
     private val externalWakeups: Flow<Unit>?,
     private val handlers: HandlerRegistry,
 ) : SchedulerEngine {
     private val running = AtomicBoolean()
-    private val listener = if (externalWakeups == null) {
-        SchedulerListener(connections, schema, options.rescan) {
-            report(SchedulerDiagnostic.ListenerStatusChanged(it))
-        }
-    } else {
-        null
-    }
     private val externalStatus = MutableStateFlow(SchedulerListenerStatus.Stopped)
     val listenerStatus: StateFlow<SchedulerListenerStatus>
-        get() = listener?.status ?: externalStatus.asStateFlow()
+        get() = externalStatus.asStateFlow()
 
     override suspend fun run() {
         check(running.compareAndSet(false, true)) { "This scheduler is already running" }
@@ -63,11 +53,7 @@ internal class PostgresEngine(
                 Channel<Unit>(Channel.CONFLATED).useWakeups { wakeups ->
                     val inFlight = AtomicInteger()
                     val listening = launch {
-                        if (listener != null) {
-                            listener.run { wakeups.trySend(Unit) }
-                        } else {
-                            runExternalWakeups(requireNotNull(externalWakeups)) { wakeups.trySend(Unit) }
-                        }
+                        runExternalWakeups(externalWakeups) { wakeups.trySend(Unit) }
                     }
                     try {
                         var expiredFirst = true
@@ -178,11 +164,18 @@ internal class PostgresEngine(
         }
     }
 
-    private suspend fun runExternalWakeups(source: Flow<Unit>, wake: () -> Unit) {
+    private suspend fun runExternalWakeups(source: Flow<Unit>?, wake: () -> Unit) {
         try {
-            updateExternalStatus(SchedulerListenerStatus.External)
-            wake()
-            source.collect { wake() }
+            if (source != null) {
+                updateExternalStatus(SchedulerListenerStatus.External)
+                wake()
+                try {
+                    source.collect { wake() }
+                } catch (_: Exception) {
+                    currentCoroutineContext().ensureActive()
+                    logger.warn { "External scheduler wakeups interrupted; periodic scans continue." }
+                }
+            }
             updateExternalStatus(SchedulerListenerStatus.Polling)
             awaitCancellation()
         } finally {

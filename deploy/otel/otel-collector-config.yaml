@@ -36,8 +36,11 @@ processors:
         - 'resource.attributes["service.name"] != "kodex-cloud-backend"'
         - 'resource.attributes["service.role"] != nil and (not IsString(resource.attributes["service.role"]) or not IsMatch(resource.attributes["service.role"], "^(api|worker|all)$"))'
         - >-
-          not IsMatch(name, "^(kodex[.](provider[.]attempt[.]duration|provider[.]attempts|model[.]calls|turns|telemetry[.]dropped|http[.]server[.]requests|http[.]server[.]completions|agents[.]running|agents[.]observed_at|telemetry[.]heartbeat|sse[.]handshake_to_first_business_frame|sse[.]connection[.]duration|turn[.]enqueue[.]wait|turn[.]execution[.]duration|profiling[.](last_bucket_end|bucket_samples|bucket_weight|push_status|dropped|queue_depth)))$")
+          not IsMatch(name, "^(kodex[.](provider[.]attempt[.]duration|provider[.]attempts|model[.]calls|turns|web_push[.]events|telemetry[.]dropped|http[.]server[.]requests|http[.]server[.]completions|agents[.]running|agents[.]observed_at|capacity[.](database|agent_commits|observed_at)|telemetry[.]heartbeat|sse[.]handshake_to_first_business_frame|sse[.]connection[.]duration|turn[.]enqueue[.]wait|turn[.]execution[.]duration|profiling[.](last_bucket_end|bucket_samples|bucket_weight|push_status|dropped|queue_depth)))$")
       datapoint:
+        - >-
+          metric.name == "kodex.web_push.events" and
+          (not IsString(attributes["outcome"]) or not IsMatch(attributes["outcome"], "^(ok|http_404|http_410|http_4xx|http_5xx|other_response|timeout|proxy_error|tls_error|network_error|local_error|queue_full|prepare_error|expire_error)$"))
         - >-
           IsMatch(metric.name, "^kodex[.]profiling[.](bucket_samples|push_status)$") and
           (not IsString(attributes["profile_type"]) or not IsMatch(attributes["profile_type"], "^(exec|alloc)$"))
@@ -85,6 +88,8 @@ processors:
       - context: datapoint
         statements:
           - keep_keys(attributes, ["provider", "model", "operation", "outcome", "stage", "http.status_code", "error.code", "route", "method", "status_code", "termination_reason", "signal", "request_class"]) where not IsMatch(metric.name, "^kodex[.]profiling[.]")
+          - keep_keys(attributes, ["outcome"]) where metric.name == "kodex.web_push.events"
+          - keep_keys(attributes, []) where IsMatch(metric.name, "^kodex[.]capacity[.](database|agent_commits|observed_at)$")
           - keep_keys(attributes, []) where IsMatch(metric.name, "^kodex[.]profiling[.](last_bucket_end|queue_depth)$")
           - keep_keys(attributes, ["profile_type"]) where IsMatch(metric.name, "^kodex[.]profiling[.](bucket_samples|bucket_weight)$")
           - keep_keys(attributes, ["profile_type", "status"]) where metric.name == "kodex.profiling.push_status"

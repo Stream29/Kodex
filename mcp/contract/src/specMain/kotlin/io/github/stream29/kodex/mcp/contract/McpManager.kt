@@ -58,6 +58,7 @@ public data class McpManagedServerState(
     @EncodeDefault(EncodeDefault.Mode.NEVER) public val serverId: String? = null,
     @EncodeDefault(EncodeDefault.Mode.NEVER) public val owner: ResourceOwner? = null,
     @EncodeDefault(EncodeDefault.Mode.NEVER) public val readOnly: Boolean = false,
+    @EncodeDefault(EncodeDefault.Mode.NEVER) public val editGeneration: Long? = null,
 ) {
     init {
         require(serverName.isNotBlank()) { "An MCP server name must not be blank." }

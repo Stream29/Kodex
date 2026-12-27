@@ -114,12 +114,11 @@ internal fun subagentAskWakeup(
 }
 
 internal fun JdbcTransaction.enqueueSubagentAskInTx(
-    schema: String,
     child: LockedAgentMetadata,
     askId: AskId,
     epoch: RevertClock,
     timestamp: Instant,
 ) {
     val wakeup = subagentAskWakeup(child, askId, epoch, timestamp) ?: return
-    PostgresEventLedger(this, schema).enqueueDirectWakeup(wakeup.agentId, wakeup.command, wakeup.createdAt)
+    PostgresEventLedger(this).enqueueDirectWakeup(wakeup.agentId, wakeup.command, wakeup.createdAt)
 }

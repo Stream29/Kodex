@@ -54,7 +54,7 @@ public class ProviderCatalogAndUsage internal constructor(
             requireProviderLocked(providerId) to manager.catalogManager.storeOrNull(providerId)
         }
         record.owner.requireProviderWriter(caller)
-        manager.repository.requireWritableProvider(caller, record.owner, providerId, record.generation)
+        manager.repository.requireWritableProvider(caller, record)
         return refreshModelCatalog(providerId, store)
     }
 
@@ -155,7 +155,7 @@ public class ProviderCatalogAndUsage internal constructor(
                 }
                 record to current.store
             }
-            manager.repository.requireWritableProvider(caller, record.owner, providerId, record.generation)
+            manager.repository.requireWritableProvider(caller, record)
             try {
                 store.consumeReset(creditId)
             } catch (failure: CodexUsageResetNotAvailableException) {

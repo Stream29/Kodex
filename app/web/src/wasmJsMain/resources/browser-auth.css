@@ -251,3 +251,56 @@ html, body, #kodex-app {
     outline: 2px solid light-dark(#2E5DA8, #AEC6FF);
     outline-offset: 2px;
 }
+
+#device-approval button[value="approve"] {
+    background: light-dark(#2E5DA8, #AEC6FF);
+    color: light-dark(#FFFFFF, #002E69);
+    border-color: transparent;
+    font-weight: 600;
+}
+
+#device-approval button[value="approve"]:hover:not(:disabled) {
+    background: light-dark(#264E8E, #C1D3FF);
+}
+
+#device-approval button[value="approve"]:active:not(:disabled) {
+    background: light-dark(#1E3F75, #97B5FA);
+}
+
+#device-approval button[value="deny"] {
+    background: transparent;
+    color: light-dark(#2E5DA8, #AEC6FF);
+    border-color: light-dark(#74777F, #8E9099);
+    font-weight: 600;
+}
+
+#device-approval button[value="deny"]:hover:not(:disabled) {
+    background: light-dark(rgba(46, 93, 168, 0.08), rgba(174, 198, 255, 0.08));
+    border-color: light-dark(#2E5DA8, #AEC6FF);
+}
+
+#device-approval button[value="deny"]:active:not(:disabled) {
+    background: light-dark(rgba(46, 93, 168, 0.14), rgba(174, 198, 255, 0.16));
+    border-color: light-dark(#2E5DA8, #AEC6FF);
+}
+
+#device-approval button[value="approve"]:disabled {
+    background: light-dark(rgba(25, 28, 32, 0.12), rgba(225, 226, 233, 0.12));
+    color: light-dark(rgba(25, 28, 32, 0.38), rgba(225, 226, 233, 0.38));
+    border-color: transparent;
+}
+
+#device-approval button[value="deny"]:disabled {
+    background: transparent;
+    color: light-dark(rgba(25, 28, 32, 0.38), rgba(225, 226, 233, 0.38));
+    border-color: light-dark(rgba(25, 28, 32, 0.12), rgba(225, 226, 233, 0.12));
+}
+
+#device-approval button:disabled {
+    cursor: not-allowed;
+}
+
+#device-approval button:focus-visible {
+    outline: 2px solid light-dark(#2E5DA8, #AEC6FF);
+    outline-offset: 2px;
+}

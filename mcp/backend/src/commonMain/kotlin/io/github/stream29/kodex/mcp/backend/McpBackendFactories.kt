@@ -10,18 +10,39 @@ import io.github.stream29.kodex.mcp.contract.McpOAuthPendingContext
 import io.github.stream29.kodex.mcp.contract.McpOAuthTokenRefresher
 import io.github.stream29.kodex.mcp.contract.McpOperationRejected
 import io.github.stream29.kodex.mcp.contract.McpRefreshCoordinator
+import io.github.stream29.kodex.mcp.contract.McpServerConfiguration
 import io.github.stream29.kodex.mcp.contract.McpService
 import io.github.stream29.kodex.mcp.contract.McpSettings
 import io.github.stream29.kodex.mcp.contract.PreparedMcpOAuthLogin
 import io.github.stream29.kodex.mcp.impl.DefaultMcpOAuthClient
+import io.github.stream29.kodex.mcp.impl.McpAuthenticationBlockedClient
 import io.github.stream29.kodex.mcp.impl.McpClientImpl
 import io.github.stream29.kodex.mcp.impl.McpManagerImpl
 import io.github.stream29.kodex.mcp.impl.McpServiceImpl
+import io.github.stream29.kodex.mcp.impl.sameHttpConnection
 import io.github.stream29.kodex.utils.shellclient.HostShellClient
 import io.ktor.client.HttpClient
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.io.files.Path
+
+public actual val McpClient.httpBinding: McpHttpBinding?
+    get() = when (this) {
+        is McpClientImpl -> creationBinding
+        is McpAuthenticationBlockedClient -> creationBinding
+        else -> null
+    }
+
+public actual val McpClient.isHttpClient: Boolean
+    get() = when (this) {
+        is McpClientImpl -> !isStdio
+        is McpAuthenticationBlockedClient -> true
+        else -> false
+    }
+
+public actual fun McpServerConfiguration.StreamableHttp.sameConnectionAs(
+    other: McpServerConfiguration.StreamableHttp,
+): Boolean = sameHttpConnection(this, other)
 
 public actual fun CoroutineScope.createMcpManager(
     store: McpConfigurationStore,

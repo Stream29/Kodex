@@ -9,6 +9,7 @@ import io.github.stream29.kodex.agentsession.contract.StoredAgent
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.identity.UserContext
 import io.github.stream29.kodex.identity.currentUser
+import io.github.stream29.kodex.scheduler.postgres.hintCatalogAfterCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
@@ -107,8 +108,11 @@ internal object PostgresAgentRecords {
             it[cwdEnvironment] = cwd.environmentId
             it[cwdPath] = cwd.path
             it[AgentsTable.providerConfig] = providerConfig
+            it[catalogFrontier] = "empty"
         }
-        return AgentId(nextId)
+        return AgentId(nextId).also {
+            hintCatalogAfterCommit(CatalogHintKeys.rootLifecycle(it, 'd', 'a'))
+        }
     }
 
     fun JdbcTransaction.readRootName(rootAgentId: AgentId): String? =
@@ -198,6 +202,7 @@ internal object PostgresAgentRecords {
             it[AgentsTable.name] = name
         }
         check(updated == 1) { "Missing Agent $agentId." }
+        hintCatalogAfterCommit(CatalogHintKeys.agentName(agentId))
     }
 
     fun JdbcTransaction.setDefaultRootName(
@@ -208,13 +213,15 @@ internal object PostgresAgentRecords {
         acquireSessionTreeSharedLock(rootAgentId)
         if (!lockAgent(rootAgentId) || get(rootAgentId)?.let { it.parentAgentId == null } != true) return false
         val trimmedName = CustomFunction("btrim", TextColumnType(), AgentsTable.name)
-        return AgentsTable.update({
+        val updated = AgentsTable.update({
             tenantAgent(rootAgentId) and
                 (AgentsTable.revertClock eq expectedRevertClock.value) and
                 (AgentsTable.name.isNull() or (trimmedName eq ""))
         }) {
             it[AgentsTable.name] = name
         } != 0
+        if (updated) hintCatalogAfterCommit(CatalogHintKeys.agentName(rootAgentId))
+        return updated
     }
 
     fun JdbcTransaction.lockAgentForChildInsert(parentAgentId: AgentId): Pair<StoredAgent, RevertClock>? {
@@ -258,8 +265,11 @@ internal object PostgresAgentRecords {
             it[cwdEnvironment] = cwd.environmentId
             it[cwdPath] = cwd.path
             it[AgentsTable.providerConfig] = providerConfig
+            it[catalogFrontier] = null
         }.single()
         val child = row.toStoredAgent(parentRootId)
+        hintCatalogAfterCommit(CatalogHintKeys.agentHistory(child.agentId))
+        hintCatalogAfterCommit(CatalogHintKeys.agentWorkspace(child.agentId))
         return child to RevertClock(row[AgentsTable.revertClock])
     }
 

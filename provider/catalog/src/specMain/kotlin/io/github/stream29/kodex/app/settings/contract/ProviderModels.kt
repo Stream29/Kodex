@@ -148,7 +148,6 @@ public data class ProviderSummary(
     public val health: ProviderHealth = ProviderHealth.Active,
     public val lastError: String? = null,
     public val lastRefreshAt: Instant? = null,
-    public val generation: Long = 0L,
     public val updatedAt: Instant,
     public val geminiStore: Boolean? = null,
     @EncodeDefault(EncodeDefault.Mode.NEVER) public val owner: ResourceOwner? = null,
@@ -162,7 +161,6 @@ public data class ProviderSummary(
         require(imageModel == null || imageModel.isNotBlank()) { "Provider imageModel must be null or non-blank." }
         require(accountId == null || accountId.isNotBlank()) { "Provider accountId must be null or non-blank." }
         require(email == null || email.isNotBlank()) { "Provider email must be null or non-blank." }
-        require(generation >= 0L) { "Provider generation must be non-negative." }
     }
 }
 
@@ -332,8 +330,6 @@ public data class ProviderImageModelPatch(
 @Serializable
 public data class UpsertApiKeyProviderRequest(
     public val id: String? = null,
-    /** Required when updating an existing provider (`id != null`) for optimistic CAS concurrency. */
-    public val expectedGeneration: Long? = null,
     public val label: String,
     public val protocol: ProviderProtocol = ProviderProtocol.CodexApi,
     public val baseUrl: String? = null,
@@ -352,12 +348,6 @@ public data class UpsertApiKeyProviderRequest(
 ) {
     init {
         require(id == null || id.isNotBlank()) { "Provider id must be null or non-blank." }
-        require(expectedGeneration == null || expectedGeneration >= 0L) {
-            "Provider expectedGeneration must be non-negative."
-        }
-        require(id == null || expectedGeneration != null) {
-            "Updating an existing API key provider requires expectedGeneration."
-        }
         require(label.isNotBlank()) { "Provider label must not be blank." }
         require(protocol.isApiKey) { "An API key protocol is required." }
         require(!(baseUrl ?: protocol.defaultBaseUrl).isNullOrBlank()) { "Provider baseUrl must not be blank." }
@@ -377,12 +367,11 @@ public data class UpsertApiKeyProviderRequest(
     override fun toString(): String = "UpsertApiKeyProviderRequest(id=$id, protocol=$protocol)"
 }
 
-/** Request to update mutable configuration of an existing provider with CAS. */
+/** G91 replaces each supplied field as a whole; null leaves the stored field unchanged. */
 @OptIn(ExperimentalSerializationApi::class)
 @Serializable
 public data class UpdateProviderRequest(
     public val id: String,
-    public val expectedGeneration: Long,
     public val label: String? = null,
     public val baseUrl: String? = null,
     public val apiKey: String? = null,
@@ -396,7 +385,6 @@ public data class UpdateProviderRequest(
 ) {
     init {
         require(id.isNotBlank()) { "Provider id must not be blank." }
-        require(expectedGeneration >= 0L) { "Provider expectedGeneration must be non-negative." }
         require(label == null || label.isNotBlank()) { "Provider label must be null or non-blank." }
         require(baseUrl == null || baseUrl.isNotBlank()) { "Provider baseUrl must be null or non-blank." }
         require(capabilities == null || capabilities.isNotEmpty()) { "Provider capabilities must not be empty." }
@@ -405,7 +393,7 @@ public data class UpdateProviderRequest(
         modelOverrides?.let(::validateModelOverrideRules)
     }
 
-    override fun toString(): String = "UpdateProviderRequest(id=$id, expectedGeneration=$expectedGeneration)"
+    override fun toString(): String = "UpdateProviderRequest(id=$id)"
 }
 
 /** Result of testing a provider's `/models` endpoint connectivity. */

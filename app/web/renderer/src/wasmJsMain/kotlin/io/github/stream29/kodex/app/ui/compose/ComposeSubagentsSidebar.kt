@@ -19,6 +19,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.app.web.renderer.ui.success
 import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.SubagentMainStatus
 import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.SubagentRow
 import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.SubagentsSidebarState
@@ -133,7 +134,7 @@ private fun SubagentHeadline(row: SubagentRow, time: String?) {
             }
             Box { row.mainStatus?.let { SubagentStatus(it) } }
             Box {
-                if (time != null) Text(time, style = type.bodySmall, color = colors.outline, maxLines = 1)
+                if (time != null) Text(time, style = type.bodySmall, color = colors.onSurfaceVariant, maxLines = 1)
             }
         },
     ) { children, constraints ->
@@ -168,7 +169,7 @@ private fun SubagentStatus(status: SubagentMainStatus) {
     val colors = MaterialTheme.colorScheme
     val color = when (status) {
         SubagentMainStatus.Running -> colors.primary
-        SubagentMainStatus.Success -> if (colors.surface.luminance() < 0.5f) Color(0xFF91D5AB) else Color(0xFF34724C)
+        SubagentMainStatus.Success -> colors.success
         SubagentMainStatus.Failed -> colors.error
         SubagentMainStatus.Cancelled -> colors.outline
         SubagentMainStatus.Completed -> colors.onSurfaceVariant

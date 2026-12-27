@@ -19,6 +19,7 @@ import io.github.stream29.kodex.cli.server.contract.singleLineCliSummary
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.identity.ResourceOwner
 import io.github.stream29.kodex.identity.ResourceScope
+import io.github.stream29.kodex.rpc.contract.http.ResourceRef
 import io.github.stream29.kodex.mcp.contract.*
 import io.github.stream29.kodex.openai.*
 import io.github.stream29.kodex.rpc.models.*
@@ -173,6 +174,14 @@ private fun CliHandlers.registerAcpCommands(backend: CliCoreBackend) {
             put("deleted", deleted)
         })
     }
+
+    command(CliCommandId.AcpClientTransferScope) { args ->
+        val id = args.option("--id")!!.trim().also { if (it.isEmpty()) cliUsage("ACP client profile ID must not be blank.") }
+        val targetScope = args.requiredTargetScope()
+        val ref = ResourceRef.AcpClient(id)
+        val owner = backend.transferResourceScope(ref, targetScope)
+        cliJson(CliResourceScopeTransferOutput.serializer(), CliResourceScopeTransferOutput(ref, owner))
+    }
 }
 
 // --- MCP (non-OAuth; T17b registers `mcp login` and OAuth `mcp add --oauth`) ---
@@ -288,6 +297,14 @@ private fun CliHandlers.registerMcpCommands(backend: CliCoreBackend) {
         backend.logoutMcpServer(name, args.writeScope)
         cliJson(CliMcpLogoutOutput.serializer(), CliMcpLogoutOutput(name = name, loggedOut = true))
     }
+
+    command(CliCommandId.McpTransferScope) { args ->
+        val name = args.mcpServerNameOperand()
+        val targetScope = args.requiredTargetScope()
+        val ref = ResourceRef.McpServer(name)
+        val owner = backend.transferResourceScope(ref, targetScope)
+        cliJson(CliResourceScopeTransferOutput.serializer(), CliResourceScopeTransferOutput(ref, owner))
+    }
 }
 
 internal fun parseMcpHeaders(entries: List<String>): Map<String, McpSecretDraft> = buildMap {
@@ -390,7 +407,6 @@ private fun CliHandlers.registerProviderCommands(backend: CliCoreBackend) {
                 scope = args.writeScope,
                 protocol = protocol,
                 id = null,
-                expectedGeneration = null,
                 label = label,
                 baseUrl = baseUrl,
                 apiKey = secret,
@@ -479,13 +495,6 @@ private fun CliHandlers.registerProviderCommands(backend: CliCoreBackend) {
         val geminiStore = args.option("--store")?.let {
             it.toBooleanStrictOrNull() ?: cliUsage("--store must be true or false.")
         }
-        val explicitGeneration = args.option("--expected-generation")?.let { raw ->
-            raw.trim().toLongOrNull()?.takeIf { it >= 0L }
-                ?: cliUsage("Invalid --expected-generation '$raw': expected a non-negative integer.")
-        }
-        val expectedGeneration = explicitGeneration
-            ?: backend.listProviders().firstOrNull { it.id == providerId }?.generation
-            ?: rejectBusiness(BusinessErrorCode.CREDENTIAL_NOT_FOUND)
         val secret = args.textInput("--api-key")?.trim()?.also {
             if (it.isEmpty()) cliUsage("API key must not be blank.")
         }
@@ -493,7 +502,6 @@ private fun CliHandlers.registerProviderCommands(backend: CliCoreBackend) {
             UpdateProviderRequest(
                 scope = args.writeScope,
                 id = providerId,
-                expectedGeneration = expectedGeneration,
                 label = label,
                 baseUrl = baseUrl,
                 apiKey = secret,
@@ -512,6 +520,14 @@ private fun CliHandlers.registerProviderCommands(backend: CliCoreBackend) {
         val providerId = args.positionals.single().trim().also { if (it.isEmpty()) cliUsage("Provider ID must not be blank.") }
         val deleted = backend.deleteProvider(providerId, args.writeScope)
         cliJson(CliProviderDeleteOutput.serializer(), CliProviderDeleteOutput(providerId = providerId, deleted = deleted))
+    }
+
+    command(CliCommandId.ProviderTransferScope) { args ->
+        val providerId = args.positionals.single().trim().also { if (it.isEmpty()) cliUsage("Provider ID must not be blank.") }
+        val targetScope = args.requiredTargetScope()
+        val ref = ResourceRef.Provider(providerId)
+        val owner = backend.transferResourceScope(ref, targetScope)
+        cliJson(CliResourceScopeTransferOutput.serializer(), CliResourceScopeTransferOutput(ref, owner))
     }
 
     command(CliCommandId.ProviderTest) { args ->
@@ -564,6 +580,10 @@ private fun CliHandlers.registerProviderCommands(backend: CliCoreBackend) {
         cliJson(ModelCatalogRefreshResult.serializer(), backend.refreshProviderModelCatalog(providerId, args.writeScope))
     }
 }
+
+private fun CliArguments.requiredTargetScope(): ResourceScope =
+    CliScope.parse(option("--target-scope"), settingsRead = false)?.owner
+        ?: cliUsage("--target-scope must be user or tenant.")
 
 private fun parseProviderCapability(raw: String): ProviderCapability = when (raw.trim().lowercase()) {
     "llm" -> ProviderCapability.Llm

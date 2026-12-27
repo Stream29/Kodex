@@ -1,0 +1,125 @@
+# Optional single-node profile. Keep this group ordered: input identity, validity,
+# watermarks, then stable per-domain signals. Never derive expectations from up.
+groups:
+  - name: kodex-capacity
+    interval: 15s
+    rules:
+      - record: kodex:capacity:expected
+        labels: {domain: fs}
+        expr: vector(1)
+      - record: kodex:capacity:expected
+        labels: {domain: pg}
+        expr: vector(1)
+
+      # Require exactly one target per job. A failed scrape or
+      # a stopped scrape loop cannot inherit a previous target's timestamp.
+      - record: kodex:capacity:scrape
+        expr: |
+          timestamp(up{job=~"kodex-probe|kodex-otel"}) and (up == 1)
+          and (timestamp(up) <= time()) and (timestamp(up) > time() - 45)
+          and on(job) (count by(job) (up) == 1)
+      - record: kodex:capacity:known
+        labels: {domain: fs}
+        expr: |
+          count(
+            kodex:capacity:scrape{job="kodex-probe"}
+            and (timestamp(kodex_capacity_fs_total_bytes) == kodex:capacity:scrape)
+            and (timestamp(kodex_capacity_fs_available_bytes) == kodex:capacity:scrape)
+            and (timestamp(kodex_capacity_fs_total_inodes) == kodex:capacity:scrape)
+            and (timestamp(kodex_capacity_fs_available_inodes) == kodex:capacity:scrape)
+            and (timestamp(kodex_capacity_fs_observed_at_seconds) == kodex:capacity:scrape)
+            and (kodex_capacity_fs_total_bytes > 0) and (kodex_capacity_fs_total_bytes < +Inf)
+            and (kodex_capacity_fs_available_bytes >= 0)
+            and (kodex_capacity_fs_available_bytes <= kodex_capacity_fs_total_bytes)
+            and (kodex_capacity_fs_total_inodes > 0) and (kodex_capacity_fs_total_inodes < +Inf)
+            and (kodex_capacity_fs_available_inodes >= 0)
+            and (kodex_capacity_fs_available_inodes <= kodex_capacity_fs_total_inodes)
+            and (kodex_capacity_fs_observed_at_seconds >= 0)
+            and (kodex_capacity_fs_observed_at_seconds <= time())
+            and (kodex_capacity_fs_observed_at_seconds > time() - 90)
+            and on() (count({job="kodex-probe",__name__=~"kodex_capacity_fs_((total|available)_(bytes|inodes)|observed_at_seconds)"}) == 5)
+          ) or vector(0)
+
+      # Look through the 3m exporter cache using the producer clock, not the
+      # scrape time. A second live identity blocks before we inspect its sizes.
+      - record: kodex:capacity:heartbeat
+        expr: |
+          last_over_time(kodex_telemetry_heartbeat_seconds{job="kodex-otel",service_role="worker",deployment_environment_name="production"}[60s])
+      - record: kodex:capacity:worker
+        expr: |
+          (kodex:capacity:heartbeat{service_instance_id!=""} > time() - 60)
+          and (kodex:capacity:heartbeat <= time())
+          and (kodex:capacity:heartbeat >= 0)
+          and (timestamp(kodex_telemetry_heartbeat_seconds{job="kodex-otel",service_role="worker",deployment_environment_name="production"})
+               == on(job,instance) group_left kodex:capacity:scrape)
+          and on() (count(kodex:capacity:heartbeat > time() - 60) == 1)
+          unless on() (kodex:capacity:heartbeat unless (kodex:capacity:heartbeat >= 0))
+      - record: kodex:capacity:database_bytes
+        expr: |
+          kodex_capacity_database_bytes{job="kodex-otel",service_role="worker",deployment_environment_name="production"}
+          and kodex:capacity:worker
+          and (timestamp(kodex_capacity_database_bytes) == on(job,instance) group_left kodex:capacity:scrape)
+          and (timestamp(kodex_capacity_agent_commits_bytes) == on(job,instance) group_left kodex:capacity:scrape)
+          and (timestamp(kodex_capacity_observed_at_seconds) == on(job,instance) group_left kodex:capacity:scrape)
+          and (kodex_capacity_observed_at_seconds >= 0)
+          and (kodex_capacity_observed_at_seconds <= time())
+          and (kodex_capacity_observed_at_seconds > time() - 180)
+          and (kodex_capacity_agent_commits_bytes >= 0) and (kodex_capacity_agent_commits_bytes < +Inf)
+          and (kodex_capacity_database_bytes >= 0) and (kodex_capacity_database_bytes < +Inf)
+          and on(service_instance_id) (
+            count by(service_instance_id) (
+              {job="kodex-otel",service_role="worker",deployment_environment_name="production",
+               __name__=~"kodex_capacity_(database_bytes|agent_commits_bytes|observed_at_seconds)"}
+            ) == 3
+          )
+      - record: kodex:capacity:known
+        labels: {domain: pg}
+        expr: count(kodex:capacity:database_bytes) or vector(0)
+
+      # Never add together a database, one of its relations and a shared disk.
+      - record: kodex:capacity:warning
+        labels: {domain: fs}
+        expr: |
+          count(
+            (kodex_capacity_fs_available_bytes{job="kodex-probe"} <= clamp_min(kodex_capacity_fs_total_bytes * 0.2, 64 * 1024^3)
+             or kodex_capacity_fs_available_inodes{job="kodex-probe"} <= kodex_capacity_fs_total_inodes * 0.2)
+            and on() (kodex:capacity:known{domain="fs"} == 1)
+          ) or vector(0)
+      - record: kodex:capacity:critical
+        labels: {domain: fs}
+        expr: |
+          count(
+            (kodex_capacity_fs_available_bytes{job="kodex-probe"} <= clamp_min(kodex_capacity_fs_total_bytes * 0.1, 32 * 1024^3)
+             or kodex_capacity_fs_available_inodes{job="kodex-probe"} <= kodex_capacity_fs_total_inodes * 0.1)
+            and on() (kodex:capacity:known{domain="fs"} == 1)
+          ) or vector(0)
+      - record: kodex:capacity:warning
+        labels: {domain: pg}
+        expr: count(kodex:capacity:database_bytes >= 48 * 1024^3) or vector(0)
+      - record: kodex:capacity:critical
+        labels: {domain: pg}
+        expr: count(kodex:capacity:database_bytes >= 60 * 1024^3) or vector(0)
+      - record: kodex:capacity:unknown
+        expr: |
+          kodex:capacity:expected
+          - ((kodex:capacity:known == 1) or (kodex:capacity:expected * 0))
+      - record: kodex:capacity:blocked
+        expr: |
+          kodex:capacity:expected
+          - (((kodex:capacity:known == 1) and (kodex:capacity:critical == 0))
+             or (kodex:capacity:expected * 0))
+      - alert: KodexCapacityWarning
+        expr: kodex:capacity:warning == 1
+        for: 5m
+        labels: {severity: warning}
+        annotations: {summary: "Capacity warning ({{ $labels.domain }}): freeze new heavy maintenance"}
+      - alert: KodexCapacityBlocked
+        expr: kodex:capacity:blocked == 1
+        for: 1m
+        labels: {severity: critical}
+        annotations: {summary: "Critical or unknown capacity ({{ $labels.domain }}): pause growth and migrations"}
+      - alert: KodexCapacityUnknown
+        expr: kodex:capacity:unknown == 1
+        for: 1m
+        labels: {severity: critical}
+        annotations: {summary: "Missing or inconsistent capacity ({{ $labels.domain }}): verify sources and clocks"}

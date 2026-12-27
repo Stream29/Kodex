@@ -9,9 +9,48 @@ import io.github.stream29.kodex.rpc.models.EnvironmentTerminalOutputFrame
 import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalSummary
 import io.github.stream29.kodex.utils.shellclient.StdoutSlice
+import kotlin.coroutines.AbstractCoroutineContextElement
+import kotlin.coroutines.CoroutineContext
 import kotlin.time.Clock
 import kotlin.time.Instant
 import kotlinx.coroutines.flow.Flow
+
+/**
+ * Optional per-request credential verifier attached by streaming callers (such as `/api/cli`)
+ * so pull-on-demand reads re-verify the live credential before each request and before delivery.
+ */
+public class TerminalCallerVerifier(
+    public val verify: suspend () -> Unit,
+) : AbstractCoroutineContextElement(Key) {
+    public companion object Key : CoroutineContext.Key<TerminalCallerVerifier>
+}
+
+/** Result returned by a single bounded pull from the Daemon's in-memory output registry. */
+public sealed interface TerminalOutputPullOutcome {
+    public data class Chunk(
+        public val slice: StdoutSlice,
+        public val sealed: Boolean,
+        public val sealIncomplete: Boolean,
+    ) : TerminalOutputPullOutcome
+
+    public data object NotRetained : TerminalOutputPullOutcome
+    public data class OffsetOutOfRange(public val totalByteCount: ULong) : TerminalOutputPullOutcome
+    public data object Busy : TerminalOutputPullOutcome
+    public data object Unavailable : TerminalOutputPullOutcome
+    public data object InvalidCursor : TerminalOutputPullOutcome
+}
+
+/** Read-only port injected into [TerminalStore] to pull slices on demand from the owning Daemon. */
+public fun interface TerminalOutputPullPort {
+    public suspend fun pull(
+        environmentId: EnvironmentId,
+        ref: EnvironmentTerminalRef,
+        dispatchTicket: String,
+        offset: ULong,
+        limit: UInt,
+        observedTotal: ULong?,
+    ): TerminalOutputPullOutcome
+}
 
 public data class TerminalRecord(
     public val summary: EnvironmentTerminalSummary,
@@ -36,6 +75,7 @@ public data class TerminalRecord(
         retainedStartOffset = retainedStartOffset,
         hardDeadlineAt = summary.hardDeadlineAt,
         exitedEventId = summary.exitedEventId,
+        countsSampled = true,
     )
 }
 
@@ -43,14 +83,22 @@ public sealed interface TerminalReadResult {
     public data object NotFound : TerminalReadResult
     public data object NotRetained : TerminalReadResult
     public data class OffsetOutOfRange(public val totalByteCount: ULong) : TerminalReadResult
-    public data class Chunk(public val record: TerminalRecord, public val slice: StdoutSlice) : TerminalReadResult
+    public data class Chunk(
+        public val record: TerminalRecord,
+        public val slice: StdoutSlice,
+        public val incomplete: Boolean = false,
+    ) : TerminalReadResult
 }
 
 public fun TerminalReadResult.requireChunk(): TerminalReadResult.Chunk = when (this) {
     TerminalReadResult.NotFound -> throw TerminalRejected.Local(TerminalReason.SHELL_NOT_REGISTERED)
     TerminalReadResult.NotRetained -> throw TerminalRejected.Local(TerminalReason.OUTPUT_NOT_RETAINED)
     is TerminalReadResult.OffsetOutOfRange -> throw TerminalRejected.Local(TerminalReason.OFFSET_OUT_OF_RANGE)
-    is TerminalReadResult.Chunk -> this
+    is TerminalReadResult.Chunk -> if (incomplete) {
+        throw TerminalRejected.Local(TerminalReason.OUTPUT_INCOMPLETE, "Terminal output ended incompletely.")
+    } else {
+        this
+    }
 }
 
 public sealed interface TerminalHttpReportResult {
@@ -123,11 +171,11 @@ public interface TerminalStore {
         dispatchTicket: String? = null,
     ): Unit
 
-    public suspend fun acceptHttpReport(
-        ref: EnvironmentTerminalRef,
+    public suspend fun acceptMetadataReport(
         callerEnvironmentId: EnvironmentId,
-        offset: ULong,
-        deltaBytes: ByteArray,
+        ref: EnvironmentTerminalRef,
+        dispatchTicket: String,
+        totalByteCount: ULong,
         exitCode: Int?,
     ): TerminalHttpReportResult
 
@@ -161,6 +209,15 @@ public interface TerminalStore {
     public fun observeList(environmentId: EnvironmentId? = null, agentId: AgentId? = null): Flow<List<EnvironmentTerminalSummary>>
 
     public suspend fun readOutput(ref: EnvironmentTerminalRef, offset: ULong, limit: UInt): TerminalReadResult
+
+    /**
+     * Opens a follow stream, reusing the first slice as preflight when supported by the store.
+     * Implementations backed by remote pull avoid issuing a duplicate preflight fetch.
+     */
+    public suspend fun openFollowOutput(ref: EnvironmentTerminalRef, offset: ULong): Flow<EnvironmentTerminalOutputFrame> {
+        readOutput(ref, offset, 0u).requireChunk()
+        return followOutput(ref, offset)
+    }
 
     public fun followOutput(ref: EnvironmentTerminalRef, offset: ULong): Flow<EnvironmentTerminalOutputFrame>
 

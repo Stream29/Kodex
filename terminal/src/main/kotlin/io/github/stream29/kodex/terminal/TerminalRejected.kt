@@ -8,7 +8,9 @@ public enum class TerminalReason {
     SHELL_STDIN_CLOSED,
     GENERATION_EXHAUSTED,
     OUTPUT_NOT_RETAINED,
+    OUTPUT_INCOMPLETE,
     OFFSET_OUT_OF_RANGE,
+    BUSY,
     UNAVAILABLE,
 }
 

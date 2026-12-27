@@ -186,11 +186,33 @@ public data class ProviderModelOverrideRule(
 /** Provenance of an individual resolved model metadata field. */
 public sealed interface ModelFieldSource {
     /** Overridden by the rule at zero-based [index] in the provider's override rule list. */
-    public data class Rule(public val index: Int) : ModelFieldSource
+    public data class Rule(public val index: Int) : ModelFieldSource, CompactionRequestSource
 
     /** Inherited from base model metadata or default calculations without a field override rule. */
     public data object Base : ModelFieldSource
 }
+
+/** Origin before applying bounds. A provider override uses [ModelFieldSource.Rule]. */
+public sealed interface CompactionRequestSource {
+    public data object Session : CompactionRequestSource
+    public data object Model : CompactionRequestSource
+    public data object Window : CompactionRequestSource
+    public data object Unknown : CompactionRequestSource
+}
+
+public enum class CompactionConstraint {
+    RequestedLimit,
+    NinetyPercentOfContext,
+    EffectiveWindow,
+}
+
+/** A null [requestedLimit] means no explicit request. All bounds tied at [threshold] are included. */
+public data class CompactionBudget(
+    public val source: CompactionRequestSource,
+    public val requestedLimit: Long?,
+    public val threshold: Long?,
+    public val constraints: Set<CompactionConstraint>,
+)
 
 /** Non-blocking diagnostic warnings for an effective model configuration. */
 public enum class ModelOverrideWarning {
@@ -216,12 +238,16 @@ public data class EffectiveModelProjection(
     public val contextWindowSource: ModelFieldSource,
     public val effectiveContextWindowPercent: Long,
     public val effectiveContextWindowPercentSource: ModelFieldSource,
+    /** Intermediate limit before the usable-window bound; not the final threshold. */
     public val autoCompactionTokenLimit: Long?,
     public val autoCompactionTokenLimitSource: ModelFieldSource,
     public val effectiveContextWindow: Long?,
-    public val compactionThreshold: Long?,
+    public val defaultCompaction: CompactionBudget,
+    public val currentCompaction: CompactionBudget,
     public val warnings: Set<ModelOverrideWarning>,
 ) {
+    public val compactionThreshold: Long? get() = currentCompaction.threshold
+
     /** True when at least one matching override rule changed effective metadata or thresholds. */
     public val hasOverrideChange: Boolean
         get() = matchedRuleIndices.isNotEmpty() && (
@@ -229,7 +255,7 @@ public data class EffectiveModelProjection(
                 effective.effectiveContextWindowPercent != base.effectiveContextWindowPercent ||
                 effective.autoCompactionTokenLimit != base.autoCompactionTokenLimit ||
                 effective.effectiveContextWindow() != base.effectiveContextWindow() ||
-                effective.compactionThreshold(null) != base.compactionThreshold(null)
+                defaultCompaction.threshold != base.compactionThreshold(null)
             )
 }
 

@@ -129,6 +129,15 @@ public interface TurnStore : AutoCloseable {
      */
     public fun activeAgentInvalidations(): Flow<Unit>
 
+    /**
+     * Emits changed agent IDs on explicit `NotActive <-> Active` transitions (acquisition, parked
+     * stop lease, release, deleted-agent cleanup, and first Watchdog eviction). Emits `null` on
+     * subscription confirmation, reconnect, or when more than 256 distinct IDs coalesce before
+     * delivery (signaling callers to resync active scope).
+     */
+    public fun activeAgentIdInvalidations(): Flow<Set<AgentId>?> =
+        activeAgentInvalidations().map { null }
+
     /** Subscribe before reading current state; publish idle on release/eviction and refetch on reconnect. */
     public fun subscribeTurnState(agentId: AgentId): Flow<TurnState>
 

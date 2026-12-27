@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.app.backend.persistence
 
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
+import io.github.stream29.kodex.agentstorage.postgres.PostgresFailure
 import io.github.stream29.kodex.app.backend.persistence.schema.requireCloudSettingsSchema
 import io.github.stream29.kodex.identity.ResourceOwner
 import io.github.stream29.kodex.identity.UserContext
@@ -92,21 +93,29 @@ public class PostgresUnifiedSettingsStore private constructor(
         val checkSearch = if (providerManager != null && searchId != null) {
             providerManager().prepareWebSearchCheck(caller, searchId)
         } else null
-        return database.suspendTransaction {
-            var afterCas: (() -> Unit)? = null
-            val matches = validateWrite(caller, owner, expected, patch) { target, generation ->
-                if (checkSearch != null) afterCas = { checkSearch(target, generation) }
+        return try {
+            database.suspendTransaction {
+                var afterCas: (() -> Unit)? = null
+                val matches = validateWrite(caller, owner, expected, patch) { target ->
+                    if (providerManager != null && searchId != null) afterCas = {
+                        val validate = requireNotNull(checkSearch) { "Search provider unavailable." }
+                        validate(readLockedSearchProvider(searchId, target))
+                    }
+                }
+                if (!save(owner, matches)) return@suspendTransaction null
+                // A model can disappear while the CAS waits on the settings row. Reject before commit.
+                afterCas?.invoke()
+                readSettings(caller)
             }
-            if (!save(owner, matches)) return@suspendTransaction null
-            // A model can disappear while the CAS waits on the settings row. Reject before commit.
-            afterCas?.invoke()
-            readSettings(caller)
+        } catch (failure: PostgresFailure) {
+            if (checkSearch == null) throw failure
+            throw failure.redactCredentials("Checking search provider")
         }
     }
 
     private fun JdbcTransaction.validateWrite(
         caller: UserContext, owner: ResourceOwner, expected: Long, patch: SharedSettingsPatch,
-        onLockedSearch: (ResourceOwner, Long) -> Unit,
+        onLockedSearch: (ResourceOwner) -> Unit,
     ): Boolean {
         require(expected in 0 until Long.MAX_VALUE)
         requireResourceWrite(caller, owner)

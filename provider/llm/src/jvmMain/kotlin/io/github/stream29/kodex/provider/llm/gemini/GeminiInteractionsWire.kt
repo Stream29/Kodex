@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.provider.llm.gemini
 
+import io.github.stream29.kodex.openai.ResponsesAttemptDiagnostics
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
@@ -22,6 +23,7 @@ import java.net.http.HttpClient
 import java.net.http.HttpRequest
 import java.net.http.HttpResponse
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.time.ComparableTimeMark
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.TimeSource
@@ -76,12 +78,57 @@ internal enum class GeminiInteractionsErrorKind {
     OUTCOME_UNKNOWN,
 }
 
+internal enum class GeminiTransient { HTTP, TRANSPORT, SSE_IDLE }
+
 internal class GeminiInteractionsException(
     val kind: GeminiInteractionsErrorKind,
     message: String,
     val httpStatus: Int? = null,
     cause: Throwable? = null,
+    val transient: GeminiTransient? = null,
+    val observedInteractionId: String? = null,
 ) : IOException(message, cause)
+
+/** One physical send. Only the timing projection, never the interaction ID, goes to history. */
+internal class GeminiStreamAttempt {
+    lateinit var submitted: ComparableTimeMark
+    var httpStatus: Int? = null
+    var firstInbound: ComparableTimeMark? = null
+    var firstProgress: ComparableTimeMark? = null
+    var createdId: String? = null
+
+    fun diagnostics(
+        start: ComparableTimeMark,
+        delta: Boolean,
+        failure: GeminiInteractionsException? = null,
+    ): ResponsesAttemptDiagnostics {
+        val duration = submitted.elapsedNow().inWholeNanoseconds
+        return ResponsesAttemptDiagnostics(
+            startNs = (submitted - start).inWholeNanoseconds,
+            transport = "http_sse",
+            requestMode = if (delta) "delta" else "full",
+            httpStatus = httpStatus,
+            submitNs = 0,
+            firstInboundNs = firstInbound?.let { (it - submitted).inWholeNanoseconds },
+            firstProgressNs = firstProgress?.let { (it - submitted).inWholeNanoseconds },
+            responseEndNs = duration.takeIf { failure == null },
+            durationNs = duration,
+            outcome = when {
+                failure == null -> "Success"
+                httpStatus?.let { it !in 200..299 } == true -> "HttpError"
+                failure.transient == GeminiTransient.TRANSPORT -> "TransportError"
+                else -> "StreamError"
+            },
+            stage = when {
+                httpStatus == null -> "Send"
+                httpStatus !in 200..299 -> "ResponseHeaders"
+                firstProgress == null -> "FirstValidEvent"
+                else -> "Termination"
+            },
+            reason = failure?.transient?.name ?: failure?.kind?.name,
+        )
+    }
+}
 
 internal class GeminiInteractionsClient(
     private val requestTimeoutMillis: Long = REQUEST_TIMEOUT_MILLIS,
@@ -98,9 +145,10 @@ internal class GeminiInteractionsClient(
         tools: List<JsonObject> = emptyList(),
         generationConfig: JsonObject = JsonObject(emptyMap()),
         stream: Boolean = false,
+        attempt: GeminiStreamAttempt = GeminiStreamAttempt(),
         beforeSend: (suspend () -> Unit)? = null,
         onTextDelta: suspend (String) -> Unit = {},
-    ): GeminiInteractionsResponse {
+    ): GeminiInteractionsResponse = try {
         require(store || previousInteractionId == null) { "Gemini store=false cannot use a previous interaction" }
         val body = buildJsonObject {
             put("model", model)
@@ -121,7 +169,7 @@ internal class GeminiInteractionsClient(
             .build()
 
         // Bound the whole response lifetime, including slow-progressing streams.
-        return withTimeoutOrNull(requestTimeoutMillis) {
+        withTimeoutOrNull(requestTimeoutMillis) {
             withContext(Dispatchers.IO) {
                 val sentAt = timeSource.markNow()
                 var remainingIdle = sseIdleTimeoutMillis.milliseconds
@@ -131,6 +179,7 @@ internal class GeminiInteractionsClient(
                     val result = try {
                         withTimeoutOrNull(remainingIdle) {
                             beforeSend?.invoke()
+                            attempt.submitted = timeSource.markNow()
                             readTransport {
                                 val res = http.send(request, HttpResponse.BodyHandlers.ofInputStream())
                                 opened = res
@@ -148,7 +197,7 @@ internal class GeminiInteractionsClient(
                     if (result == null) {
                         abandoned.set(true)
                         runCatching { opened?.body()?.close() }
-                        geminiOutcomeUnknown("event stream made no progress for $sseIdleTimeoutMillis ms")
+                        geminiIdleTimeout(sseIdleTimeoutMillis)
                     }
                     remainingIdle -= (timeSource.markNow() - sentAt)
                     result
@@ -160,10 +209,12 @@ internal class GeminiInteractionsClient(
                 }
                 response.body().bufferedReader(Charsets.UTF_8).use { reader ->
                     val status = response.statusCode()
+                    attempt.httpStatus = status
                     val hasPrevious = previousInteractionId != null
                     if (status !in 200..299) {
+                        if (stream && status.isTransientStatus()) throw geminiRejected(null, status, hasPrevious)
                         val error = readTransport { reader.readText() }.let(::geminiParseObject)
-                        throw geminiRejected(error?.get("error") as? JsonObject, status, hasPrevious)
+                        throw geminiRejected(error?.get("error") as? JsonObject, status, hasPrevious, stream = stream)
                     }
                     if (stream) {
                         val mediaType = response.headers().firstValue("Content-Type").orElse("")
@@ -179,6 +230,7 @@ internal class GeminiInteractionsClient(
                             idleTimeout = sseIdleTimeoutMillis.milliseconds,
                             initialRemainingIdle = remainingIdle,
                             timeSource = timeSource,
+                            attempt = attempt,
                         )
                     } else {
                         val rawBody = readTransport { reader.readText() }
@@ -201,9 +253,32 @@ internal class GeminiInteractionsClient(
                 }
             }
         } ?: geminiOutcomeUnknown("request timed out")
+    } catch (failure: GeminiInteractionsException) {
+        if (!stream) throw failure
+        val status = attempt.httpStatus ?: failure.httpStatus
+        // An interrupted error body cannot turn a definitive HTTP rejection into a retry.
+        if (status != null && status !in 200..299 && failure.transient == GeminiTransient.TRANSPORT) {
+            throw geminiRejected(null, status, previousInteractionId != null)
+        }
+        throw GeminiInteractionsException(
+            failure.kind, failure.message.orEmpty(), status, failure.cause, failure.transient, attempt.createdId,
+        )
+    }
+
+    fun discard(apiKey: String, id: String) {
+        if (!SAFE_ID.matches(id)) return
+        // No redirects, response payload, waiting or error propagation into the sampling turn.
+        runCatching {
+            val request = HttpRequest.newBuilder(URI.create("$ENDPOINT/$id"))
+                .header("x-goog-api-key", apiKey)
+                .timeout(java.time.Duration.ofSeconds(5))
+                .DELETE().build()
+            http.sendAsync(request, HttpResponse.BodyHandlers.ofInputStream()).thenAccept { it.body().close() }
+        }
     }
 
     private companion object {
+        val SAFE_ID = Regex("[A-Za-z0-9_-][A-Za-z0-9._~-]*")
         val ENDPOINT: URI = URI.create("https://generativelanguage.googleapis.com/v1beta/interactions")
         const val REQUEST_TIMEOUT_MILLIS = 600_000L
         val http: HttpClient = HttpClient.newBuilder()
@@ -335,12 +410,16 @@ internal fun geminiInteractionResult(
     )
 }
 
+private fun Int.isTransientStatus() = this == 408 || this == 429 || this in 500..599
+
 internal fun geminiRejected(
     error: JsonObject?,
     httpStatus: Int?,
     hasPrevious: Boolean,
     responseStarted: Boolean = false,
+    stream: Boolean = true,
 ): GeminiInteractionsException {
+    val transientHttp = stream && httpStatus?.isTransientStatus() == true
     val codes = listOfNotNull(error?.geminiString("code"), error?.geminiString("status"))
         .map { it.substringAfterLast('/').lowercase() }
     val invalidPrevious = codes.any {
@@ -350,7 +429,7 @@ internal fun geminiRejected(
         it in setOf("context_length_exceeded", "context_window_exceeded", "input_token_limit_exceeded")
     }
     val kind = when {
-        responseStarted || (httpStatus != null && (httpStatus >= 500 || httpStatus == 408)) ||
+        responseStarted || transientHttp || (httpStatus != null && (httpStatus >= 500 || httpStatus == 408)) ||
             codes.any { it in setOf("deadline_exceeded", "gateway_timeout", "internal", "unavailable", "unknown") } ->
             GeminiInteractionsErrorKind.OUTCOME_UNKNOWN
         invalidPrevious && contextOverflow -> GeminiInteractionsErrorKind.REQUEST_REJECTED
@@ -365,14 +444,21 @@ internal fun geminiRejected(
         GeminiInteractionsErrorKind.OUTCOME_UNKNOWN -> "did not confirm the outcome"
     }
     val statusSuffix = if (httpStatus != null) " (HTTP $httpStatus)" else ""
-    return GeminiInteractionsException(kind, "Gemini $reason$statusSuffix.", httpStatus)
+    return GeminiInteractionsException(
+        kind, "Gemini $reason$statusSuffix.", httpStatus,
+        transient = GeminiTransient.HTTP.takeIf { transientHttp },
+    )
 }
 
-internal fun geminiOutcomeUnknown(detail: String, cause: Throwable? = null): Nothing =
+internal fun geminiIdleTimeout(millis: Long): Nothing =
+    geminiOutcomeUnknown("event stream made no progress for $millis ms", transient = GeminiTransient.SSE_IDLE)
+
+internal fun geminiOutcomeUnknown(detail: String, cause: Throwable? = null, transient: GeminiTransient? = null): Nothing =
     throw GeminiInteractionsException(
         GeminiInteractionsErrorKind.OUTCOME_UNKNOWN,
         "Gemini interaction outcome is unknown: $detail.",
         cause = cause,
+        transient = transient,
     )
 
 internal suspend fun <T> readTransport(read: () -> T): T = try {
@@ -382,7 +468,7 @@ internal suspend fun <T> readTransport(read: () -> T): T = try {
     throw cancelled
 } catch (failure: IOException) {
     currentCoroutineContext().ensureActive()
-    geminiOutcomeUnknown("connection or response read failed", failure)
+    geminiOutcomeUnknown("connection or response read failed", failure, GeminiTransient.TRANSPORT)
 }
 
 internal fun geminiParseObject(text: String): JsonObject? = try {

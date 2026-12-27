@@ -9,10 +9,28 @@ import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.identity.ResourceScope
 import io.github.stream29.kodex.rpc.models.UserNotificationHookKind
 import io.github.stream29.kodex.rpc.models.AttemptRef
+import io.github.stream29.kodex.rpc.models.McpServerTarget
 import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
 import io.github.stream29.kodex.rpc.models.OAuthTarget
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
+import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+
+/** Closed coproduct addressing the four resource types whose ownership can transfer between user and tenant. */
+@Serializable
+public sealed interface ResourceRef {
+    @Serializable @SerialName("provider")
+    public data class Provider(public val providerId: String) : ResourceRef
+
+    @Serializable @SerialName("environment")
+    public data class Environment(public val environmentId: EnvironmentId) : ResourceRef
+
+    @Serializable @SerialName("mcp_server")
+    public data class McpServer(public val serverName: String) : ResourceRef
+
+    @Serializable @SerialName("acp_client")
+    public data class AcpClient(public val clientId: String) : ResourceRef
+}
 
 /** Path and query DTOs are never duplicated in a JSON body. */
 public object BusinessParameters {
@@ -37,8 +55,9 @@ public object BusinessRequests {
     @Serializable public data class ProviderId(public val providerId: String, public val scope: ResourceScope? = null)
     @Serializable public data class RefreshAcpClientUsage(public val maxAgeSeconds: Long? = null, public val scope: ResourceScope? = null)
     @Serializable public data class McpServer(public val serverName: String, public val scope: ResourceScope? = null)
+    @Serializable public data class McpServerCommand(public val target: McpServerTarget, public val scope: ResourceScope? = null)
     @Serializable public data class SetMcpServerEnabled(
-        public val serverName: String, public val enabled: Boolean, public val scope: ResourceScope? = null,
+        public val target: McpServerTarget, public val enabled: Boolean, public val scope: ResourceScope? = null,
     )
     @Serializable public data class ListHooks(public val kind: UserNotificationHookKind)
     @Serializable public data class DeleteHook(public val hookId: String)
@@ -80,6 +99,10 @@ public object BusinessRequests {
     )
     @Serializable public data class RenameAgent(
         public val name: String,
+    )
+    @Serializable public data class TransferResourceScope(
+        public val resource: ResourceRef,
+        public val targetScope: ResourceScope,
     )
 }
 

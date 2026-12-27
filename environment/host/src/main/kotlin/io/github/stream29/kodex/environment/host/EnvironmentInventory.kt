@@ -15,6 +15,7 @@ import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.env.protocol.normalizeOptionalEnvironmentDisplayName
 import io.github.stream29.kodex.identity.ResourceOwner
+import io.github.stream29.kodex.identity.ResourceScope
 import io.github.stream29.kodex.identity.UserContext
 import io.github.stream29.kodex.identity.canWriteBy
 import io.github.stream29.kodex.identity.isVisibleTo
@@ -203,6 +204,28 @@ public class EnvironmentInventory internal constructor(
             refreshEnvironments()
                 .firstOrNull { it.environmentId == environmentId }?.forCaller(caller)
         }
+    }
+
+    public suspend fun transferScope(
+        caller: UserContext,
+        environmentId: EnvironmentId,
+        targetScope: ResourceScope,
+    ): EnvironmentScopeTransferResult {
+        val result = channel.admissionLockFor(environmentId).withLock {
+            withContext(store.ioDispatcher) {
+                store.transferEnvironmentScope(caller, environmentId, targetScope)
+            }
+        }
+        if (result is EnvironmentScopeTransferResult.Transferred && result.changed) {
+            val active = channel.liveSession(environmentId)
+            if (active != null && active.envOwner != result.owner) {
+                channel.detachSession(active, DisconnectReason.SocketClosed)
+            }
+            owners.signal(owners.takeover(environmentId))
+            owners.signal(owners.changes)
+            refreshEnvironments()
+        }
+        return result
     }
 
     internal fun updateLiveHeartbeatInMemory(

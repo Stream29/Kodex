@@ -70,7 +70,7 @@ import io.github.stream29.kodex.app.history.contract.item.ToolHistoryItemState
 import io.github.stream29.kodex.app.history.contract.item.PatchHistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.item.PatchHistoryItemState
 import io.github.stream29.kodex.app.history.contract.item.PatchHistoryItemStatus
-import io.github.stream29.kodex.app.web.renderer.ui.isDarkSurface
+import io.github.stream29.kodex.app.web.renderer.ui.warning
 import io.github.stream29.kodex.frontend.component.history.view.*
 import io.github.stream29.kodex.frontend.component.history.viewmodel.*
 import io.github.stream29.kodex.cli.app.ApplicationHistoryMenuPlacement
@@ -472,15 +472,11 @@ private class ComposeHistoryItemRenderer(
 }
 
 @Composable
-internal fun historyWaitingColor(): Color =
-    if (MaterialTheme.colorScheme.isDarkSurface) Color(0xFFFFCF77) else Color(0xFF805500)
-
-@Composable
 internal fun historyToolColor(status: String, neutral: Color): Color = when (status) {
     "failed", "error", "delivery_failed" -> MaterialTheme.colorScheme.error
-    "pending", "incomplete", "timed_out", "retired" -> historyWaitingColor()
+    "pending", "incomplete", "timed_out", "retired" -> MaterialTheme.colorScheme.warning
     "cancelled", "interrupted" -> MaterialTheme.colorScheme.onSurfaceVariant
-    "running", "streaming", "starting", "in_progress", "inprogress" -> MaterialTheme.colorScheme.tertiary
+    "running", "streaming", "starting", "in_progress", "inprogress" -> MaterialTheme.colorScheme.primary
     else -> neutral
 }
 

@@ -57,6 +57,11 @@ import io.github.stream29.kodex.frontend.component.historyindex.view.historyinde
 import io.github.stream29.kodex.frontend.component.sessioncatalog.view.sessioncatalog.SessionGroupsContent
 import io.github.stream29.kodex.frontend.component.sessioncatalog.view.sessioncatalog.TasksCatalogContent
 import io.github.stream29.kodex.cli.settings.NewLineKey
+import io.github.stream29.kodex.cli.settings.LocalBrowserSession
+import io.github.stream29.kodex.cli.settings.LocalDocumentPreviewPreference
+import io.github.stream29.kodex.frontend.component.widgets.ui.SettingsRenderer
+import io.github.stream29.kodex.frontend.component.widgets.ui.UiChoiceOption
+import io.github.stream29.kodex.cli.settings.BrowserSessionPresentation
 import io.github.stream29.kodex.cli.settings.SettingsHostCapabilities
 import io.github.stream29.kodex.cli.settings.SettingsNavState
 import io.github.stream29.kodex.cli.settings.ToolWindowId
@@ -86,6 +91,18 @@ public actual fun ComposeApplicationScreen(
 ) {
     CompositionLocalProvider(
         LocalGraphicalHostCapabilities provides capabilities,
+        LocalBrowserSession provides browserSession?.let { session ->
+            val action = session.signOut
+            val label = session.label?.takeIf { it.isNotBlank() }
+            if (action == null && label == null) null else BrowserSessionPresentation(
+                label = label,
+                notice = if (action == null) "This session is managed by your host." else null,
+                pending = action?.pending == true,
+                canRequest = action != null && !action.pending && action.confirmationMessage == null,
+                failure = action?.failure,
+                request = action?.request,
+            )
+        },
         LocalAgentSummaryReader provides rememberApplicationSummaries(viewModel),
     ) {
         key(GraphicalRootOwnerKey(viewModel), GraphicalRootOwnerKey(sidebarSettings)) {
@@ -247,11 +264,7 @@ private fun GraphicalApplication(
                 Modifier.fillMaxSize().onKeyEvent(overlayBack::onKeyEvent),
             ) {
                 WorkspaceTopBar(
-                    identity = viewModel.identity.collectAsState().value,
-                    signOut = browserSession?.signOut,
-                    onOpenSettings = { scope ->
-                        openSettings { viewModel.openSettings(initialPage = SettingsNavState(scope)) }
-                    },
+                    onOpenSettings = { openSettings { viewModel.openSettings(SettingsNavState()) } },
                 ) { tabMaximum ->
                     ApplicationTabBarContent(
                         viewModel, frame.navigation, frame.tabs, rememberComposeSessionTabBarRenderer(tabMaximum),
@@ -1052,17 +1065,39 @@ private fun GraphicalApplication(
                     ) { overlays.dismissMenu(streamingMenu) }
                 }
             }
-            ApplicationPopupContent(
-                viewModel, frame.popup, rememberComposeApplicationPopupRenderer(openExternalUrl),
-                onOperationFailure, openExternalUrl,
-            )
+            val settingsOwner = when (val popup = frame.popup) {
+                is ApplicationPopupState.Settings -> popup
+                is ApplicationPopupState.Login -> popup.returnTo
+                else -> null
+            }
+            val popupRenderer = key(settingsOwner) {
+                val identity = settingsOwner?.viewModel?.identity?.collectAsState()?.value
+                key(identity?.userId, identity?.tenantId, identity?.role) {
+                    rememberComposeApplicationPopupRenderer(openExternalUrl)
+                }
+            }
+            val documentPreference: (@Composable (SettingsRenderer) -> Unit)? = if (preview == null) null else {
+                { fields ->
+                    val mode by preview.defaultDocumentMode.collectAsState()
+                    fields.Choice(
+                        "document-preview", "Default document preview",
+                        DocumentPreviewMode.entries.map { UiChoiceOption(it.name, it.name) }, mode.name,
+                        { preview.setDefaultDocumentMode(DocumentPreviewMode.valueOf(it)) }, true, null,
+                    )
+                }
+            }
+            CompositionLocalProvider(LocalDocumentPreviewPreference provides documentPreference) {
+                ApplicationPopupContent(viewModel, frame.popup, popupRenderer, onOperationFailure, openExternalUrl)
+            }
             browserSession?.signOut?.let { signOut ->
-                BrowserSignOutConfirmation(signOut)
+                CompositionLocalProvider(LocalSettingsVisualScope provides true) {
+                    BrowserSignOutConfirmation(signOut)
+                }
                 signOut.failure?.let { failure ->
                     LaunchedEffect(failure) { viewModel.toastHost?.show(failure, FrontendToastSeverity.Error) }
                 }
             }
-            if (pendingPreviewReplacement) {
+            if (pendingPreviewReplacement && browserSession?.signOut?.confirmationMessage == null) {
                 val saveState = (preview.state.value as? EnvironmentPreviewState.File)?.editSession?.saveState
                 val unknown = saveState is EnvironmentSaveState.OutcomeUnknown
                 EnvironmentDraftConfirmation(

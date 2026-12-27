@@ -83,12 +83,23 @@ internal class GeminiRecovery(
 
         override suspend fun prepare(source: KodexAgentSettings, target: KodexAgentSettings, frozen: FrozenSwitchWindow): SwitchCodec {
             val binding = binding(target)
-            val prefix = frozen.prefixSource ?: throw SwitchContextUnavailable("Gemini workspace context is unavailable.")
-            val context = try {
+            val prefix = frozen.prefixSource
+            val context = if (prefix == null) null else try {
                 requestContext(target, prefix, binding)
             } catch (failure: ContextScanRejected) {
                 failure.cause?.let { if (it.isNonSwallowableCompactionControlFailure()) throw it }
-                throw SwitchContextUnavailable(failure.message ?: "Workspace scan failed.")
+                null
+            }
+            val boundary = frozen.handoffThrough
+            if (context == null) {
+                val empty = pureHandoffCheckpoint(boundary)
+                val plan = SwitchWindowPlan(
+                    mode = SwitchWindowMode.ReplaceWindow,
+                    boundary = boundary,
+                    checkpoint = empty,
+                    progressEvidence = SwitchProgressEvidence.Unknown("Gemini workspace context is unavailable."),
+                )
+                return GeminiPreparedSwitchCodec(this@GeminiRecovery, target, binding, plan, cursor = null)
             }
             val storage = frozen.storage
             val epoch = frozen.frontier.revertClock
@@ -100,27 +111,45 @@ internal class GeminiRecovery(
             val cursor = if (binding.target.store && previous != null && previous.providerId == binding.config.providerId &&
                 previous.model == binding.config.model && source.cwd == target.cwd && full != null
             ) geminiCursor(frozen.continuation, scope, rows) else null
-            val reusable = cursor != null && safeProjection(rows, scope, cursor.first) != null
+            val reusable = cursor != null && safeProjection(rows, scope, cursor.first)?.let(context::fits) == true
             val replayable = full != null && !original.hasUnreplayableRecord() && context.fits(full)
-            val replacement = if (reusable || replayable) null else {
-                val repaired = CompactionPoint.Repaired(repairWindowForLocalFallback(original))
-                fun fits(point: CompactionPoint) = !listOf(point).hasUnreplayableRecord() &&
-                    storage.projectCheckpoint(point, epoch)?.let(context::fits) == true
-                if (fits(repaired)) repaired else {
-                    val facts = storage.geminiFacts(frozen.replayThrough, epoch, frozen.settled, frozen.rows)
-                    facts.pruned(frozen.through)?.takeIf(::fits) ?: facts.handoff(frozen.through).also {
-                        if (storage.projectCheckpoint(it, epoch) == null) throw SwitchContextUnavailable(GeminiRecoveryBudgetMessage)
+            val plan = when {
+                reusable -> SwitchWindowPlan(
+                    mode = SwitchWindowMode.ReuseContinuation,
+                    boundary = boundary,
+                    progressEvidence = SwitchProgressEvidence.Progressable("Gemini continuation verified within capacity."),
+                )
+                replayable -> SwitchWindowPlan(
+                    mode = SwitchWindowMode.ReplayWindow,
+                    boundary = boundary,
+                    progressEvidence = SwitchProgressEvidence.Progressable("Gemini full window replay fits capacity."),
+                )
+                else -> {
+                    val repaired = CompactionPoint.Repaired(repairWindowForLocalFallback(original))
+                    fun fits(point: CompactionPoint) = !listOf(point).hasUnreplayableRecord() &&
+                        storage.projectCheckpoint(point, epoch)?.let(context::fits) == true
+                    val candidate = if (fits(repaired)) repaired else {
+                        val facts = storage.geminiFacts(frozen.replayThrough, epoch, frozen.settled, frozen.rows)
+                        facts.pruned(boundary)?.takeIf(::fits) ?: facts.handoff(boundary).takeIf(::fits)
+                    }
+                    if (candidate != null) {
+                        SwitchWindowPlan(
+                            mode = SwitchWindowMode.ReplaceWindow,
+                            boundary = boundary,
+                            checkpoint = candidate,
+                            progressEvidence = SwitchProgressEvidence.Progressable("Gemini replacement window fits capacity."),
+                        )
+                    } else {
+                        SwitchWindowPlan(
+                            mode = SwitchWindowMode.ReplaceWindow,
+                            boundary = boundary,
+                            checkpoint = pureHandoffCheckpoint(boundary),
+                            progressEvidence = SwitchProgressEvidence.Blocked(GeminiRecoveryBudgetMessage),
+                        )
                     }
                 }
             }
-            return object : SwitchCodec {
-                override suspend fun revalidate() = this@GeminiRecovery.revalidate(target, binding)
-                override fun canReuseContinuation(source: KodexAgentSettings, continuation: Continuation, target: KodexAgentSettings) =
-                    reusable && continuation == cursor.second
-                override fun canReplay(window: List<AgentCommit>, target: KodexAgentSettings) = replayable && window == original
-                override fun replacement(window: List<AgentCommit>, through: HistoryPosition, target: KodexAgentSettings,
-                                         retainedItems: List<CompactionRetainedItem>) = checkNotNull(replacement)
-            }
+            return GeminiPreparedSwitchCodec(this@GeminiRecovery, target, binding, plan, cursor?.second.takeIf { reusable })
         }
     }
 
@@ -137,6 +166,26 @@ internal class GeminiRecovery(
         return RequestContext(system, generation, tools, binding.threshold)
     }
 
+}
+
+internal class GeminiPreparedSwitchCodec(
+    private val recovery: GeminiRecovery,
+    private val target: KodexAgentSettings,
+    private val binding: Binding,
+    val preparedPlan: SwitchWindowPlan,
+    private val cursor: Continuation.Gemini?,
+) : SwitchCodec {
+    override suspend fun revalidate() = recovery.revalidate(target, binding)
+    override fun canReuseContinuation(source: KodexAgentSettings, continuation: Continuation, target: KodexAgentSettings) =
+        preparedPlan.mode == SwitchWindowMode.ReuseContinuation && continuation == cursor
+    override fun canReplay(window: List<AgentCommit>, target: KodexAgentSettings) =
+        preparedPlan.mode == SwitchWindowMode.ReplayWindow
+    override fun replacement(
+        window: List<AgentCommit>, through: HistoryPosition, target: KodexAgentSettings,
+        retainedItems: List<CompactionRetainedItem>,
+    ): CompactionPoint? = preparedPlan.checkpoint
+
+    override fun preparedPlanOrNull(): SwitchWindowPlan = preparedPlan
 }
 
 internal class Binding(

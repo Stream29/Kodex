@@ -18,3 +18,13 @@ public expect fun <Q : Any, R> observeQuery(
     onFailure: suspend (Q, Throwable) -> Unit,
     fetch: suspend (query: Q, invalidationEpoch: Long, previous: R?) -> R,
 ): ObservedQuerySlot<Q, R>
+
+public expect fun <Q : Any, R> observeScopedQuery(
+    scope: CoroutineScope,
+    query: Flow<Q?>,
+    source: CatalogInvalidationSource,
+    scopeOf: (Q) -> CatalogScope,
+    trailingWindow: Duration = Duration.ZERO,
+    onFailure: suspend (Q, Throwable) -> Unit,
+    fetch: suspend (query: Q, invalidationEpoch: Long, previous: R?, isCalibrationOnly: Boolean) -> R,
+): ObservedQuerySlot<Q, R>

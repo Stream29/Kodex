@@ -4,10 +4,6 @@
 package io.github.stream29.kodex.clientagent
 
 import io.github.oshai.kotlinlogging.KotlinLogging
-import io.github.stream29.kodex.env.protocol.AcpBinaryEncoding
-import io.github.stream29.kodex.env.protocol.AcpBinaryFragmentAssembler
-import io.github.stream29.kodex.env.protocol.AcpBinaryFrameDecodeResult
-import io.github.stream29.kodex.env.protocol.AcpStreamMaxChunkBytes
 import io.github.stream29.kodex.env.protocol.ConnectionGeneration
 import io.github.stream29.kodex.env.protocol.DefaultEnvironmentMaxFrameBytes
 import io.github.stream29.kodex.env.protocol.DisconnectReason
@@ -20,9 +16,11 @@ import io.github.stream29.kodex.env.protocol.ExecutionCallId
 import io.github.stream29.kodex.env.protocol.HandshakeErrorCode
 import io.github.stream29.kodex.env.protocol.AllowInsecureLoopbackEnvironmentVariable
 import io.github.stream29.kodex.env.protocol.HttpUpgradeRejection
+import io.github.stream29.kodex.env.protocol.MaxDaemonTerminalPulls
 import io.github.stream29.kodex.env.protocol.OsPlatform
+import io.github.stream29.kodex.env.protocol.TerminalOutputPullError
+import io.github.stream29.kodex.env.protocol.TerminalOutputPullTimeoutMillis
 import io.github.stream29.kodex.env.protocol.classifyHttpUpgradeFailure
-import io.github.stream29.kodex.env.protocol.encodeAcpBinaryFrame
 import io.github.stream29.kodex.env.protocol.parseNormalizedBackendEndpoint
 import io.github.stream29.kodex.utils.coroutines.cancelAndJoin
 import io.github.stream29.kodex.utils.coroutines.supervisorChildScope
@@ -30,10 +28,6 @@ import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSys
 import io.github.stream29.kodex.utils.osenvironment.environmentVariable
 import io.github.stream29.kodex.utils.shellclient.HostShellDiscovery
 import io.github.stream29.kodex.utils.shellclient.discoverHostShells
-import io.github.stream29.kodex.utils.zlib.BlockCodecException
-import io.github.stream29.kodex.utils.zlib.ZlibFormat
-import io.github.stream29.kodex.utils.zlib.compressBlockIfBeneficialSuspending
-import io.github.stream29.kodex.utils.zlib.decompressBlockSuspending
 import io.ktor.client.HttpClient
 import io.ktor.client.plugins.ResponseException
 import io.ktor.client.plugins.plugin
@@ -59,6 +53,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
@@ -82,7 +77,11 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonDecodingException
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.atomicfu.locks.SynchronizedObject
+import kotlinx.atomicfu.locks.synchronized
 import kotlin.concurrent.Volatile
+import kotlin.concurrent.atomics.AtomicInt
+import kotlin.concurrent.atomics.ExperimentalAtomicApi
 import kotlin.coroutines.CoroutineContext
 import kotlin.time.Clock
 import kotlin.time.TimeSource
@@ -148,6 +147,7 @@ public actual class ClientAgentDaemon internal constructor(
         val httpBaseUrl = httpBaseUrlFromAgentBackendUrl(config.backendUrl)
         if (httpBaseUrl != null) {
             executor.attachTerminalReportHttpClient(
+                environmentId = config.environmentId,
                 httpClient = httpClient,
                 backendHttpBaseUrl = httpBaseUrl,
                 token = config.token,
@@ -451,11 +451,14 @@ public actual class ClientAgentDaemon internal constructor(
     ): SessionDisconnectResult {
         val sendMutex = Mutex()
         val sessionTermination = MutableStateFlow<SessionTermination?>(null)
+        val acpAdmissionOpen = MutableStateFlow(true)
         val connectionJob = currentCoroutineContext().job
         var activeGeneration: ConnectionGeneration? = null
         var currentAcpHost: ClientAgentAcpHost? = null
 
         suspend fun revokePendingAcpOpenings() {
+            // Normal EOF can precede peer-close diagnostics and detach by a suspension.
+            acpAdmissionOpen.value = false
             val generation = activeGeneration ?: return
             val host = currentAcpHost ?: return
             withContext(NonCancellable) {
@@ -470,7 +473,10 @@ public actual class ClientAgentDaemon internal constructor(
             revokePendingAcpOpenings()
         }
 
-        suspend fun sendFrame(frame: EnvironmentControlFrame) {
+        val outgoing = DaemonOutgoingQueue()
+        val pullLimiter = DaemonTerminalPullLimiter(MaxDaemonTerminalPulls)
+
+        suspend fun writeEncodedText(frame: EnvironmentControlFrame, label: String) {
             try {
                 val encoded = EnvironmentControlJson.encodeToString(EnvironmentControlFrame.serializer(), frame)
                 sendMutex.withLock {
@@ -479,39 +485,43 @@ public actual class ClientAgentDaemon internal constructor(
                 }
             } catch (cancelled: CancellationException) {
                 currentCoroutineContext().ensureActive()
-                throw IllegalStateException("Could not send ${frame.diagnosticContext()}", cancelled)
+                throw IllegalStateException("Could not send $label", cancelled)
             } catch (failure: Exception) {
-                throw IllegalStateException("Could not send ${frame.diagnosticContext()}", failure)
+                throw IllegalStateException("Could not send $label", failure)
             }
+        }
+
+        suspend fun sendFrame(frame: EnvironmentControlFrame) {
+            writeEncodedText(frame, frame.diagnosticContext())
         }
 
         suspend fun sendPush(frame: EnvironmentControlFrame) {
-            try {
-                sendFrame(frame)
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (failure: IllegalStateException) {
+            // The ACP host uses local send outcomes to retain failed retirement reports, release undelivered leases, and stop stalled streams.
+            val isAcpTracked = frame is EnvironmentControlFrame.AcpBridgeStatePush ||
+                frame is EnvironmentControlFrame.AcpLocalProbeResult ||
+                frame is EnvironmentControlFrame.AcpLocalAcquireResult ||
+                frame is EnvironmentControlFrame.AcpLocalPromptStageResult ||
+                frame is EnvironmentControlFrame.AcpLocalPromptCancelAck ||
+                frame is EnvironmentControlFrame.AcpLocalConfigWriteResult ||
+                frame is EnvironmentControlFrame.AcpLocalEventChunk
+            val failure = outgoing.enqueueControl(frame, awaitCompletion = isAcpTracked)
+            if (failure != null) {
                 currentCoroutineContext().ensureActive()
-                failSend(failure)
+                if (failure is IllegalStateException) {
+                    failSend(failure)
+                    if (isAcpTracked) throw failure
+                } else {
+                    throw failure
+                }
             }
         }
 
-        suspend fun sendAcpChunk(
-            generation: ConnectionGeneration,
-            bridgeId: String,
-            chunk: ByteArray,
+        suspend fun sendPullReply(
+            callId: ExecutionCallId,
+            reply: EnvironmentControlFrame.CallResult,
+            isCancelled: () -> Boolean,
         ) {
-            val encoded = compressBlockIfBeneficialSuspending(chunk, ZlibFormat.Zlib)
-            val encoding = if (encoded.compressed) AcpBinaryEncoding.Zlib else AcpBinaryEncoding.Identity
-            val wireBytes = encodeAcpBinaryFrame(generation, bridgeId, encoding, encoded.bytes)
-            try {
-                sendMutex.withLock { socket.send(Frame.Binary(fin = true, data = wireBytes)) }
-            } catch (failure: Exception) {
-                currentCoroutineContext().ensureActive()
-                val wrapped = IllegalStateException("Could not send ACP binary frame (${wireBytes.size} bytes)", failure)
-                failSend(wrapped)
-                throw wrapped
-            }
+            outgoing.enqueuePullReply(callId, reply, isCancelled)
         }
 
         var connectedAt: TimeSource.Monotonic.ValueTimeMark? = null
@@ -571,8 +581,7 @@ public actual class ClientAgentDaemon internal constructor(
                     host.attachSession(
                         generation = welcome.connectionGeneration,
                         sendControl = ::sendPush,
-                        sendAcpChunk = ::sendAcpChunk,
-                        isAccepting = { connectionJob.isActive && sessionTermination.value == null },
+                        isAccepting = { connectionJob.isActive && sessionTermination.value == null && acpAdmissionOpen.value },
                     )
                 }
             }
@@ -596,10 +605,42 @@ public actual class ClientAgentDaemon internal constructor(
             val heartbeatInterval = welcome.heartbeatIntervalMillis.coerceAtLeast(25L)
             val deadTimeout = welcome.deadTimeoutMillis.coerceAtLeast(50L)
 
+            callsScope.launch {
+                while (true) {
+                    val item = outgoing.nextItemOrNull() ?: break
+                    when (item) {
+                        is DaemonOutboundItem.Control -> {
+                            val sendFailure = try {
+                                writeEncodedText(item.frame, item.frame.diagnosticContext())
+                                null
+                            } catch (cancelled: CancellationException) {
+                                item.settled?.complete(cancelled)
+                                throw cancelled
+                            } catch (failure: IllegalStateException) {
+                                item.settled?.complete(failure)
+                                failSend(failure)
+                                return@launch
+                            }
+                            item.settled?.complete(sendFailure)
+                        }
+                        is DaemonOutboundItem.PullReply -> {
+                            try {
+                                writeEncodedText(item.frame, item.frame.diagnosticContext())
+                            } catch (cancelled: CancellationException) {
+                                throw cancelled
+                            } catch (failure: IllegalStateException) {
+                                failSend(failure)
+                                return@launch
+                            }
+                        }
+                    }
+                }
+            }
+
             val heartbeatJob = callsScope.launch {
                 while (true) {
                     delay(heartbeatInterval)
-                    sendPush(
+                    outgoing.requestHeartbeat(
                         EnvironmentControlFrame.Heartbeat(
                             generation = welcome.connectionGeneration,
                             timestampEpochMillis = Clock.System.now().toEpochMilliseconds(),
@@ -629,25 +670,6 @@ public actual class ClientAgentDaemon internal constructor(
                 }
             }
 
-            val acpAssembler = AcpBinaryFragmentAssembler()
-            var lastUnroutableLogMark: TimeSource.Monotonic.ValueTimeMark? = null
-            var suppressedUnroutable = 0L
-
-            fun logUnroutable(message: () -> String) {
-                val prev = lastUnroutableLogMark
-                if (prev == null || prev.elapsedNow().inWholeMilliseconds >= UnroutableBinaryLogWindowMillis) {
-                    val suppressed = suppressedUnroutable
-                    suppressedUnroutable = 0L
-                    lastUnroutableLogMark = TimeSource.Monotonic.markNow()
-                    DaemonLogger.warn {
-                        val suffix = if (suppressed > 0L) " (suppressed=$suppressed)" else ""
-                        "${message()}$suffix"
-                    }
-                } else {
-                    suppressedUnroutable += 1L
-                }
-            }
-
             try {
                 for (rawFrame in socket.incoming) {
                     when (rawFrame) {
@@ -655,76 +677,14 @@ public actual class ClientAgentDaemon internal constructor(
                             lastPeerActivity.markNow()
                             continue
                         }
-
                         is Frame.Binary -> {
                             lastPeerActivity.markNow()
-                            val decoded = acpAssembler.accept(rawFrame.data, rawFrame.fin) ?: continue
-                            when (decoded) {
-                                is AcpBinaryFrameDecodeResult.Unroutable -> logUnroutable {
-                                    "Dropping unroutable ACP binary frame on ${config.environmentId}: " +
-                                        "kind=${decoded.kind} reason=${decoded.reason} wireBytes=${decoded.wireBytes}"
-                                }
-
-                                is AcpBinaryFrameDecodeResult.RoutedError -> {
-                                    if (decoded.route.generation != welcome.connectionGeneration) continue
-                                    currentAcpHost?.failBridge(
-                                        generation = decoded.route.generation,
-                                        bridgeId = decoded.route.bridgeId,
-                                        reason = "Invalid ACP binary frame (${decoded.kind})",
-                                    )
-                                }
-
-                                is AcpBinaryFrameDecodeResult.Valid -> {
-                                    val binFrame = decoded.frame
-                                    if (binFrame.generation != welcome.connectionGeneration) continue
-                                    val host = currentAcpHost ?: continue
-                                    if (!host.hasLiveBridge(binFrame.generation, binFrame.bridgeId)) continue
-                                    val rawBytes = when (binFrame.encoding) {
-                                        AcpBinaryEncoding.Identity -> binFrame.payload
-                                        AcpBinaryEncoding.Zlib -> {
-                                            val inflated = try {
-                                                decompressBlockSuspending(
-                                                    input = binFrame.payload,
-                                                    format = ZlibFormat.Zlib,
-                                                    maxOutputBytes = AcpStreamMaxChunkBytes,
-                                                )
-                                            } catch (cancelled: CancellationException) {
-                                                throw cancelled
-                                            } catch (failure: BlockCodecException) {
-                                                host.failBridge(
-                                                    generation = binFrame.generation,
-                                                    bridgeId = binFrame.bridgeId,
-                                                    reason = "Invalid ACP compressed chunk (${failure.kind})",
-                                                )
-                                                continue
-                                            }
-                                            if (inflated.isEmpty()) {
-                                                host.failBridge(
-                                                    generation = binFrame.generation,
-                                                    bridgeId = binFrame.bridgeId,
-                                                    reason = "Invalid ACP binary frame (empty decoded payload)",
-                                                )
-                                                continue
-                                            }
-                                            inflated
-                                        }
-                                    }
-                                    host.handleChunk(binFrame.generation, binFrame.bridgeId, rawBytes)
-                                }
+                            DaemonLogger.warn {
+                                "Ignoring unsupported binary frame on ${config.environmentId}"
                             }
                             continue
                         }
-
-                        is Frame.Text -> {
-                            lastPeerActivity.markNow()
-                            if (acpAssembler.hasPendingFragments) {
-                                logUnroutable {
-                                    "Resetting incomplete ACP binary fragments before text frame on ${config.environmentId}"
-                                }
-                                acpAssembler.reset()
-                            }
-                        }
-
+                        is Frame.Text -> lastPeerActivity.markNow()
                         else -> continue
                     }
 
@@ -748,6 +708,8 @@ public actual class ClientAgentDaemon internal constructor(
                                 registry = registry,
                                 mcpHost = mcpHost,
                                 sendFrame = ::sendPush,
+                                pullLimiter = pullLimiter,
+                                sendPullReply = ::sendPullReply,
                             )
                         }
                         is EnvironmentControlFrame.CancelCall -> {
@@ -756,6 +718,7 @@ public actual class ClientAgentDaemon internal constructor(
                                 activeGeneration = welcome.connectionGeneration,
                                 callsScope = callsScope,
                                 registry = registry,
+                                onCancelPullReply = outgoing::cancelPullReply,
                             )
                         }
                         is EnvironmentControlFrame.HandshakeRejected -> {
@@ -763,9 +726,16 @@ public actual class ClientAgentDaemon internal constructor(
                             throw HandshakeTerminalRejection(decoded.code, decoded.message.redactClientAgentCredentials(listOf(config.token)))
                         }
                         is EnvironmentControlFrame.McpStdioConfigSync -> mcpHost?.apply(decoded)
-                        is EnvironmentControlFrame.AcpBridgeOpen -> currentAcpHost?.handleOpen(decoded)
                         is EnvironmentControlFrame.AcpBridgeClose -> currentAcpHost?.handleClose(decoded)
-                        is EnvironmentControlFrame.AcpBridgeAck -> currentAcpHost?.handleAck(decoded)
+                        is EnvironmentControlFrame.AcpLocalProbe -> currentAcpHost?.handleLocalProbe(decoded)
+                        is EnvironmentControlFrame.AcpLocalAcquire -> currentAcpHost?.handleLocalAcquire(decoded, config.environmentId.value)
+                        is EnvironmentControlFrame.AcpLocalRelease -> currentAcpHost?.handleLocalRelease(decoded)
+                        is EnvironmentControlFrame.AcpLocalPromptStageChunk -> currentAcpHost?.handleLocalStageChunk(decoded)
+                        is EnvironmentControlFrame.AcpLocalPromptStageAbort -> currentAcpHost?.handleLocalStageAbort(decoded)
+                        is EnvironmentControlFrame.AcpLocalPromptAuthorize -> currentAcpHost?.handleLocalPromptAuthorize(decoded)
+                        is EnvironmentControlFrame.AcpLocalPromptCancel -> currentAcpHost?.handleLocalPromptCancel(decoded)
+                        is EnvironmentControlFrame.AcpLocalConfigWrite -> currentAcpHost?.handleLocalConfigWrite(decoded)
+                        is EnvironmentControlFrame.AcpLocalEventAck -> currentAcpHost?.handleLocalEventAck(decoded)
                         is EnvironmentControlFrame.AgentDraining -> {
                             if (decoded.generation == welcome.connectionGeneration) {
                                 val reason = decoded.reason?.redactClientAgentCredentials(listOf(config.token))
@@ -780,11 +750,16 @@ public actual class ClientAgentDaemon internal constructor(
                         is EnvironmentControlFrame.CallResult,
                         is EnvironmentControlFrame.McpStdioStatePush,
                         is EnvironmentControlFrame.AcpBridgeStatePush,
+                        is EnvironmentControlFrame.AcpLocalProbeResult,
+                        is EnvironmentControlFrame.AcpLocalAcquireResult,
+                        is EnvironmentControlFrame.AcpLocalPromptStageResult,
+                        is EnvironmentControlFrame.AcpLocalPromptCancelAck,
+                        is EnvironmentControlFrame.AcpLocalConfigWriteResult,
+                        is EnvironmentControlFrame.AcpLocalEventChunk,
                         -> Unit
                     }
                 }
             } finally {
-                acpAssembler.reset()
                 revokePendingAcpOpenings()
             }
             currentCoroutineContext().ensureActive()
@@ -826,6 +801,7 @@ public actual class ClientAgentDaemon internal constructor(
             return SessionDisconnectResult(connectionError(cause), close.isSuperseded(), uptime)
         } finally {
             withContext(NonCancellable) {
+                outgoing.close(CancellationException("WebSocket session closed"))
                 revokePendingAcpOpenings()
                 callsScope.cancel()
                 // Only the reader may continue shutdown after taking it back from the watchdog.
@@ -923,6 +899,8 @@ public actual class ClientAgentDaemon internal constructor(
         registry: ConnectionCallRegistry,
         mcpHost: ClientAgentStdioMcpHost?,
         sendFrame: suspend (EnvironmentControlFrame) -> Unit,
+        pullLimiter: DaemonTerminalPullLimiter? = null,
+        sendPullReply: (suspend (ExecutionCallId, EnvironmentControlFrame.CallResult, () -> Boolean) -> Unit)? = null,
     ): Job? {
         if (frame.generation != activeGeneration) {
             DaemonLogger.warn {
@@ -931,8 +909,24 @@ public actual class ClientAgentDaemon internal constructor(
             return null
         }
 
+        val isTerminalPull = frame.operation is EnvironmentOperation.ReadTerminalOutput
+        if (isTerminalPull && pullLimiter != null && !pullLimiter.tryAcquire()) {
+            sendFrame(
+                EnvironmentControlFrame.CallResult(
+                    frame.callId,
+                    activeGeneration,
+                    EnvironmentCallOutcome.ToolError(
+                        message = "Daemon terminal output pull capacity exhausted.",
+                        code = TerminalOutputPullError.Busy,
+                    ),
+                ),
+            )
+            return null
+        }
+
         val handle = ActiveCallHandle()
         if (!registry.tryAdmit(frame.callId, handle)) {
+            if (isTerminalPull) pullLimiter?.release()
             DaemonLogger.warn {
                 "Ignoring already active DispatchCall ${frame.callId} in generation $activeGeneration"
             }
@@ -962,7 +956,12 @@ public actual class ClientAgentDaemon internal constructor(
                         }
                     }
                     ensureActive()
-                    if (!handle.cancelledByBackend) sendFrame(reply)
+                    if (handle.cancelledByBackend) return
+                    if (isTerminalPull && sendPullReply != null) {
+                        sendPullReply(frame.callId, reply) { handle.cancelledByBackend }
+                    } else {
+                        sendFrame(reply)
+                    }
                 }
 
                 try {
@@ -992,6 +991,16 @@ public actual class ClientAgentDaemon internal constructor(
                             val admitted = admittedMcpCall ?: error("Stdio MCP requires an active control session.")
                             admitted.execute()
                         }
+                        is EnvironmentOperation.ReadTerminalOutput -> {
+                            withTimeout(TerminalOutputPullTimeoutMillis) {
+                                executor.execute(
+                                    callId = frame.callId,
+                                    agentId = frame.agentId,
+                                    operation = operation,
+                                    injectedEnv = effectiveInjectedEnv,
+                                )
+                            }
+                        }
                         else -> executor.execute(
                             callId = frame.callId,
                             agentId = frame.agentId,
@@ -1000,6 +1009,22 @@ public actual class ClientAgentDaemon internal constructor(
                         )
                     }
                     deliver(EnvironmentCallOutcome.Succeeded(result))
+                } catch (timeout: TimeoutCancellationException) {
+                    if (isTerminalPull && !handle.cancelledByBackend) {
+                        ensureActive()
+                        deliver(
+                            EnvironmentCallOutcome.ToolError(
+                                message = "Terminal output pull timed out on daemon.",
+                                code = TerminalOutputPullError.Unavailable,
+                            ),
+                        )
+                    } else if (handle.cancelledByBackend) {
+                        withContext(NonCancellable) {
+                            diagnoseCleanup("cancel call ${frame.callId}") { executor.cancelCall(frame.callId) }
+                        }
+                    } else {
+                        throw timeout
+                    }
                 } catch (cancelled: CancellationException) {
                     if (handle.cancelledByBackend) {
                         withContext(NonCancellable) {
@@ -1019,6 +1044,7 @@ public actual class ClientAgentDaemon internal constructor(
                         ),
                     )
                 } finally {
+                    if (isTerminalPull) pullLimiter?.release()
                     withContext(NonCancellable) {
                         admittedMcpCall?.abortIfUnused()
                         registry.markCompleted(frame.callId, handle)
@@ -1026,6 +1052,7 @@ public actual class ClientAgentDaemon internal constructor(
                 }
             }
         } catch (failure: Throwable) {
+            if (isTerminalPull) pullLimiter?.release()
             admittedMcpCall?.abortIfUnused()
             registry.markCompleted(frame.callId, handle)
             throw failure
@@ -1040,13 +1067,17 @@ public actual class ClientAgentDaemon internal constructor(
         activeGeneration: ConnectionGeneration,
         callsScope: CoroutineScope,
         registry: ConnectionCallRegistry,
+        onCancelPullReply: ((ExecutionCallId) -> Unit)? = null,
     ): Job? {
         if (frame.generation != activeGeneration) return null
         val handle = registry.findActive(frame.callId)
         if (handle != null) {
             handle.cancelledByBackend = true
+            onCancelPullReply?.invoke(frame.callId)
             val job = handle.jobReady.await()
             job.cancel(CancellationException(frame.reason ?: "Cancelled by backend"))
+        } else {
+            onCancelPullReply?.invoke(frame.callId)
         }
         return callsScope.launch(start = CoroutineStart.ATOMIC) {
             withContext(NonCancellable) {
@@ -1103,6 +1134,139 @@ internal class ActiveCallHandle {
 
     @Volatile
     var cancelledByBackend: Boolean = false
+}
+
+@OptIn(ExperimentalAtomicApi::class)
+internal class DaemonTerminalPullLimiter(private val maxConcurrent: Int) {
+    private val active = AtomicInt(0)
+
+    fun tryAcquire(): Boolean {
+        while (true) {
+            val current = active.load()
+            if (current >= maxConcurrent) return false
+            if (active.compareAndSet(current, current + 1)) return true
+        }
+    }
+
+    fun release() {
+        while (true) {
+            val current = active.load()
+            if (current <= 0) return
+            if (active.compareAndSet(current, current - 1)) return
+        }
+    }
+}
+
+internal sealed interface DaemonOutboundItem {
+    class Control(
+        val frame: EnvironmentControlFrame,
+        val settled: CompletableDeferred<Throwable?>? = null,
+    ) : DaemonOutboundItem
+
+    class PullReply(
+        val callId: ExecutionCallId,
+        val frame: EnvironmentControlFrame.CallResult,
+    ) : DaemonOutboundItem
+}
+
+/**
+ * Single-writer outbound queue for Daemon WebSocket sessions:
+ * heartbeat > normal/ACP control (preserving FIFO across ACP frames) > cancellable terminal pull replies.
+ */
+internal class DaemonOutgoingQueue(
+    private val maxPullReplies: Int = MaxDaemonTerminalPulls,
+) {
+    private val lock = SynchronizedObject()
+    private val wakeup = Channel<Unit>(Channel.CONFLATED)
+    private var heartbeat: EnvironmentControlFrame.Heartbeat? = null
+    private val controlQueue = ArrayDeque<DaemonOutboundItem.Control>()
+    private val pullReplies = LinkedHashMap<ExecutionCallId, EnvironmentControlFrame.CallResult>()
+    private var closed = false
+
+    fun requestHeartbeat(frame: EnvironmentControlFrame.Heartbeat) {
+        val wake = synchronized(lock) {
+            if (closed) false else {
+                heartbeat = frame
+                true
+            }
+        }
+        if (wake) wakeup.trySend(Unit)
+    }
+
+    suspend fun enqueueControl(frame: EnvironmentControlFrame, awaitCompletion: Boolean): Throwable? {
+        val settled = if (awaitCompletion) CompletableDeferred<Throwable?>() else null
+        val accepted = synchronized(lock) {
+            if (closed) false else {
+                controlQueue.addLast(DaemonOutboundItem.Control(frame, settled))
+                true
+            }
+        }
+        if (!accepted) return CancellationException("WebSocket outgoing queue closed")
+        wakeup.trySend(Unit)
+        return settled?.await()
+    }
+
+    fun enqueuePullReply(
+        callId: ExecutionCallId,
+        frame: EnvironmentControlFrame.CallResult,
+        isCancelled: () -> Boolean,
+    ): Boolean {
+        val accepted = synchronized(lock) {
+            if (closed || isCancelled()) return@synchronized false
+            if (callId !in pullReplies && pullReplies.size >= maxPullReplies) return@synchronized false
+            pullReplies[callId] = frame
+            true
+        }
+        if (accepted) wakeup.trySend(Unit)
+        return accepted
+    }
+
+    fun cancelPullReply(callId: ExecutionCallId): Boolean = synchronized(lock) {
+        pullReplies.remove(callId) != null
+    }
+
+    suspend fun nextItemOrNull(): DaemonOutboundItem? {
+        while (true) {
+            currentCoroutineContext().ensureActive()
+            var next: DaemonOutboundItem? = null
+            val isClosed = synchronized(lock) {
+                val hb = heartbeat
+                when {
+                    hb != null -> {
+                        heartbeat = null
+                        next = DaemonOutboundItem.Control(hb)
+                    }
+                    controlQueue.isNotEmpty() -> {
+                        next = controlQueue.removeFirst()
+                    }
+                    pullReplies.isNotEmpty() -> {
+                        val iterator = pullReplies.entries.iterator()
+                        val entry = iterator.next()
+                        iterator.remove()
+                        next = DaemonOutboundItem.PullReply(entry.key, entry.value)
+                    }
+                }
+                closed && next == null
+            }
+            if (next != null) return next
+            if (isClosed) return null
+            if (wakeup.receiveCatching().isClosed) return null
+        }
+    }
+
+    fun close(cause: Throwable) {
+        val waiters = mutableListOf<CompletableDeferred<Throwable?>>()
+        synchronized(lock) {
+            if (closed) return
+            closed = true
+            heartbeat = null
+            for (item in controlQueue) item.settled?.let(waiters::add)
+            controlQueue.clear()
+            pullReplies.clear()
+        }
+        waiters.forEach { it.complete(cause) }
+        wakeup.close()
+    }
 }
 
 private sealed interface SessionTermination {
@@ -1169,7 +1333,21 @@ private fun EnvironmentControlFrame.diagnosticContext(): String = when (this) {
     is EnvironmentControlFrame.CancelCall -> "CancelCall (callId=$callId, generation=$generation)"
     is EnvironmentControlFrame.McpStdioStatePush -> "McpStdioStatePush (generation=$generation, revision=$revision)"
     is EnvironmentControlFrame.McpStdioConfigSync -> "McpStdioConfigSync (generation=$generation, revision=$revision)"
-    is EnvironmentControlFrame.AcpBridgeAck -> "AcpBridgeAck (bridgeId=$bridgeId, generation=$generation, ackedChunks=$ackedChunks)"
+    is EnvironmentControlFrame.AcpLocalProbe -> "AcpLocalProbe (generation=$generation, probeId=$probeId)"
+    is EnvironmentControlFrame.AcpLocalProbeResult -> "AcpLocalProbeResult (generation=$generation, probeId=$probeId)"
+    is EnvironmentControlFrame.AcpLocalAcquire -> "AcpLocalAcquire (agent=${target.call.agentId}, generation=${target.call.generation}, callId=${target.call.callId})"
+    is EnvironmentControlFrame.AcpLocalRelease -> "AcpLocalRelease (agent=${call.agentId}, generation=${call.generation}, callId=${call.callId}, retireAfterUse=$retireAfterUse)"
+    is EnvironmentControlFrame.AcpLocalAcquireResult -> "AcpLocalAcquireResult (agent=${call.agentId}, generation=${call.generation}, callId=${call.callId})"
+    is EnvironmentControlFrame.AcpLocalPromptStageChunk -> "AcpLocalPromptStageChunk (agent=${call.agentId}, callId=${call.callId}, stageId=$stageId, chunkSeq=$chunkSeq)"
+    is EnvironmentControlFrame.AcpLocalPromptStageAbort -> "AcpLocalPromptStageAbort (agent=${call.agentId}, callId=${call.callId}, stageId=$stageId)"
+    is EnvironmentControlFrame.AcpLocalPromptStageResult -> "AcpLocalPromptStageResult (agent=${call.agentId}, callId=${call.callId}, stageId=${outcome.stageId})"
+    is EnvironmentControlFrame.AcpLocalPromptAuthorize -> "AcpLocalPromptAuthorize (agent=${authorization.binding.call.agentId}, callId=${authorization.binding.call.callId}, stageId=${authorization.stageId}, isCompact=${authorization.isCompact})"
+    is EnvironmentControlFrame.AcpLocalPromptCancel -> "AcpLocalPromptCancel (agent=${binding.call.agentId}, callId=${binding.call.callId}, cancelSeq=$cancelSeq, fenced=$cancelUnfencedConfirmed)"
+    is EnvironmentControlFrame.AcpLocalPromptCancelAck -> "AcpLocalPromptCancelAck (agent=${call.agentId}, callId=${call.callId}, cancelSeq=$cancelSeq, status=$status)"
+    is EnvironmentControlFrame.AcpLocalConfigWrite -> "AcpLocalConfigWrite (agent=${binding.call.agentId}, callId=${binding.call.callId}, opId=$opId, configId=$configId)"
+    is EnvironmentControlFrame.AcpLocalConfigWriteResult -> "AcpLocalConfigWriteResult (agent=${call.agentId}, callId=${call.callId}, opId=$opId)"
+    is EnvironmentControlFrame.AcpLocalEventChunk -> "AcpLocalEventChunk (agent=${call.agentId}, callId=${call.callId}, eventSeq=$eventSeq, chunkSeq=$chunkSeq, terminal=$terminal)"
+    is EnvironmentControlFrame.AcpLocalEventAck -> "AcpLocalEventAck (agent=${call.agentId}, callId=${call.callId}, ackedChunks=$ackedChunks)"
     is EnvironmentControlFrame.Heartbeat -> "Heartbeat (generation=$generation)"
     else -> this::class.simpleName ?: "control frame"
 }
@@ -1388,4 +1566,3 @@ private const val ConnectTimeoutMillis: Long = 10_000L
 private const val HandshakeTimeoutMillis: Long = 15_000L
 private const val ShellDiscoveryTimeoutMillis: Long = 15_000L
 private const val SocketShutdownTimeoutMillis: Long = 1_000L
-private const val UnroutableBinaryLogWindowMillis: Long = 5_000L

@@ -24,6 +24,7 @@ import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInWindow
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.paneTitle
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.text.style.TextOverflow
@@ -383,17 +384,33 @@ internal fun EnvironmentDraftConfirmation(
     onKeepEditing: () -> Unit,
     onConfirm: () -> Unit,
 ) {
+    val keepEditingFocus = rememberInitialFocusModifier(autoFocus = true, enabled = true)
     EditorDialog(onDismissRequest = onKeepEditing) {
-        Surface(shape = MaterialTheme.shapes.medium, color = MaterialTheme.colorScheme.surfaceContainerHigh) {
+        Surface(
+            modifier = Modifier.semantics { paneTitle = title },
+            shape = MaterialTheme.shapes.medium,
+            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+        ) {
             Column(
-                Modifier.widthIn(max = 440.dp).padding(16.dp),
+                Modifier.widthIn(max = 440.dp).heightIn(max = 560.dp).verticalScroll(rememberScrollState()).padding(16.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Text(title, style = MaterialTheme.typography.titleSmall)
+                Text(title, style = MaterialTheme.typography.titleLarge)
                 Text(message, style = MaterialTheme.typography.bodyMedium)
-                Row(Modifier.align(Alignment.End), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                    CompactTextButton(onKeepEditing, Modifier.sceneFocusAnchor().semantics { contentDescription = "Keep editing" }) { Text("Keep editing") }
-                    CompactTextButton(onConfirm, Modifier.semantics { contentDescription = confirmLabel }) { Text(confirmLabel, color = MaterialTheme.colorScheme.error) }
+                FlowRow(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.End),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    CompactTextButton(
+                        onKeepEditing,
+                        keepEditingFocus.sceneFocusAnchor().semantics { contentDescription = "Keep editing" },
+                    ) { Text("Keep editing") }
+                    CompactTextButton(
+                        onConfirm,
+                        Modifier.semantics { contentDescription = confirmLabel },
+                        colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error),
+                    ) { Text(confirmLabel) }
                 }
             }
         }

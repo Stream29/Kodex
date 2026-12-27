@@ -2256,6 +2256,9 @@ private fun decodeModelsResponseOrNull(
                 displayName = name ?: id,
                 contextWindow = limit("context_window"),
                 maxContextWindow = limit("max_context_window"),
+                // A malformed optional hint must not invalidate the catalog.
+                autoCompactionTokenLimit = (row["auto_compact_token_limit"] as? JsonPrimitive)
+                    ?.takeUnless { it.isString }?.content?.toLongOrNull()?.takeIf { it > 0L },
                 maxOutputTokens = limit("max_output_tokens"),
                 defaultReasoningLevel = effort?.get("default_level")?.let(::decodeEffort),
                 supportedReasoningLevels = levels.orEmpty().map(::decodeEffort).distinct().map {

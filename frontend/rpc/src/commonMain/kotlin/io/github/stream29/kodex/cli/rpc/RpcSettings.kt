@@ -4,6 +4,7 @@ package io.github.stream29.kodex.cli.rpc
 
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.acp.contract.AcpClientConfig
+import io.github.stream29.kodex.app.mcpsettings.McpWriteFailureTarget
 import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.SidebarWidthRequests
 import io.github.stream29.kodex.frontend.component.sessioncatalog.viewmodel.contract.createTrailingRefreshScheduler
 import io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry
@@ -448,8 +449,58 @@ public actual class RpcGlobalSettings private constructor(
     }
 
     public actual fun ensureActive(): Unit = owner.ensureActive()
-    internal fun reportOperationFailure(error: Throwable) =
-        reportOperationFailure("Settings operation failed", error)
+
+    internal fun captureMcpWriteFailure(operation: String): (Throwable, McpWriteFailureTarget) -> Unit {
+        val epoch = mutableFailureSlot.value.epoch
+        return { error, target ->
+            reportMcpWriteFailure(operation, error) { failure ->
+                when (target) {
+                    is McpWriteFailureTarget.Inline -> target.publish(failure.displayText())
+                    McpWriteFailureTarget.Banner -> {
+                        val current = mutableFailureSlot.value
+                        current.epoch == epoch && current.failure == null && current.sharedOrigin == null &&
+                            mutableFailureSlot.compareAndSet(current, OperationFailureSlot(epoch, failure))
+                    }
+                    McpWriteFailureTarget.Application -> false
+                }
+            }
+        }
+    }
+
+    internal fun reportUnhandledMcpWrite(error: Throwable) {
+        reportMcpWriteFailure("MCP settings write failed", error) { false }
+    }
+
+    // Also called from a receipt completion handler. A throwing host must not stop the worker
+    // or trigger another delivery after a possibly successful publication.
+    private inline fun reportMcpWriteFailure(
+        operation: String,
+        error: Throwable,
+        publish: (SettingsOperationFailure) -> Boolean,
+    ) {
+        if (error is CancellationException) return
+        try {
+            if (notifications.isStopped || error.hasBusinessErrorCode(BusinessErrorCode.UNAUTHENTICATED) ||
+                error.hasBusinessErrorCode(BusinessErrorCode.UPGRADE_REQUIRED)
+            ) {
+                forwardStoppedOrUnhandled(error)
+                return
+            }
+            val failure = error.toSettingsOperationFailure(operation)
+            val fallback = onUnhandledOperationFailure
+            if (publish(failure) || fallback == null) {
+                SettingsOperationLogger.error(error) { failure.displayText() }
+            } else {
+                fallback(error)
+            }
+        } catch (reportError: Throwable) {
+            runCatching {
+                SettingsOperationLogger.error(reportError) {
+                    "Could not report ${error.toSettingsOperationFailure(operation).displayText()}"
+                }
+            }
+        }
+    }
 
     internal fun reportOperationFailure(
         operation: String,

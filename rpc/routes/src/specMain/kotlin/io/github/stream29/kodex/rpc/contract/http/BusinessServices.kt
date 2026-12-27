@@ -8,6 +8,7 @@ import io.github.stream29.kodex.agentschedule.contract.ManagedScheduleEntry
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRecord
 import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.app.sessioncatalog.contract.CatalogInvalidation
 import io.github.stream29.kodex.app.sessioncatalog.contract.CatalogReadQuery
 import io.github.stream29.kodex.app.sessioncatalog.contract.CatalogReadResult
 import io.github.stream29.kodex.app.sessioncatalog.contract.TabsQuery
@@ -23,6 +24,7 @@ import io.github.stream29.kodex.app.settings.contract.UpsertApiKeyProviderReques
 import io.github.stream29.kodex.backend.http.BusinessCallException
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentId
+import io.github.stream29.kodex.identity.ResourceOwner
 import io.github.stream29.kodex.identity.ResourceScope
 import io.github.stream29.kodex.mcp.contract.McpManagedServerState
 import io.github.stream29.kodex.openai.ModelCatalogRefreshResult
@@ -54,6 +56,8 @@ public interface GlobalBusiness {
     public suspend fun updateTenantName(request: UpdateTenantNameRequest)
     public suspend fun listTenantMembers(): List<TenantMemberInfo>
     public suspend fun updateMemberRole(request: UpdateMemberRoleRequest)
+    public suspend fun transferTenantOwnership(request: TransferTenantOwnershipRequest)
+    public suspend fun transferResourceScope(resource: ResourceRef, targetScope: ResourceScope): ResourceOwner
     public suspend fun removeMember(request: RemoveMemberRequest)
     public suspend fun listTenantInvitations(): List<TenantInvitationInfo>
     public suspend fun createTenantInvitation(request: CreateTenantInvitationRequest): IssuedTenantInvitation
@@ -124,10 +128,10 @@ public interface GlobalBusiness {
     public fun getMcpServersFlow(): Flow<List<McpManagedServerState>>
     public suspend fun listMcpServers(): List<McpManagedServerState>
     public suspend fun saveMcpServer(request: SaveMcpServerRequest)
-    public suspend fun deleteMcpServer(serverName: String, scope: ResourceScope? = null)
-    public suspend fun setMcpServerEnabled(serverName: String, enabled: Boolean, scope: ResourceScope? = null)
+    public suspend fun deleteMcpServer(target: McpServerTarget, scope: ResourceScope? = null)
+    public suspend fun setMcpServerEnabled(target: McpServerTarget, enabled: Boolean, scope: ResourceScope? = null)
     public suspend fun loginMcpServer(serverName: String, scope: ResourceScope? = null): OAuthAttemptStarted
-    public suspend fun reconnectMcpServer(serverName: String, scope: ResourceScope? = null)
+    public suspend fun reconnectMcpServer(target: McpServerTarget, scope: ResourceScope? = null)
     public suspend fun logoutMcpServer(serverName: String, scope: ResourceScope? = null)
     public fun getEnvironmentsFlow(): Flow<List<EnvironmentDescriptor>>
     public suspend fun revokeEnvironment(environmentId: EnvironmentId, scope: ResourceScope? = null): Boolean
@@ -140,6 +144,10 @@ public interface GlobalBusiness {
     /** Best-effort errors from all agents, with no initial value or replay. */
     public fun turnErrors(): Flow<AgentTurnError>
     public fun unifiedSessionCatalogNonce(): Flow<Long>
+
+    /** Owner-filtered scoped catalog invalidations (G146). */
+    public fun sessionCatalogInvalidations(): Flow<CatalogInvalidation> =
+        throw UnsupportedOperationException("Scoped catalog invalidations are not available.")
     public suspend fun readCatalog(query: CatalogReadQuery): CatalogReadResult
     public suspend fun readTabs(query: TabsQuery): TabsSnapshot
     public suspend fun listTaskSessions(query: UnifiedTasksQuery = UnifiedTasksQuery()): UnifiedTasksSnapshot

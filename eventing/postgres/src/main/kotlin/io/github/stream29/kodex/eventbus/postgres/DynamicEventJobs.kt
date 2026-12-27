@@ -99,7 +99,7 @@ public fun JdbcTransaction.ensureCollectEventsJobScheduled(
     }
 }
 
-public fun PgHandlers.bindDynamicEventJobs(schema: String) {
+public fun PgHandlers.bindDynamicEventJobs() {
     bind(AwaitTimeoutJob) { firing ->
         val (agent, anchor) = firing.payload
         val command = TurnControl.AwaitTimeout(
@@ -107,10 +107,10 @@ public fun PgHandlers.bindDynamicEventJobs(schema: String) {
         )
         PgEffect { now ->
             val owner = wakeupOwner(agent, lock = true) ?: return@PgEffect
-            PostgresEventLedger(this, schema, owner.tenantId).enqueueDirectWakeup(agent, command, now)
+            PostgresEventLedger(this, owner.tenantId).enqueueDirectWakeup(agent, command, now)
         }
     }
     bind(CollectEventsJob) {
-        PgEffect { now -> PostgresEventLedger(this, schema).gc(now) }
+        PgEffect { now -> PostgresEventLedger(this).gc(now) }
     }
 }

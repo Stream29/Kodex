@@ -8,8 +8,8 @@ import io.github.stream29.kodex.mcp.contract.McpStreamableHttpDraft
 import io.github.stream29.kodex.mcp.contract.McpTransportKind
 import io.github.stream29.kodex.mcp.contract.resolveMcpServerName
 
-/** Baseline renderer parsers moved intact to the business owner; no secret resolution occurs here. */
-internal fun McpEditorDraft.validatedDraft(originalName: String? = null): McpServerDraft {
+/** Validate against the opened editor, leaving secret resolution to the server. */
+internal fun McpEditorDraft.validatedDraft(originalName: String?, initialDraft: McpServerDraft?): McpServerDraft {
     val serverName = resolveMcpServerName(name, originalName)
     val endpointValue = when (transport) {
         McpTransportKind.StreamableHttp -> httpUrl.trim()
@@ -23,7 +23,7 @@ internal fun McpEditorDraft.validatedDraft(originalName: String? = null): McpSer
             description = description,
             configuration = McpStreamableHttpDraft(
                 url = endpointValue,
-                headers = parseSecretEntries(headers),
+                headers = headers.toHeaderMap(initialDraft),
                 oauth = if (oauthEnabled) {
                     val redirectUri = oauthRedirect.trim()
                     require(redirectUri.isNotEmpty()) { "OAuth redirect URI is required." }
@@ -62,7 +62,8 @@ internal fun McpServerDraft?.editorFields(): McpEditorDraft {
         name = serverName, enabled = enabled,
         transport = if (stdio != null) McpTransportKind.Stdio else McpTransportKind.StreamableHttp,
         httpUrl = http?.url.orEmpty(), command = stdio?.command.orEmpty(),
-        headers = http?.headers?.formatSecrets().orEmpty(),
+        headers = http?.headers.orEmpty().keys.map { McpHeaderDraft(it, KeepValueMarker) }
+            .ifEmpty { listOf(McpHeaderDraft()) },
         stdioEnvironmentId = stdio?.environmentId,
         description = description,
         oauthEnabled = oauth != null,
@@ -81,21 +82,19 @@ private fun McpSecretDraft.editorText(): String = when (this) {
     is McpSecretDraft.Replace -> value
 }
 
-private fun Map<String, McpSecretDraft>.formatSecrets(): String =
-    entries.joinToString(";") { (name, value) -> "$name=${value.editorText()}" }
-
-private fun parseSecretEntries(text: String): Map<String, McpSecretDraft> =
-    buildMap {
-        text.split(';').map(String::trim).filter(String::isNotEmpty).forEach { entry ->
-            val separator = entry.indexOf('=')
-            require(separator > 0) { "Each secret entry must use KEY=value." }
-            val name = entry.substring(0, separator).trim()
-            val value = entry.substring(separator + 1)
-            require(name.isNotEmpty()) { "A secret entry name must not be blank." }
-            require(name !in this) { "Secret entry names must be unique." }
-            put(name, if (value == KeepValueMarker) McpSecretDraft.Keep else McpSecretDraft.Replace(value))
+private fun List<McpHeaderDraft>.toHeaderMap(initialDraft: McpServerDraft?): Map<String, McpSecretDraft> = buildMap {
+    val original = (initialDraft as? McpServerDraft.StreamableHttp)?.configuration?.headers.orEmpty()
+    for ((rawName, value) in this@toHeaderMap) {
+        val name = rawName.trim()
+        if (name.isEmpty() && value.isEmpty()) continue
+        require(name.isNotEmpty()) { "Enter a name for each header value." }
+        require(name in original || ('=' !in name && ';' !in name)) {
+            "New header names cannot contain '=' or ';'. Enter the value in the value field."
         }
+        require(name !in this) { "Header names must be unique." }
+        put(name, if (value == KeepValueMarker) McpSecretDraft.Keep else McpSecretDraft.Replace(value))
     }
+}
 
 private fun String.toOptionalSecretDraft(): McpSecretDraft? = when (this) {
     "" -> null

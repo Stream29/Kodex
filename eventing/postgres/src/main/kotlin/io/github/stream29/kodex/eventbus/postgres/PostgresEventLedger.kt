@@ -1,5 +1,7 @@
 package io.github.stream29.kodex.eventbus.postgres
 
+import io.github.stream29.kodex.scheduler.postgres.hintKeyAfterCommit
+import io.github.stream29.kodex.scheduler.postgres.hintAfterCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.sanitizePostgresText
 import io.github.stream29.kodex.agentturn.contract.TurnControl
@@ -44,8 +46,7 @@ private fun String.sourceAgent(): AgentId? = when (val target = parseDynamicEven
 
 /** The caller owns the transaction, including notification and relay writes. */
 public class PostgresEventLedger(
-    tx: JdbcTransaction,
-    private val schema: String,
+    private val tx: JdbcTransaction,
     tenantId: TenantId? = null,
 ) : EventLedger {
     private val jdbc = tx.connection.connection as Connection
@@ -153,7 +154,7 @@ public class PostgresEventLedger(
     }
 
     /**
-     * Level 4 emission only: acquires the row lock on [eventId], persists [payload], emits `pg_notify`,
+     * Level 4 emission only: acquires the row lock on [eventId], persists [payload], records a post-commit hint,
      * and returns the Level 5 wakeups sorted by `agentId` ascending (or `null` if skipped by guard).
      */
     public fun recordEmission(
@@ -179,7 +180,7 @@ public class PostgresEventLedger(
             stmt.setString(5, completionSourceId)
             stmt.executeQuery().use { if (!it.next()) return null else it.event(eventId) }
         }
-        return writeEmissionAndNotify(pending, encoded, stored, now)
+        return writeEmission(pending, encoded, stored, now)
     }
 
     /**
@@ -217,10 +218,10 @@ public class PostgresEventLedger(
             val existingSourceId = (lockedPending.payload?.body as? DynamicEventBody.SubagentCompleted)?.sourceEventId
             if (completionSourceId == null || existingSourceId == completionSourceId) return null
         }
-        return writeEmissionAndNotify(lockedPending, encoded, stored, now)
+        return writeEmission(lockedPending, encoded, stored, now)
     }
 
-    private fun writeEmissionAndNotify(
+    private fun writeEmission(
         pending: PendingEvent,
         encoded: JsonElement,
         stored: DynamicEventRecordPayload,
@@ -239,11 +240,7 @@ public class PostgresEventLedger(
             it.setString(4, tenantId.value)
             check(it.executeUpdate() == 1)
         }
-        jdbc.prepareStatement("SELECT pg_catalog.pg_notify(?, ?)").use {
-            it.setString(1, pendingEventsChannel(schema))
-            it.setString(2, pendingEventKey(tenantId, eventId))
-            it.executeQuery().close()
-        }
+        tx.hintKeyAfterCommit { pendingEventKey(tenantId, eventId) }
         return PendingEvent(eventId, payload = stored, deadline = deadline)
             .emissionWakeups(pending.listeners)
     }
@@ -301,7 +298,7 @@ public class PostgresEventLedger(
             it.setObject(3, createdAt?.toJavaInstant()?.atOffset(ZoneOffset.UTC))
             it.setInt(4, agentId.value)
             it.setString(5, tenantId.value)
-            if (it.executeUpdate() == 1) jdbc.pgNotifyChannel(outboxReadyChannel(schema))
+            if (it.executeUpdate() == 1) tx.hintAfterCommit(OutboxReady)
         }
     }
 }

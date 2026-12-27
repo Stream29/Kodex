@@ -1553,23 +1553,66 @@ self.addEventListener("push", (event) => {
     }));
 });
 
+async function selectQuestionWindow(windows) {
+    const clients = windows.filter((client) => isGcEntryWindow(client) && !new URL(client.url).search);
+    if (!clients.length) return null;
+    const ports = [];
+    let timer;
+    try {
+        const deadline = new Promise((resolve) => {
+            timer = setTimeout(() => resolve("deliver"), CLIENT_QUERY_TIMEOUT_MS);
+        });
+        const replies = clients.map((client) => new Promise((resolve) => {
+            let channel;
+            try {
+                channel = new MessageChannel();
+                ports.push(channel.port1);
+                channel.port1.onmessage = ({ data }) => {
+                    resolve(data === "skip" || data === "focus-only" ? data : "deliver");
+                };
+                channel.port1.onmessageerror = () => resolve("deliver");
+                client.postMessage({ type: "query-question-window", scope: scopeHref }, [channel.port2]);
+            } catch {
+                channel?.port2.close();
+                resolve("deliver");
+            }
+        }));
+        // Ask in parallel, but only an explicit skip can yield this window's place.
+        for (const [index, reply] of replies.entries()) {
+            const action = await Promise.race([reply, deadline]);
+            if (action !== "skip") return { client: clients[index], action };
+        }
+        return null;
+    } finally {
+        clearTimeout(timer);
+        for (const port of ports) {
+            port.onmessage = port.onmessageerror = null;
+            port.close();
+        }
+    }
+}
+
+// Order delivery starts, not the window queries or completion of focus/openWindow.
+let questionDelivery = Promise.resolve();
 self.addEventListener("notificationclick", (event) => {
     event.notification.close();
     const target = questionTarget(event.notification.data);
     if (!target) return;
-    event.waitUntil((async () => {
-        const windows = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
-        const client = windows.find((candidate) => isGcEntryWindow(candidate) && !new URL(candidate.url).search);
+    const selection = self.clients.matchAll({ type: "window", includeUncontrolled: true }).then(selectQuestionWindow);
+    const started = Promise.allSettled([questionDelivery, selection]).then(([, result]) => {
+        if (result.status === "rejected") throw result.reason;
         const token = `${target.root}:${target.binding}:${target.version}`;
-        if (client) {
-            client.postMessage({ type: "kodex-question", scope: scopeHref, token });
-            await client.focus();
-        } else {
-            const entry = new URL("./", scopeHref);
-            entry.hash = `kodex-question=${token}`;
-            await self.clients.openWindow(entry.href);
+        if (result.value) {
+            const { client, action } = result.value;
+            if (action === "deliver") client.postMessage({ type: "kodex-question", scope: scopeHref, token });
+            return { completion: client.focus() };
         }
-    })());
+        const entry = new URL("./", scopeHref);
+        entry.hash = `kodex-question=${token}`;
+        return { completion: self.clients.openWindow(entry.href) };
+    });
+    questionDelivery = started.then(() => {}, () => {});
+    event.waitUntil(started.then(({ completion }) => completion));
 });
 
 self.addEventListener("message", (event) => {

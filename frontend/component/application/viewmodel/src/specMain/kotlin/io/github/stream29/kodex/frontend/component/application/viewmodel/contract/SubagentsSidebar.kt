@@ -2,6 +2,7 @@ package io.github.stream29.kodex.frontend.component.application.viewmodel.contra
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
+import io.github.stream29.kodex.app.sessioncatalog.contract.CatalogInvalidationSource
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.rpc.models.SubagentsQuery
 import io.github.stream29.kodex.rpc.models.SubagentsSnapshot
@@ -12,6 +13,7 @@ import kotlinx.coroutines.flow.StateFlow
 public class SubagentReads(
     public val changes: SharedFlow<Long>,
     public val environments: Flow<List<EnvironmentDescriptor>>,
+    public val invalidations: CatalogInvalidationSource? = null,
     public val list: suspend (AgentId, SubagentsQuery) -> SubagentsSnapshot,
 )
 

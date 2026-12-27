@@ -1,0 +1,8 @@
+spec:
+  template:
+    spec:
+      containers:
+        - name: kodex-worker
+          env:
+            - name: KODEX_PG_CAPACITY_ENABLED
+              value: "true"

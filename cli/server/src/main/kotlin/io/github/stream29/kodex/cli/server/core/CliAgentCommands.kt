@@ -449,7 +449,9 @@ private suspend fun buildAgentStatus(backend: CliCoreBackend, agentId: AgentId):
                 val remaining = used?.let {
                     modelInfo.contextWindowTokenStatus(it, settings.autoCompactionTokenLimit).tokensUntilCompaction
                 }
-                val percent = remaining?.let { ((it * 100L) / effective).toInt().coerceIn(0, 100) }
+                val percent = remaining?.let {
+                    (it.toBigInteger() * 100.toBigInteger() / effective.toBigInteger()).toInt().coerceIn(0, 100)
+                }
                 CliContextWindowSummary(
                     effectiveWindowTokens = effective,
                     usedTokens = used,

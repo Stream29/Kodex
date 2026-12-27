@@ -146,6 +146,29 @@ spec:
                 configMapKeyRef:
                   name: kodex-runtime-config
                   key: HTTPS_PROXY
+            - name: KODEX_WEB_PUSH_PROXY_URL
+              valueFrom:
+                configMapKeyRef:
+                  name: kodex-runtime-config
+                  key: HTTPS_PROXY
+            - name: KODEX_VAPID_PUBLIC_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: kodex-app-secrets
+                  key: KODEX_VAPID_PUBLIC_KEY
+                  optional: true
+            - name: KODEX_VAPID_PRIVATE_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: kodex-app-secrets
+                  key: KODEX_VAPID_PRIVATE_KEY
+                  optional: true
+            - name: KODEX_VAPID_SUBJECT
+              valueFrom:
+                secretKeyRef:
+                  name: kodex-app-secrets
+                  key: KODEX_VAPID_SUBJECT
+                  optional: true
             - name: NO_PROXY
               valueFrom:
                 configMapKeyRef:

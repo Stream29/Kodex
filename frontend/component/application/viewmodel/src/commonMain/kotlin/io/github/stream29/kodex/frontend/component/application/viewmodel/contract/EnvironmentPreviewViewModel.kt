@@ -9,8 +9,11 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -29,8 +32,10 @@ internal class EnvironmentPreviewViewModelImpl(
     override val pendingReplacement = mutablePendingReplacement.asStateFlow()
     private val mutableDefaultDocumentMode = MutableStateFlow(DocumentPreviewMode.Render)
     override val defaultDocumentMode = mutableDefaultDocumentMode.asStateFlow()
-    private val mutableLocalDocumentModePersistence = MutableStateFlow<DocumentPreviewMode?>(null)
-    override val localDocumentModePersistence = mutableLocalDocumentModePersistence.asStateFlow()
+    private val mutableLocalDocumentModePersistence = MutableSharedFlow<DocumentPreviewMode>(
+        replay = 1, onBufferOverflow = BufferOverflow.DROP_OLDEST,
+    )
+    override val localDocumentModePersistence = mutableLocalDocumentModePersistence.asSharedFlow()
     private var replacement: Replacement? = null
     private var textSnapshot: LoadedTextSnapshot? = null
     private var draftRevision = 0L
@@ -269,7 +274,7 @@ internal class EnvironmentPreviewViewModelImpl(
 
     override fun restoreDefaultDocumentMode(mode: DocumentPreviewMode, onlyIfUntouched: Boolean) {
         if (!scope.isActive) return
-        if (onlyIfUntouched && mutableLocalDocumentModePersistence.value != null) return
+        if (onlyIfUntouched && mutableLocalDocumentModePersistence.replayCache.isNotEmpty()) return
         mutableDefaultDocumentMode.value = mode
         if (replacement == null && !editIsBusy()) {
             applyDocumentModeToLoadedFile(mode)
@@ -279,9 +284,14 @@ internal class EnvironmentPreviewViewModelImpl(
     override fun setMode(mode: DocumentPreviewMode) {
         if (!acceptsInteraction()) return
         if (currentFile()?.switchableDocumentPayload == null) return
-        mutableLocalDocumentModePersistence.value = mode
+        setDefaultDocumentMode(mode)
+    }
+
+    override fun setDefaultDocumentMode(mode: DocumentPreviewMode) {
+        if (!scope.isActive) return
+        mutableLocalDocumentModePersistence.tryEmit(mode)
         mutableDefaultDocumentMode.value = mode
-        applyDocumentModeToLoadedFile(mode)
+        if (replacement == null && !editIsBusy()) applyDocumentModeToLoadedFile(mode)
     }
 
     private fun applyDocumentModeToLoadedFile(mode: DocumentPreviewMode) {

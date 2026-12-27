@@ -34,7 +34,7 @@ public data class ScheduleDialogState(
     public val draft: ScheduleEditDraft,
     public val live: Boolean,
     public val pendingAttempt: Long?,
-    public val validationError: String?,
+    public val validationIssue: ScheduleValidationError?,
     public val actionError: String?,
     public val closed: Boolean,
     public val canEdit: Boolean,
@@ -44,6 +44,7 @@ public data class ScheduleDialogState(
     public val shouldAutoDismiss: Boolean,
 ) {
     public val pending: Boolean get() = pendingAttempt != null
+    public val validationError: String? get() = validationIssue?.message
 }
 
 /**

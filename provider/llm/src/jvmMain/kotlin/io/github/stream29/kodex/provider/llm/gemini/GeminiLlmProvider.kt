@@ -17,6 +17,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -33,6 +34,7 @@ internal fun geminiRequestMeta(
         LlmRequestMeta.Response(
             totalTokens = totalTokens, elapsedNanoseconds = elapsedNanoseconds, outputTokens = outputTokens,
             usage = usage, diagnostics = diagnostics, retries = retries, contextWindowTokens = contextWindowTokens,
+            ttftNanoseconds = diagnostics.responses?.attempts?.lastOrNull()?.firstProgressNs?.takeIf { it > 0 },
         )
     totalTokens != null || contextWindowTokens != null -> LlmRequestMeta.Usage(totalTokens, contextWindowTokens)
     else -> null
@@ -152,6 +154,11 @@ internal class GeminiLlmProvider(
         var prepared: Binding? = null
         var evidence: SamplingEvidence? = null
         var expected: MainTrackFrontier? = null
+        var retries = 0
+        var fallback: StableRetry? = null
+        val attempts = mutableListOf<ResponsesAttemptDiagnostics>()
+        val startedAt by lazy { clock.now().toString() }
+        val mark by lazy { TimeSource.Monotonic.markNow() }
 
         fun preemptedFinish(): RequestFinish =
             if (attempted) RequestFinish.Continue else RequestFinish.Deferred
@@ -159,6 +166,12 @@ internal class GeminiLlmProvider(
         suspend fun <T> preemptable(block: suspend () -> T): T {
             @Suppress("UNCHECKED_CAST")
             return runPreemptable { block() } as T
+        }
+
+        suspend fun requireSendable() {
+            currentCoroutineContext().ensureActive()
+            host.requireActiveTurn()
+            if (isPreempted() || host.hasValidPreemptingControl()) throw PreemptedCancellation()
         }
 
         try {
@@ -175,8 +188,11 @@ internal class GeminiLlmProvider(
                 val historyThrough = storage.contentHeadAt(frontier)
                 var replayThrough = historyThrough
                 // A checkpoint may advance the recovery boundary, but it does not start a new request.
-                val facts = evidence ?: storage.samplingEvidenceAt(frontier, historyThrough).also { evidence = it }
-                val initialRetries = facts.geminiRetries()
+                if (evidence == null) {
+                    val facts = storage.samplingEvidenceAt(frontier, historyThrough)
+                    evidence = facts
+                    retries = facts.geminiRetries()
+                }
                 val binding = prepared?.also { recovery.revalidate(settings, it) }
                     ?: preemptable { binding(settings) }.also { prepared = it }
                 val context = preemptable {
@@ -214,50 +230,42 @@ internal class GeminiLlmProvider(
                 var input = candidate?.let { (position, _) -> safeProjection(rows, scope, after = position) }
                     ?.takeIf { it.isNotEmpty() } ?: full.also { previous = null }
 
-                var logicalId: String
-                var startedAt: String
-                var mark: TimeSource.Monotonic.ValueTimeMark
-                fun receipt(
-                    id: String,
-                    start: String,
-                    startMark: TimeSource.Monotonic.ValueTimeMark,
-                    outcome: String,
-                ) = TokenCountDiagnostics(
+                var logicalId = UUID.randomUUID().toString()
+                var needsDispatch = true
+                fun receipt(outcome: String) = TokenCountDiagnostics(
                     turnId = settings.turnId,
                     windowId = settings.windowId,
                     requestedModel = binding.config.model.value,
                     requestedReasoningEffort = binding.config.reasoningEffort?.wireName,
                     responses = ResponsesRequestDiagnostics(
-                        id,
+                        logicalId,
                         binding.target.providerId,
-                        start,
-                        startMark.elapsedNow().inWholeNanoseconds,
+                        startedAt,
+                        mark.elapsedNow().inWholeNanoseconds,
                         "Gemini:$outcome",
-                        emptyList(),
-                        reason = if (outcome != "DispatchPending") null
+                        attempts.toList(),
+                        reason = if (outcome != "DispatchPending" && outcome != "TransientFailure") null
                             else if (binding.target.store) GEMINI_STORED_DISPATCH else GEMINI_PURE_DISPATCH,
                     ),
                 )
 
                 var retryOuterLoop = false
                 while (true) {
-                    if (isPreempted() || host.hasValidPreemptingControl()) {
-                        currentCoroutineContext().ensureActive()
-                        host.requireActiveTurn()
-                        return preemptedFinish()
-                    }
-                    host.requireActiveTurn()
-                    logicalId = UUID.randomUUID().toString()
-                    startedAt = clock.now().toString()
-                    mark = TimeSource.Monotonic.markNow()
+                    requireSendable()
                     recovery.revalidate(settings, binding)
-                    currentCoroutineContext().ensureActive()
-                    if (isPreempted()) return preemptedFinish()
-                    host.commit(
-                        frontier,
-                        listOf(StableResponsesObservation(receipt(logicalId, startedAt, mark, "DispatchPending"))),
-                        replayThrough = replayThrough,
-                    )
+                    requireSendable()
+                    // Exactly one pending dispatch per logical ID, including after transport failures.
+                    if (needsDispatch) {
+                        host.commit(
+                            frontier,
+                            listOfNotNull(fallback, StableResponsesObservation(receipt("DispatchPending"))),
+                            replayThrough = replayThrough,
+                        )
+                        fallback?.let { retries = it.attempt }
+                        fallback = null
+                        needsDispatch = false
+                    }
+                    val attempt = GeminiStreamAttempt()
                     var exposedText = false
                     var sentThisAttempt = false
                     try {
@@ -269,13 +277,10 @@ internal class GeminiLlmProvider(
                                     input = input, previousInteractionId = previous, store = binding.target.store,
                                     systemInstruction = context.system, tools = tools, generationConfig = context.generation,
                                     stream = true,
+                                    attempt = attempt,
                                     beforeSend = {
-                                        currentCoroutineContext().ensureActive()
-                                        host.requireActiveTurn()
-                                        if (isPreempted() || host.hasValidPreemptingControl()) {
-                                            throw PreemptedCancellation()
-                                        }
                                         recovery.revalidate(settings, binding)
+                                        requireSendable()
                                         sentThisAttempt = true
                                         sentAnyRequest = true
                                         attempted = true
@@ -285,6 +290,7 @@ internal class GeminiLlmProvider(
                                     exposedText = true
                                     emit(AgentStreamEvent.TextDelta(delta = delta))
                                 }
+                                attempts += attempt.diagnostics(mark, previous != null)
                                 if (exposedText) emit(AgentStreamEvent.PartEnded)
                                 if (isPreempted() || host.hasValidPreemptingControl()) {
                                     currentCoroutineContext().ensureActive()
@@ -358,10 +364,10 @@ internal class GeminiLlmProvider(
                                     null
                                 }
                                 val contextWindowTokens = binding.effectiveWindow?.takeIf { it > 0L }
-                                val successDiagnostics = receipt(logicalId, startedAt, mark, "Success")
+                                val successDiagnostics = receipt("Success")
                                 val meta = geminiRequestMeta(
                                     completedResponse.elapsedNanoseconds, outputTokens, reportedTotalTokens, tokenUsage,
-                                    contextWindowTokens, initialRetries, successDiagnostics,
+                                    contextWindowTokens, retries, successDiagnostics,
                                 )
                                 val batch = projected.commits + samplingRecords(meta, successDiagnostics) + cursor
                                 val hasSealableOutput = drafts.isNotEmpty() ||
@@ -392,7 +398,7 @@ internal class GeminiLlmProvider(
                             currentCoroutineContext().ensureActive()
                             host.commit(
                                 frontier,
-                                listOf(StableResponsesObservation(receipt(logicalId, startedAt, mark, "Rejected"))),
+                                listOf(StableResponsesObservation(receipt("Rejected"))),
                                 replayThrough = replayThrough,
                             )
                         }
@@ -403,23 +409,46 @@ internal class GeminiLlmProvider(
                             host.requireActiveTurn()
                             host.commit(
                                 frontier,
-                                listOf(StableResponsesObservation(receipt(logicalId, startedAt, mark, "Rejected"))),
+                                listOf(StableResponsesObservation(receipt("Rejected"))),
                                 replayThrough = replayThrough,
                             )
                         }
                         throw cancelled
                     } catch (failure: GeminiInteractionsException) {
+                        if (!sentThisAttempt) throw failure
+                        attempts += attempt.diagnostics(mark, previous != null, failure)
+                        currentCoroutineContext().ensureActive()
+                        host.requireActiveTurn()
+                        if (binding.target.store) {
+                            failure.observedInteractionId?.takeUnless { it == previous }?.let {
+                                client.discard(binding.target.apiKey, it)
+                            }
+                        }
+                        if (failure.kind == GeminiInteractionsErrorKind.OUTCOME_UNKNOWN || exposedText) {
+                            val transient = !exposedText && failure.transient != null
+                            val observation = StableResponsesObservation(
+                                receipt(if (transient) "TransientFailure" else "OutcomeUnconfirmed"),
+                            )
+                            val retry = failure.nextGeminiRetry(retries, exposedText)
+                            if (retry != null) requireSendable()
+                            host.commit(frontier, listOfNotNull(observation, retry), replayThrough = replayThrough)
+                            if (retry == null) throw failure
+                            retries = retry.attempt
+                            preemptable {
+                                requireSendable()
+                                delay((1_000L shl (retries - 1)).coerceAtMost(30_000L))
+                            }
+                            continue
+                        }
                         if (failure.kind == GeminiInteractionsErrorKind.PREVIOUS_INTERACTION_REJECTED &&
-                            previous != null && !exposedText
+                            previous != null
                         ) {
-                            currentCoroutineContext().ensureActive()
-                            host.requireActiveTurn()
                             // Close the rejected logical request and retire the cursor atomically before
                             // re-checking preemption and issuing the sole ID-less retry.
                             val invalidated = host.commit(
                                 frontier,
                                 listOf(
-                                    StableResponsesObservation(receipt(logicalId, startedAt, mark, "Rejected")),
+                                    StableResponsesObservation(receipt("Rejected")),
                                     Continuation.Invalid("gemini_id_rejected"),
                                 ),
                                 replayThrough = replayThrough,
@@ -431,21 +460,26 @@ internal class GeminiLlmProvider(
                             }
                             frontier = current
                             expected = current
+                            if (retries >= SAMPLING_MAX_RECOVERY_RETRIES) throw failure
                             // The fenced write only retired the cursor; the sampled history is unchanged.
                             // Advance to that commit, not to a fresh head that may contain new input.
                             replayThrough = invalidated
                             recoveryWindow.prepare(frontier, settings, binding, context, replayThrough)
                             previous = null
                             input = full
+                            logicalId = UUID.randomUUID().toString()
+                            fallback = StableRetry(retries + 1, failure.kind.name)
+                            needsDispatch = true
                             continue
                         }
-                        if (failure.kind == GeminiInteractionsErrorKind.OUTCOME_UNKNOWN || exposedText) throw failure
                         host.commit(
                             frontier,
-                            listOf(StableResponsesObservation(receipt(logicalId, startedAt, mark, "Rejected"))),
+                            listOf(StableResponsesObservation(receipt("Rejected"))),
                             replayThrough = replayThrough,
                         )
-                        if (failure.kind != GeminiInteractionsErrorKind.CONTEXT_WINDOW_EXCEEDED) throw failure
+                        if (failure.kind != GeminiInteractionsErrorKind.CONTEXT_WINDOW_EXCEEDED ||
+                            retries >= SAMPLING_MAX_RECOVERY_RETRIES
+                        ) throw failure
                         if (isPreempted() || host.hasValidPreemptingControl()) {
                             currentCoroutineContext().ensureActive()
                             host.requireActiveTurn()
@@ -453,6 +487,7 @@ internal class GeminiLlmProvider(
                         }
                         recoveryWindow.rejected(full)
                         if (recoveryWindow.forced(frontier, settings)) {
+                            fallback = StableRetry(retries + 1, failure.kind.name)
                             retryOuterLoop = true
                             break
                         }
@@ -514,6 +549,11 @@ internal class GeminiLlmProvider(
         return recovery.binding(settings, target)
     }
 }
+
+internal fun GeminiInteractionsException.nextGeminiRetry(retries: Int, exposedText: Boolean): StableRetry? =
+    if (kind == GeminiInteractionsErrorKind.OUTCOME_UNKNOWN && transient != null &&
+        !exposedText && retries < SAMPLING_MAX_RECOVERY_RETRIES
+    ) StableRetry(retries + 1, transient.name) else null
 
 private fun geminiTool(tool: ToolSpec): JsonObject? {
     val parameters = when (tool) {

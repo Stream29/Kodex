@@ -41,6 +41,7 @@ internal class MosaicAccessSettingsRenderer(override val fields: SettingsRendere
 @Composable
 internal fun MosaicPasswordField(
     label: String, value: String, autoFocus: Boolean, readOnly: Boolean, onChange: (String) -> Unit,
+    isReadOnly: () -> Boolean = { readOnly },
 ) {
     key(label) {
         val state = remember { TextInputState(TextInputValue(value)) }
@@ -67,6 +68,7 @@ internal fun MosaicPasswordField(
                         focusRequester = focus,
                         autoFocus = autoFocus,
                         readOnly = readOnly,
+                        isReadOnly = isReadOnly,
                         multiline = false,
                         onValueChanged = { onChange(it.text) },
                     )

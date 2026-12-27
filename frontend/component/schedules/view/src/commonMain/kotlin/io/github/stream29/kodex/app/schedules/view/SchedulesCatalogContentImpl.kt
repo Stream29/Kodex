@@ -6,10 +6,15 @@ import io.github.stream29.kodex.frontend.component.widgets.ui.formatCopiedSessio
 import io.github.stream29.kodex.app.sessioncatalog.contract.*
 import androidx.compose.runtime.*
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.app.schedules.ScheduleDialogIntent
+import io.github.stream29.kodex.app.schedules.ScheduleDialogState
 import io.github.stream29.kodex.app.schedules.ScheduleSessionGroup
 import io.github.stream29.kodex.app.schedules.SchedulesCatalogState
 import io.github.stream29.kodex.app.schedules.SchedulesCatalogViewModel
 import io.github.stream29.kodex.frontend.component.widgets.ui.TextInputCursorState
+import io.github.stream29.kodex.frontend.component.widgets.ui.UiAction
+import io.github.stream29.kodex.frontend.component.widgets.ui.UiActionRole
+import io.github.stream29.kodex.frontend.component.widgets.ui.UiActions
 import io.github.stream29.kodex.frontend.component.widgets.ui.UiEditor
 import io.github.stream29.kodex.frontend.component.widgets.components.formatPopupTimestamp
 import io.github.stream29.kodex.cli.settings.SubmitKey
@@ -34,6 +39,27 @@ public actual fun ScheduleMessageInput(message: String, enabled: Boolean, onChan
         maximumLines = 4,
         submitKey = SubmitKey.CtrlEnter,
     )
+}
+
+@Composable
+public actual fun ScheduleDialogActions(
+    state: ScheduleDialogState,
+    onDismiss: () -> Unit,
+    onSubmit: () -> Unit,
+) {
+    val deleting = state.intent == ScheduleDialogIntent.Delete
+    UiActions {
+        UiAction("Cancel", onDismiss, enabled = state.canDismiss, autoFocus = deleting)
+        UiAction(
+            label = when (state.intent) {
+                ScheduleDialogIntent.Delete -> if (state.pending) "Deleting…" else "Delete"
+                ScheduleDialogIntent.Edit -> if (state.pending) "Saving…" else "Save"
+            },
+            onClick = onSubmit,
+            enabled = state.canSubmit,
+            role = if (deleting) UiActionRole.Destructive else UiActionRole.Primary,
+        )
+    }
 }
 
 private const val TOGGLE = "toggle"

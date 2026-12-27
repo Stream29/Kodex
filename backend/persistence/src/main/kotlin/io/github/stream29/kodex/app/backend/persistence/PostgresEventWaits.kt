@@ -27,10 +27,10 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.withTimeoutOrNull
 
-/** External and managed observers share one LISTEN connection; neither registers listeners or jobs. */
+/** External and managed observers register local wakeups before the first authoritative read; neither registers listeners or jobs. */
 public class PostgresEventWaits(
     private val database: PostgresDatabase,
-    private val hub: PostgresListenHub,
+    private val hub: CloudCommitHints,
     private val terminalPending: suspend (Set<EnvironmentTerminalRef>) -> Set<EnvironmentTerminalRef>,
 ) {
     public suspend fun isAcpRunner(agent: AgentId): Boolean? =
@@ -102,7 +102,7 @@ public class PostgresEventWaits(
             return timedOut()
         }
         val started = TimeSource.Monotonic.markNow()
-        suspend fun read() = database.suspendTransaction { PostgresEventLedger(this, database.schema).firstOccurred(ids) }
+        suspend fun read() = database.suspendTransaction { PostgresEventLedger(this).firstOccurred(ids) }
         return hub.withDynamicEventWakeups(ids) { wake ->
             // A retry must see an already committed fact, even when the caller owns it.
             read()?.toOccurredOrNull()?.let { return@withDynamicEventWakeups it }
@@ -135,7 +135,7 @@ public class PostgresEventWaits(
         // Redis drops provenance only after PG commit. Read it first to avoid retiring an exit in flight.
         val pendingExits = if (refs.isEmpty()) emptySet() else terminalPending(refs)
         return database.suspendTransaction {
-            val ledger = PostgresEventLedger(this, database.schema)
+            val ledger = PostgresEventLedger(this)
             val jdbc = connection.connection as Connection
             val hit = ledger.firstOccurred(ids)
             // Only a synthesizable earlier stop can outrank a fact frozen by the first read.

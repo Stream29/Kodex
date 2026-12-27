@@ -19,45 +19,66 @@ import kotlin.test.assertNull
 
 val tenantIdentityModelTest by testSuite {
     val owner = UserContext(UserId("a"), TenantId("one"), TenantRole.Owner)
-    val member = owner.copy(role = TenantRole.Member)
-    val peer = owner.copy(userId = UserId("b"))
+    val admin = owner.copy(userId = UserId("d"), role = TenantRole.Admin)
+    val member = owner.copy(userId = UserId("e"), role = TenantRole.Member)
+    val peerAdmin = owner.copy(userId = UserId("b"), role = TenantRole.Admin)
+    val peerMember = owner.copy(userId = UserId("b"), role = TenantRole.Member)
     val outside = owner.copy(userId = UserId("c"), tenantId = TenantId("two"))
     val env = EnvironmentId("env")
 
-    test("only an active local owner can transition an active member while preserving a local owner") {
-        for (other in listOf(null, peer, peer.copy(role = TenantRole.Member))) {
-            val active = listOfNotNull(owner, other, outside)
-            for (caller in listOf(owner, member, peer, outside)) {
-                for (target in listOf(owner.userId, peer.userId, outside.userId)) {
+    test("three-role member transitions and ownership transfers enforce local authority and single-owner rules") {
+        for (other in listOf(null, peerAdmin, peerMember)) {
+            val active = listOfNotNull(owner, admin, member, other, outside)
+            val callers = listOf(owner, admin, member, owner.copy(userId = UserId("f"), role = TenantRole.Admin), outside)
+            val targets = listOf(owner.userId, admin.userId, member.userId, UserId("b"), outside.userId)
+            for (caller in callers) {
+                val local = active.filter { it.tenantId == caller.tenantId }
+                for (target in targets) {
+                    val targetRow = local.singleOrNull { it.userId == target }
                     for (next in TenantRole.entries + null) {
-                        val local = active.filter { it.tenantId == caller.tenantId }
+                        val sameUser = target == caller.userId
                         val expected = when {
-                            caller !in local || caller.role != TenantRole.Owner || local.none { it.userId == target } -> AuthReason.FORBIDDEN
-                            local.none { (if (it.userId == target) next else it.role) == TenantRole.Owner } -> AuthReason.LAST_OWNER_PROTECTED
+                            caller !in local || caller.role == TenantRole.Member || targetRow == null -> AuthReason.FORBIDDEN
+                            sameUser && caller.role == TenantRole.Owner && targetRow.role == TenantRole.Owner && next != TenantRole.Owner ->
+                                AuthReason.LAST_OWNER_PROTECTED
+                            sameUser -> AuthReason.FORBIDDEN
+                            targetRow.role == TenantRole.Owner || next == TenantRole.Owner ->
+                                if (caller.role == TenantRole.Owner) AuthReason.LAST_OWNER_PROTECTED else AuthReason.FORBIDDEN
                             else -> null
                         }
                         val actual = try {
                             requireMemberTransition(caller, active, target, next)
                             null
                         } catch (failure: AuthRejected) { failure.reason }
-                        assertEquals(expected, actual, "$active / $caller -> $target:$next")
+                        assertEquals(expected, actual, "transition $active / $caller -> $target:$next")
                     }
+                    val transferExpected = if (
+                        caller in local && caller.role == TenantRole.Owner && targetRow != null &&
+                        target != caller.userId && targetRow.role != TenantRole.Owner
+                    ) null else AuthReason.FORBIDDEN
+                    val transferActual = try {
+                        requireOwnershipTransfer(caller, active, target)
+                        null
+                    } catch (failure: AuthRejected) { failure.reason }
+                    assertEquals(transferExpected, transferActual, "transfer $active / $caller -> $target")
                 }
             }
         }
     }
 
-    test("device claims re-evaluate the persisted scope after demotion and fencing") {
+    test("device claims re-evaluate the persisted scope after role changes and fencing") {
         val daemon = DeviceTokenTarget(TokenRole.EnvironmentAgent, "daemon", env)
         val pat = DeviceTokenTarget(TokenRole.FrontendClient, "cli", null)
-        val personal = ResourceOwner.User(owner.userId, owner.tenantId)
-        for (current in listOf(owner, member, null)) {
-            assertEquals(if (current == owner) ResourceOwner.Tenant(owner.tenantId) else null,
-                daemon.approvedOwner(current, ResourceScope.Tenant))
+        for (current in listOf(owner, admin, member, null)) {
+            val personal = current?.let { ResourceOwner.User(it.userId, it.tenantId) }
+            val tenantExpected = if (current?.role == TenantRole.Owner || current?.role == TenantRole.Admin) {
+                ResourceOwner.Tenant(current.tenantId)
+            } else null
+            assertEquals(tenantExpected, daemon.approvedOwner(current, ResourceScope.Tenant))
             assertNull(pat.approvedOwner(current, ResourceScope.Tenant))
             for (target in listOf(daemon, pat)) {
-                assertEquals(if (current == null) null else personal, target.approvedOwner(current, null))
-                assertEquals(if (current == null) null else personal, target.approvedOwner(current, ResourceScope.User))
+                assertEquals(personal, target.approvedOwner(current, null))
+                assertEquals(personal, target.approvedOwner(current, ResourceScope.User))
             }
             assertNull(daemon.copy(environmentId = null).approvedOwner(current, null))
             assertNull(pat.copy(environmentId = env).approvedOwner(current, null))
@@ -68,7 +89,7 @@ val tenantIdentityModelTest by testSuite {
     test("business identity is independent of host and credential; daemon is never a user") {
         fun credential(key: BusinessCredentialKey) = BusinessCredential(key, null, null) { true }
         val host = AgentCliHostKey(AgentId(1), "inv", env, ConnectionGeneration(1))
-        for (user in listOf(owner, member, outside)) {
+        for (user in listOf(owner, admin, member, outside)) {
             val identities = listOf(
                 CallerIdentity.OperatorCookie(user, credential(BusinessCredentialKey.Browser("session"))),
                 CallerIdentity.OperatorBearer(user, credential(BusinessCredentialKey.Device("device"))),

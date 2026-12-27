@@ -57,7 +57,7 @@ private class GovernanceOwner(
             val info = tenant.await()
             check(info.tenantId == caller.tenantId)
             publishIdentity(caller) { it.copy(tenantName = info.name, displayName = self.displayName, role = self.role) }
-            if (caller.role != TenantRole.Owner || self.role != TenantRole.Owner) {
+            if (!caller.role.canManageTenant || !self.role.canManageTenant) {
                 return@coroutineScope TenantRoster(people, emptyList())
             }
             try {
@@ -72,7 +72,7 @@ private class GovernanceOwner(
         override suspend fun save(
             caller: UserContext, data: TenantRoster, draft: MemberEdit,
         ): GovernanceState<TenantRoster, MemberEdit> {
-            check(caller.role == TenantRole.Owner)
+            check(caller.role.canManageTenant)
             val updated = when (draft) {
                 is MemberEdit.Rename -> {
                     val name = draft.name.trim()
@@ -83,9 +83,12 @@ private class GovernanceOwner(
                 }
                 is MemberEdit.Change -> {
                     val target = draft.member
-                    check(target in data.members && target.userId != caller.userId)
-                    val owners = data.members.count { it.role == TenantRole.Owner }
-                    check(preservesLastOwner(owners, target.role, draft.role))
+                    check(target in data.members)
+                    check(
+                        evaluateTenantMemberTransition(
+                            caller.role, target.role, draft.role, target.userId == caller.userId,
+                        ) == TenantTransitionOutcome.Allowed,
+                    )
                     val role = draft.role
                     if (role == null) {
                         source.removeMember(RemoveMemberRequest(target.userId))
@@ -95,9 +98,24 @@ private class GovernanceOwner(
                         data.copy(members = data.members.map { if (it == target) it.copy(role = role) else it })
                     }
                 }
+                is MemberEdit.TransferOwnership -> {
+                    val target = draft.member
+                    check(target in data.members && canTransferTenantOwnership(caller.role, target.role, target.userId == caller.userId))
+                    source.transferTenantOwnership(TransferTenantOwnershipRequest(target.userId))
+                    publishIdentity(caller) { it.copy(role = TenantRole.Admin) }
+                    data.copy(
+                        members = data.members.map {
+                            when (it.userId) {
+                                caller.userId -> it.copy(role = TenantRole.Admin)
+                                target.userId -> it.copy(role = TenantRole.Owner)
+                                else -> it
+                            }
+                        },
+                    )
+                }
                 is MemberEdit.Invite -> {
                     val hours = draft.hours.toInt()
-                    require(hours > 0)
+                    require(hours > 0 && draft.role != TenantRole.Owner)
                     val issued = source.createTenantInvitation(CreateTenantInvitationRequest(draft.role, hours))
                     return GovernanceState(data.copy(invitations = listOf(issued.invitation) + data.invitations), MemberEdit.Link(issued))
                 }
@@ -119,22 +137,20 @@ private class GovernanceOwner(
             override suspend fun save(
                 caller: UserContext, data: List<UserNotificationHook>, draft: HookEdit,
             ): GovernanceState<List<UserNotificationHook>, HookEdit> {
-                val updated = when (draft) {
+                val edit = when (draft) {
                     is HookEdit.Delete -> {
                         check(draft.hook in data && draft.hook.kind == kind)
                         check(source.deleteHook(draft.hook.hookId))
-                        data - draft.hook
+                        return GovernanceState(data - draft.hook)
                     }
-                    is HookDraft -> {
-                        check(draft.kind == kind && (draft.original == null || draft.original in data))
-                        require(draft.name.isNotBlank() && draft.command.isNotBlank())
-                        check(environments.value.any {
-                            it.environmentId.value == draft.environmentId && it.isHookTarget(caller)
-                        })
-                        val saved = source.saveHook(draft.copy(name = draft.name.trim()))
-                        if (draft.original == null) data + saved else data.map { if (it == draft.original) saved else it }
-                    }
+                    is HookEdit.Toggle -> HookDraft(draft.hook.kind, draft.hook, enabled = draft.enabled)
+                    is HookDraft -> draft
                 }
+                check(edit.kind == kind && (edit.original == null || edit.original in data))
+                require(edit.name.isNotBlank() && edit.command.isNotBlank())
+                check(environments.value.any { it.environmentId.value == edit.environmentId && it.isHookTarget(caller) })
+                val saved = source.saveHook(edit.copy(name = edit.name.trim()))
+                val updated = if (edit.original == null) data + saved else data.map { if (it == edit.original) saved else it }
                 return GovernanceState(updated)
             }
         }
@@ -226,11 +242,11 @@ private class GovernanceOwner(
             scope.launch(start = CoroutineStart.UNDISPATCHED) {
                 val result = try {
                     operation(caller)
-                } catch (cancelled: CancellationException) {
-                    ensureActive()
-                    old.copy(error = cancelled.governanceError(old.draft != null))
                 } catch (failure: Exception) {
-                    old.copy(error = failure.governanceError(old.draft != null))
+                    ensureActive()
+                    val error = failure.governanceError(old.draft != null)
+                    if (old.draft is HookEdit.Toggle) GovernanceState<T, D>(data = old.data, error = error)
+                    else old.copy(error = error)
                 }
                 if (isActive && scope === mount && caller == identity.value.caller) snapshot.value = result
             }
@@ -242,7 +258,7 @@ private class GovernanceOwner(
 private fun Exception.governanceError(write: Boolean): String {
     val reported = (this as? BusinessCallException)?.reportedError
     return when (reported?.code) {
-        BusinessErrorCode.LAST_OWNER_PROTECTED -> "The tenant must have at least one owner."
+        BusinessErrorCode.LAST_OWNER_PROTECTED -> "The tenant owner cannot be modified or removed here. Transfer ownership first."
         BusinessErrorCode.FORBIDDEN -> "Permission denied. Refresh to check your role."
         BusinessErrorCode.RESOURCE_NAME_CONFLICT -> "A hook with this name already exists."
         BusinessErrorCode.INVALID_ENVIRONMENT_OR_DIRECTORY -> "Choose an available environment."

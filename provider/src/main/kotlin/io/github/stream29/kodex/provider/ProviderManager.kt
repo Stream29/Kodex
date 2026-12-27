@@ -17,6 +17,7 @@ import io.github.stream29.kodex.backend.http.credentialFailure
 import io.github.stream29.kodex.provider.catalog.providerRejection
 import io.github.stream29.kodex.backend.http.providerDenial
 import io.github.stream29.kodex.identity.ResourceOwner
+import io.github.stream29.kodex.identity.ResourceScope
 import io.github.stream29.kodex.identity.UserContext
 import io.github.stream29.kodex.identity.isVisibleTo
 import io.github.stream29.kodex.openai.ModelCatalogSource
@@ -133,22 +134,18 @@ public class ProviderManager(
 
     /**
      * Prepare before the settings transaction. Invoke only for a new search binding after its CAS
-     * succeeds, with the owner and generation of the locked provider. The check reads this replica's
+     * succeeds, with the locked provider. The check reads this replica's
      * latest snapshot synchronously, without refreshing or following a replacement store.
      */
     public suspend fun prepareWebSearchCheck(
         caller: UserContext,
         providerId: String,
-    ): (ResourceOwner, Long) -> Unit = writes.withLock<(ResourceOwner, Long) -> Unit> {
+    ): ((StoredProvider) -> Unit)? = writes.withLock {
         val record = loadedRecords[providerId]?.takeIf { it.owner.isVisibleTo(caller) }
-            ?: return@withLock { _, _ -> throw IllegalArgumentException("Search provider unavailable.") }
-        val owner = record.owner
-        val generation = record.generation
-        val protocol = record.protocol
-        val capabilities = record.capabilities
+            ?: return@withLock null
         val store = catalogManager.storeOrNull(providerId)
-        return@withLock { lockedOwner, lockedGeneration ->
-            require(lockedOwner == owner && lockedGeneration == generation)
+        return@withLock { locked: StoredProvider ->
+            require(record.matchesForAdmission(locked))
             val snapshot = if (store == null) {
                 require(catalogManager.storeOrNull(providerId) == null)
                 null
@@ -157,7 +154,7 @@ public class ProviderManager(
             }
             // Shutdown can remove a store or clear its remote rows before the other signal arrives.
             require(!closed && childScope.isActive)
-            if (snapshot != null) snapshot.requireWebSearchCandidateIfKnown(protocol, capabilities)
+            if (snapshot != null) snapshot.requireWebSearchCandidateIfKnown(record.protocol, record.capabilities)
         }
     }
 
@@ -420,13 +417,29 @@ public class ProviderManager(
         deleted
     }
 
+    public suspend fun transferScope(
+        caller: UserContext,
+        providerId: String,
+        targetScope: ResourceScope,
+    ): ResourceOwner = providerMutations.withLock {
+        childScope.ensureActive()
+        val id = providerId.trim()
+        if (id.isEmpty()) {
+            throw providerRejection(ProviderRejectionReason.INVALID_REQUEST, "Provider ID must not be blank.")
+        }
+        val result = repository.transferScope(caller, id, targetScope, clock.now())
+        val record = unwrapMutation(result, id)
+        loadAndSyncProviders()
+        record.owner
+    }
+
     public suspend fun testConnection(caller: UserContext, providerId: String): TestProviderConnectionResult {
         val catalog = catalog(caller)
         val (record, store) = writes.withLock {
             catalog.requireProviderLocked(providerId) to catalogManager.storeOrNull(providerId)
         }
         record.owner.requireProviderWriter(caller)
-        repository.requireWritableProvider(caller, record.owner, providerId, record.generation)
+        repository.requireWritableProvider(caller, record)
         if (record.protocol == ProviderProtocol.GeminiInteractions) {
             val started = TimeSource.Monotonic.markNow()
             val result = catalog.refreshModelCatalog(providerId, store)
@@ -807,7 +820,7 @@ public class ProviderManager(
                         OAuthRefreshWriteResult.Superseded, OAuthRefreshWriteResult.NotFound -> true
                     }
                 }
-                else -> inspection.record.generation != claim.expectedGeneration
+                else -> true
             }
         }
     }
@@ -838,10 +851,9 @@ public class ProviderManager(
                 is ProviderMutationResult.Success -> result.record
                 ProviderMutationResult.LabelConflict ->
                     throw IllegalStateException("A provider named '$explicitLabel' already exists.")
-                ProviderMutationResult.GenerationConflict ->
-                    throw IllegalStateException("Concurrent conflict creating provider '$explicitLabel'.")
                 is ProviderMutationResult.Invalid -> throw IllegalArgumentException(result.message)
                 ProviderMutationResult.NotFound -> throw IllegalStateException("Provider creation failed.")
+                ProviderMutationResult.Forbidden -> throw IllegalStateException("Provider creation forbidden.")
             }
         }
         val base = if (owner is ResourceOwner.Tenant) "ChatGPT OAuth" else payload.email?.takeIf(String::isNotBlank)
@@ -857,9 +869,9 @@ public class ProviderManager(
             when (val result = repository.createOAuth(caller, owner, id, candidate, payload, now)) {
                 is ProviderMutationResult.Success -> return result.record
                 ProviderMutationResult.LabelConflict -> continue
-                ProviderMutationResult.GenerationConflict -> continue
                 is ProviderMutationResult.Invalid -> throw IllegalArgumentException(result.message)
                 ProviderMutationResult.NotFound -> continue
+                ProviderMutationResult.Forbidden -> throw providerRejection(ProviderRejectionReason.FORBIDDEN, "Provider is not writable.")
             }
         }
         throw IllegalStateException("Could not allocate a unique label for the new OAuth provider.")
@@ -869,13 +881,10 @@ public class ProviderManager(
         is ProviderMutationResult.Success -> result.record
         ProviderMutationResult.NotFound ->
             throw providerRejection(ProviderRejectionReason.CREDENTIAL_NOT_FOUND, "Provider '$identifier' does not exist.")
+        ProviderMutationResult.Forbidden ->
+            throw providerRejection(ProviderRejectionReason.FORBIDDEN, "Forbidden to modify provider ownership.")
         ProviderMutationResult.LabelConflict ->
             throw providerRejection(ProviderRejectionReason.CREDENTIAL_LABEL_CONFLICT, "A provider with that label already exists.")
-        ProviderMutationResult.GenerationConflict ->
-            throw providerRejection(
-                ProviderRejectionReason.PROVIDER_GENERATION_CONFLICT,
-                "Provider '$identifier' was modified concurrently; reload and retry.",
-            )
         is ProviderMutationResult.Invalid ->
             throw providerRejection(ProviderRejectionReason.INVALID_REQUEST, result.message)
     }

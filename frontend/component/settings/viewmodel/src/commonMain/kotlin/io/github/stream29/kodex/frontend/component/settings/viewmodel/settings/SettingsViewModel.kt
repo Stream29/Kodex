@@ -32,7 +32,10 @@ private class SettingsViewModelImpl(
     private var closed = false
     private val observer = ownerScope.launch(start = CoroutineStart.UNDISPATCHED) {
         identity.map { UserContext(it.userId, it.tenantId, it.role) }.distinctUntilChanged().collect { user ->
-            if (!closed) activate(current.value, user)
+            if (!closed) {
+                access.hidePage()
+                activate(current.value, user)
+            }
         }
     }
 
@@ -40,10 +43,10 @@ private class SettingsViewModelImpl(
         global.providersSettings.setContext(state, user)
         global.environmentSettings.setContext(state, user)
         global.mcpSettings.setContext(state, user)
-        if (state.section == SettingsSectionId.Profile) access.showPage()
+        if (state.section == SettingsSectionId.Profile) access.showPage(user)
         if (state.section == SettingsSectionId.Resources) when (state.resourcesTab) {
             ResourcesTab.Providers, ResourcesTab.Acp -> global.providersSettings.showPage()
-            ResourcesTab.Environments -> access.showPage()
+            ResourcesTab.Environments -> if (state.scope == SettingsScope.User || user.role.canManageTenant) access.showPage(user)
             ResourcesTab.Mcp -> Unit
         }
     }

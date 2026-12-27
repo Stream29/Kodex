@@ -152,6 +152,8 @@ public actual fun terminalOutputStatus(phase: TerminalOutputPhase, hasOutput: Bo
     is TerminalOutputPhase.Complete -> if (hasOutput) "Exit code ${phase.exitCode}" else "Exit code ${phase.exitCode} (no output)"
     TerminalOutputPhase.Killed -> if (hasOutput) "Killed" else "Killed (no output)"
     TerminalOutputPhase.Removed -> "Terminal no longer registered. See History for the command result."
+    TerminalOutputPhase.OutputLost -> if (hasOutput) "Output no longer retained. Showing captured output." else "Output is no longer retained."
+    TerminalOutputPhase.Unavailable -> if (hasOutput) "Output temporarily unavailable. Showing captured output." else "Output temporarily unavailable. Reopen the inspector to try again."
     TerminalOutputPhase.SessionInactive -> "Session is inactive. Showing only the last captured output."
     TerminalOutputPhase.ReadFailed -> "Could not read output. Reopen the inspector to try again."
 }

@@ -66,6 +66,7 @@ internal fun JdbcTransaction.executeAgentForkInTransaction(
     expectedRevertClock: RevertClock?,
     timestamp: Instant,
 ): AgentForkTxOutcome? {
+    exec("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
     val caller = currentUser()
     lockActiveUser(caller)
     activeAgentOwner(sourceAgentId) ?: return null

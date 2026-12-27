@@ -3,28 +3,23 @@ package io.github.stream29.kodex.cli.schedules
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.key
 import androidx.compose.runtime.remember
-import com.jakewharton.mosaic.layout.fillMaxWidth
-import com.jakewharton.mosaic.modifier.Modifier
 import com.jakewharton.mosaic.ui.BoxScope
 import io.github.stream29.kodex.app.schedules.ScheduleDialogHandle
 import io.github.stream29.kodex.app.schedules.ScheduleDialogIntent
 import io.github.stream29.kodex.app.schedules.ScheduleDialogState
 import io.github.stream29.kodex.app.schedules.ScheduleEditMode
+import io.github.stream29.kodex.app.schedules.view.ScheduleDialogActions
 import io.github.stream29.kodex.app.schedules.view.ScheduleMessageInput
 import io.github.stream29.kodex.frontend.component.widgets.ui.UiTextInput
 import io.github.stream29.kodex.app.tui.components.TuiCheckbox
-import io.github.stream29.kodex.app.tui.components.TuiDialogActionRow
 import io.github.stream29.kodex.app.tui.components.TuiDropdownMenu
 import io.github.stream29.kodex.app.tui.components.TuiTheme
 import io.github.stream29.kodex.app.tui.components.rememberTuiDropdownState
 import io.github.stream29.kodex.app.tui.renderer.components.terminalDiagnosticText
 import io.github.stream29.kodex.app.tui.components.history.WrappedHistoryText
 import io.github.stream29.kodex.app.tui.renderer.sessioncatalog.visiblePathText
-import io.github.stream29.kodex.cli.settings.SettingsActionButton
-import io.github.stream29.kodex.cli.settings.SettingsDangerButton
 import io.github.stream29.kodex.cli.settings.SettingsDropdownField
 import io.github.stream29.kodex.cli.settings.SettingsModalDialogFrame
-import io.github.stream29.kodex.cli.settings.SettingsPrimaryButton
 
 @Composable
 internal fun BoxScope.ScheduleMutationDialog(
@@ -98,14 +93,7 @@ internal fun BoxScope.ScheduleMutationDialog(
             state.actionError?.let {
                 WrappedHistoryText(it.terminalDiagnosticText(), color = TuiTheme.colorScheme.error)
             }
-            TuiDialogActionRow(Modifier.fillMaxWidth()) {
-                SettingsActionButton("Cancel", enabled = state.canDismiss, autoFocus = deleting, onClick = onDismiss)
-                if (deleting) {
-                    SettingsDangerButton(if (state.pending) "Deleting…" else "Delete", enabled = state.canSubmit, onClick = submit)
-                } else {
-                    SettingsPrimaryButton(if (state.pending) "Saving…" else "Save", enabled = state.canSubmit, onClick = submit)
-                }
-            }
+            ScheduleDialogActions(state, onDismiss, submit)
         },
     )
     if (state.canEdit) TuiDropdownMenu(

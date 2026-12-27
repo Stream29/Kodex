@@ -24,7 +24,11 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.Json
 
-private fun permitKey(key: String): String = "$key:permit"
+internal fun permitKey(key: String): String = "$key:permit"
+internal const val AcpPreparationTag: String = "acp-"
+
+internal fun commandStream(prefix: String, owner: EnvironmentOwner, id: EnvironmentId): String =
+    "$prefix:cmd:${owner.envOwner.environmentPartition()}:${id.value}:${owner.generation.value}"
 
 public class RedisEnvironmentCommandStore(
     private val redis: SharedRedisClient,
@@ -102,19 +106,26 @@ public class RedisEnvironmentCommandStore(
 
     override fun route(id: EnvironmentId, owner: EnvironmentOwner, ttl: Long): CommandRoute = Route(id, owner, ttl)
 
+    internal suspend fun <T> withPreparationReply(
+        id: EnvironmentId, owner: EnvironmentOwner, ttl: Long, block: suspend (String, ReceiveChannel<Unit>) -> T,
+    ): T = Route(id, owner, ttl).withReply(AcpPreparationTag, block)
+
     private inner class Route(
         private val id: EnvironmentId,
         private val owner: EnvironmentOwner,
         private val ttl: Long,
     ) : CommandRoute {
-        override val stream = "$prefix:cmd:${owner.envOwner.environmentPartition()}:${id.value}:${owner.generation.value}"
+        override val stream = commandStream(prefix, owner, id)
         private val replyKeyPrefix = "$stream:reply:"
         private val encodedOwner = Json.encodeToString(owner)
 
-        override suspend fun <T> withCallReply(block: suspend (key: String, wakeups: ReceiveChannel<Unit>) -> T): T {
+        override suspend fun <T> withCallReply(block: suspend (key: String, wakeups: ReceiveChannel<Unit>) -> T): T =
+            withReply("", block)
+
+        suspend fun <T> withReply(tag: String, block: suspend (String, ReceiveChannel<Unit>) -> T): T {
             val sub = subscription()
             sub.ready.await()
-            val key = "$replyKeyPrefix$replicaId:${UUID.randomUUID()}"
+            val key = "$replyKeyPrefix$replicaId:$tag${UUID.randomUUID()}"
             val wakeups = Channel<Unit>(Channel.CONFLATED)
             try {
                 synchronized(subscriptionLock) {
@@ -192,7 +203,12 @@ public class RedisEnvironmentCommandStore(
 
         override suspend fun reply(key: String) = run(readReply, key)
         override suspend fun release(key: String) { run(releaseCall, key) }
-        override suspend fun admit(key: String) = run(admitCommand, key) != null
+        override fun isAcpPreparationKey(key: String): Boolean =
+            key.startsWith(replyKeyPrefix) && key.substringAfterLast(':').startsWith(AcpPreparationTag)
+        override suspend fun admit(key: String): Boolean {
+            if (isAcpPreparationKey(key)) return false
+            return run(admitCommand, key) != null
+        }
         override suspend fun finish(key: String, reply: String) {
             val suffix = if (key.startsWith(replyKeyPrefix)) key.substring(replyKeyPrefix.length) else ""
             val separator = suffix.indexOf(':')
@@ -233,28 +249,43 @@ private val peekCommand = RedisLuaScript(
 
 // KEYS: exact owner lease, generation-specific stream, renewable state, single-use permit.
 // Only reserve starts the admission deadline. All replicas sharing this stream must enforce it.
+internal const val ReserveEnvironmentCommand: String = """
+    local function reserve(command, permit, ttl, marker)
+        if redis.call('EXISTS', command) == 1 then return nil end
+        redis.call('SET', command, 'new', 'PX', ttl)
+        redis.call('SET', permit, marker, 'PX', ttl)
+        return 'ok'
+    end
+"""
+
 private val reserveCommand = RedisLuaScript(
     """
-    if redis.call('EXISTS', KEYS[3]) == 1 then return nil end
-    redis.call('SET', KEYS[3], 'new', 'PX', ARGV[2])
-    redis.call('SET', KEYS[4], '1', 'PX', ARGV[2])
-    return 'ok'
+    $ReserveEnvironmentCommand
+    return reserve(KEYS[3], KEYS[4], ARGV[2], '1')
     """.trimIndent(),
 )
 
+// The caller checks the exact lease and its operation-specific permit in the same script.
+internal const val SubmitEnvironmentCommand: String = """
+    local function submit(stream, command, ttl, kind, payload)
+        local id = redis.call('XADD', stream, '*', 'key', command, 'kind', kind, 'payload', payload)
+        redis.call('SET', command, id, 'KEEPTTL')
+        redis.call('PEXPIRE', stream, ttl)
+        redis.call('PUBLISH', stream, '1')
+        return 'enqueued'
+    end
+"""
+
 private val submitCommand = RedisLuaScript(
     """
+    $SubmitEnvironmentCommand
     local state = redis.call('GET', KEYS[3])
     if not state then return 'unknown' end
     if state ~= 'new' then return 'enqueued' end
     if redis.call('GET', KEYS[1]) ~= ARGV[1] or redis.call('EXISTS', KEYS[4]) == 0 then
         return 'offline'
     end
-    local id = redis.call('XADD', KEYS[2], '*', 'key', KEYS[3], 'kind', ARGV[3], 'payload', ARGV[4])
-    redis.call('SET', KEYS[3], id, 'KEEPTTL')
-    redis.call('PEXPIRE', KEYS[2], ARGV[2])
-    redis.call('PUBLISH', KEYS[2], '1')
-    return 'enqueued'
+    return submit(KEYS[2], KEYS[3], ARGV[2], ARGV[3], ARGV[4])
     """.trimIndent(),
 )
 
@@ -273,15 +304,25 @@ private val claimCommand = RedisLuaScript(
     """.trimIndent(),
 )
 
+// The caller fences the owner and any additional operation-specific facts in the same script.
+internal const val AdmitEnvironmentCommand: String = """
+    local function admit(command, permit, state, ttl, marker)
+        if state == 'running' then
+            redis.call('PEXPIRE', command, ttl)
+            return 'running'
+        end
+        if state ~= 'claimed' or redis.call('GET', permit) ~= marker then return nil end
+        redis.call('SET', command, 'running', 'PX', ttl)
+        redis.call('DEL', permit)
+        return 'first'
+    end
+"""
+
 private val admitCommand = RedisLuaScript(
     """
+    $AdmitEnvironmentCommand
     if redis.call('GET', KEYS[1]) ~= ARGV[1] then return nil end
-    local state = redis.call('GET', KEYS[3])
-    if state ~= 'running' then
-        if state ~= 'claimed' or redis.call('EXISTS', KEYS[4]) == 0 then return nil end
-        redis.call('DEL', KEYS[4])
-    end
-    return redis.call('SET', KEYS[3], 'running', 'PX', ARGV[2])
+    return admit(KEYS[3], KEYS[4], redis.call('GET', KEYS[3]), ARGV[2], '1')
     """.trimIndent(),
 )
 

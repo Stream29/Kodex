@@ -2,8 +2,12 @@
 
 package io.github.stream29.kodex.app.backend.persistence
 
+import io.github.stream29.kodex.agentstorage.postgres.CatalogHintKeys
+import io.github.stream29.kodex.scheduler.postgres.hintAfterCommit
+import io.github.stream29.kodex.scheduler.postgres.hintCatalogAfterCommit
 import io.github.stream29.kodex.acp.backend.AcpClientConfigConflict
 import io.github.stream29.kodex.acp.backend.AcpClientConfigStore
+import io.github.stream29.kodex.acp.backend.AcpClientScopeTransferResult
 import io.github.stream29.kodex.acp.backend.acpEnvironmentChangeConflict
 import io.github.stream29.kodex.acp.contract.AcpClientConfig
 import io.github.stream29.kodex.acp.contract.AcpConfigOption
@@ -11,10 +15,10 @@ import io.github.stream29.kodex.acp.contract.AcpContractJson
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentstorage.postgres.PostgresErrorKind
 import io.github.stream29.kodex.agentstorage.postgres.PostgresFailure
-import io.github.stream29.kodex.eventbus.postgres.acpClientConfigsChannel
-import io.github.stream29.kodex.eventbus.postgres.pgNotifyChannel
 import io.github.stream29.kodex.identity.ResourceOwner
+import io.github.stream29.kodex.identity.ResourceScope
 import io.github.stream29.kodex.identity.UserContext
+import io.github.stream29.kodex.identity.resolveResourceScopeTransfer
 import java.sql.Connection
 import java.sql.PreparedStatement
 import java.sql.ResultSet
@@ -41,7 +45,6 @@ private fun PreparedStatement.bindOwner(start: Int, owner: ResourceOwner) {
 /** PostgreSQL implementation of [AcpClientConfigStore] backed by `acp_client_configs`. */
 public class PostgresAcpClientConfigStore(
     private val database: PostgresDatabase,
-    private val notifyChannel: String? = acpClientConfigsChannel(database.schema),
 ) : AcpClientConfigStore {
     private val configListSerializer = ListSerializer(AcpConfigOption.serializer())
     private val stringListSerializer = ListSerializer(String.serializer())
@@ -134,7 +137,8 @@ public class PostgresAcpClientConfigStore(
                     readClientConfig(rs)
                 }
             }
-            notifyChannel?.let(::pgNotifyChannel)
+            hintAfterCommit(ConfigHint.Acp)
+            hintCatalogAfterCommit(CatalogHintKeys.acpConfig(saved.id))
             saved
         }
     } catch (failure: PostgresFailure) {
@@ -150,7 +154,10 @@ public class PostgresAcpClientConfigStore(
             ps.bindOwner(2, owner)
             ps.executeUpdate() > 0
         }
-        if (deleted) notifyChannel?.let(::pgNotifyChannel)
+        if (deleted) {
+            hintAfterCommit(ConfigHint.Acp)
+            hintCatalogAfterCommit(CatalogHintKeys.acpConfig(id))
+        }
         deleted
     }
 
@@ -180,8 +187,53 @@ public class PostgresAcpClientConfigStore(
             ps.bindOwner(7, owner)
             ps.executeQuery().use { rs -> if (rs.next()) readClientConfig(rs) else null }
         }
-        if (updated != null) notifyChannel?.let(::pgNotifyChannel)
+        if (updated != null) {
+            hintAfterCommit(ConfigHint.Acp)
+            hintCatalogAfterCommit(CatalogHintKeys.acpConfig(updated.id))
+        }
         updated
+    }
+
+    override suspend fun transferClientConfigScope(
+        caller: UserContext,
+        id: String,
+        targetScope: ResourceScope,
+    ): AcpClientScopeTransferResult = try {
+        database.suspendTransaction {
+            if (!hasScopeTransferAuthority(caller)) return@suspendTransaction AcpClientScopeTransferResult.Forbidden
+            val conn = connection.connection as Connection
+            val currentOwner = conn.prepareStatement(
+                "SELECT owner_kind, tenant_id, user_id FROM acp_client_configs WHERE config_id = ? FOR UPDATE",
+            ).use { ps ->
+                ps.setString(1, id)
+                ps.executeQuery().use { rs ->
+                    if (!rs.next()) return@suspendTransaction AcpClientScopeTransferResult.NotFound
+                    resourceOwner(rs.getString(1), rs.getString(2), rs.getString(3))
+                }
+            }
+            val nextOwner = resolveResourceScopeTransfer(caller, currentOwner, targetScope)
+                ?: return@suspendTransaction AcpClientScopeTransferResult.Forbidden
+            if (nextOwner == currentOwner) {
+                return@suspendTransaction AcpClientScopeTransferResult.Transferred(currentOwner, changed = false)
+            }
+            val updated = conn.prepareStatement(
+                """UPDATE acp_client_configs SET owner_kind = ?, user_id = ?, updated_at = ?
+                   WHERE config_id = ? AND $OwnedConfig""",
+            ).use { ps ->
+                ps.setString(1, nextOwner.dbKind)
+                ps.setString(2, nextOwner.dbUserId)
+                ps.setTimestamp(3, Timestamp(Clock.System.now().toEpochMilliseconds()))
+                ps.setString(4, id)
+                ps.bindOwner(5, currentOwner)
+                ps.executeUpdate()
+            }
+            check(updated == 1)
+            hintAfterCommit(ConfigHint.Acp)
+            hintCatalogAfterCommit(CatalogHintKeys.acpConfig(id))
+            AcpClientScopeTransferResult.Transferred(nextOwner, changed = true)
+        }
+    } catch (failure: PostgresFailure) {
+        if (failure.kind == PostgresErrorKind.UniqueViolation) AcpClientScopeTransferResult.NameConflict else throw failure
     }
 
     private fun readClientConfig(rs: ResultSet): AcpClientConfig = AcpClientConfig(

@@ -25,7 +25,9 @@ import io.github.stream29.kodex.agentturn.contract.StopResult
 import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
 import io.github.stream29.kodex.app.settings.contract.*
 import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
+import io.github.stream29.kodex.identity.ResourceOwner
 import io.github.stream29.kodex.identity.ResourceScope
+import io.github.stream29.kodex.rpc.contract.http.ResourceRef
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.mcp.contract.McpCatalogTool
@@ -236,6 +238,7 @@ public interface CliCoreBackend {
     public suspend fun deleteProvider(providerId: String, scope: ResourceScope): Boolean
     public suspend fun testProviderConnection(providerId: String, scope: ResourceScope): TestProviderConnectionResult
     public suspend fun refreshProviderModelCatalog(providerId: String, scope: ResourceScope): ModelCatalogRefreshResult
+    public suspend fun transferResourceScope(resource: ResourceRef, targetScope: ResourceScope): ResourceOwner
 
     // --- Settings & Hooks ---
     public suspend fun getNewSessionSettings(): KodexNewSessionSettings
@@ -437,6 +440,12 @@ internal data class CliProviderListOutput(
 internal data class CliProviderDeleteOutput(
     @SerialName("provider_id") val providerId: String,
     val deleted: Boolean,
+)
+
+@Serializable
+internal data class CliResourceScopeTransferOutput(
+    val resource: ResourceRef,
+    val owner: ResourceOwner,
 )
 
 @Serializable

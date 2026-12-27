@@ -2,6 +2,7 @@ package io.github.stream29.kodex.app.cloudbackend
 
 import io.github.stream29.kodex.acp.backend.AcpAccountUsageStore
 import io.github.stream29.kodex.acp.backend.AcpClientConfigService
+import io.github.stream29.kodex.acp.backend.AcpClientScopeTransferResult
 import io.github.stream29.kodex.agentschedule.ScheduleService
 import io.github.stream29.kodex.agentsession.AgentOperationRejected
 import io.github.stream29.kodex.agentsession.SessionOperations
@@ -14,6 +15,7 @@ import io.github.stream29.kodex.app.backend.persistence.PostgresMcpServerStore
 import io.github.stream29.kodex.app.backend.persistence.PostgresUnifiedSessionCatalog
 import io.github.stream29.kodex.app.backend.persistence.PostgresUnifiedSettingsStore
 import io.github.stream29.kodex.app.backend.persistence.PostgresUserNotificationHookStore
+import io.github.stream29.kodex.app.sessioncatalog.contract.CatalogInvalidation
 import io.github.stream29.kodex.auth.AuthService
 import io.github.stream29.kodex.auth.TenantInvitationService
 import io.github.stream29.kodex.auth.TenantMembershipService
@@ -31,9 +33,12 @@ import io.github.stream29.kodex.backend.http.rejectBusiness
 import io.github.stream29.kodex.backend.http.requireWriteOwner
 import io.github.stream29.kodex.env.protocol.TokenRole
 import io.github.stream29.kodex.environment.host.EnvironmentInventory
+import io.github.stream29.kodex.environment.host.EnvironmentScopeTransferResult
 import io.github.stream29.kodex.environment.host.InvalidEnvironmentConnectRequest
 import io.github.stream29.kodex.eventbus.contract.DynamicEventErrorCode
 import io.github.stream29.kodex.eventbus.contract.DynamicEventException
+import io.github.stream29.kodex.identity.ResourceOwner
+import io.github.stream29.kodex.identity.ResourceScope
 import io.github.stream29.kodex.identity.TenantRole
 import io.github.stream29.kodex.identity.UserContext
 import io.github.stream29.kodex.mcp.contract.McpOperationRejected
@@ -43,6 +48,7 @@ import io.github.stream29.kodex.provider.ProviderManager
 import io.github.stream29.kodex.provider.ProviderOAuth
 import io.github.stream29.kodex.rpc.contract.http.BusinessHttpRoute
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes as G
+import io.github.stream29.kodex.rpc.contract.http.ResourceRef
 import io.github.stream29.kodex.rpc.models.AccessDeviceRole
 import io.github.stream29.kodex.rpc.models.AccessDeviceToken
 import io.github.stream29.kodex.rpc.models.AccessPasskey
@@ -81,6 +87,7 @@ internal fun CloudBusinessRoutes.registerGlobalDomains(
     turnErrors: (UserContext) -> Flow<AgentTurnError>,
     reportFrontendError: suspend (UserContext, String?) -> Unit,
     catalogNonce: (UserContext) -> Flow<Long>,
+    catalogInvalidations: (UserContext) -> Flow<CatalogInvalidation>,
     catalog: PostgresUnifiedSessionCatalog,
 ) {
     registerSettingsDomains(admission, unified, hooks)
@@ -88,10 +95,22 @@ internal fun CloudBusinessRoutes.registerGlobalDomains(
     registerResourceDomains(admission, providers, acp, usage)
     registerEnvironmentDomains(admission, connectStore, environmentBridge, shells)
 
+    unary(G.transferResourceScope) { _, body ->
+        globalOutcome {
+            admission.run {
+                executeResourceScopeTransfer(identity.user, body.resource, body.targetScope, providers, connectStore, mcpStore, acp)
+            }
+        }
+    }
+
     stream(G.turnErrors) { _, _ -> turnErrors(identity.user) }
     stream(G.unifiedSessionCatalogNonce) { _, _ ->
         requireProjectionOperator()
         admission.read { catalogNonce(identity.user) }
+    }
+    stream(G.sessionCatalogInvalidations) { _, _ ->
+        requireProjectionOperator()
+        admission.read { catalogInvalidations(identity.user) }
     }
     suspend fun <T> CloudBusinessCall.catalogRead(block: suspend () -> T): T {
         requireProjectionOperator()
@@ -150,12 +169,14 @@ internal fun CloudBusinessRoutes.registerAccountAccessDomains(
     val io = tokenStore.ioDispatcher
     fun <B, R> account(
         spec: BusinessHttpRoute<Unit, B, R>,
+        managerOnly: Boolean = false,
         ownerOnly: Boolean = false,
         handle: suspend CloudBusinessCall.(B) -> R,
     ) {
         unary(spec) { _, body ->
             requireProjectionOperator()
             if (ownerOnly && identity.user.role != TenantRole.Owner) rejectBusiness(BusinessErrorCode.FORBIDDEN)
+            if (managerOnly && !identity.user.role.canManageTenant) rejectBusiness(BusinessErrorCode.FORBIDDEN)
             handle(body)
         }
     }
@@ -164,19 +185,21 @@ internal fun CloudBusinessRoutes.registerAccountAccessDomains(
         membership.updateProfile(identity.user, it.displayName)
     }
     account(G.getTenant) { membership.membership(identity.user).tenant }
-    account(G.updateTenantName, ownerOnly = true) {
+    account(G.updateTenantName, managerOnly = true) {
         if (it.name.isBlank() || '\u0000' in it.name) rejectBusiness(BusinessErrorCode.INVALID_REQUEST)
         membership.rename(identity.user, it.name)
     }
     account(G.listTenantMembers) { membership.membership(identity.user).members }
-    account(G.updateMemberRole, ownerOnly = true) { membership.changeRole(identity.user, it.userId, it.role) }
-    account(G.removeMember, ownerOnly = true) { membership.remove(identity.user, it.userId) }
-    account(G.listTenantInvitations, ownerOnly = true) { invitations.list(identity.user) }
-    account(G.createTenantInvitation, ownerOnly = true) {
+    account(G.updateMemberRole, managerOnly = true) { membership.changeRole(identity.user, it.userId, it.role) }
+    account(G.transferTenantOwnership, ownerOnly = true) { membership.transferOwnership(identity.user, it.targetUserId) }
+    account(G.removeMember, managerOnly = true) { membership.remove(identity.user, it.userId) }
+    account(G.listTenantInvitations, managerOnly = true) { invitations.list(identity.user) }
+    account(G.createTenantInvitation, managerOnly = true) {
+        if (it.role == TenantRole.Owner) rejectBusiness(BusinessErrorCode.FORBIDDEN)
         if (it.expiresInHours <= 0) rejectBusiness(BusinessErrorCode.INVALID_REQUEST)
         invitations.create(identity.user, it)
     }
-    account(G.revokeTenantInvitation, ownerOnly = true) { invitations.revoke(identity.user, it.inviteId) }
+    account(G.revokeTenantInvitation, managerOnly = true) { invitations.revoke(identity.user, it.inviteId) }
     unary(G.createEnvironmentConnectCommand) { _, body ->
         val baseUrl = resolveEffectiveOrigin(requestCall, config, proxies).effectivePublicBaseUrl
         globalOutcome { inventory.createConnectCommand(identity.user, identity.user.requireWriteOwner(body.scope), baseUrl, body) }
@@ -322,6 +345,46 @@ internal fun classifyGlobalIllegalArgument(failure: IllegalArgumentException): T
             cause = failure,
         )
         else -> failure
+    }
+}
+
+internal suspend fun executeResourceScopeTransfer(
+    caller: UserContext,
+    resource: ResourceRef,
+    targetScope: ResourceScope,
+    providers: ProviderManager,
+    inventory: EnvironmentInventory,
+    mcpStore: PostgresMcpServerStore,
+    acp: AcpClientConfigService,
+): ResourceOwner {
+    if (!caller.role.canManageTenant) rejectBusiness(BusinessErrorCode.FORBIDDEN)
+    return when (resource) {
+        is ResourceRef.Provider -> {
+            val id = resource.providerId.trim().takeIf(String::isNotEmpty)
+                ?: rejectBusiness(BusinessErrorCode.INVALID_REQUEST, "Provider ID must not be blank.")
+            providers.transferScope(caller, id, targetScope)
+        }
+        is ResourceRef.Environment -> when (val result = inventory.transferScope(caller, resource.environmentId, targetScope)) {
+            is EnvironmentScopeTransferResult.Transferred -> result.owner
+            EnvironmentScopeTransferResult.NotFound -> rejectBusiness(BusinessErrorCode.INVALID_ENVIRONMENT_OR_DIRECTORY)
+            EnvironmentScopeTransferResult.Forbidden -> rejectBusiness(BusinessErrorCode.FORBIDDEN)
+            EnvironmentScopeTransferResult.NameConflict -> rejectBusiness(BusinessErrorCode.RESOURCE_NAME_CONFLICT)
+        }
+        is ResourceRef.McpServer -> {
+            val name = resource.serverName.takeIf(String::isNotBlank)
+                ?: rejectBusiness(BusinessErrorCode.INVALID_REQUEST, "MCP server name must not be blank.")
+            mcpStore.transferScope(caller, name, targetScope)
+        }
+        is ResourceRef.AcpClient -> {
+            val id = resource.clientId.trim().takeIf(String::isNotEmpty)
+                ?: rejectBusiness(BusinessErrorCode.INVALID_REQUEST, "ACP client ID must not be blank.")
+            when (val result = acp.transferClientConfigScope(caller, id, targetScope)) {
+                is AcpClientScopeTransferResult.Transferred -> result.owner
+                AcpClientScopeTransferResult.NotFound -> rejectBusiness(BusinessErrorCode.ACP_CLIENT_NOT_FOUND)
+                AcpClientScopeTransferResult.Forbidden -> rejectBusiness(BusinessErrorCode.FORBIDDEN)
+                AcpClientScopeTransferResult.NameConflict -> rejectBusiness(BusinessErrorCode.RESOURCE_NAME_CONFLICT)
+            }
+        }
     }
 }
 

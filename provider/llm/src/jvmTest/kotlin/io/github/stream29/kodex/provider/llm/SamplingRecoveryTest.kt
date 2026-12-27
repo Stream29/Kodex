@@ -66,14 +66,42 @@ val samplingRecoveryTest by testSuite {
         assertEquals(SamplingRecoveryDecision.Proceed(0), memory.assess(stateful = true))
     }
 
-    test("Gemini replay requires explicit purity for every outstanding dispatch") {
+    test("foreground Gemini dispatches share a bounded recovery budget regardless of storage") {
         val pure = ResponsesRequestDiagnostics("a", "provider", "2026-12-20T00:00:00Z", 1,
             "Gemini:DispatchPending", emptyList(), reason = GEMINI_PURE_DISPATCH)
-        assertEquals(1, SamplingEvidence(0, mapOf("a" to pure)).geminiRetries())
-        for (other in listOf(pure.copy(reason = null), pure.copy(reason = GEMINI_STORED_DISPATCH),
+        for (marker in listOf("Gemini:store=false", "Gemini:store=true")) {
+            for (outcome in listOf("Gemini:DispatchPending", "Gemini:TransientFailure")) {
+                val pending = mapOf("a" to pure.copy(reason = marker, outcome = outcome))
+                for (k in 0 until SAMPLING_MAX_RECOVERY_RETRIES) {
+                    assertEquals(k + 1, SamplingEvidence(k, pending).geminiRetries())
+                }
+                assertFailsWith<IllegalStateException> {
+                    SamplingEvidence(SAMPLING_MAX_RECOVERY_RETRIES, pending).geminiRetries()
+                }
+            }
+        }
+        for (other in listOf(pure.copy(reason = null), pure.copy(reason = "Gemini:store=true,stream=false"),
+            pure.copy(outcome = "DispatchPending"), pure.copy(reason = "Gemini:background=true"),
             pure.copy(outcome = "Gemini:OutcomeUnconfirmed"))) {
             assertFailsWith<IllegalStateException> {
                 SamplingEvidence(0, mapOf("a" to pure, "b" to other.copy(logicalRequestId = "b"))).geminiRetries()
+            }
+        }
+    }
+
+    test("Gemini retry admission is the intersection of transient failure, unexposed output and remaining budget") {
+        val transientStatuses = setOf(408, 429) + (500..599)
+        val classifications = (300..599).map { status ->
+            geminiRejected(null, status, hasPrevious = true) to (status in transientStatuses)
+        } + listOf(GeminiTransient.TRANSPORT, GeminiTransient.SSE_IDLE, null).map { origin ->
+            GeminiInteractionsException(GeminiInteractionsErrorKind.OUTCOME_UNKNOWN, "", transient = origin) to
+                (origin != null)
+        }
+        for ((failure, transient) in classifications) {
+            for (used in 0..SAMPLING_MAX_RECOVERY_RETRIES) {
+                assertNull(failure.nextGeminiRetry(used, exposedText = true))
+                val expected = (used + 1).takeIf { transient && it <= SAMPLING_MAX_RECOVERY_RETRIES }
+                assertEquals(expected, failure.nextGeminiRetry(used, exposedText = false)?.attempt)
             }
         }
     }

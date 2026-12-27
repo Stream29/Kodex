@@ -38,6 +38,7 @@ kotlin {
             api(libs.kotlinx.io.core)
         }
         commonMain.dependencies {
+            implementation(libs.atomicfu)
             api(libs.kotlinx.serialization.core)
             implementation(project(":utils-coroutines"))
             implementation(project(":utils-os-environment"))

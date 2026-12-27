@@ -4,10 +4,20 @@ import io.github.stream29.kodex.app.applicationpreferences.ApplicationPreference
 import io.github.stream29.kodex.app.environmentsettings.EnvironmentSettingsViewModel
 import io.github.stream29.kodex.app.mcpsettings.McpSettingsViewModel
 import io.github.stream29.kodex.app.providerssettings.ProvidersSettingsViewModel
+import io.github.stream29.kodex.env.protocol.EnvironmentId
+import io.github.stream29.kodex.identity.ResourceOwner
 import io.github.stream29.kodex.identity.ResourceScope
 import io.github.stream29.kodex.rpc.models.OpenAiOAuthTarget
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
+
+/** Identifies a resource eligible for ownership transfer between user private and tenant shared scopes. */
+public sealed interface SettingsTransferTarget {
+    public data class Provider(public val providerId: String) : SettingsTransferTarget
+    public data class Environment(public val environmentId: EnvironmentId) : SettingsTransferTarget
+    public data class McpServer(public val serverName: String) : SettingsTransferTarget
+    public data class AcpClient(public val clientId: String) : SettingsTransferTarget
+}
 
 /** Host overlay intent, not an OAuth URL or credential secret. */
 public sealed interface GlobalSettingsEffect {
@@ -45,6 +55,12 @@ public interface GlobalSettingsViewModel : AutoCloseable {
     public val operationFailure: StateFlow<SettingsOperationFailure?>
     /** Acknowledge the shared flag without rolling back commands or closing a child. */
     public fun dismissOperationFailure(): Unit
+
+    /** Transfers a resource between the caller's private scope and tenant shared scope. */
+    public suspend fun transferResourceScope(
+        target: SettingsTransferTarget,
+        targetScope: ResourceScope,
+    ): ResourceOwner
 
     override fun close(): Unit
 }

@@ -6,9 +6,11 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.relocation.BringIntoViewRequester
 import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.key
@@ -90,6 +92,8 @@ internal fun ComposeToolWindowRail(
     val isLtr = LocalLayoutDirection.current == LayoutDirection.Ltr
     val outerOnStart = (side == ToolWindowSide.Left) == isLtr
     val hairline = colors.outlineVariant.copy(alpha = 0.55f)
+    val scroll = rememberScrollState()
+    var viewportHeight by remember { mutableStateOf<Int?>(null) }
     Column(
         modifier.width(ToolRailWidth).fillMaxHeight().background(colors.surfaceContainer)
             .drawBehind {
@@ -97,11 +101,13 @@ internal fun ComposeToolWindowRail(
                 val x = if (outerOnStart) size.width - stroke / 2f else stroke / 2f
                 drawLine(hairline, Offset(x, 0f), Offset(x, size.height), strokeWidth = stroke)
             }
+            .onSizeChanged { viewportHeight = it.height }
+            .verticalScroll(scroll)
             .padding(top = 6.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {
-        ToolWindowItems(side, active, onToggle, itemFocusRequester, onFocus, workspaceAvailable, null)
+        ToolWindowItems(side, active, onToggle, itemFocusRequester, onFocus, workspaceAvailable, null, viewportHeight)
     }
 }
 
@@ -114,10 +120,12 @@ private fun ToolWindowItems(
     onFocus: (ToolWindowId, Boolean) -> Unit,
     workspaceAvailable: Boolean,
     rowViewport: Dp?,
+    verticalViewportHeight: Int? = null,
 ) {
     val horizontal = rowViewport != null
     val outerOnStart = (side == ToolWindowSide.Left) == (LocalLayoutDirection.current == LayoutDirection.Ltr)
     val colors = MaterialTheme.colorScheme
+    var focusedId by remember { mutableStateOf<ToolWindowId?>(null) }
     val ordered = when (side) {
         ToolWindowSide.Left -> listOf(ToolWindowId.Sessions, ToolWindowId.Tasks, ToolWindowId.Schedules, ToolWindowId.Files)
         ToolWindowSide.Right -> listOf(
@@ -153,8 +161,12 @@ private fun ToolWindowItems(
             val reveal = remember { BringIntoViewRequester() }
             var focused by remember { mutableStateOf(false) }
             val selected = id == active
-            LaunchedEffect(rowViewport, selected, focused) {
-                if (horizontal && (selected || focused)) reveal.bringIntoView()
+            LaunchedEffect(rowViewport, verticalViewportHeight, selected, focused, focusedId) {
+                if (horizontal) {
+                    if (selected || focused) reveal.bringIntoView()
+                } else if (verticalViewportHeight != null && (focused || (selected && focusedId == null))) {
+                    reveal.bringIntoView()
+                }
             }
             val itemModifier = itemFocusRequester(id)?.let { Modifier.focusRequester(it) } ?: Modifier
             val bounds = if (horizontal) Modifier.width(40.dp).fillMaxHeight() else Modifier.fillMaxWidth()
@@ -163,6 +175,7 @@ private fun ToolWindowItems(
                     label, icon, { onToggle(id) },
                     modifier = itemModifier.onFocusChanged {
                         focused = it.isFocused
+                        if (it.isFocused) focusedId = id else if (focusedId == id) focusedId = null
                         onFocus(id, focused)
                     }.sceneFocusAnchor(enabled = id == ordered.first(), fallback = true),
                     size = if (horizontal) 40.dp else 32.dp,

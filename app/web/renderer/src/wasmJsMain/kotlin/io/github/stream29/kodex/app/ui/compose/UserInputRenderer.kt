@@ -5,7 +5,6 @@ import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.relocation.BringIntoViewRequester
 import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.border
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.selection.selectable
@@ -22,14 +21,13 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.graphics.SolidColor
-import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.IntSize
-import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.focus.FocusDirection
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
@@ -40,6 +38,7 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
+import kotlin.math.roundToInt
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.app.web.renderer.ui.*
 import io.github.stream29.kodex.frontend.component.widgets.ui.*
@@ -306,37 +305,62 @@ internal fun UserInputChoiceRow(
         } else {
             Modifier.selectable(selected, enabled = enabled, role = Role.RadioButton, onClick = { if (admitted) invoke() })
         }
-        val lineHeight = MaterialTheme.typography.bodyMedium.lineHeight
-        val firstLine = with(LocalDensity.current) { lineHeight.toDp().coerceAtLeast(16.dp) }
-        val topHeight = with(LocalDensity.current) { (firstLine + 8.dp).coerceAtMost(280.dp).toPx() }
-        Row(
-            modifier.fillMaxWidth().heightIn(min = 32.dp).revealWhenFocused(topHeight = topHeight)
+        val density = LocalDensity.current
+        val fallbackFirstLinePx = with(density) { MaterialTheme.typography.bodyMedium.lineHeight.toPx() }.roundToInt().coerceAtLeast(0)
+        var measuredFirstLinePx by remember(label) { mutableIntStateOf(0) }
+        var measuredIndicatorPx by remember(multiSelect) { mutableIntStateOf(0) }
+        val effectiveFirstLinePx = if (measuredFirstLinePx > 0) measuredFirstLinePx else fallbackFirstLinePx
+        val topHeight = with(density) {
+            (maxOf(effectiveFirstLinePx, measuredIndicatorPx).toFloat() + 8.dp.toPx()).coerceAtMost(280.dp.toPx())
+        }
+        val gapPx = with(density) { 8.dp.roundToPx() }
+        Layout(
+            modifier = modifier.fillMaxWidth().heightIn(min = 32.dp).revealWhenFocused(topHeight = topHeight)
                 .kodexFocusRing(shape, enabled).then(selection)
                 .padding(horizontal = 8.dp, vertical = 4.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.Top,
-        ) {
-            val indicator = if (enabled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface.copy(alpha = .38f)
-            Canvas(Modifier.padding(top = (firstLine - 16.dp) / 2).size(16.dp)) {
-                val margin = 1.dp.toPx()
-                if (multiSelect) {
-                    drawRect(indicator, Offset(margin, margin), Size(size.width - 2 * margin, size.height - 2 * margin),
-                        style = Stroke(2 * margin))
-                    if (selected) {
-                        val a = Offset(size.width * .24f, size.height * .51f)
-                        val b = Offset(size.width * .43f, size.height * .70f)
-                        val c = Offset(size.width * .77f, size.height * .31f)
-                        drawLine(indicator, a, b, 2 * margin)
-                        drawLine(indicator, b, c, 2 * margin)
+            content = {
+                Box(Modifier.onSizeChanged { if (it.height != measuredIndicatorPx) measuredIndicatorPx = it.height }) {
+                    if (multiSelect) {
+                        Checkbox(checked = selected, onCheckedChange = null, enabled = enabled)
+                    } else {
+                        RadioButton(selected = selected, onClick = null, enabled = enabled)
                     }
-                } else {
-                    drawCircle(indicator, radius = (size.minDimension - 2 * margin) / 2, style = Stroke(2 * margin))
-                    if (selected) drawCircle(indicator, radius = size.minDimension / 4)
                 }
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        label,
+                        style = MaterialTheme.typography.bodyMedium,
+                        onTextLayout = { result ->
+                            if (result.lineCount > 0) {
+                                val firstLine = (result.getLineBottom(0) - result.getLineTop(0)).roundToInt().coerceAtLeast(0)
+                                if (firstLine != measuredFirstLinePx) measuredFirstLinePx = firstLine
+                            }
+                        },
+                    )
+                    if (description.isNotEmpty()) Text(description, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            },
+        ) { measurables, constraints ->
+            val indicator = measurables[0].measure(constraints.copy(minWidth = 0, minHeight = 0))
+            val textMaxWidth = if (constraints.hasBoundedWidth) {
+                (constraints.maxWidth - indicator.width - gapPx).coerceAtLeast(0)
+            } else {
+                Constraints.Infinity
             }
-            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text(label, style = MaterialTheme.typography.bodyMedium)
-                if (description.isNotEmpty()) Text(description, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            val text = measurables[1].measure(constraints.copy(minWidth = 0, maxWidth = textMaxWidth, minHeight = 0))
+            val anchorLine = if (measuredFirstLinePx > 0) measuredFirstLinePx else fallbackFirstLinePx
+            val indicatorTop = ((anchorLine - indicator.height) / 2).coerceAtLeast(0)
+            val textTop = ((indicator.height - anchorLine) / 2).coerceAtLeast(0)
+            val width = if (constraints.hasFixedWidth) {
+                constraints.maxWidth
+            } else {
+                (indicator.width + gapPx + text.width).coerceIn(constraints.minWidth, constraints.maxWidth)
+            }
+            val height = maxOf(indicator.height + indicatorTop, text.height + textTop)
+                .coerceIn(constraints.minHeight, constraints.maxHeight)
+            layout(width, height) {
+                indicator.placeRelative(0, indicatorTop)
+                text.placeRelative(indicator.width + gapPx, textTop)
             }
         }
     }

@@ -14,7 +14,6 @@ import io.github.stream29.kodex.backend.http.protectDiagnosticCredentials
 import io.github.stream29.kodex.backend.http.rejectBusiness
 import io.github.stream29.kodex.backend.http.requireWriteOwner
 import io.github.stream29.kodex.identity.ResourceOwner
-import io.github.stream29.kodex.identity.TenantRole
 import io.github.stream29.kodex.identity.UserContext
 import io.github.stream29.kodex.provider.ProviderOAuth
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes as G
@@ -61,7 +60,7 @@ internal fun CloudBusinessRoutes.registerOAuthDomains(
 // so even a second Owner cannot observe or cancel another Owner's tenant attempt.
 internal suspend fun ProviderOAuth.attemptOwner(caller: UserContext, ref: AttemptRef): ResourceOwner {
     val personal = ResourceOwner.User(caller.userId, caller.tenantId)
-    if (caller.role != TenantRole.Owner) return personal
+    if (!caller.role.canManageTenant) return personal
     return try {
         readAttempt(caller, personal, ref)
         personal

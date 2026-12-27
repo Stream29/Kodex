@@ -16,6 +16,7 @@ import io.github.stream29.kodex.app.settings.contract.TestProviderConnectionResu
 import io.github.stream29.kodex.app.settings.contract.UpdateProviderRequest
 import io.github.stream29.kodex.app.settings.contract.UpsertApiKeyProviderRequest
 import io.github.stream29.kodex.env.protocol.EnvironmentId
+import io.github.stream29.kodex.identity.ResourceOwner
 import io.github.stream29.kodex.identity.ResourceScope
 import io.github.stream29.kodex.openai.ModelCatalogRefreshResult
 import io.github.stream29.kodex.openai.accountusage.CodexRateLimitResetOutcome
@@ -24,6 +25,7 @@ import io.github.stream29.kodex.rpc.contract.http.BusinessParameters as P
 import io.github.stream29.kodex.rpc.contract.http.BusinessRequests as B
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusiness
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes as G
+import io.github.stream29.kodex.rpc.contract.http.ResourceRef
 import io.github.stream29.kodex.rpc.contract.http.encodeExpectedSubject
 import io.github.stream29.kodex.rpc.models.*
 import kotlinx.coroutines.flow.Flow
@@ -68,6 +70,9 @@ private class HttpGlobalBusiness(
     override suspend fun updateTenantName(request: UpdateTenantNameRequest) = call(G.updateTenantName, request)
     override suspend fun listTenantMembers() = call(G.listTenantMembers)
     override suspend fun updateMemberRole(request: UpdateMemberRoleRequest) = call(G.updateMemberRole, request)
+    override suspend fun transferTenantOwnership(request: TransferTenantOwnershipRequest) = call(G.transferTenantOwnership, request)
+    override suspend fun transferResourceScope(resource: ResourceRef, targetScope: ResourceScope): ResourceOwner =
+        call(G.transferResourceScope, B.TransferResourceScope(resource, targetScope))
     override suspend fun removeMember(request: RemoveMemberRequest) = call(G.removeMember, request)
     override suspend fun listTenantInvitations() = call(G.listTenantInvitations)
     override suspend fun createTenantInvitation(request: CreateTenantInvitationRequest) = call(G.createTenantInvitation, request)
@@ -142,11 +147,13 @@ private class HttpGlobalBusiness(
     override fun getMcpServersFlow() = watch(G.getMcpServersFlow)
     override suspend fun listMcpServers() = call(G.listMcpServers)
     override suspend fun saveMcpServer(request: SaveMcpServerRequest) = call(G.saveMcpServer, request)
-    override suspend fun deleteMcpServer(serverName: String, scope: ResourceScope?) = call(G.deleteMcpServer, B.McpServer(serverName, scope))
-    override suspend fun setMcpServerEnabled(serverName: String, enabled: Boolean, scope: ResourceScope?) =
-        call(G.setMcpServerEnabled, B.SetMcpServerEnabled(serverName, enabled, scope))
+    override suspend fun deleteMcpServer(target: McpServerTarget, scope: ResourceScope?) =
+        call(G.deleteMcpServer, B.McpServerCommand(target, scope))
+    override suspend fun setMcpServerEnabled(target: McpServerTarget, enabled: Boolean, scope: ResourceScope?) =
+        call(G.setMcpServerEnabled, B.SetMcpServerEnabled(target, enabled, scope))
     override suspend fun loginMcpServer(serverName: String, scope: ResourceScope?) = call(G.loginMcpServer, B.McpServer(serverName, scope))
-    override suspend fun reconnectMcpServer(serverName: String, scope: ResourceScope?) = call(G.reconnectMcpServer, B.McpServer(serverName, scope))
+    override suspend fun reconnectMcpServer(target: McpServerTarget, scope: ResourceScope?) =
+        call(G.reconnectMcpServer, B.McpServerCommand(target, scope))
     override suspend fun logoutMcpServer(serverName: String, scope: ResourceScope?) = call(G.logoutMcpServer, B.McpServer(serverName, scope))
 
     override fun getEnvironmentsFlow() = watch(G.getEnvironmentsFlow)
@@ -165,6 +172,7 @@ private class HttpGlobalBusiness(
     override suspend fun refreshEnvironmentShells(environmentId: EnvironmentId, scope: ResourceScope?) =
         http.unary(G.refreshEnvironmentShells, P.Environment(environmentId), B.WriteScope(scope))
     override fun unifiedSessionCatalogNonce() = watch(G.unifiedSessionCatalogNonce)
+    override fun sessionCatalogInvalidations() = watch(G.sessionCatalogInvalidations)
     override suspend fun readCatalog(query: CatalogReadQuery) = call(G.readCatalog, query)
     override suspend fun readTabs(query: TabsQuery) = call(G.readTabs, query)
     override suspend fun listTaskSessions(query: UnifiedTasksQuery) = call(G.listTaskSessions, query)

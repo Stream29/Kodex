@@ -262,16 +262,24 @@ internal class McpManagerImpl(
         }
     }
 
-    override suspend fun reconnect(serverName: String) {
-        val client = service.clients.value[serverName] ?: run {
-            val reason = when (store.management.value.configurations[serverName]?.enabled) {
-                null -> McpOperationRejected.Reason.MissingServer
-                false -> McpOperationRejected.Reason.DisabledServer
-                true -> McpOperationRejected.Reason.ClientUnavailable
+    override suspend fun reconnect(serverId: String, validate: suspend (McpClient?) -> Unit) {
+        val client = service.clients.value[serverId]
+        when {
+            client == null -> {
+                validate(null)
+                currentCoroutineContext().ensureActive()
+                throw IllegalArgumentException(
+                    "MCP server '$serverId' is not connected.",
+                    McpOperationRejected.clientUnavailable(),
+                )
             }
-            throw IllegalArgumentException("MCP server '$serverName' is not connected.", McpOperationRejected(reason))
+            client is McpClientImpl && !client.isStdio -> client.reconnectManaged { validate(client) }
+            else -> {
+                validate(client)
+                currentCoroutineContext().ensureActive()
+                client.reconnect()
+            }
         }
-        client.reconnect()
     }
 
     /**

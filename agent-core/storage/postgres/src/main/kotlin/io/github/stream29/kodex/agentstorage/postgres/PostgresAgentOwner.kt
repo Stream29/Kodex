@@ -39,6 +39,7 @@ public fun Connection.activeAgentOwner(agentId: AgentId, lock: Boolean): UserCon
             if (!rows.next()) return null
             UserContext(UserId(rows.getString(1)), TenantId(rows.getString(2)), when (rows.getString(3)) {
                 "owner" -> TenantRole.Owner
+                "admin" -> TenantRole.Admin
                 "member" -> TenantRole.Member
                 else -> error("Invalid tenant role")
             })

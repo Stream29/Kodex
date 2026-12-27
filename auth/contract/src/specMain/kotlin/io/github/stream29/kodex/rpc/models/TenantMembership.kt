@@ -69,9 +69,31 @@ public data class RemoveMemberRequest(public val userId: UserId)
 @Serializable
 public data class UpdateProfileRequest(public val displayName: String)
 
+@Serializable
+public data class TransferTenantOwnershipRequest(public val targetUserId: UserId)
+
+public enum class TenantTransitionOutcome {
+    Allowed,
+    Forbidden,
+    OwnerProtected,
+}
+
 /**
- * Test a single active member's transition against the locked tenant snapshot.
- * [activeOwnerCount] includes the target if an owner, but excludes all deleting members.
- * A null [nextRole] starts deletion. This predicate does not authorize the caller.
+ * Evaluate a single active member role change ([nextRole] != null) or removal ([nextRole] == null)
+ * under the three-role single-owner invariant. Use [canTransferTenantOwnership] to change the owner.
  */
-public expect fun preservesLastOwner(activeOwnerCount: Int, currentRole: TenantRole, nextRole: TenantRole?): Boolean
+public expect fun evaluateTenantMemberTransition(
+    callerRole: TenantRole,
+    targetRole: TenantRole,
+    nextRole: TenantRole?,
+    sameUser: Boolean,
+): TenantTransitionOutcome
+
+/**
+ * Evaluate an atomic ownership transfer from the caller to another active member in the same tenant.
+ */
+public expect fun canTransferTenantOwnership(
+    callerRole: TenantRole,
+    targetRole: TenantRole,
+    sameUser: Boolean,
+): Boolean

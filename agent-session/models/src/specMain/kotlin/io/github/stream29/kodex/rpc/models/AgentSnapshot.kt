@@ -89,6 +89,12 @@ public data class Tps(
     public val outputTokens: Long,
     public val elapsedNanoseconds: Long,
     public val timingScope: LlmRequestMeta.ResponseTimingScope,
+    /** Null for a single response or prompt turn; the raw fields always describe the latest sample. */
+    public val estimateMode: TpsEstimateMode? = null,
+    public val decodeTps: Long? = null,
+    public val effectiveE2eTps: Long? = null,
+    public val fixedOverheadNs: Long? = null,
+    public val windowSampleCount: Int? = null,
 ) {
     init {
         require(outputTokens >= 0L) { "Response output token count must be nonnegative." }

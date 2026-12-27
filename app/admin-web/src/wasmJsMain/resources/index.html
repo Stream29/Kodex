@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="theme-color" media="(prefers-color-scheme: light)" content="#F9F9FF">
+    <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#111318">
+    <meta name="referrer" content="no-referrer">
+    <meta name="robots" content="noindex, nofollow">
+    <meta http-equiv="Cache-Control" content="no-cache">
+    <title>Kodex Admin</title>
+    <link rel="icon" href="data:,">
+    <link rel="stylesheet" href="./admin.css">
+</head>
+<body>
+    <noscript>
+        <section class="admin-boot-card">
+            <h1>Kodex Admin</h1>
+            <p>内网管理控制台需要启用 JavaScript 与 WebAssembly。</p>
+        </section>
+    </noscript>
+    <section id="kodex-admin-boot" class="admin-boot-card" aria-live="polite">
+        <div class="admin-boot-inner">
+            <h1>Kodex Admin</h1>
+            <p id="kodex-admin-boot-message" role="status">正在加载管理控制台…</p>
+            <a id="kodex-admin-boot-reload" class="admin-boot-link" href="./" hidden>重新加载</a>
+        </div>
+    </section>
+    <div id="kodex-admin-app" hidden></div>
+    <script src="./admin-boot.js"></script>
+    <script id="kodex-admin-script" type="module" src="./kodex-admin-web.js"></script>
+</body>
+</html>

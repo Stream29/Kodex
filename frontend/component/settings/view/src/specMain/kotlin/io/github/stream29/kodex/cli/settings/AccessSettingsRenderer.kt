@@ -46,15 +46,9 @@ public interface PasswordSettingsRenderer : SettingsRenderer {
         token: Any,
         label: String,
         value: String,
-        onChange: (String) -> Unit,
-    )
-
-    @Composable
-    public fun PasswordField(
-        token: Any,
-        label: String,
-        value: String,
         autoFocus: Boolean,
+        readOnly: Boolean,
+        isReadOnly: () -> Boolean,
         onChange: (String) -> Unit,
     )
 }

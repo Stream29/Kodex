@@ -301,7 +301,7 @@ private fun SessionEnvironmentHeader(
                 Spacer(Modifier.width(4.dp))
                 Text(
                     header.directoryCount.toString(),
-                    color = colors.outline,
+                    color = colors.onSurfaceVariant,
                     style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
                     maxLines = 1,
                 )

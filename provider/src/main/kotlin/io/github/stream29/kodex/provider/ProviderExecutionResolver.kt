@@ -53,9 +53,9 @@ public class ProviderExecutionResolver internal constructor(
     // Notifications can trail a committed deletion or rotation. Never hold the cache mutex over JDBC.
     private suspend fun <T> withCurrentProvider(id: String, resolve: (StoredProvider) -> T?): T? {
         val record = manager.writes.withLock { visibleLocked(id) } ?: return null
-        if (!manager.repository.isCurrent(caller, record.owner, id, record.generation)) return null
+        if (!manager.repository.isCurrent(caller, record)) return null
         return manager.writes.withLock {
-            if (visibleLocked(id) != record) null else resolve(record)
+            visibleLocked(id)?.takeIf(record::matchesForAdmission)?.let(resolve)
         }
     }
 

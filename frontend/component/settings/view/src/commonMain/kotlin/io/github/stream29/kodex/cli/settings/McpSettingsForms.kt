@@ -13,9 +13,18 @@ import io.github.stream29.kodex.mcp.contract.*
 public actual fun McpEditorContent(
     editor: McpSettingsDialog.Editing, renderer: PasswordSettingsRenderer,
     environments: List<EnvironmentDescriptor>,
+    isReadOnly: () -> Boolean,
     onDraftChange: ((McpEditorDraft) -> McpEditorDraft) -> Unit, onDismiss: () -> Unit, onSave: () -> Unit,
     frame: McpFooterDialogFrameSlot,
 ) {
+    @Composable
+    fun Field(label: String, value: String, autoFocus: Boolean = false, onChange: (String) -> Unit) {
+        UiTextInput(
+            text = value, onChange = onChange, label = label, autoFocus = autoFocus,
+            readOnly = editor.saving, isReadOnly = isReadOnly,
+        )
+    }
+
     key(editor.token) {
         val draft = editor.draft
         val transport = draft.transport
@@ -48,7 +57,7 @@ public actual fun McpEditorContent(
                 }
             },
         ) {
-            renderer.TextField(editor.token, "Server name", draft.name, autoFocus = true) { value ->
+            Field("Server name", draft.name, autoFocus = true) { value ->
                 onDraftChange { it.copy(name = value) }
             }
             renderer.Choice(
@@ -76,23 +85,36 @@ public actual fun McpEditorContent(
                     enabled = !editor.saving && options.isNotEmpty(),
                     supportingText = if (options.isEmpty()) "No registered environments are available." else null,
                 )
-            }
-            renderer.TextField(
-                editor.token,
-                if (transport == McpTransportKind.Stdio) "Command (shell)" else "URL",
-                if (transport == McpTransportKind.Stdio) draft.command else draft.httpUrl,
-                autoFocus = false,
-            ) { value ->
-                onDraftChange { current ->
-                    if (transport == McpTransportKind.Stdio) current.copy(command = value) else current.copy(httpUrl = value)
+                Field("Command (shell)", draft.command) { value ->
+                    onDraftChange { it.copy(command = value) }
+                }
+            } else {
+                Field("URL", draft.httpUrl) { value ->
+                    onDraftChange { it.copy(httpUrl = value) }
                 }
             }
-            renderer.TextField(editor.token, "Description", draft.description, autoFocus = false) { value ->
+            Field("Description", draft.description) { value ->
                 onDraftChange { it.copy(description = value) }
             }
             if (transport == McpTransportKind.StreamableHttp) {
-                renderer.TextField(editor.token, "Headers (KEY=value; use <keep> for stored values)", draft.headers, autoFocus = false) { value ->
-                    onDraftChange { it.copy(headers = value) }
+                UiProse(
+                    "One pair per header. Enter values only in the value field. " +
+                        "Use <keep> to retain the stored value. A blank value sets an empty string. " +
+                        "Clear both fields to remove the header.",
+                    UiTextRole.Supporting,
+                )
+                draft.headers.forEachIndexed { index, header ->
+                    Field("Header ${index + 1} name", header.name) { name ->
+                        onDraftChange { it.updateHeader(index) { row -> row.copy(name = name) } }
+                    }
+                    Field("Header ${index + 1} value", header.value) { value ->
+                        onDraftChange { it.updateHeader(index) { row -> row.copy(value = value) } }
+                    }
+                }
+                UiActions {
+                    UiAction("Add header", enabled = !editor.saving, onClick = {
+                        onDraftChange { it.copy(headers = it.headers + McpHeaderDraft()) }
+                    })
                 }
                 renderer.Toggle(
                     label = "OAuth",
@@ -115,25 +137,28 @@ public actual fun McpEditorContent(
                         )
                     }
                     if (oauthAdvancedExpanded) {
-                        renderer.TextField(editor.token, "OAuth client id (blank for dynamic registration)", draft.oauthClientId, autoFocus = false) { value ->
+                        Field("OAuth client id (blank for dynamic registration)", draft.oauthClientId) { value ->
                             onDraftChange { it.copy(oauthClientId = value) }
                         }
-                        renderer.PasswordField(editor.token, "OAuth client secret (blank for none; <keep> retains)", draft.oauthClientSecret) { value ->
+                        renderer.PasswordField(
+                            editor.token, "OAuth client secret (blank for none; <keep> retains)", draft.oauthClientSecret,
+                            autoFocus = false, readOnly = editor.saving, isReadOnly = isReadOnly,
+                        ) { value ->
                             onDraftChange { it.copy(oauthClientSecret = value) }
                         }
-                        renderer.TextField(editor.token, "OAuth redirect URI", draft.oauthRedirect, autoFocus = false) { value ->
+                        Field("OAuth redirect URI", draft.oauthRedirect) { value ->
                             onDraftChange { it.copy(oauthRedirect = value) }
                         }
-                        renderer.TextField(editor.token, "Authorization endpoint (blank for discovery)", draft.oauthAuthorizationEndpoint, autoFocus = false) { value ->
+                        Field("Authorization endpoint (blank for discovery)", draft.oauthAuthorizationEndpoint) { value ->
                             onDraftChange { it.copy(oauthAuthorizationEndpoint = value) }
                         }
-                        renderer.TextField(editor.token, "Token endpoint (blank for discovery)", draft.oauthTokenEndpoint, autoFocus = false) { value ->
+                        Field("Token endpoint (blank for discovery)", draft.oauthTokenEndpoint) { value ->
                             onDraftChange { it.copy(oauthTokenEndpoint = value) }
                         }
-                        renderer.TextField(editor.token, "Resource (optional)", draft.oauthResource, autoFocus = false) { value ->
+                        Field("Resource (optional)", draft.oauthResource) { value ->
                             onDraftChange { it.copy(oauthResource = value) }
                         }
-                        renderer.TextField(editor.token, "Scopes (comma separated)", draft.oauthScopes, autoFocus = false) { value ->
+                        Field("Scopes (comma separated)", draft.oauthScopes) { value ->
                             onDraftChange { it.copy(oauthScopes = value) }
                         }
                     }
@@ -143,6 +168,9 @@ public actual fun McpEditorContent(
         }
     }
 }
+
+private fun McpEditorDraft.updateHeader(index: Int, update: (McpHeaderDraft) -> McpHeaderDraft): McpEditorDraft =
+    copy(headers = headers.mapIndexed { position, row -> if (position == index) update(row) else row })
 
 @Composable
 public actual fun McpDeleteContent(

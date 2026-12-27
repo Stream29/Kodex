@@ -103,10 +103,10 @@ import io.github.stream29.kodex.backend.http.DeviceTokenRecord
 import io.github.stream29.kodex.backend.http.DeviceTokenTarget
 import io.github.stream29.kodex.backend.http.IpAttemptLimiter
 import io.github.stream29.kodex.backend.http.IssuedDeviceToken
-import io.github.stream29.kodex.env.protocol.AcpBinaryEncoding
-import io.github.stream29.kodex.env.protocol.AcpBinaryFrame
-import io.github.stream29.kodex.env.protocol.AcpBinaryFrameDecodeResult
-import io.github.stream29.kodex.env.protocol.AcpBinaryFragmentAssembler
+import io.github.stream29.kodex.env.protocol.AcpCallIdentity
+import io.github.stream29.kodex.env.protocol.AcpLocalByteAssembler
+import io.github.stream29.kodex.env.protocol.AcpLocalCallEvent
+import io.github.stream29.kodex.env.protocol.AcpLocalProbeOutcome
 import io.github.stream29.kodex.env.protocol.BackendInstanceId
 import io.github.stream29.kodex.env.protocol.ConnectionGeneration
 import io.github.stream29.kodex.env.protocol.EnvironmentControlFrame
@@ -114,10 +114,12 @@ import io.github.stream29.kodex.env.protocol.EnvironmentControlJson
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
+import io.github.stream29.kodex.env.protocol.MaxAcpLocalEventBytes
 import io.github.stream29.kodex.env.protocol.OsPlatform
 import io.github.stream29.kodex.env.protocol.TokenRole
-import io.github.stream29.kodex.env.protocol.decodeAcpBinaryFrame
-import io.github.stream29.kodex.env.protocol.encodeAcpBinaryFrame
+import io.github.stream29.kodex.env.protocol.decodeAcpLocalCallEvent
+import io.github.stream29.kodex.env.protocol.encodeAcpLocalCallEvent
+import io.github.stream29.kodex.env.protocol.encodeAcpRawChunks
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.MessagePhase
 import io.github.stream29.kodex.openai.MessageRole
@@ -605,7 +607,6 @@ private fun warmupSerializationModels(): Int {
         baseUrl = "https://api.openai.invalid/v1",
         apiKeyMasked = "sk-...aot",
         health = ProviderHealth.Active,
-        generation = 1L,
         updatedAt = AotEpoch,
     )
     val catalogEntry = ProviderCatalogEntry(
@@ -633,7 +634,7 @@ private fun warmupSerializationModels(): Int {
             AotJson.encodeToString(UpsertApiKeyProviderRequest.serializer(), upsertReq),
         ) == upsertReq,
     )
-    val updateReq = UpdateProviderRequest(id = "prov-aot-1", expectedGeneration = 1L, label = "AOT Updated")
+    val updateReq = UpdateProviderRequest(id = "prov-aot-1", label = "AOT Updated")
     val testRes = TestProviderConnectionResult(ok = true, modelCount = 1, latencyMs = 12L, message = "ok")
     val unavailable: ExecutionUnavailableReason = ExecutionUnavailableReason.ProviderUnavailable("prov-aot-1")
     check(AotJson.decodeFromString(UpdateProviderRequest.serializer(), AotJson.encodeToString(UpdateProviderRequest.serializer(), updateReq)) == updateReq)
@@ -985,19 +986,39 @@ private fun warmupLlmAndAcpProtocols(): Int {
     val jsonRpcWire = AcpContractJson.encodeToString(JsonObject.serializer(), jsonRpcEnvelope)
     check(AcpContractJson.parseToJsonElement(jsonRpcWire) == jsonRpcEnvelope)
 
-    val binaryFrame = AcpBinaryFrame(
+    val localEvent = AcpLocalCallEvent.Interrupted(message = "aot-warmup", wireSendEntered = false)
+    val encodedEvent = encodeAcpLocalCallEvent(localEvent)
+    check(decodeAcpLocalCallEvent(encodedEvent) == localEvent)
+    val chunks = encodeAcpRawChunks(encodedEvent, MaxAcpLocalEventBytes)
+    val assembler = AcpLocalByteAssembler(MaxAcpLocalEventBytes)
+    var reassembled: ByteArray? = null
+    for (chunk in chunks) {
+        reassembled = assembler.accept(chunk.chunkOffset, chunk.totalBytes, chunk.isLastChunk, chunk.payloadBase64)
+    }
+    check(reassembled != null && decodeAcpLocalCallEvent(reassembled) == localEvent)
+    val probeFrame: EnvironmentControlFrame = EnvironmentControlFrame.AcpLocalProbe(
         generation = ConnectionGeneration(1L),
-        bridgeId = "bridge-aot-1",
-        encoding = AcpBinaryEncoding.Identity,
-        payload = jsonRpcWire.encodeToByteArray(),
+        probeId = "probe-aot-1",
+        command = "acp-agent",
+        cwd = "/tmp",
     )
-    val encodedBinary = encodeAcpBinaryFrame(binaryFrame)
-    val decodedBinary = decodeAcpBinaryFrame(encodedBinary)
-    check(decodedBinary is AcpBinaryFrameDecodeResult.Valid && decodedBinary.frame == binaryFrame)
-    val assembler = AcpBinaryFragmentAssembler()
-    val reassembled = assembler.accept(encodedBinary, fin = true)
-    check(reassembled is AcpBinaryFrameDecodeResult.Valid && reassembled.frame == binaryFrame)
-    assembler.reset()
+    check(
+        EnvironmentControlJson.decodeFromString(
+            EnvironmentControlFrame.serializer(),
+            EnvironmentControlJson.encodeToString(EnvironmentControlFrame.serializer(), probeFrame),
+        ) == probeFrame,
+    )
+    val probeResult: EnvironmentControlFrame = EnvironmentControlFrame.AcpLocalProbeResult(
+        generation = ConnectionGeneration(1L),
+        probeId = "probe-aot-1",
+        outcome = AcpLocalProbeOutcome.Succeeded(acpConfig.cachedConfigOptions),
+    )
+    check(
+        EnvironmentControlJson.decodeFromString(
+            EnvironmentControlFrame.serializer(),
+            EnvironmentControlJson.encodeToString(EnvironmentControlFrame.serializer(), probeResult),
+        ) == probeResult,
+    )
     ops += 2
 
     return ops

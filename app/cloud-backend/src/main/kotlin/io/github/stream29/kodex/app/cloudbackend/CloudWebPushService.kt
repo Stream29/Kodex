@@ -1,13 +1,13 @@
 package io.github.stream29.kodex.app.cloudbackend
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
-import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.app.backend.persistence.PostgresWebPushSubscriptionStore
 import io.github.stream29.kodex.app.backend.persistence.PushMaterial
 import io.github.stream29.kodex.app.backend.persistence.PushSubscription
+import io.github.stream29.kodex.eventing.router.TurnFact
 import io.github.stream29.kodex.identity.UserContext
 import io.github.stream29.kodex.identity.userContextElement
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -16,16 +16,19 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+import java.io.EOFException
+import java.io.InputStream
+import java.io.OutputStream
 import java.math.BigInteger
 import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
+import java.net.SocketTimeoutException
 import java.net.URI
 import java.nio.ByteBuffer
 import java.nio.channels.SocketChannel
@@ -40,61 +43,92 @@ import javax.crypto.KeyAgreement
 import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.HKDFParameterSpec
 import javax.crypto.spec.SecretKeySpec
+import javax.net.ssl.SNIHostName
 import javax.net.ssl.SSLSocket
 import javax.net.ssl.SSLSocketFactory
 
+internal enum class WebPushOutcome {
+    OK, HTTP_404, HTTP_410, HTTP_4XX, HTTP_5XX, OTHER_RESPONSE,
+    TIMEOUT, PROXY_ERROR, TLS_ERROR, NETWORK_ERROR, LOCAL_ERROR,
+    QUEUE_FULL, PREPARE_ERROR, EXPIRE_ERROR,
+}
+
+private fun recordPush(outcome: WebPushOutcome) {
+    try {
+        CloudTelemetry.active()?.recordWebPush(outcome)
+    } catch (_: InterruptedException) {
+        Thread.currentThread().interrupt()
+    } catch (_: Exception) {
+        // Metrics must not affect admission, expiry or delivery to another binding.
+    }
+}
+
 internal class CloudWebPushService(
-    private val config: CloudWebPushConfig?,
+    private val config: CloudWebPushConfig,
     private val store: PostgresWebPushSubscriptionStore,
     private val ownerOf: suspend (AgentId) -> UserContext?,
-    private val resolvePendingQuestion: suspend (AgentId, RevertClock, AskId) -> Boolean,
-) : AutoCloseable {
-    private class Ask(val agent: AgentId, val clock: RevertClock, val id: AskId)
-    private val queue = Channel<Ask>(capacity = 64)
+    private val resolvePendingQuestion: suspend (TurnFact.AskCreated) -> Boolean,
+) {
+    private val queue = Channel<TurnFact.AskCreated>(capacity = 64)
     private val started = AtomicBoolean()
     private val owner = SupervisorJob()
     private val scope = CoroutineScope(owner + Dispatchers.IO)
 
-    fun enqueueAskCreated(agentId: AgentId, revertClock: RevertClock, askId: AskId) {
-        if (started.get()) queue.trySend(Ask(agentId, revertClock, askId))
+    fun enqueueAskCreated(fact: TurnFact.AskCreated) {
+        if (!started.get()) return
+        val result = queue.trySend(fact)
+        if (result.isFailure && !result.isClosed) recordPush(WebPushOutcome.QUEUE_FULL)
     }
 
     fun start() {
-        if (config == null || !started.compareAndSet(false, true)) return
+        if (!started.compareAndSet(false, true)) return
         repeat(2) {
             scope.launch {
-                for (ask in queue) bestEffort {
-                    val targets = store.candidates(ask.agent)
+                for (fact in queue) bestEffort(WebPushOutcome.PREPARE_ERROR) {
+                    val agentId = fact.agentId
+                    val targets = store.candidates(agentId)
                     if (targets.isEmpty()) return@bestEffort
-                    val user = ownerOf(ask.agent) ?: return@bestEffort
+                    val user = ownerOf(agentId) ?: return@bestEffort
                     val pending = withContext(userContextElement(user)) {
-                        resolvePendingQuestion(ask.agent, ask.clock, ask.id)
+                        resolvePendingQuestion(fact)
                     }
                     if (!pending) return@bestEffort
-                    for (binding in targets) bestEffort send@{
-                        val target = store.eligible(ask.agent, binding) ?: return@send
-                        val status = withTimeoutOrNull(10_000) {
-                            runInterruptible { sendPush(config, target, ask.agent) }
+                    for (binding in targets) bestEffort(WebPushOutcome.PREPARE_ERROR) send@{
+                        val target = store.eligible(agentId, binding) ?: return@send
+                        val outcome = withTimeoutOrNull(10_000) {
+                            val result = runInterruptible { sendPush(config, target, agentId) }
+                            currentCoroutineContext().ensureActive()
+                            result
+                        } ?: WebPushOutcome.TIMEOUT
+                        currentCoroutineContext().ensureActive()
+                        recordPush(outcome)
+                        if (outcome == WebPushOutcome.HTTP_404 || outcome == WebPushOutcome.HTTP_410) {
+                            bestEffort(WebPushOutcome.EXPIRE_ERROR) { store.expire(target.binding) }
                         }
-                        if (status == 404 || status == 410) store.expire(ask.agent, binding)
                     }
                 }
             }
         }
     }
 
-    private suspend inline fun bestEffort(block: () -> Unit) {
+    private suspend inline fun bestEffort(failure: WebPushOutcome, block: () -> Unit) {
         try {
             block()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            currentCoroutineContext().ensureActive()
         } catch (_: Exception) {
             // Failures may carry subscription material. Never log, retry or poison the next delivery.
             currentCoroutineContext().ensureActive()
+            recordPush(failure)
         }
     }
 
-    override fun close() {
+    suspend fun closeAndJoin() {
         queue.cancel()
-        runBlocking { owner.cancelAndJoin() }
+        owner.cancelAndJoin()
     }
 }
 
@@ -174,7 +208,95 @@ private fun publicAddress(address: InetAddress): Boolean {
         !(a == 198 && (b in 18..19 || b == 51 && c == 100)) && !(a == 203 && b == 0 && c == 113)
 }
 
-private fun sendPush(config: CloudWebPushConfig, subscription: PushSubscription, root: AgentId): Int {
+private val headerName = Regex("[!#$%&'*+.^_`|~0-9A-Za-z-]+")
+
+// One byte budget for the status line and all CONNECT headers. Never buffer into the tunnel.
+private class PushResponse(private val input: InputStream) {
+    private var remaining = 8192
+
+    private fun line(): String? {
+        val text = StringBuilder()
+        while (remaining > 0) {
+            remaining--
+            when (val byte = input.read()) {
+                -1 -> throw EOFException()
+                13 -> {
+                    if (remaining == 0) return null
+                    remaining--
+                    return when (input.read()) {
+                        10 -> text.toString()
+                        -1 -> throw EOFException()
+                        else -> null
+                    }
+                }
+                9, in 32..126, in 128..255 -> text.append(byte.toChar())
+                else -> return null
+            }
+        }
+        return null
+    }
+
+    private fun status(): Int? {
+        val line = line() ?: return null
+        if (!line.startsWith("HTTP/1.1 ") || line.length < 13 || line[12] != ' ' ||
+            (9..11).any { line[it] !in '0'..'9' }) return null
+        return line.substring(9, 12).toInt()
+    }
+
+    fun connected(): Boolean {
+        if (status() != 200) return false
+        while (true) {
+            val header = line() ?: return false
+            if (header.isEmpty()) return true
+            val colon = header.indexOf(':')
+            if (colon <= 0 || !headerName.matches(header.substring(0, colon))) return false
+        }
+    }
+
+    fun outcome(): WebPushOutcome = when (status()) {
+        in 200..299 -> WebPushOutcome.OK
+        404 -> WebPushOutcome.HTTP_404
+        410 -> WebPushOutcome.HTTP_410
+        in 400..499 -> WebPushOutcome.HTTP_4XX
+        in 500..599 -> WebPushOutcome.HTTP_5XX
+        else -> WebPushOutcome.OTHER_RESPONSE
+    }
+}
+
+private fun OutputStream.connectPush(host: String) {
+    write("CONNECT $host:443 HTTP/1.1\r\nHost: $host:443\r\n\r\n".encodeToByteArray())
+    flush()
+}
+
+private fun OutputStream.postPush(uri: URI, authorization: String, body: ByteArray) {
+    val headers = listOf(
+        "POST ${uri.rawPath} HTTP/1.1", "Host: ${uri.host}", "Authorization: $authorization",
+        "TTL: 120", "Content-Type: application/octet-stream", "Content-Encoding: aes128gcm",
+        "Content-Length: ${body.size}", "Connection: close", "", "",
+    ).joinToString("\r\n")
+    write(headers.encodeToByteArray() + body)
+    flush()
+}
+
+private fun sendPush(config: CloudWebPushConfig, subscription: PushSubscription, root: AgentId): WebPushOutcome {
+    var failure = WebPushOutcome.LOCAL_ERROR
+    return try {
+        sendOnce(config, subscription, root) { failure = it }
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (interrupted: InterruptedException) {
+        throw interrupted
+    } catch (_: SocketTimeoutException) {
+        WebPushOutcome.TIMEOUT
+    } catch (_: Exception) {
+        failure
+    }
+}
+
+private inline fun sendOnce(
+    config: CloudWebPushConfig, subscription: PushSubscription, root: AgentId,
+    classifyFailureAs: (WebPushOutcome) -> Unit,
+): WebPushOutcome {
     val material = requireNotNull(subscription.material)
     val uri = pushEndpoint(material.endpoint)
     val payload = buildJsonObject {
@@ -184,26 +306,30 @@ private fun sendPush(config: CloudWebPushConfig, subscription: PushSubscription,
         put("scope", subscription.scopeUrl)
     }.toString().encodeToByteArray()
     val body = encryptPush(material, payload)
-    val address = InetAddress.getAllByName(uri.host).first(::publicAddress)
-    // One interruptible, pinned connection. Only parse the status, never follow a redirect or resend.
+    val authorization = config.authorization(uri.host)
+    val proxy = config.proxy
+    classifyFailureAs(if (proxy == null) WebPushOutcome.NETWORK_ERROR else WebPushOutcome.PROXY_ERROR)
+    val address = proxy ?: InetSocketAddress(InetAddress.getAllByName(uri.host).first(::publicAddress), 443)
     return SocketChannel.open().use { channel ->
         val socket = channel.socket()
-        socket.connect(InetSocketAddress(address, 443), 3000)
+        socket.connect(address, 3000)
+        socket.soTimeout = 5000
+        if (proxy != null) {
+            socket.outputStream.connectPush(uri.host)
+            if (!PushResponse(socket.inputStream).connected()) return WebPushOutcome.PROXY_ERROR
+        }
+        classifyFailureAs(WebPushOutcome.TLS_ERROR)
         val factory = SSLSocketFactory.getDefault() as SSLSocketFactory
         (factory.createSocket(socket, uri.host, 443, true) as SSLSocket).use { tls ->
             tls.soTimeout = 5000
-            tls.sslParameters = tls.sslParameters.apply { endpointIdentificationAlgorithm = "HTTPS" }
+            tls.sslParameters = tls.sslParameters.apply {
+                endpointIdentificationAlgorithm = "HTTPS"
+                serverNames = listOf(SNIHostName(uri.host))
+            }
             tls.startHandshake()
-            val headers = listOf(
-                "POST ${uri.rawPath} HTTP/1.1", "Host: ${uri.host}", "Authorization: ${config.authorization(uri.host)}",
-                "TTL: 120", "Content-Type: application/octet-stream", "Content-Encoding: aes128gcm",
-                "Content-Length: ${body.size}", "Connection: close", "", "",
-            ).joinToString("\r\n")
-            tls.outputStream.write(headers.encodeToByteArray() + body)
-            tls.outputStream.flush()
-            val status = tls.inputStream.readNBytes(13).decodeToString()
-            require(status.startsWith("HTTP/1.1 ") && status.endsWith(' '))
-            status.substring(9, 12).toInt()
+            classifyFailureAs(WebPushOutcome.NETWORK_ERROR)
+            tls.outputStream.postPush(uri, authorization, body)
+            PushResponse(tls.inputStream).outcome()
         }
     }
 }

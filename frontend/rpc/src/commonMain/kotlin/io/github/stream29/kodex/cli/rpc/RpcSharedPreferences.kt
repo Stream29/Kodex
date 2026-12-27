@@ -12,7 +12,6 @@ import io.github.stream29.kodex.cli.settings.SettingsSectionId
 import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.ApplicationPopupState
 import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.ApplicationViewModel
 import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.FrontendToastSeverity
-import io.github.stream29.kodex.identity.TenantRole
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusiness
 import io.github.stream29.kodex.rpc.models.CompareAndSetTenantSettingsRequest
 import io.github.stream29.kodex.rpc.models.CompareAndSetUserSettingsRequest
@@ -74,7 +73,7 @@ private class RpcSharedPreferences(
 
     override suspend fun compareAndSet(layer: SharedPreferencesLayer): SharedSettingsSnapshot? {
         settings.ensureActive()
-        check(layer.scope == SettingsScope.User || identity.value.role == TenantRole.Owner)
+        check(layer.scope == SettingsScope.User || identity.value.role.canManageTenant)
         val receipt = when (layer.scope) {
             SettingsScope.User -> rpc.compareAndSetUserSettings(CompareAndSetUserSettingsRequest(
                 expectedRevision = layer.revision, patch = layer.patch,

@@ -5,6 +5,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsHoveredAsState
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -42,6 +43,8 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatch
 import io.github.stream29.kodex.app.history.contract.HistoryRowKey
 import io.github.stream29.kodex.app.ui.browser.browserMonospaceFontFamily
+import io.github.stream29.kodex.app.web.renderer.ui.success
+import io.github.stream29.kodex.app.web.renderer.ui.warning
 import io.github.stream29.kodex.frontend.component.history.view.*
 import io.github.stream29.kodex.frontend.component.history.viewmodel.*
 import io.github.stream29.kodex.frontend.component.history.view.patch.*
@@ -184,12 +187,13 @@ private class ComposeHistoryContentRenderer(
         HistoryReasoningDetail(value)
     }
     @Composable override fun RetryObservation(title: String, message: String) {
+        val warning = MaterialTheme.colorScheme.warning
         Surface(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 8.dp, vertical = 4.dp)
                 .testTag("history-observation-retry"),
-            color = historyWaitingColor().copy(alpha = 0.08f),
+            color = warning.copy(alpha = 0.08f),
             shape = RoundedCornerShape(8.dp),
         ) {
             Column(Modifier.fillMaxWidth().padding(vertical = 6.dp)) {
@@ -198,7 +202,7 @@ private class ComposeHistoryContentRenderer(
                     Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 2.dp),
                     style = MaterialTheme.typography.labelLarge,
                     fontWeight = FontWeight.Medium,
-                    color = historyWaitingColor(),
+                    color = warning,
                 )
                 HistoryPlainText(message, HistoryTextStyle.Dim, modifier = Modifier.padding(horizontal = 8.dp))
             }
@@ -209,8 +213,8 @@ private class ComposeHistoryContentRenderer(
     }
     @Composable override fun Alert(title: String, isError: Boolean, content: @Composable () -> Unit) {
         val colors = MaterialTheme.colorScheme
-        val container = if (isError) colors.errorContainer.copy(alpha = 0.45f) else historyWaitingColor().copy(alpha = 0.13f)
-        val titleColor = if (isError) colors.error else historyWaitingColor()
+        val container = if (isError) colors.errorContainer.copy(alpha = 0.45f) else colors.warning.copy(alpha = 0.13f)
+        val titleColor = if (isError) colors.error else colors.warning
         Surface(
             modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp).testTag("history-alert"),
             color = container,
@@ -671,7 +675,7 @@ private fun PatchDiffLines(presentation: PatchPresentation, identity: Any) {
                     Column {
                         presentation.lines.take(visible).forEach { line ->
                         val lineBg = when (line.kind) {
-                            PatchPresentationLineKind.Addition -> MaterialTheme.colorScheme.tertiary.copy(alpha = 0.08f)
+                            PatchPresentationLineKind.Addition -> MaterialTheme.colorScheme.success.copy(alpha = 0.08f)
                             PatchPresentationLineKind.Removal -> MaterialTheme.colorScheme.error.copy(alpha = 0.08f)
                             else -> Color.Transparent
                         }
@@ -688,7 +692,7 @@ private fun PatchDiffLines(presentation: PatchPresentation, identity: Any) {
                             fontWeight = if (line.kind == PatchPresentationLineKind.File) FontWeight.Bold else FontWeight.Normal,
                             softWrap = true,
                             color = when (line.kind) {
-                                PatchPresentationLineKind.Addition -> MaterialTheme.colorScheme.tertiary
+                                PatchPresentationLineKind.Addition -> MaterialTheme.colorScheme.success
                                 PatchPresentationLineKind.Removal, PatchPresentationLineKind.Failure -> MaterialTheme.colorScheme.error
                                 PatchPresentationLineKind.Metadata, PatchPresentationLineKind.Context -> MaterialTheme.colorScheme.onSurfaceVariant
                                 PatchPresentationLineKind.File -> MaterialTheme.colorScheme.onSurface
@@ -793,6 +797,7 @@ private fun SubagentIdentityLink(
     }
     val interactionSource = remember { MutableInteractionSource() }
     val hovered by interactionSource.collectIsHoveredAsState()
+    val pressed by interactionSource.collectIsPressedAsState()
     val shape = RoundedCornerShape(4.dp)
     val latestOpen by rememberUpdatedState(onOpen)
     val horizontalPadding = with(LocalDensity.current) { (horizontalPaddingPx / 2f).toDp() }
@@ -800,6 +805,7 @@ private fun SubagentIdentityLink(
         modifier = Modifier
             .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier)
             .clip(shape)
+            .background(if (pressed) color.copy(alpha = 0.12f) else Color.Transparent)
             .kodexFocusRing(shape)
             .pointerHoverIcon(PointerIcon.Hand)
             .semantics { contentDescription = "Open Subagent $accessibleLabel" }

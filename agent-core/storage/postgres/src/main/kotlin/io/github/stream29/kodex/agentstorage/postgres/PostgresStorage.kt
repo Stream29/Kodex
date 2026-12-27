@@ -15,6 +15,7 @@ import io.github.stream29.kodex.eventing.router.DirectWakeup
 import io.github.stream29.kodex.eventing.router.lateTerminalWakeup
 import io.github.stream29.kodex.identity.TenantId
 import io.github.stream29.kodex.identity.currentUser
+import io.github.stream29.kodex.scheduler.postgres.hintCatalogAfterCommit
 import io.github.stream29.kodex.scheduler.contract.*
 import io.github.stream29.kodex.scheduler.postgres.withJobs
 import io.github.stream29.kodex.openai.jsoncodec.OpenAiJsonCodec
@@ -60,6 +61,8 @@ import java.sql.PreparedStatement
 import java.sql.ResultSet
 import java.time.OffsetDateTime
 import java.time.ZoneOffset
+import java.util.ArrayDeque
+import kotlin.coroutines.CoroutineContext
 import kotlin.time.Clock
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.Instant
@@ -90,6 +93,12 @@ private fun ResultSet.rawIndexedCommitRow(index: Long = getLong("commit_index"))
         payloadJson = getString("payload"),
         createdAt = getObject("created_at", OffsetDateTime::class.java).toInstant().toKotlinInstant(),
     )
+
+private fun ResultSet.rawIndexedCommitRows(): ArrayDeque<RawIndexedCommitRow> {
+    val rows = ArrayDeque<RawIndexedCommitRow>()
+    while (next()) rows.addLast(rawIndexedCommitRow())
+    return rows
+}
 
 private fun PendingAwaitRecord.targets(): List<String> = when (this) {
     is PendingAwait -> arguments.eventIds.orEmpty()
@@ -192,7 +201,6 @@ private fun cancelTimeoutJobChanges(
 
 /** Level 4 (`pending_events`) diff only: two pending calls may share the same listener. */
 private fun JdbcTransaction.syncAwaitsLevel4(
-    schema: String,
     locked: LockedAgentMetadata,
     previous: List<PendingRecord>,
     next: List<PendingRecord>,
@@ -202,7 +210,7 @@ private fun JdbcTransaction.syncAwaitsLevel4(
     val current = next.filterIsInstance<PendingAwaitRecord>()
     if (old == current) return AwaitSyncPlan(next, emptySet(), emptyList(), emptyList())
     val agent = locked.agentId
-    val ledger = PostgresEventLedger(this, schema)
+    val ledger = PostgresEventLedger(this)
     val priorByCallId = old.associateBy { it.callId }
     val activeBeforeTargets = old.filterNot { it.hasImmediateOutcome }.flatMap { it.targets() }.toSet()
     val candidateAfterTargets = current.filterNot { it.hasImmediateOutcome }.flatMap { it.targets() }.toSet()
@@ -277,14 +285,13 @@ private fun JdbcTransaction.syncAwaitsLevel4(
 
 /** Executes Level 5 (`pg_wakeup_outbox`, `agent_id` ascending) then Level 6 (`scheduled_jobs`, `COLLATE "C"` ascending). */
 private fun JdbcTransaction.flushOutboxAndJobs(
-    schema: String,
     agent: AgentId,
     removedTargets: Set<String> = emptySet(),
     wakeups: List<DirectWakeup> = emptyList(),
     jobChanges: List<BuiltinAwaitJobChange> = emptyList(),
 ) {
     if (removedTargets.isNotEmpty() || wakeups.isNotEmpty()) {
-        val ledger = PostgresEventLedger(this, schema)
+        val ledger = PostgresEventLedger(this)
         val wakeupsByAgent = wakeups.groupBy { it.agentId }
         val targetAgents = buildSet {
             if (removedTargets.isNotEmpty()) add(agent)
@@ -541,7 +548,6 @@ private fun JdbcTransaction.resolveBatchSourceEventIds(
 private fun List<AgentCommit>.hasEffectiveCompletion(): Boolean = selectEffectiveCompletion() != null
 
 private fun <T> JdbcTransaction.appendBatch(
-    schema: String,
     sqlAgentId: Int,
     locked: LockedAgentMetadata,
     commitIndex: Long,
@@ -583,10 +589,18 @@ private fun <T> JdbcTransaction.appendBatch(
             this[AgentCommitsTable.sourceEventId] = resolvedSourceIds[row.index]
         }
         val settings = commits.filterIsInstance<KodexAgentSettings>().singleOrNull()
-        if (settings != null) {
+        val workspaceChanged = if (settings != null) {
+            val previousCwd = queryAgentCwd(locked.agentId)
             check(updateAgentExecutionBindingInTx(sqlAgentId, settings) == 1) { "Missing Agent ${locked.agentId}." }
+            previousCwd != settings.cwd
+        } else {
+            false
         }
         touchAgentTimestamps(locked.agentId, commitIndex, normalizedTimestamp)
+        hintCatalogAfterCommit(CatalogHintKeys.agentHistory(locked.agentId))
+        if (workspaceChanged) {
+            hintCatalogAfterCommit(CatalogHintKeys.agentWorkspace(locked.agentId))
+        }
     }
 
     fun cleanupUnusedPreLockedCompletion() {
@@ -617,7 +631,7 @@ private fun <T> JdbcTransaction.appendBatch(
         val unlistenNeeded = activeBeforeTargets - alreadyUnlistened
         val jobChanges = cancelTimeoutJobChanges(locked.agentId, locked.revertClock, oldAwaits)
         var completionWakeups = emptyList<DirectWakeup>()
-        val ledger = PostgresEventLedger(this, schema)
+        val ledger = PostgresEventLedger(this)
         if (preLockedCompletion != null) {
             check(unlistenNeeded.isEmpty()) { "Pre-locked completion requires all live targets already unlistened." }
             check(completion.eventId == preLockedCompletion.eventId)
@@ -640,7 +654,6 @@ private fun <T> JdbcTransaction.appendBatch(
             }
         }
         flushOutboxAndJobs(
-            schema = schema,
             agent = locked.agentId,
             removedTargets = activeBeforeTargets,
             wakeups = completionWakeups,
@@ -649,7 +662,7 @@ private fun <T> JdbcTransaction.appendBatch(
         validatedBatch
     } else {
         val plan = if (pendingSnapshot != null) {
-            syncAwaitsLevel4(schema, locked, previous, pendingSnapshot.items, alreadyUnlistened)
+            syncAwaitsLevel4(locked, previous, pendingSnapshot.items, alreadyUnlistened)
         } else {
             null
         }
@@ -664,7 +677,6 @@ private fun <T> JdbcTransaction.appendBatch(
         persistCommitsAndMetadata(effectiveBatch)
         if (plan != null) {
             flushOutboxAndJobs(
-                schema = schema,
                 agent = locked.agentId,
                 removedTargets = plan.removedTargets,
                 wakeups = plan.terminalImmediateWakeups,
@@ -693,9 +705,10 @@ public suspend fun PostgresDatabase.settleAgentStopWithHead(
     agentId: AgentId,
     turnClock: TurnClock,
 ): AgentTurnSettlement = suspendTransactionRetryingDrift {
+    exec("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
     val locked = lockSingleAgentInTree(agentId, RowLockMode.NoKeyUpdate)
         ?: return@suspendTransactionRetryingDrift AgentTurnSettlement(stopped = false)
-    settleCurrentTurnInTx(config.schema, locked, turnClock)
+    settleCurrentTurnInTx(locked, turnClock)
 }
 
 public suspend fun PostgresDatabase.settleAgentStop(
@@ -704,7 +717,6 @@ public suspend fun PostgresDatabase.settleAgentStop(
 ): Boolean = settleAgentStopWithHead(agentId, turnClock).stopped
 
 private fun JdbcTransaction.settleCurrentTurnInTx(
-    schema: String,
     locked: LockedAgentMetadata,
     turnClock: TurnClock,
 ): AgentTurnSettlement {
@@ -736,7 +748,6 @@ private fun JdbcTransaction.settleCurrentTurnInTx(
                 val now = pgClockTimestamp()
                 val index = nextIndex(tailUnsafe(sqlAgentId))
                 val outcome = appendBatch(
-                    schema = schema,
                     sqlAgentId = sqlAgentId,
                     locked = locked,
                     commitIndex = index,
@@ -745,14 +756,13 @@ private fun JdbcTransaction.settleCurrentTurnInTx(
                     result = Unit,
                     skipAwaitSync = true,
                 )
-                pgNotifyChannel(sessionCatalogChannel(schema))
                 updatedHead = outcome.head
                 withdrawn = true
             }
         }
     }
     // Level 3 Snapshot.AskUser above must commit/run before Level 4 AgentStopped emission.
-    val stopped = emitAgentStoppedInTx(schema, tenant, locked, turnClock, pgClockTimestamp())
+    val stopped = emitAgentStoppedInTx(tenant, locked, turnClock, pgClockTimestamp())
     return AgentTurnSettlement(
         stopped = stopped,
         updatedHead = updatedHead,
@@ -796,7 +806,6 @@ public suspend fun PostgresDatabase.scanUnclosedTurnAgents(
     }
 
 private fun JdbcTransaction.emitAgentStoppedInTx(
-    schema: String,
     tenant: TenantId,
     locked: LockedAgentMetadata,
     turnClock: TurnClock,
@@ -804,7 +813,7 @@ private fun JdbcTransaction.emitAgentStoppedInTx(
 ): Boolean {
     if (turnClock.value <= 0L) return false
     val eventId = DynamicEventId.Stopped(locked.agentId, turnClock).encode()
-    return PostgresEventLedger(this, schema, tenant).emit(
+    return PostgresEventLedger(this, tenant).emit(
         eventId = eventId,
         payload = DynamicEventRecordPayload(
             body = DynamicEventBody.AgentStopped(locked.agentId, turnClock),
@@ -906,7 +915,6 @@ public class PostgresAgentStorage private constructor(
     }
 
     private val sqlAgentId: Int = agentId.value
-    private val schema: String = database.config.schema
     private val publishMutex = Mutex()
     private val observableTail = MutableStateFlow(initialHead.headIndex)
     private val observableNonce = MutableStateFlow(initialHead.revertClock.value)
@@ -933,6 +941,7 @@ public class PostgresAgentStorage private constructor(
                 withContext(dispatcher) {
                     requireAccess()
                     val outcome = database.suspendTransactionRetryingDrift {
+                        exec("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
                         val locked = lockForWrite?.invoke(this) ?: lockSelfInTree(lockParentAscending)
                         block(locked)
                     }
@@ -1005,8 +1014,8 @@ public class PostgresAgentStorage private constructor(
         }
         verifyLease?.invoke()
         // Settle the prior open turn (including Level 3 C-diff ask withdrawal) before Level 4 resetCompletion.
-        val settlement = settleCurrentTurnInTx(schema, locked, locked.turnClock)
-        PostgresEventLedger(this, schema).resetCompletion(agentId)
+        val settlement = settleCurrentTurnInTx(locked, locked.turnClock)
+        PostgresEventLedger(this).resetCompletion(agentId)
         val nextTurn = locked.turnClock.value + 1L
         jdbc.prepareStatement(
             "UPDATE agents SET turn_clock = ?, turn_open = TRUE WHERE agent_id = ?",
@@ -1026,7 +1035,7 @@ public class PostgresAgentStorage private constructor(
     }
 
     public override suspend fun stopTurn(turnClock: TurnClock): Boolean = writeTimeline { locked ->
-        val settlement = settleCurrentTurnInTx(schema, locked, turnClock)
+        val settlement = settleCurrentTurnInTx(locked, turnClock)
         WriteOutcome(
             head = settlement.updatedHead,
             result = settlement.stopped,
@@ -1046,7 +1055,6 @@ public class PostgresAgentStorage private constructor(
             check(mainTrackIndex() == 0L) { "Agent timeline is already initialized." }
             val index = nextIndex(tailUnsafe(sqlAgentId))
             appendBatch(
-                schema = schema,
                 sqlAgentId = sqlAgentId,
                 locked = locked,
                 commitIndex = index,
@@ -1132,12 +1140,8 @@ public class PostgresAgentStorage private constructor(
             } else {
                 batch
             }
-            if (effectiveBatch !== batch) {
-                pgNotifyChannel(sessionCatalogChannel(schema))
-            }
             val index = nextIndex(currentHead)
             appendBatch(
-                schema = schema,
                 sqlAgentId = sqlAgentId,
                 locked = locked,
                 commitIndex = index,
@@ -1176,12 +1180,11 @@ public class PostgresAgentStorage private constructor(
                 ),
             )
         }
-        val ref = allocateTerminalRef(PostgresAgentTransactions, schema, creator = agentId)
+        val ref = allocateTerminalRef(PostgresAgentTransactions, database.schema, creator = agentId)
         val bound = existing.copy(terminalId = ref, dispatchTicket = dispatchTicket)
         val updated = previous.toMutableList().apply { this[position] = bound }
         val index = nextIndex(tailUnsafe(sqlAgentId))
         val outcome = appendBatch(
-            schema = schema,
             sqlAgentId = sqlAgentId,
             locked = locked,
             commitIndex = index,
@@ -1221,7 +1224,6 @@ public class PostgresAgentStorage private constructor(
             val records = previous.toMutableList().apply { this[position] = newPending }
             val index = nextIndex(tailUnsafe(sqlAgentId))
             appendBatch(
-                schema = schema,
                 sqlAgentId = sqlAgentId,
                 locked = locked,
                 commitIndex = index,
@@ -1252,7 +1254,7 @@ public class PostgresAgentStorage private constructor(
             if (t !in previous) throw PendingRecordMismatchException()
         }
         val pgNow = pgClockTimestamp()
-        val ledger = PostgresEventLedger(this, schema)
+        val ledger = PostgresEventLedger(this)
         val resolvedOutcomes = linkedMapOf<String, EventOutcome>()
         val waits = targets.filterIsInstance<PendingAwaitRecord>()
         val liveWaits = waits.filterNot { it.hasImmediateOutcome }
@@ -1393,7 +1395,6 @@ public class PostgresAgentStorage private constructor(
         val index = nextIndex(tailUnsafe(sqlAgentId))
         val commits = prefix + effectiveTrailing
         appendBatch(
-            schema = schema,
             sqlAgentId = sqlAgentId,
             locked = locked,
             commitIndex = index,
@@ -1441,7 +1442,7 @@ public class PostgresAgentStorage private constructor(
         val index = nextIndex(tailUnsafe(sqlAgentId))
         val previous = latestPending()
         val updated = previous + pending
-        appendBatch(schema, sqlAgentId, locked, index, listOf(Snapshot.PendingTools(updated)), timestamp, index)
+        appendBatch(sqlAgentId, locked, index, listOf(Snapshot.PendingTools(updated)), timestamp, index)
     }
 
     public override suspend fun settlePendingIfAt(
@@ -1468,7 +1469,6 @@ public class PostgresAgentStorage private constructor(
             val shiftedSourceIds = sourceEventIds.mapKeys { it.key + prefix.size }
             val index = nextIndex(tailUnsafe(sqlAgentId))
             appendBatch(
-                schema = schema,
                 sqlAgentId = sqlAgentId,
                 locked = locked,
                 commitIndex = index,
@@ -1495,7 +1495,7 @@ public class PostgresAgentStorage private constructor(
         if (position < 0) throw PendingRecordMismatchException()
         val records = previous.toMutableList().apply { this[position] = newPending }
         val index = nextIndex(tailUnsafe(sqlAgentId))
-        appendBatch(schema, sqlAgentId, locked, index, listOf(Snapshot.PendingTools(records)), timestamp, index)
+        appendBatch(sqlAgentId, locked, index, listOf(Snapshot.PendingTools(records)), timestamp, index)
     }
 
     public override suspend fun settleParkedAwaitStopIfAt(
@@ -1543,7 +1543,6 @@ public class PostgresAgentStorage private constructor(
             val index = nextIndex(tailUnsafe(sqlAgentId))
             verifyLease?.invoke()
             appendBatch<Long?>(
-                schema = schema,
                 sqlAgentId = sqlAgentId,
                 locked = locked,
                 commitIndex = index,
@@ -1574,7 +1573,6 @@ public class PostgresAgentStorage private constructor(
             if (commits.isEmpty()) return@writeTimeline WriteOutcome(head = null, result = null)
             val index = nextIndex(tailUnsafe(sqlAgentId))
             appendBatch<Long?>(
-                schema = schema,
                 sqlAgentId = sqlAgentId,
                 locked = locked,
                 commitIndex = index,
@@ -1621,7 +1619,6 @@ public class PostgresAgentStorage private constructor(
             val index = nextIndex(tailUnsafe(sqlAgentId))
             val commit = IndexEvent.NoSteer.ProgressNote(message)
             appendBatch(
-                schema = schema,
                 sqlAgentId = sqlAgentId,
                 locked = locked,
                 commitIndex = index,
@@ -1639,7 +1636,7 @@ public class PostgresAgentStorage private constructor(
         if (refs.isEmpty()) return emptyMap()
         val ids = refs.associateBy { DynamicEventId.Exited(it).encode() }
         return reads.read {
-            val rows = PostgresEventLedger(this, schema).readOccurred(ids.keys)
+            val rows = PostgresEventLedger(this).readOccurred(ids.keys)
             buildMap {
                 for ((id, row) in rows) {
                     val ref = ids.getValue(id)
@@ -1691,8 +1688,8 @@ public class PostgresAgentStorage private constructor(
         }
         val entry = AskUserEntry(AskId(maxAskId + 1), questions, createdAt = normalizedTimestamp, deliveryMode = deliveryMode, source = source)
         AgentsTable.update({ AgentsTable.agentId eq sqlAgentId }) { it[askClock] = entry.askId.value }
-        val outcome = appendBatch(schema, sqlAgentId, locked, nextIndex(tailUnsafe(sqlAgentId)), listOf(AskUserSnapshot(entries + entry)), normalizedTimestamp, entry)
-        enqueueSubagentAskInTx(schema, locked, entry.askId, locked.revertClock, normalizedTimestamp)
+        val outcome = appendBatch(sqlAgentId, locked, nextIndex(tailUnsafe(sqlAgentId)), listOf(AskUserSnapshot(entries + entry)), normalizedTimestamp, entry)
+        enqueueSubagentAskInTx(locked, entry.askId, locked.revertClock, normalizedTimestamp)
         return WriteOutcome(outcome.head, AskUserCreation(entry, true, locked.revertClock), outcome.catalogChanged, outcome.changedTypes)
     }
 
@@ -1768,9 +1765,7 @@ public class PostgresAgentStorage private constructor(
         val filtered = filterPendingAcpNativeAsks(latestEntries, fence.externalSessionId, baselineIds)
             ?: return@writeTimeline WriteOutcome(head = null, result = AcpNativeAskCleanupOutcome.NoDiff)
         val index = nextIndex(tailUnsafe(sqlAgentId))
-        pgNotifyChannel(sessionCatalogChannel(schema))
         appendBatch(
-            schema = schema,
             sqlAgentId = sqlAgentId,
             locked = locked,
             commitIndex = index,
@@ -1808,7 +1803,6 @@ public class PostgresAgentStorage private constructor(
         )
         entries[position] = answered
         val outcome = appendBatch(
-            schema = schema,
             sqlAgentId = sqlAgentId,
             locked = locked,
             commitIndex = nextIndex(tailUnsafe(sqlAgentId)),
@@ -1818,7 +1812,7 @@ public class PostgresAgentStorage private constructor(
         )
         if (locked.isRoot) unarchiveAgentIfArchived(locked.agentId)
         val eventId = DynamicEventId.Resolved(agentId, locked.revertClock, askId).encode()
-        PostgresEventLedger(this, schema).emit(
+        PostgresEventLedger(this).emit(
             eventId = eventId,
             payload = DynamicEventRecordPayload(
                 ownerAgentId = agentId.takeIf { entry.deliveryMode == AskUserDeliveryMode.SteerTurn },
@@ -1848,7 +1842,7 @@ public class PostgresAgentStorage private constructor(
             return@writeTimeline WriteOutcome(null, false)
         }
         val updated = AskUserSnapshot(entries.toMutableList().apply { removeAt(position) })
-        appendBatch(schema, sqlAgentId, locked, nextIndex(tailUnsafe(sqlAgentId)), listOf(updated), timestamp, true)
+        appendBatch(sqlAgentId, locked, nextIndex(tailUnsafe(sqlAgentId)), listOf(updated), timestamp, true)
     }
 
     public override suspend fun revertTo(
@@ -1905,7 +1899,7 @@ public class PostgresAgentStorage private constructor(
                 readSuffixSpawnEvidence(commitIndex)
             } else RevertedPendingEvidence(emptySequence())
 
-            val ledger = PostgresEventLedger(this, schema)
+            val ledger = PostgresEventLedger(this)
             val deleted = AgentCommitsTable.deleteWhere {
                 (AgentCommitsTable.agentId eq sqlAgentId) and (AgentCommitsTable.commitIndex greater commitIndex)
             }
@@ -1954,7 +1948,6 @@ public class PostgresAgentStorage private constructor(
                 val index = nextIndex(retainedHead)
                 val ids = revertedControlSourceIds(commits, commandId, decision)
                 appendBatch(
-                    schema = schema,
                     sqlAgentId = sqlAgentId,
                     locked = rewound,
                     commitIndex = index,
@@ -1969,7 +1962,15 @@ public class PostgresAgentStorage private constructor(
                     }
                 }
             }
-            if (deleted != 0) recomputeAgentExecution(agentId, locked.isRoot)
+            if (deleted != 0) {
+                val previousCwd = queryAgentCwd(agentId)
+                recomputeAgentExecution(agentId, locked.isRoot)
+                if (queryAgentCwd(agentId) != previousCwd) {
+                    hintCatalogAfterCommit(CatalogHintKeys.agentWorkspace(agentId))
+                }
+            }
+            // Always emit history hint even when deleted == 0 && appended == null (revert_clock advanced).
+            hintCatalogAfterCommit(CatalogHintKeys.agentHistory(agentId))
 
             // Single unified tail: Level 4 (COLLATE "C" ascending) -> Level 5 (agent_id ascending) -> Level 6 (COLLATE "C" ascending).
             val allOldAwaits = (preRevertPending + retainedPendingAtCut).filterIsInstance<PendingAwaitRecord>()
@@ -1996,7 +1997,6 @@ public class PostgresAgentStorage private constructor(
                 }
             }
             flushOutboxAndJobs(
-                schema = schema,
                 agent = agentId,
                 removedTargets = unlistenTargets,
                 wakeups = retainedAskWakeups + completionWakeups,
@@ -2099,7 +2099,7 @@ private abstract class AgentReads(
                 (AgentCommitsTable.agentId eq sqlAgentId) and
                     (AgentCommitsTable.sourceEventId eq sourceEventId) and
                     (AgentCommitsTable.commitIndex lessEq upperBound(through.headIndex))
-            }.map { row ->
+            }.mapTo(ArrayDeque()) { row ->
                 RawIndexedCommitRow(
                     index = row[AgentCommitsTable.commitIndex],
                     partIndex = row[AgentCommitsTable.partIndex],
@@ -2450,10 +2450,11 @@ private abstract class AgentReads(
     ): CommitGroupPage {
         require(limit >= 0) { "Limit $limit must be non-negative." }
         val (hasMore, rawRows) = read(expectedRevertClock) {
-            if (range.isEmpty() || types.isEmpty()) return@read false to emptyList()
+            val rows = ArrayDeque<RawIndexedCommitRow>()
+            if (range.isEmpty() || types.isEmpty()) return@read false to rows
             require(range.first >= 0) { "Index lower bound ${range.first} must be non-negative." }
             val upper = upperBound(range.last)
-            if (range.first > upper) return@read false to emptyList()
+            if (range.first > upper) return@read false to rows
             val jdbc = connection.connection as Connection
             val order = when (direction) {
                 CommitGroupPageDirection.First -> "ASC"
@@ -2517,13 +2518,11 @@ private abstract class AgentReads(
                 }
                 stmt.executeQuery().use { rs ->
                     var hasMoreFlag = false
-                    val rows = buildList {
-                        while (rs.next()) {
-                            hasMoreFlag = rs.getBoolean("has_more")
-                            val commitIndex = rs.getLong("commit_index")
-                            if (!rs.wasNull()) {
-                                add(rs.rawIndexedCommitRow(commitIndex))
-                            }
+                    while (rs.next()) {
+                        hasMoreFlag = rs.getBoolean("has_more")
+                        val commitIndex = rs.getLong("commit_index")
+                        if (!rs.wasNull()) {
+                            rows.addLast(rs.rawIndexedCommitRow(commitIndex))
                         }
                     }
                     hasMoreFlag to rows
@@ -2642,7 +2641,9 @@ private abstract class AgentReads(
             }
             row to resume
         }
-        val row = rawRow?.let { decodeIndexedRows(listOf(it)).single() }
+        val row = rawRow?.let { hit ->
+            decodeIndexedRows(ArrayDeque<RawIndexedCommitRow>(1).apply { addLast(hit) }).single()
+        }
         return ChildEventPage(row, resumeCursor)
     }
 
@@ -2733,11 +2734,11 @@ private abstract class AgentReads(
         expectedRevertClock: RevertClock?,
         groupOrder: SortOrder,
         payloadSql: String = "c.payload",
-    ): List<RawIndexedCommitRow> {
+    ): ArrayDeque<RawIndexedCommitRow> {
         require(limit >= 0) { "Limit $limit must be non-negative." }
         return read(expectedRevertClock) {
-            if (limit == 0) return@read emptyList()
-            val bounded = clampSpan(span) ?: return@read emptyList()
+            if (limit == 0) return@read ArrayDeque()
+            val bounded = clampSpan(span) ?: return@read ArrayDeque()
             val jdbc = connection.connection as Connection
             val sql = if (limit == Int.MAX_VALUE) {
                 """
@@ -2788,13 +2789,7 @@ private abstract class AgentReads(
                     idx = scope.bindPredicate(stmt, idx)
                     stmt.setInt(idx, limit)
                 }
-                stmt.executeQuery().use { rs ->
-                    buildList {
-                        while (rs.next()) {
-                            add(rs.rawIndexedCommitRow())
-                        }
-                    }
-                }
+                stmt.executeQuery().use { rs -> rs.rawIndexedCommitRows() }
             }
         }
     }
@@ -2807,13 +2802,13 @@ private abstract class AgentReads(
         expectedRevertClock: RevertClock?,
         groupOrder: SortOrder,
         payloadSql: String = "c.payload",
-    ): List<RawIndexedCommitRow> {
+    ): ArrayDeque<RawIndexedCommitRow> {
         require(limit >= 0) { "Limit $limit must be non-negative." }
         return read(expectedRevertClock) {
-            if (limit == 0 || range.isEmpty() || types.isEmpty()) return@read emptyList()
+            if (limit == 0 || range.isEmpty() || types.isEmpty()) return@read ArrayDeque()
             require(range.first >= 0) { "Index lower bound ${range.first} must be non-negative." }
             val upper = upperBound(range.last)
-            if (range.first > upper) return@read emptyList()
+            if (range.first > upper) return@read ArrayDeque()
             val jdbc = connection.connection as Connection
             val wireTypes = types.map { it.wireName }.toTypedArray()
             val isSingleCommit = range.first == upper
@@ -2888,13 +2883,7 @@ private abstract class AgentReads(
                         stmt.setInt(idx++, sqlAgentId)
                         stmt.setArray(idx, typeArray)
                     }
-                    stmt.executeQuery().use { rs ->
-                        buildList {
-                            while (rs.next()) {
-                                add(rs.rawIndexedCommitRow())
-                            }
-                        }
-                    }
+                    stmt.executeQuery().use { rs -> rs.rawIndexedCommitRows() }
                 }
             } finally {
                 typeArray.free()
@@ -2999,21 +2988,25 @@ private abstract class AgentReads(
         }
     }
 
+    /** Takes ownership of [rows] and drops each raw JSON reference before decoding the next row. */
     private suspend fun <R> decodeRows(
-        rows: List<RawIndexedCommitRow>,
+        rows: ArrayDeque<RawIndexedCommitRow>,
         decode: (RawIndexedCommitRow) -> R,
     ): List<R> {
         if (rows.isEmpty()) return emptyList()
-        if (snapshot != null) return rows.map(decode)
-        return withContext(Dispatchers.Default) {
-            rows.map { row ->
-                ensureActive()
-                decode(row)
+        fun drain(context: CoroutineContext?): List<R> {
+            val result = ArrayList<R>(rows.size)
+            while (rows.isNotEmpty()) {
+                context?.ensureActive()
+                result.add(decode(rows.removeFirst()))
             }
+            return result
         }
+        if (snapshot != null) return drain(null)
+        return withContext(Dispatchers.Default) { drain(coroutineContext) }
     }
 
-    private suspend fun decodeHistoryDisplayRows(rows: List<RawIndexedCommitRow>): List<HistoryDisplayRow> =
+    private suspend fun decodeHistoryDisplayRows(rows: ArrayDeque<RawIndexedCommitRow>): List<HistoryDisplayRow> =
         decodeRows(rows) { row ->
             val type = CommitType.fromWireName(row.wireType)
             val event = if (type == CommitType.CompactionPoint) {
@@ -3024,7 +3017,7 @@ private abstract class AgentReads(
             HistoryDisplayRow(commitIndex = row.index, commit = event, createdAt = row.createdAt, partIndex = row.partIndex)
         }
 
-    private suspend fun decodeIndexedRows(rows: List<RawIndexedCommitRow>): List<IndexedAgentCommit> =
+    private suspend fun decodeIndexedRows(rows: ArrayDeque<RawIndexedCommitRow>): List<IndexedAgentCommit> =
         decodeRows(rows) { row ->
             val type = CommitType.fromWireName(row.wireType)
             IndexedAgentCommit(

@@ -74,6 +74,8 @@ private fun SharedPreferenceProjectionInput.page(
         visible(owner) && owner.isDownwardClosedReference(host)
     }
     val catalogs = providerCatalogs.filter { visible(it.provider.owner) && it.provider.health == ProviderHealth.Active }
+    val owners = catalogs.associate { it.provider.id to it.provider.owner }
+    val clientOwners = clients.associate { it.id to it.owner }
     fun providers(capability: ProviderCapability) = catalogs
         .filter { entry ->
             capability in entry.provider.capabilities &&
@@ -122,10 +124,15 @@ private fun SharedPreferenceProjectionInput.page(
             copy(newLineKey = it)
         })
         add(patch.field("defaultEnvironment", "Default environment", patch.defaultEnvironment,
-            hostsById.mapValues { it.value.displayName }, parent.defaultEnvironment, system.defaultEnvironment) {
+            hostsById.mapValues { it.value.displayName }, parent.defaultEnvironment, system.defaultEnvironment,
+            owner = { hostsById[it]?.owner }) {
             copy(defaultEnvironment = it)
         })
-        add(patch.field("defaultRunner", "Default model", patch.defaultRunner, runners, parent.defaultRunner, system.defaultRunner) {
+        add(patch.field("defaultRunner", "Default model", patch.defaultRunner, runners, parent.defaultRunner, system.defaultRunner,
+            owner = { when (it) {
+                is SharedRunnerDefault.Responses -> owners[it.providerId]
+                is SharedRunnerDefault.Acp -> clientOwners[it.clientConfigId]
+            } }) {
             copy(defaultRunner = it)
         })
         when (runner) {
@@ -156,7 +163,8 @@ private fun SharedPreferenceProjectionInput.page(
             }
             null -> Unit
         }
-        add(patch.field("sessionTitle", "Automatic session title", patch.sessionTitle, titles, parent.sessionTitle, system.sessionTitle) {
+        add(patch.field("sessionTitle", "Automatic session title", patch.sessionTitle, titles, parent.sessionTitle, system.sessionTitle,
+            owner = { owners[it.providerId] }) {
             copy(sessionTitle = it)
         })
         if (title != null) {
@@ -168,9 +176,9 @@ private fun SharedPreferenceProjectionInput.page(
     }
     val routing = listOf(
         patch.field("webSearchProvider", "Web search provider", patch.webSearchProvider, providers(ProviderCapability.WebSearch),
-            parent.webSearchProvider, system.webSearchProvider) { copy(webSearchProvider = it) },
+            parent.webSearchProvider, system.webSearchProvider, owner = owners::get) { copy(webSearchProvider = it) },
         patch.field("imageProvider", "Image generation provider", patch.imageProvider, providers(ProviderCapability.Image),
-            parent.imageProvider, system.imageProvider) { copy(imageProvider = it) },
+            parent.imageProvider, system.imageProvider, owner = owners::get) { copy(imageProvider = it) },
     )
     val context = listOf(
         patch.field("environmentAgentsHome", "Environment agents home (~/.agents/)", patch.environmentAgentsHome, switches,
@@ -232,7 +240,8 @@ private class SharedPreferenceOptions<T : Any>(
 private fun <T : Any> SharedSettingsPatch.field(
     key: String, label: String, selected: SettingChoice<T>, values: Map<T, String>,
     parent: SettingChoice<T> = SettingChoice.Default, systemValue: SettingChoice<T> = SettingChoice.Default,
-    allowUnset: Boolean = true, replace: SharedSettingsPatch.(SettingChoice<T>) -> SharedSettingsPatch,
+    allowUnset: Boolean = true, owner: ((T) -> ResourceOwner?)? = null,
+    replace: SharedSettingsPatch.(SettingChoice<T>) -> SharedSettingsPatch,
 ): SharedPreferenceField {
     val fallback = parent overrideOr systemValue
     val fallbackKey = (fallback as? SettingChoice.Set)?.let { "set:${valueKey(it.value)}" }
@@ -251,7 +260,13 @@ private fun <T : Any> SharedSettingsPatch.field(
     for ((value, name) in values) {
         val optionKey = "set:${valueKey(value)}"
         optionValues.add(value)
-        items.add(SharedPreferenceOption(optionKey, name, this))
+        val origin = when (owner?.invoke(value)) {
+            is ResourceOwner.User -> "User"
+            is ResourceOwner.Tenant -> "Tenant"
+            ResourceOwner.Platform -> "Platform"
+            null -> null
+        }
+        items.add(SharedPreferenceOption(optionKey, name, this, origin))
         if (inheritedName == null && optionKey == fallbackKey) inheritedName = name
         if (!hasSelected && optionKey == selectedKey) hasSelected = true
     }
@@ -261,7 +276,10 @@ private fun <T : Any> SharedSettingsPatch.field(
         SettingChoice.Unset -> "Default ($source: Unset)"
         is SettingChoice.Set -> "Default ($source: ${inheritedName ?: "Unavailable"})"
     }
-    items[0] = SharedPreferenceOption("default", defaultLabel, this)
+    items[0] = SharedPreferenceOption("default", defaultLabel, this, when (fallback) {
+        SettingChoice.Default -> if (allowUnset) "Provider" else "Client"
+        else -> source
+    })
     if (!hasSelected) items.add(SharedPreferenceOption(selectedKey, "Unavailable", null))
     return SharedPreferenceField(key, label, selectedKey, SharedPreferenceOptions(items, optionValues, allowUnset, replace))
 }

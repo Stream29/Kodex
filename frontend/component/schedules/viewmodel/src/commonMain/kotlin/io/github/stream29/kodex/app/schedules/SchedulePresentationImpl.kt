@@ -39,18 +39,38 @@ private fun canonicalCron(raw: String): String {
 }
 
 private fun ScheduleEditDraft.validateAndParseTrigger(): ScheduleTriggerSpec {
-    require(description.isNotBlank()) { "Enter a description." }
-    require(message.isNotBlank()) { "Enter a message." }
+    if (description.isBlank()) {
+        throw ScheduleDraftValidationException(ScheduleEditField.Description, "Enter a description.")
+    }
+    if (message.isBlank()) {
+        throw ScheduleDraftValidationException(ScheduleEditField.Message, "Enter a message.")
+    }
     return when (mode) {
         ScheduleEditMode.At -> ScheduleTriggerSpec.At(
             Instant.parseOrNull(at.trim())
-                ?: throw IllegalArgumentException("Enter an ISO-8601 instant with a time zone (e.g. 2030-05-01T12:00:00Z)."),
+                ?: throw ScheduleDraftValidationException(
+                    ScheduleEditField.At,
+                    "Enter an ISO-8601 instant with a time zone (e.g. 2030-05-01T12:00:00Z).",
+                ),
         )
         ScheduleEditMode.DelaySeconds -> ScheduleTriggerSpec.DelaySeconds(
             delaySeconds.trim().toLongOrNull()?.takeIf { it > 0 }
-                ?: throw IllegalArgumentException("Enter a positive whole number of seconds."),
+                ?: throw ScheduleDraftValidationException(
+                    ScheduleEditField.DelaySeconds,
+                    "Enter a positive whole number of seconds.",
+                ),
         )
-        ScheduleEditMode.Cron -> ScheduleTriggerSpec.Cron(canonicalCron(cron))
+        ScheduleEditMode.Cron -> ScheduleTriggerSpec.Cron(
+            try {
+                canonicalCron(cron)
+            } catch (failure: IllegalArgumentException) {
+                throw ScheduleDraftValidationException(
+                    ScheduleEditField.Cron,
+                    failure.message?.takeIf(String::isNotBlank) ?: failure.toString(),
+                    failure,
+                )
+            },
+        )
     }
 }
 

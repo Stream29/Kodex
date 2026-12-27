@@ -101,7 +101,8 @@ internal class JobStore(private val transaction: JdbcTransaction) : JobScheduler
                 replace(current, def, payload, spec)
             }
         } ?: return Mutation.Conflict
-        notify(::schedulerWakeupChannel)
+        transaction.hintAfterCommit(JobHint.Ready)
+        transaction.hintScheduleCatalogIfApplicable(def.kind, key)
         return Mutation.Written(written)
     }
 
@@ -116,7 +117,8 @@ internal class JobStore(private val transaction: JdbcTransaction) : JobScheduler
             "DELETE FROM scheduled_jobs WHERE kind = ? AND job_key = ? RETURNING revision, fire_seq",
             ref.kind.value, ref.key.value, read = ResultSet::version,
         ).singleOrNull() ?: return Mutation.Absent
-        notify(::schedulerWakeupChannel)
+        transaction.hintAfterCommit(JobHint.Ready)
+        transaction.hintScheduleCatalogIfApplicable(ref.kind, ref.key)
         return Mutation.Written(version)
     }
 
@@ -130,7 +132,8 @@ internal class JobStore(private val transaction: JdbcTransaction) : JobScheduler
             """.trimIndent(),
             maxOf(current.due, databaseNow()), ref.kind.value, ref.key.value,
         )
-        notify(::schedulerWakeupChannel)
+        transaction.hintAfterCommit(JobHint.Ready)
+        transaction.hintScheduleCatalogIfApplicable(ref.kind, ref.key)
         return Mutation.Written(expected)
     }
 
@@ -139,7 +142,8 @@ internal class JobStore(private val transaction: JdbcTransaction) : JobScheduler
         if (current.status != DeadLetter || current.id.version != expected) return Mutation.Conflict
         require(ref.definition.key(payload) == ref.key) { "Replacement must preserve the job key" }
         val version = replace(current, ref.definition, payload, spec)
-        notify(::schedulerWakeupChannel)
+        transaction.hintAfterCommit(JobHint.Ready)
+        transaction.hintScheduleCatalogIfApplicable(ref.kind, ref.key)
         return Mutation.Written(version)
     }
 
@@ -178,7 +182,12 @@ internal class JobStore(private val transaction: JdbcTransaction) : JobScheduler
             """.trimIndent(),
             databaseNow(), limit, read = ResultSet::deadLetterRecord,
         )
-        if (records.isNotEmpty()) notify(::schedulerDeadLetterChannel)
+        if (records.isNotEmpty()) {
+            transaction.hintAfterCommit(JobHint.Dead)
+            for (record in records) {
+                transaction.hintScheduleCatalogIfApplicable(record.id.kind, record.id.key)
+            }
+        }
         return records
     }
 
@@ -259,6 +268,7 @@ internal class JobStore(private val transaction: JdbcTransaction) : JobScheduler
         }
         if (next == null) {
             update("DELETE FROM scheduled_jobs WHERE kind = ? AND job_key = ?", claim.id.kind.value, claim.id.key.value)
+            transaction.hintScheduleCatalogIfApplicable(claim.id.kind, claim.id.key)
         } else {
             if (row.id.version.fireSeq == Long.MAX_VALUE) throw JobExecutionFailure("GENERATION_EXHAUSTED", permanent = true)
             update(
@@ -270,7 +280,8 @@ internal class JobStore(private val transaction: JdbcTransaction) : JobScheduler
                 """.trimIndent(),
                 next, next, claim.id.kind.value, claim.id.key.value,
             )
-            notify(::schedulerWakeupChannel)
+            transaction.hintAfterCommit(JobHint.Ready)
+            transaction.hintScheduleCatalogIfApplicable(claim.id.kind, claim.id.key)
         }
         checkActive()
     }
@@ -299,7 +310,8 @@ internal class JobStore(private val transaction: JdbcTransaction) : JobScheduler
                 """.trimIndent(),
                 retryAt, code, claim.id.kind.value, claim.id.key.value,
             )
-            notify(::schedulerWakeupChannel)
+            transaction.hintAfterCommit(JobHint.Ready)
+            transaction.hintScheduleCatalogIfApplicable(claim.id.kind, claim.id.key)
             return null
         }
         update(
@@ -310,7 +322,8 @@ internal class JobStore(private val transaction: JdbcTransaction) : JobScheduler
             """.trimIndent(),
             code, claim.id.kind.value, claim.id.key.value,
         )
-        notify(::schedulerDeadLetterChannel)
+        transaction.hintAfterCommit(JobHint.Dead)
+        transaction.hintScheduleCatalogIfApplicable(claim.id.kind, claim.id.key)
         return DeadLetterRecord(claim.id, row.due, row.attempt, code)
     }
 
@@ -360,10 +373,6 @@ internal class JobStore(private val transaction: JdbcTransaction) : JobScheduler
 
     private fun databaseNow(): Instant =
         query("SELECT clock_timestamp() AS observed_at") { normalizeJobInstant(instant("observed_at")) }.single()
-
-    private fun notify(channel: (String) -> String) {
-        query("SELECT pg_notify(?, '')", channel(checkNotNull(jdbc.schema))) { Unit }
-    }
 
     private fun <T> query(sql: String, vararg args: Any?, read: ResultSet.() -> T): List<T> =
         jdbc.prepareStatement(sql).use { statement ->
@@ -418,6 +427,15 @@ private fun ScheduleSpec.toStoredPlan(): StoredPlan = when (this) {
 }
 
 private val JobRef<*>.kind: JobKind get() = definition.kind
+
+private const val ScheduleFireJobKind: String = "schedule.fire"
+
+private fun JdbcTransaction.hintScheduleCatalogIfApplicable(kind: JobKind, key: JobKey) {
+    if (kind.value == ScheduleFireJobKind) {
+        val scheduleId = key.value.toLongOrNull()
+        hintCatalogAfterCommit(scheduleId?.let { "$ScheduleCatalogHintPrefix$it" })
+    }
+}
 
 private fun PreparedStatement.bind(args: Array<out Any?>) {
     args.forEachIndexed { index, value ->

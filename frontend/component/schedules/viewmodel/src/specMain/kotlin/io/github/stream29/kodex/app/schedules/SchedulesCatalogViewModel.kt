@@ -3,6 +3,7 @@ package io.github.stream29.kodex.app.schedules
 import io.github.stream29.kodex.agentschedule.contract.ManagedScheduleEntry
 import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.app.sessioncatalog.contract.CatalogInvalidationSource
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupActions
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionRowActions
 import kotlinx.coroutines.CoroutineScope
@@ -77,6 +78,7 @@ public class SchedulesCatalogPort(
     public val list: suspend () -> List<ManagedScheduleEntry>,
     public val update: suspend (Long, ScheduleMutation.Edit) -> Unit,
     public val delete: suspend (Long) -> Unit,
+    public val invalidations: CatalogInvalidationSource? = null,
 )
 
 /** Session commands use the parent rootAgentId; schedule mutations use only the child ID. */

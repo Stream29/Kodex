@@ -4,7 +4,9 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSetti
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
 import io.github.stream29.kodex.frontend.component.agent.contract.ResponseTpsSample
 import io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry
+import io.github.stream29.kodex.rpc.models.TpsEstimateMode
 import kotlin.math.roundToLong
+import kotlin.time.Duration.Companion.nanoseconds
 
 /** Projects the current context usage and latest speed sample for all session renderers. */
 public expect fun agentPageStatusMetrics(
@@ -34,11 +36,19 @@ public class AgentStatusMetrics(
         usedTokens?.let { "${(it * 100.0 / window).roundToLong()}%" }
     }
     private val tps: Long? = latestResponseTpsSample?.let {
-        (it.outputTokens * 1_000_000_000.0 / it.elapsedNanoseconds).roundToLong()
+        when (it.estimateMode) {
+            TpsEstimateMode.WindowDecode -> it.decodeTps
+            TpsEstimateMode.WindowEndToEnd -> it.effectiveE2eTps
+            null -> (it.outputTokens * 1_000_000_000.0 / it.elapsedNanoseconds).roundToLong()
+        }
     }
     private val isPromptTurn: Boolean = latestResponseTpsSample?.timingScope == LlmRequestMeta.ResponseTimingScope.PromptTurn
     public val outputSpeedTitle: String
-        get() = if (isPromptTurn) "Latest turn output speed" else "Latest output speed"
+        get() = when (latestResponseTpsSample?.estimateMode) {
+            TpsEstimateMode.WindowDecode -> "Estimated decode speed"
+            TpsEstimateMode.WindowEndToEnd -> "Effective end-to-end speed"
+            null -> if (isPromptTurn) "Latest turn output speed" else "Latest output speed"
+        }
     public val outputSpeedLabel: String?
         get() = tps?.let { "$it tps" }
 
@@ -67,13 +77,24 @@ public class AgentStatusMetrics(
                 "Current context: $used of $it tokens ($contextUsagePercentLabel of the effective context window)."
             } ?: "Current context: $used tokens (context window size unknown)."
         },
-        outputSpeedLabel?.let {
-            if (isPromptTurn) {
-                "Average output speed of the latest completed turn: $it " +
-                    "(reported output tokens divided by the time from sending the prompt request to receiving its reply)."
-            } else {
-                "Estimated output speed of the latest completed response: $it " +
-                    "(based on client-observed response time, not live generation speed)."
+        outputSpeedLabel?.let { label ->
+            val sample = latestResponseTpsSample
+            when (sample?.estimateMode) {
+                TpsEstimateMode.WindowDecode -> buildString {
+                    append("Estimated decode speed: $label")
+                    sample.fixedOverheadNs?.let { append("\nFixed overhead (T₀): ${it.nanoseconds}") }
+                    append("\nEffective end-to-end speed: ${sample.effectiveE2eTps} tps (n=${sample.windowSampleCount}).")
+                }
+                TpsEstimateMode.WindowEndToEnd ->
+                    "Effective end-to-end speed: $label (n=${sample.windowSampleCount}).\n" +
+                        "Too few distinct samples or too much latency variation to isolate fixed overhead."
+                null -> if (isPromptTurn) {
+                    "Average output speed of the latest completed turn: $label " +
+                        "(reported output tokens divided by the time from sending the prompt request to receiving its reply)."
+                } else {
+                    "Estimated output speed of the latest completed response: $label " +
+                        "(based on client-observed response time, not live generation speed)."
+                }
             }
         },
     ).joinToString("\n")

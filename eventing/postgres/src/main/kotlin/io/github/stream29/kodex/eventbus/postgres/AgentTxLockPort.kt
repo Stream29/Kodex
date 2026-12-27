@@ -6,7 +6,6 @@ import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.TurnClock
 import org.jetbrains.exposed.v1.jdbc.JdbcTransaction
 import kotlinx.coroutines.CoroutineDispatcher
-import javax.sql.DataSource
 
 /** All locks and projections use the caller's transaction, including outbox delivery. */
 public interface AgentTxLockPort {
@@ -20,9 +19,7 @@ public interface AgentTxLockPort {
 public interface EventDatabase {
     public val agentLocks: AgentTxLockPort
     public val schema: String
-    public val poolSize: Int
     public val ioDispatcher: CoroutineDispatcher
-    public val jdbcDataSource: DataSource
     public suspend fun <T> suspendTransaction(block: JdbcTransaction.() -> T): T
     public suspend fun <T> suspendTransaction(dispatcher: CoroutineDispatcher, block: JdbcTransaction.() -> T): T
 }

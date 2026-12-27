@@ -92,6 +92,9 @@ public sealed interface LlmRequestMeta : AgentCommit {
         /** Successful WS/SSE attempt: send invocation to the first meaningful inbound event. */
         @SerialName("ttft_ns")
         public val ttftNanoseconds: Long? = null,
+        /** Successful attempt: send invocation to completion, independent of progress and creation events. */
+        @SerialName("total_elapsed_ns")
+        public val totalElapsedNanoseconds: Long? = null,
     ) : LlmRequestMeta {
         init {
             require(totalTokens == null || totalTokens >= 0) {
@@ -100,6 +103,9 @@ public sealed interface LlmRequestMeta : AgentCommit {
             require(elapsedNanoseconds > 0) { "Response elapsed_ns must be positive." }
             require(ttftNanoseconds == null || ttftNanoseconds > 0) {
                 "Response ttft_ns must be positive when present."
+            }
+            require(totalElapsedNanoseconds == null || totalElapsedNanoseconds > 0) {
+                "Response total_elapsed_ns must be positive when present."
             }
             require(outputTokens >= 0) { "Response output_tokens must be nonnegative." }
             require(contextWindowTokens == null || contextWindowTokens > 0) {

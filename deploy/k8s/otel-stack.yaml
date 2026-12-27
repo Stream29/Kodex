@@ -32,6 +32,8 @@ data:
               deployment_environment_name: production
               service_role: worker
             expr: vector(1)
+          - record: kodex:expected_redis_probe
+            expr: vector(1)
 ---
 # 1. OpenTelemetry Collector Contrib (128Mi / 256Mi; memory_limiter 180/48 MiB in otel-collector-config.yaml)
 apiVersion: v1
@@ -539,6 +541,11 @@ spec:
         app.kubernetes.io/name: kodex-probe
         app.kubernetes.io/part-of: kodex
     spec:
+      # Render the existing kodex-api ClusterIP here (example only), never a Pod IP.
+      hostAliases:
+        - ip: "10.43.247.201"
+          hostnames:
+            - xiaoxin-ubuntu.tailb2d261.ts.net
       securityContext:
         runAsNonRoot: true
         runAsUser: 65534
@@ -556,6 +563,7 @@ spec:
             - 0.0.0.0
             - --port
             - "9115"
+            - --redis
           ports:
             - name: metrics
               containerPort: 9115
@@ -597,7 +605,17 @@ spec:
               mountPath: /opt/probe-kodex.py
               subPath: probe-kodex.py
               readOnly: true
+            - name: redis-probe-password
+              mountPath: /run/redis-probe
+              readOnly: true
       volumes:
+        - name: redis-probe-password
+          secret:
+            secretName: kodex-redis-probe
+            defaultMode: 0440
+            items:
+              - key: password
+                path: password
         - name: probe-script
           configMap:
             name: kodex-otel-probe-script

@@ -34,6 +34,7 @@ internal fun EnvironmentOperation.diagnosticTypeName(): String = when (this) {
     is EnvironmentOperation.SpawnTerminal -> "SpawnTerminal"
     is EnvironmentOperation.WriteTerminal -> "WriteTerminal"
     is EnvironmentOperation.KillTerminal -> "KillTerminal"
+    is EnvironmentOperation.ReadTerminalOutput -> "ReadTerminalOutput"
     is EnvironmentOperation.RunOneShotCommand -> "RunOneShotCommand"
     is EnvironmentOperation.ApplyPatch -> "ApplyPatch"
     is EnvironmentOperation.StatFile -> "StatFile"

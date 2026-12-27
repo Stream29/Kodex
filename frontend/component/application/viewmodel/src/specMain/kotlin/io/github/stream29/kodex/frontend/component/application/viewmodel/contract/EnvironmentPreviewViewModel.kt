@@ -3,13 +3,12 @@ package io.github.stream29.kodex.frontend.component.application.viewmodel.contra
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatch
 import io.github.stream29.kodex.rpc.models.EnvironmentFileOpenLocalResult
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 
 private val defaultDocumentPreviewModeFlow: StateFlow<DocumentPreviewMode> =
     MutableStateFlow(DocumentPreviewMode.Render)
-private val defaultDocumentPreviewModePersistenceFlow: StateFlow<DocumentPreviewMode?> =
-    MutableStateFlow(null)
 
 /** A loaded file's identity and conditional-write address, independent of its display context. */
 public data class FileIdentity(public val environmentId: String, public val canonicalPath: String)
@@ -209,11 +208,10 @@ public interface EnvironmentPreviewViewModel {
         get() = defaultDocumentPreviewModeFlow
 
     /**
-     * Emits the latest user-committed [DocumentPreviewMode] for host-local persistence, or `null`
-     * until the user explicitly changes the mode. Never emits for [restoreDefaultDocumentMode].
+     * Replays the latest explicit selection to the host and emits on reselection, including
+     * after local data was cleared. Restoring a preference never requests a write.
      */
-    public val localDocumentModePersistence: StateFlow<DocumentPreviewMode?>
-        get() = defaultDocumentPreviewModePersistenceFlow
+    public val localDocumentModePersistence: Flow<DocumentPreviewMode>
 
     /**
      * Applies a host-local restored default [DocumentPreviewMode].
@@ -231,6 +229,9 @@ public interface EnvironmentPreviewViewModel {
      * [DocumentPreviewMode.Raw]) and applies it to the currently loaded Markdown/HTML document.
      */
     public fun setMode(mode: DocumentPreviewMode)
+
+    /** Record an explicit device preference even when no document can be switched right now. */
+    public fun setDefaultDocumentMode(mode: DocumentPreviewMode)
 
     /** Changes only the layout of a rendered, bundled HTML document. */
     public fun toggleExpanded()

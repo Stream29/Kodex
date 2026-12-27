@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.cli.rpc
 
+import io.github.stream29.kodex.app.sessioncatalog.contract.CatalogInvalidationSource
 import io.github.stream29.kodex.app.sessioncatalog.contract.CatalogReadQuery
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupReads
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedTasksQuery
@@ -8,9 +9,11 @@ import io.github.stream29.kodex.rpc.contract.http.GlobalBusiness
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.shareIn
 
@@ -31,13 +34,14 @@ internal fun Flow<Long>.shareCatalogRevisions(scope: CoroutineScope): SharedFlow
 }
 
 internal class RpcCatalogReads(
-    scope: CoroutineScope,
     private val global: GlobalBusiness,
     override val environments: StateFlow<List<EnvironmentDescriptor>>,
-    notifications: RpcReconnectNotifications = RpcReconnectNotifications(),
+    private val invalidations: CatalogInvalidationSource,
 ) : SessionGroupReads {
-    private val changes = sharedCatalogChanges(scope, global, notifications)
-    override fun unifiedSessionCatalogNonce() = changes
+    // New frontends never subscribe to G87; keep an idle shared flow only for interface compatibility.
+    private val unusedChanges = MutableSharedFlow<Long>().asSharedFlow()
+    override fun unifiedSessionCatalogNonce() = unusedChanges
+    override fun catalogInvalidations(): CatalogInvalidationSource = invalidations
     override suspend fun readCatalog(query: CatalogReadQuery) = global.readCatalog(query)
     override suspend fun listTaskSessions(query: UnifiedTasksQuery) = global.listTaskSessions(query)
 }

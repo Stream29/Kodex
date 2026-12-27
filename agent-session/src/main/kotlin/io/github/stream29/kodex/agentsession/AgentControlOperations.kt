@@ -72,7 +72,10 @@ import io.github.stream29.kodex.rpc.models.Metadata
 import io.github.stream29.kodex.rpc.models.StreamingContentFrame
 import io.github.stream29.kodex.rpc.models.StreamingCursor
 import io.github.stream29.kodex.rpc.models.SubagentSummary
+import io.github.stream29.kodex.rpc.models.TPS_WINDOW_SIZE
 import io.github.stream29.kodex.rpc.models.Tps
+import io.github.stream29.kodex.rpc.models.TpsObservation
+import io.github.stream29.kodex.rpc.models.estimateTpsWindow
 import io.github.stream29.kodex.rpc.models.TurnControlAccepted
 import io.github.stream29.kodex.rpc.models.TurnControlRequests
 import io.github.stream29.kodex.utils.rpcexception.AgentNotFound
@@ -628,12 +631,14 @@ private suspend fun KodexAgentStorage.readCore(
         null
     }
     val checkpoint = latest(setOf(CommitType.CompactionPoint))
-    val latestMeta = getLastCommitsIn(
-        (checkpoint?.commitIndex ?: 1L)..index,
+    // Share the first page: compaction resets context usage but not the speed window.
+    val providerPage = getLastCommitsIn(
+        1L..index,
         setOf(CommitType.LogProviderRequest),
-        limit = 1,
+        limit = TPS_WINDOW_SIZE,
         expectedRevertClock = clock,
-    ).lastOrNull { checkpoint == null || it.position > checkpoint.position }?.commit as? LlmRequestMeta
+    )
+    val latestMeta = providerPage.lastOrNull { checkpoint == null || it.position > checkpoint.position }?.commit as? LlmRequestMeta
     val meta: LlmRequestMeta? = when {
         latestMeta == null -> null
         latestMeta.totalTokens != null -> latestMeta
@@ -667,28 +672,7 @@ private suspend fun KodexAgentStorage.readCore(
             } ?: latestMeta
         }
     }
-    val response: LlmRequestMeta.Response? = latestMeta as? LlmRequestMeta.Response ?: run {
-        var upper = index
-        var found: LlmRequestMeta.Response? = null
-        while (upper >= 1L && found == null) {
-            val page = getLastCommitsIn(
-                1L..upper,
-                setOf(CommitType.LogProviderRequest),
-                limit = 8,
-                expectedRevertClock = clock,
-            )
-            if (page.isEmpty()) break
-            for (row in page.asReversed()) {
-                val candidate = row.commit as? LlmRequestMeta.Response
-                if (candidate != null) {
-                    found = candidate
-                    break
-                }
-            }
-            upper = page.first().commitIndex - 1L
-        }
-        found
-    }
+    val speed = readResponseTps(providerPage, clock)
     val state = frontier.toSnapshot(this, clock)
     return AgentCoreView(
         state = if (running) state.copy(value = AgentStateValue.Running(state.value)) else state,
@@ -697,12 +681,58 @@ private suspend fun KodexAgentStorage.readCore(
         previousSettingsCwd = (settings.lastOrNull { it.commitIndex < current.commitIndex }?.commit as? KodexAgentSettings)?.cwd,
         pendingAsk = if (userAnswers) earliestPendingAsk else null,
         llmRequestMeta = meta,
-        latestResponseTpsSample = response?.let { Tps(it.outputTokens, it.elapsedNanoseconds, it.timingScope) },
+        latestResponseTpsSample = speed,
         lastStreamInvalidatingIndex = lastStreamInvalidatingIndex(head),
         lastCompactionIndex = checkpoint?.commitIndex,
         activeTurnStart = findTurnStartCommit(index, clock)?.createdAt,
         updatedAt = updatedAt,
         pendingSnapshotIndex = pendingSnapshotIndex,
+    )
+}
+
+private suspend fun KodexAgentStorage.readResponseTps(firstPage: List<IndexedAgentCommit>, clock: RevertClock): Tps? {
+    val samples = mutableListOf<TpsObservation>()
+    var latest: Tps? = null
+    var bucket: Pair<String, String>? = null
+    var remaining = 64
+    var page = firstPage
+    scan@ while (page.isNotEmpty()) {
+        for (row in page.asReversed()) {
+            // A complete commit group can contain multiple matching rows.
+            if (remaining == 0) break@scan
+            remaining--
+            val response = row.commit as? LlmRequestMeta.Response ?: continue
+            if (latest == null) latest = Tps(response.outputTokens, response.elapsedNanoseconds, response.timingScope)
+            if (response.timingScope != LlmRequestMeta.ResponseTimingScope.ModelResponse) break@scan
+            val diagnostics = response.diagnostics ?: break@scan
+            val provider = diagnostics.responses?.providerId?.takeIf(String::isNotBlank) ?: break@scan
+            val model = diagnostics.model?.takeIf(String::isNotBlank)
+                ?: diagnostics.requestedModel?.takeIf(String::isNotBlank) ?: break@scan
+            val key = provider to model
+            if (bucket == null) bucket = key else if (bucket != key) break@scan
+            val total = response.totalElapsedNanoseconds ?: response.ttftNanoseconds
+                ?.takeIf { it <= Long.MAX_VALUE - response.elapsedNanoseconds }
+                ?.let { it + response.elapsedNanoseconds } ?: break@scan
+            samples.add(TpsObservation(response.outputTokens, total))
+            if (samples.size == TPS_WINDOW_SIZE) break@scan
+        }
+        val upper = page.first().commitIndex - 1L
+        if (remaining == 0 || upper < 1L || page.size < TPS_WINDOW_SIZE) break
+        page = getLastCommitsIn(
+            1L..upper,
+            setOf(CommitType.LogProviderRequest),
+            limit = minOf(TPS_WINDOW_SIZE, remaining),
+            expectedRevertClock = clock,
+        )
+    }
+    if (samples.isEmpty()) return latest
+    val estimate = estimateTpsWindow(samples)
+    return latest?.copy(
+        estimateMode = estimate.estimateMode,
+        decodeTps = estimate.decodeTps,
+        effectiveE2eTps = estimate.effectiveE2eTps,
+        fixedOverheadNs = estimate.fixedOverheadNs,
+        windowSampleCount = estimate.windowSampleCount,
     )
 }
 

@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.tool.spawnterminal
 
+import io.github.stream29.kodex.rpc.models.TerminalOutputIssue
 import io.github.stream29.kodex.tool.intentname.isValidIntentName
 import kotlinx.serialization.EncodeDefault
 import kotlinx.serialization.ExperimentalSerializationApi
@@ -115,6 +116,9 @@ public data class SpawnTerminalOutput(
     @EncodeDefault(EncodeDefault.Mode.NEVER)
     @SerialName("exited_event_id")
     public val exitedEventId: String? = null,
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    @SerialName("output_issue")
+    public val outputIssue: TerminalOutputIssue? = null,
 )
 
 /** Invalid request, unavailable session, or local process failure reported by spawn terminal. */

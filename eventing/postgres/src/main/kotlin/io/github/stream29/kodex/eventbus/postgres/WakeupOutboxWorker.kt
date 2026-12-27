@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.eventbus.postgres
 
+import io.github.stream29.kodex.scheduler.postgres.hintAfterCommit
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentAskEvent
@@ -59,6 +60,7 @@ internal fun JdbcTransaction.wakeupOwner(agent: AgentId, lock: Boolean = false):
             if (!rows.next()) return null
             val role = when (rows.getString(3)) {
                 "owner" -> TenantRole.Owner
+                "admin" -> TenantRole.Admin
                 "member" -> TenantRole.Member
                 else -> error("Invalid tenant role")
             }
@@ -362,13 +364,12 @@ public fun Connection.scanActionableOutboxDeadLetters(limit: Int = 100): List<Ou
         }
     }
 
-public fun Connection.redriveOutboxDeadLetter(
-    schema: String,
+public fun JdbcTransaction.redriveOutboxDeadLetter(
     outboxRowId: Long,
     currentRedisTimeMs: Long,
 ): Boolean {
     require(currentRedisTimeMs >= 0L) { "currentRedisTimeMs must be non-negative: $currentRedisTimeMs" }
-    val updated = prepareStatement(
+    val updated = (connection.connection as Connection).prepareStatement(
         """
         UPDATE pg_wakeup_outbox
         SET dead_letter_error = NULL,
@@ -386,6 +387,6 @@ public fun Connection.redriveOutboxDeadLetter(
         stmt.setLong(3, currentRedisTimeMs)
         stmt.executeUpdate()
     }
-    if (updated == 1) pgNotifyChannel(outboxReadyChannel(schema))
+    if (updated == 1) hintAfterCommit(OutboxReady)
     return updated == 1
 }

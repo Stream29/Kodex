@@ -40,6 +40,8 @@ public interface SessionGroupReads {
      * even when its initial wire nonce repeats. Replayed revisions identify covered reads.
      */
     public fun unifiedSessionCatalogNonce(): SharedFlow<Long>
+    /** Owner-filtered scoped invalidations (G146). When non-null, views subscribe here instead of G87. */
+    public fun catalogInvalidations(): CatalogInvalidationSource? = null
     public suspend fun readCatalog(query: CatalogReadQuery): CatalogReadResult
     public suspend fun listTaskSessions(query: UnifiedTasksQuery): UnifiedTasksSnapshot
 }

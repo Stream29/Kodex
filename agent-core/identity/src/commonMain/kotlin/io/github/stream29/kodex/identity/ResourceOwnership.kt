@@ -11,8 +11,23 @@ public actual fun ResourceOwner.isVisibleTo(caller: UserContext): Boolean =
 
 public actual fun ResourceOwner.canWriteBy(caller: UserContext): Boolean = when (this) {
     is ResourceOwner.User -> isVisibleTo(caller)
-    is ResourceOwner.Tenant -> caller.role == TenantRole.Owner && tenantId == caller.tenantId
+    is ResourceOwner.Tenant -> caller.role.canManageTenant && tenantId == caller.tenantId
     ResourceOwner.Platform -> false
+}
+
+public actual fun resolveResourceScopeTransfer(
+    caller: UserContext,
+    current: ResourceOwner,
+    targetScope: ResourceScope,
+): ResourceOwner? {
+    if (!caller.role.canManageTenant) return null
+    val self = ResourceOwner.User(caller.userId, caller.tenantId)
+    val tenant = ResourceOwner.Tenant(caller.tenantId)
+    if (current != self && current != tenant) return null
+    return when (targetScope) {
+        ResourceScope.User -> self
+        ResourceScope.Tenant -> tenant
+    }
 }
 
 public actual fun resolveDeviceAuthOwner(
@@ -22,6 +37,6 @@ public actual fun resolveDeviceAuthOwner(
 ): ResourceOwner? = when {
     role == TokenRole.AgentCli -> null
     requestedScope != ResourceScope.Tenant -> ResourceOwner.User(caller.userId, caller.tenantId)
-    role == TokenRole.EnvironmentAgent && caller.role == TenantRole.Owner -> ResourceOwner.Tenant(caller.tenantId)
+    role == TokenRole.EnvironmentAgent && caller.role.canManageTenant -> ResourceOwner.Tenant(caller.tenantId)
     else -> null
 }

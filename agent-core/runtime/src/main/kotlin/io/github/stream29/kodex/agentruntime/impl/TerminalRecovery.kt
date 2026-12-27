@@ -9,12 +9,20 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.*
 import io.github.stream29.kodex.agentstorage.contract.*
 import io.github.stream29.kodex.agentturn.contract.*
 import io.github.stream29.kodex.eventbus.contract.*
+import io.github.stream29.kodex.rpc.models.TerminalOutputIssue
 import io.github.stream29.kodex.tool.spawnterminal.*
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withTimeout
 import kotlin.random.Random
 import kotlin.time.Clock
+import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Instant
+import kotlin.time.TimeMark
+import kotlin.time.TimeSource
+
+internal const val TerminalObservationBatchBudgetMillis: Long = 5_000L
 
 internal class InvalidTerminalHistory(message: String) : IllegalStateException(message)
 
@@ -116,10 +124,18 @@ internal data class TerminalObservation(
     fun output(clock: Clock, exit: DynamicEventBody.TerminalExited?): StableSpawnTerminalResult.Output? {
         val elapsed = (clock.now() - startedAt).inWholeMilliseconds.coerceAtLeast(0L) / 1_000.0
         val value = if (exit != null && exit.terminalId == ref) {
+            val isDisconnected = exit.status == StableTerminalExitedEvent.Status.Disconnected
+            val resolvedIssue = when {
+                isDisconnected -> if (snapshot?.output.isNullOrEmpty()) TerminalOutputIssue.Lost else TerminalOutputIssue.Incomplete
+                snapshot == null -> if (error != null) TerminalOutputIssue.Unavailable else TerminalOutputIssue.Lost
+                snapshot.outputIssue == TerminalOutputIssue.Unsampled -> TerminalOutputIssue.Unsampled
+                snapshot.status == TerminalExecutionStatus.Running -> TerminalOutputIssue.Incomplete
+                else -> snapshot.outputIssue
+            }
             SpawnTerminalOutput(
                 chunkId = snapshot?.chunkId ?: Random.nextInt(0x1000000).toString(16).padStart(6, '0'),
                 wallTimeSeconds = elapsed,
-                exitCode = exit.exitCode,
+                exitCode = if (isDisconnected) null else exit.exitCode,
                 originalTokenCount = snapshot?.originalTokenCount ?: 0L,
                 output = snapshot?.output.orEmpty(),
                 terminalId = ref,
@@ -129,7 +145,9 @@ internal data class TerminalObservation(
                     StableTerminalExitedEvent.Status.Killed -> TerminalExecutionStatus.Killed
                     StableTerminalExitedEvent.Status.Disconnected -> TerminalExecutionStatus.Disconnected
                 },
+                timedOut = false,
                 exitedEventId = DynamicEventId.Exited(ref).encode(),
+                outputIssue = resolvedIssue,
             )
         } else snapshot?.copy(
             wallTimeSeconds = elapsed,
@@ -172,10 +190,38 @@ internal suspend fun SpawnTerminalClient.observeTerminal(
     return observation
 }
 
+internal suspend fun SpawnTerminalClient.observeTerminalWithBudget(
+    ref: EnvironmentTerminalRef,
+    args: SpawnTerminalArguments,
+    startedAt: Instant,
+    batchDeadline: TimeMark,
+    timedOut: Boolean = false,
+): TerminalObservation {
+    val remainingMs = (-batchDeadline.elapsedNow().inWholeMilliseconds).coerceAtLeast(0L)
+    if (remainingMs == 0L) {
+        return TerminalObservation(
+            ref = ref,
+            startedAt = startedAt,
+            arguments = args,
+            snapshot = null,
+            error = IllegalStateException("Terminal observation batch budget exhausted."),
+        )
+    }
+    return try {
+        withTimeout(remainingMs.milliseconds) {
+            observeTerminal(ref, args, startedAt, timedOut)
+        }
+    } catch (timeout: TimeoutCancellationException) {
+        currentCoroutineContext().ensureActive()
+        TerminalObservation(ref, startedAt, args, null, timeout)
+    }
+}
+
 internal suspend fun SpawnTerminalClient.observeBinding(
     pending: PendingSpawnTerminal,
     startedAt: Instant,
     closing: Boolean,
+    batchDeadline: TimeMark? = null,
 ): TerminalObservation {
     val ref = checkNotNull(pending.terminalId)
     val ticket = checkNotNull(pending.dispatchTicket)
@@ -185,11 +231,31 @@ internal suspend fun SpawnTerminalClient.observeBinding(
             if (it is BoundTerminalRecoveryResult.Unavailable) throw RecoverableTurnInterruptionException(it.message)
         }
     }
-    var decision = decide()
+    val decision = decide()
     var observation = TerminalObservation(ref, startedAt, args, null)
-    if (decision == BoundTerminalRecoveryResult.Running && (closing || args.timeout == 0L)) {
-        observation = observeTerminal(ref, args, startedAt)
-        if (args.timeout == 0L && observation.snapshot == null) decision = decide()
+    if (decision == BoundTerminalRecoveryResult.Running) {
+        if (args.timeout == 0L) {
+            val unsampled = SpawnTerminalOutput(
+                chunkId = Random.nextInt(0x1000000).toString(16).padStart(6, '0'),
+                wallTimeSeconds = 0.0,
+                exitCode = null,
+                originalTokenCount = 0L,
+                output = "",
+                terminalId = ref,
+                status = TerminalExecutionStatus.Running,
+                shell = args.shell,
+                exitedEventId = DynamicEventId.Exited(ref).encode(),
+                outputIssue = TerminalOutputIssue.Unsampled,
+            )
+            return TerminalObservation(ref, startedAt, args, unsampled, decision = decision)
+        }
+        if (closing) {
+            observation = if (batchDeadline != null) {
+                observeTerminalWithBudget(ref, args, startedAt, batchDeadline)
+            } else {
+                observeTerminal(ref, args, startedAt)
+            }
+        }
     }
     if (decision is BoundTerminalRecoveryResult.Exited) {
         return TerminalObservation(ref, startedAt, args, decision.output, decision = decision)

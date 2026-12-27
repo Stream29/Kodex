@@ -108,6 +108,8 @@ public actual fun httpFrontendServices(
             acpClients = domains.settings.acpClientsOrNull,
             reconnectNotifications = context.rpcReconnectNotifications(),
             catalogChanges = domains.catalogChanges,
+            tabInvalidations = domains.tabInvalidations,
+            tabReadiness = domains.catalogInvalidations?.let { it::currentReadiness },
         )
         context.onClose { views.close() }
         val acpClientsPort = object : ObservableNewSessionAcpClientsPort {
@@ -145,8 +147,13 @@ public actual fun httpFrontendServices(
                 domains.catalogChanges, global::listAllSchedules,
                 update = { id, edit -> global.updateSchedule(id, edit.trigger, edit.description, edit.message, edit.enabled) },
                 delete = { global.deleteSchedule(it) },
+                invalidations = domains.catalogInvalidations,
             ),
-            subagents = SubagentReads(domains.catalogChanges, domains.sessionGroups.environments) { id, query ->
+            subagents = SubagentReads(
+                domains.catalogChanges,
+                domains.sessionGroups.environments,
+                invalidations = domains.catalogInvalidations,
+            ) { id, query ->
                 try {
                     global.listSubagents(id, query)
                 } catch (failure: Exception) {

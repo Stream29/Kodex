@@ -83,7 +83,7 @@ internal suspend fun startPipeProcess(
         throw rollbackUnwrappedPipe(raw, failure, scriptObservation, "unhanded")
     }
     val session = try {
-        PipeProcessSession(process, sessionScope, sessionJob, command.requireOutputAck, scriptObservation)
+        PipeProcessSession(process, sessionScope, sessionJob, command.outputBuffer(sessionScope), scriptObservation)
     } catch (failure: Throwable) {
         throw rollbackUnwrappedPipe(process, failure, scriptObservation, "constructor")
     }
@@ -242,14 +242,14 @@ private class PipeProcessSession(
     private val process: io.github.stream29.kodex.utils.processclient.ProcessSession,
     sessionScope: CoroutineScope,
     private val sessionJob: CompletableJob,
-    requireOutputAck: Boolean,
+    outputBuffer: MutableStdoutBuffer,
     private val scriptObservation: ShellScriptObservation?,
 ) : StartedShellSession {
     override val scope: CoroutineScope = sessionScope
     override val stdout: StdoutBuffer
-        field = MutableStdoutBuffer(scope, requireOutputAck = requireOutputAck)
-    override val exitCode: Deferred<Int>
-        field = CompletableDeferred()
+        field = outputBuffer
+    private val exit = ShellExit(sessionJob, outputBuffer)
+    override val exitCode: Deferred<Int> = exit.code
     private val managed = process as? NativeManagedProcessSession
     private val terminationRequested: CompletableDeferred<Unit> = CompletableDeferred()
     private val outputEofCount = AtomicInt(0)
@@ -289,6 +289,11 @@ private class PipeProcessSession(
                 if (managedProcess == null) {
                     val code = process.exitCode.await()
                     outputReaders.joinAll()
+                    if (stdout is InteractiveStdout && !terminationRequested.isCompleted &&
+                        (outputEofCount.load() != outputReaders.size || outputReaders.any { it.isCancelled })
+                    ) {
+                        throw readerFailure.load() ?: ProcessException("Process output did not reach EOF.")
+                    }
                     awaitHandoff()
                     complete(code)
                     return@launch
@@ -337,16 +342,22 @@ private class PipeProcessSession(
                         val released = managedProcess.awaitRelease()
                         managedProcess.checkDeliverable()?.reason?.let { throw it }
                         released.getOrThrow()
-                        sessionJob.ensureActive()
                         complete(outcome.code)
                     }
 
                     is ManagedObserveOutcome.Abnormal -> {
                         val decided = outcome.decision
+                        val failure = decided.reason ?: if (decided.kind == NativeProcessTeardownKind.TimedOut) {
+                            ProcessException("Process timed out after exit.")
+                        } else null
+                        if (failure != null) {
+                            exit.reject(failure)
+                            stdout.freeze(incomplete = true)
+                        }
                         stdout.releaseOutputBackpressure()
                         stdinWriter.abort(decided.reason ?: processCancellation())
-                        if (decided.kind == NativeProcessTeardownKind.TimedOut || decided.reason != null) {
-                            fail(decided.reason ?: ProcessException("Process timed out after exit."))
+                        if (failure != null) {
+                            fail(failure)
                         } else {
                             finishAfterTermination(outputReaders)
                         }
@@ -387,6 +398,7 @@ private class PipeProcessSession(
     }
 
     override fun close() {
+        exit.freezeForClose(managed)
         managed?.claimTermination()
         stdout.releaseOutputBackpressure()
         if (exitCode.isCompleted || !terminationRequested.complete(Unit)) return
@@ -413,11 +425,12 @@ private class PipeProcessSession(
         }
     }
 
-    private fun complete(code: Int) {
-        sessionJob.ensureActive()
+    private suspend fun complete(code: Int) {
         stdinWriter.markClosed()
-        if (!exitCode.complete(code)) return
-        stdout.signalTerminal()
+        exit.publish(code)?.let {
+            sessionJob.cancel(processCancellation(it))
+            return
+        }
         scope.launch {
             if (managed == null && outputEofCount.load() == 2 && !terminationRequested.isCompleted) {
                 stdinWriter.abort(ProcessStdinClosedException())
@@ -429,9 +442,7 @@ private class PipeProcessSession(
     }
 
     private fun fail(failure: Throwable) {
-        if (exitCode.completeExceptionally(failure)) {
-            sessionJob.cancel(processCancellation(failure))
-        }
+        exit.fail(failure)?.let { sessionJob.cancel(processCancellation(it)) }
     }
 
     private suspend fun writeStdinChunk(text: String) {
@@ -498,7 +509,8 @@ private class PipeProcessSession(
         withContext(NonCancellable) {
             if (!exitCode.isCompleted) {
                 @OptIn(kotlinx.coroutines.InternalCoroutinesApi::class)
-                exitCode.completeExceptionally(sessionJob.getCancellationException())
+                exit.reject(sessionJob.getCancellationException())
+                exit.publish()
             }
             val primary = exitCode.completedFailure()
             if (primary != null) {

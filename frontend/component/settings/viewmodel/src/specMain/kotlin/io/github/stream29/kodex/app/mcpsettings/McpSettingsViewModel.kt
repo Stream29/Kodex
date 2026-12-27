@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.app.mcpsettings
 
 import io.github.stream29.kodex.app.settings.contract.McpServerSettingsState
+import io.github.stream29.kodex.app.settings.contract.settingsDiagnostic
 import io.github.stream29.kodex.cli.settings.SettingsNavState
 import io.github.stream29.kodex.identity.ResourceScope
 import io.github.stream29.kodex.identity.UserContext
@@ -26,7 +27,6 @@ public interface McpEditHandle {
 
 /** Binds a scoped server identity before queuing delete/enable. */
 public interface McpServerHandle {
-    public val serverName: String
     /** Await deletion of the captured configuration. */
     public suspend fun delete(): Unit
     /** Await the update for the captured configuration. */
@@ -53,6 +53,13 @@ public interface McpSettingsLogin {
     public suspend fun awaitCompletion(): Unit
     public fun release(): Unit
     public fun cancel(): Unit
+}
+
+/** One destination for a failed write. Inline returns true only after publishing to the original UI. */
+public sealed interface McpWriteFailureTarget {
+    public class Inline(public val publish: (String) -> Boolean) : McpWriteFailureTarget
+    public data object Banner : McpWriteFailureTarget
+    public data object Application : McpWriteFailureTarget
 }
 
 /**
@@ -91,15 +98,35 @@ public interface McpSettingsDependencies {
      */
     public suspend fun logout(server: McpServerSettingsState, scope: ResourceScope): Unit
     public fun reportFailure(failure: Throwable): Unit
+    /**
+     * Capture before submitting one write. Report its non-cancellation failure synchronously,
+     * without throwing or retaining the inline action. An unavailable target falls back once.
+     */
+    public fun captureWriteFailure(operation: String): (Throwable, McpWriteFailureTarget) -> Unit =
+        { failure, target ->
+            if (target !is McpWriteFailureTarget.Inline || !target.publish(failure.settingsDiagnostic(operation))) {
+                reportFailure(failure)
+            }
+        }
 }
 
 /** Identity of one dialog; late callbacks are ignored and never target a replacement dialog. */
 public class McpDialogToken
 
+/** One HTTP header as entered. Even the name may contain a pasted credential. */
+public data class McpHeaderDraft(
+    public val name: String = "",
+    public val value: String = "",
+) {
+    override fun toString(): String = "McpHeaderDraft(<redacted>)"
+}
+
 /**
  * VM business draft, including temporarily invalid text and transport-specific inactive fields.
- * <keep> in secret entries/client-secret represents Keep; removing an entry/blank client-secret
- * represents Remove; other entered text represents Replace. Only writable rows expose commands.
+ * Header rows retain their positions. Clear both fields to omit a row; a named header with an
+ * empty value sets an empty string. Only header names are trimmed. The exact value `<keep>`
+ * retains a header or OAuth client secret. An empty client secret removes it.
+ * Only writable rows expose commands.
  * Renderer only buffers cursor/undo/widget input and synchronizes every text edit into this value.
  */
 public data class McpEditorDraft(
@@ -108,7 +135,7 @@ public data class McpEditorDraft(
     public val transport: McpTransportKind = McpTransportKind.StreamableHttp,
     public val httpUrl: String = "",
     public val command: String = "",
-    public val headers: String = "",
+    public val headers: List<McpHeaderDraft> = listOf(McpHeaderDraft()),
     public val oauthEnabled: Boolean = false,
     public val oauthClientId: String = "",
     public val oauthClientSecret: String = "",
@@ -197,7 +224,8 @@ public sealed interface McpSettingsEffect {
 
 /**
  * Complete MCP interaction owner. Commands run on owner dispatcher and reject post-close/late
- * tokens. Dialog failures remain in the exact active dialog; cancellation is not a failure.
+ * tokens. Only the original live dialog may display a write failure; failures without a live
+ * destination go to the application. Cancellation is not a failure.
  * Synchronous cancellation propagates; asynchronous cancellation terminates work without failure.
  * Hide clears dialogs and drafts. Context changes also release pending OAuth. Close stops observations and
  * short-lived login/read/command waits; login disposal uses release, not explicit cancel.
@@ -229,11 +257,11 @@ public interface McpSettingsViewModel : AutoCloseable {
     /** Capture exact server baseline before opening editor; gated by [McpSettingsState.pendingServers].
      * @throws kotlinx.coroutines.CancellationException Dependency capture was cancelled.
      */
-    public fun edit(serverName: String): Unit
+    public fun edit(selected: McpServerSettingsState): Unit
     /** Capture server identity when requesting delete; gated by [McpSettingsState.pendingServers].
      * @throws kotlinx.coroutines.CancellationException Dependency capture was cancelled.
      */
-    public fun requestDelete(serverName: String): Unit
+    public fun requestDelete(selected: McpServerSettingsState): Unit
     /**
      * Applies [update] synchronously to this token's latest VM-owned draft and clears validation.
      * A late/noneditor token is ignored without invoking [update]. The pure, non-reentrant
@@ -252,9 +280,9 @@ public interface McpSettingsViewModel : AutoCloseable {
     /** Await deletion of the captured configuration. */
     public fun confirmDelete(token: McpDialogToken): Unit
     /** Capture server identity at click and await persistence update; gated by pendingServers. */
-    public fun setEnabled(serverName: String, enabled: Boolean): Unit
+    public fun setEnabled(selected: McpServerSettingsState, enabled: Boolean): Unit
     /** Independent runtime reconnect command outside the write queue. */
-    public fun reconnect(serverName: String): Unit
+    public fun reconnect(selected: McpServerSettingsState): Unit
     public fun logout(serverName: String): Unit
     /** One component-owned preparation/wait per exact name; duplicates ignored until cleanup. */
     public fun login(serverName: String): Unit

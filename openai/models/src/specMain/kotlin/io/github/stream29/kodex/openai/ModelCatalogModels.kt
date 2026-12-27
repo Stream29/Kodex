@@ -29,9 +29,8 @@ public data class ModelsResponse(
  * @property maxContextWindow Nullable because a provider may not advertise a
  * maximum context window; `null` means [contextWindow] is the only known
  * window value.
- * @property autoCompactionTokenLimit Nullable because the backend may leave
- * the compaction threshold to the client default; `null` means use 90% of the
- * resolved context window when one is known.
+ * @property autoCompactionTokenLimit Explicit model limit, or `null` if absent.
+ * Window-derived bounds are applied by [compactionThreshold], not stored here.
  * @property effectiveContextWindowPercent Fraction of the resolved context
  * window usable for active conversation before the hard context limit.
  */
@@ -145,11 +144,17 @@ public data class ModelContextWindowTokenStatus(
 public fun ModelInfo.resolvedContextWindow(): Long? =
     contextWindow ?: maxContextWindow
 
+/** Split before multiplication so the floored percentage fits even at Long.MAX_VALUE. */
+private fun ModelInfo.windowPercent(percent: Long): Long? {
+    val window = resolvedContextWindow() ?: return null
+    if (window <= 0L || percent !in MinEffectiveContextWindowPercent..MaxEffectiveContextWindowPercent) return null
+    return window / 100L * percent + window % 100L * percent / 100L
+}
+
 /** Returns the context window available to the active conversation. */
-public fun ModelInfo.effectiveContextWindow(): Long? =
-    resolvedContextWindow()?.let { window ->
-        window * effectiveContextWindowPercent / 100L
-    }
+public fun ModelInfo.effectiveContextWindow(): Long? = windowPercent(effectiveContextWindowPercent)
+
+internal fun ModelInfo.compactionContextCap(): Long? = windowPercent(90L)
 
 /**
  * Resolves the auto-compaction threshold using Codex's 90%-of-context cap.
@@ -159,7 +164,7 @@ public fun ModelInfo.effectiveContextWindow(): Long? =
  * default when a context window is known.
  */
 public fun ModelInfo.resolvedAutoCompactionTokenLimit(configuredLimit: Long?): Long? {
-    val contextBound = resolvedContextWindow()?.let { it * 9L / 10L }
+    val contextBound = compactionContextCap()
     val requestedLimit = configuredLimit ?: autoCompactionTokenLimit
     return when {
         contextBound == null -> requestedLimit

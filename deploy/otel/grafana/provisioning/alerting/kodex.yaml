@@ -111,6 +111,87 @@ groups:
 
   # Coverage / missing-data alerts must NOT inherit noDataState: OK.
   - orgId: 1
+    name: Kodex Redis
+    folder: Kodex
+    interval: 30s
+    rules:
+      - <<: *rule
+        uid: kodex-redis-memory-warning
+        title: Redis memory warning
+        for: 5m
+        annotations: {summary: "Redis used memory at or above 60% of maxmemory"}
+        data:
+          - <<: *query
+            model: {<<: *instant, expr: "kodex:redis_memory_warning:breach"}
+          - *condition
+      - <<: *rule
+        uid: kodex-redis-memory-critical
+        title: Redis memory critical
+        for: 1m
+        labels: {severity: critical}
+        annotations: {summary: "Redis used memory at or above 80% of maxmemory"}
+        data:
+          - <<: *query
+            model: {<<: *instant, expr: "kodex:redis_memory_critical:breach"}
+          - *condition
+      - <<: *rule
+        uid: kodex-redis-rejected
+        title: Redis connections rejected
+        for: 0s
+        annotations: {summary: "Redis rejected connections in the last 5m (not OOM write errors)"}
+        data:
+          - <<: *query
+            model: {<<: *instant, expr: "kodex:redis_rejected:increase5m"}
+          - *condition
+      - <<: *rule
+        uid: kodex-redis-evicted
+        title: Redis key evictions
+        for: 0s
+        labels: {severity: critical}
+        annotations: {summary: "Unexpected Redis key evictions in the last 5m"}
+        data:
+          - <<: *query
+            model: {<<: *instant, expr: "kodex:redis_evicted:increase5m"}
+          - *condition
+      - <<: *rule
+        uid: kodex-redis-oom
+        title: Redis OOM errors
+        for: 0s
+        labels: {severity: critical}
+        annotations: {summary: "Redis returned OOM errors in the last 5m; check rejected writes"}
+        data:
+          - <<: *query
+            model: {<<: *instant, expr: "kodex:redis_oom:increase5m"}
+          - *condition
+      - <<: *rule
+        uid: kodex-redis-cpu
+        title: Redis main thread CPU pressure
+        for: 2m
+        annotations: {summary: "Redis main thread consuming at least 0.8 CPU over 5m"}
+        data:
+          - <<: *query
+            model: {<<: *instant, expr: "kodex:redis_cpu:breach"}
+          - *condition
+      - <<: *rule
+        uid: kodex-redis-ping
+        title: Redis PING latency
+        for: 2m
+        annotations: {summary: "Redis PING round trip at least 50 ms"}
+        data:
+          - <<: *query
+            model: {<<: *instant, expr: "kodex:redis_ping:breach"}
+          - *condition
+      - <<: *rule
+        uid: kodex-redis-missing
+        title: Redis probe missing data
+        for: 1m
+        labels: {severity: critical}
+        annotations: {summary: "Redis probe failed or metrics missing or stale"}
+        data:
+          - <<: *query
+            model: {<<: *instant, expr: "kodex:redis_missing:breach"}
+          - *condition
+  - orgId: 1
     name: Kodex Coverage
     folder: Kodex
     interval: 30s

@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.agentstorage.postgres
 
+import io.github.stream29.kodex.scheduler.postgres.CommitHints
 import io.github.stream29.kodex.eventbus.postgres.EventDatabase
 import io.github.stream29.kodex.eventbus.postgres.AgentTxLockPort
 import com.zaxxer.hikari.HikariConfig
@@ -24,6 +25,7 @@ import org.postgresql.util.PSQLException
 import java.sql.Connection
 import java.sql.SQLException
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicReference
 import javax.sql.DataSource
 
 /**
@@ -39,7 +41,6 @@ public class PostgresDatabase internal constructor(
 ) : EventDatabase, AutoCloseable {
     override val agentLocks: AgentTxLockPort get() = PostgresAgentTransactions
     override val schema: String get() = config.schema
-    override val poolSize: Int get() = config.appPool.maximumPoolSize
 
     private val virtualThreadDispatcher: ExecutorCoroutineDispatcher =
         Executors.newThreadPerTaskExecutor(
@@ -50,9 +51,39 @@ public class PostgresDatabase internal constructor(
     override val ioDispatcher: CoroutineDispatcher
         get() = virtualThreadDispatcher
 
-    /** App-role JDBC DataSource for direct SQL stores sharing this pool. */
-    override val jdbcDataSource: javax.sql.DataSource
-        get() = appDataSource
+    private class Binding(val offer: (CommitHints) -> Unit)
+    private val receiver = AtomicReference<Binding?>()
+
+    /** Exactly one owner. Its callback must only enqueue, never perform IO. */
+    public fun bindCommitHints(offer: (CommitHints) -> Unit): AutoCloseable {
+        val binding = Binding(offer)
+        check(receiver.compareAndSet(null, binding)) { "Database already has a commit hint receiver." }
+        return AutoCloseable { receiver.compareAndSet(binding, null) }
+    }
+
+    private class Attempt<T>(val result: T, val binding: Binding?, val hints: CommitHints?)
+
+    private fun <T> JdbcTransaction.attempt(block: JdbcTransaction.() -> T): Attempt<T> {
+        val binding = receiver.get() ?: return Attempt(block(), null, null)
+        val hints = CommitHints()
+        return Attempt(hints.collect(this, block), binding, hints)
+    }
+
+    private fun <T> Attempt<T>.committed(): T {
+        val bound = binding
+        val batch = hints
+        if (bound != null && bound === receiver.get() && batch != null) {
+            runCatching { bound.offer(batch) }
+        }
+        return result
+    }
+
+    /** For raw-JDBC commit paths (such as interactive control admission) strictly after `jdbc.commit()`. */
+    public fun offerCatalogHintAfterCommit(key: String?) {
+        val bound = receiver.get() ?: return
+        val batch = CommitHints().apply { addCatalogKey(key) }
+        runCatching { bound.offer(batch) }
+    }
 
     /** Maps a PostgreSQL/JDBC failure using this database's configured secret redaction list. */
     public fun mapJdbcFailure(error: Throwable): PostgresFailure = mapPostgresException(error, secrets)
@@ -87,9 +118,9 @@ public class PostgresDatabase internal constructor(
      * mapping PostgreSQL/JDBC failures to [PostgresFailure] with secret redaction.
      */
     public fun <T> transaction(block: JdbcTransaction.() -> T): T {
-        return try {
+        val attempt = try {
             inTopLevelTransaction(db = exposedDatabase) {
-                block()
+                attempt(block)
             }
         } catch (cancelled: CancellationException) {
             throw cancelled
@@ -103,6 +134,7 @@ public class PostgresDatabase internal constructor(
             }
             throw error
         }
+        return attempt.committed()
     }
 
     /**
@@ -140,12 +172,12 @@ public class PostgresDatabase internal constructor(
         val requestToken = currentCoroutineContext()[PostgresDiagnosticContext]?.requestToken ?: "none"
         return withContext(dispatcher) {
             val lease = JdbcCancelLease(appDataSource, currentCoroutineContext()[Job], requestToken, txKind = "tx")
-            val result = try {
+            val attempt = try {
                 inTopLevelTransaction(db = exposedDatabase) {
                     val tx = this
                     tx.putUserData(txCancelKey, lease)
                     val value = try {
-                        block()
+                        attempt(block)
                     } catch (error: Throwable) {
                         throw lease.finishWithFailure(error)
                     } finally {
@@ -162,6 +194,7 @@ public class PostgresDatabase internal constructor(
                     throw mapped
                 }
             }
+            val result = attempt.committed()
             lease.emitSummaryIfNeeded(stage = "tx_ok", rawError = null, mappedError = null)
             afterCommit(result)
             result

@@ -1,36 +1,46 @@
 package io.github.stream29.kodex.acp.backend
 
-import io.github.stream29.kodex.env.protocol.AcpBridgeCloseCause
-import io.github.stream29.kodex.acp.contract.AcpTransport
+import io.github.stream29.kodex.acp.contract.AcpPromptCommit
+import io.github.stream29.kodex.acp.contract.AcpPromptCommitIntent
+import io.github.stream29.kodex.agentruntime.contract.AcpRetirement
 import io.github.stream29.kodex.agentruntime.contract.LiveAcpAttachment
-import io.github.stream29.kodex.agentruntime.contract.AcpTurn
-import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
-import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.flow.emitAll
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.env.protocol.AcpStreamMaxLineBytes
+import io.github.stream29.kodex.env.protocol.AcpCallBinding
+import io.github.stream29.kodex.env.protocol.AcpCallIdentity
+import io.github.stream29.kodex.env.protocol.AcpLocalAcquireMode
+import io.github.stream29.kodex.env.protocol.AcpLocalAcquireOutcome
+import io.github.stream29.kodex.env.protocol.AcpLocalCancelStatus
+import io.github.stream29.kodex.env.protocol.AcpLocalConfigOutcome
+import io.github.stream29.kodex.env.protocol.AcpLocalProbeOutcome
+import io.github.stream29.kodex.env.protocol.AcpLocalStageOutcome
+import io.github.stream29.kodex.env.protocol.AcpLocalTarget
+import io.github.stream29.kodex.env.protocol.EnvironmentControlFrame
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
+import io.github.stream29.kodex.env.protocol.MaxAcpLocalOperationTimeoutMillis
+import io.github.stream29.kodex.env.protocol.MaxAcpLocalProbeTimeoutMillis
 import io.github.stream29.kodex.identity.ResourceOwner
 import io.github.stream29.kodex.identity.currentUserOrNull
 import io.github.stream29.kodex.identity.isVisibleTo
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
-import java.util.concurrent.atomic.AtomicReference
 
+/** Cloud directory and stateless local ACP call/probe surface backed by the WS owner. */
 public interface RemoteAcpBridgeTransport : AcpBridgeDirectory {
-    public suspend fun open(
-        id: EnvironmentId, command: String, args: List<String>, agent: AgentId?, invocationId: String?, url: String,
-        turnLease: TurnLeaseId? = null,
-    ): Pair<Long, AcpTransport>
+    public suspend fun probe(
+        id: EnvironmentId,
+        command: String,
+        args: List<String>,
+        cwd: String,
+        timeoutMs: Long = MaxAcpLocalProbeTimeoutMillis,
+    ): AcpLocalProbeOutcome
+
+    public fun localCallClient(): AcpLocalCallClient
 }
 
 public interface AcpEnvironmentMount {
@@ -54,13 +64,14 @@ internal fun AcpEnvironmentMount.canDispatch(environmentId: String): Boolean {
     return target.online && target.owner.isVisibleTo(caller)
 }
 
+/**
+ * Dynamically delegates environment discovery, config projections, credential-free probes,
+ * and stateless local ACP calls to the currently mounted hub without retaining process state.
+ */
 public class HubAcpEnvironmentBridgeProvider(
     private val currentMount: () -> AcpEnvironmentMount?,
-    private val invocationIdForAgent: (AgentId) -> String? = { null },
     private val environments: Flow<List<EnvironmentDescriptor>> = emptyFlow(),
-) : AcpEnvironmentBridgeProvider, AcpBridgeDirectory {
-    // The synchronous provider contract projects the hub's MGET-backed snapshot. Launch and
-    // authentication always fence against Redis itself, even when this view is catching up.
+) : AcpEnvironmentBridgeProvider, AcpBridgeDirectory, AcpLocalCallClient {
     public override fun listAcpEnvironments(): List<AcpEnvironmentDescriptor> =
         currentMount()?.environments.orEmpty().mapNotNull { it.acpDescriptor() }
 
@@ -88,102 +99,117 @@ public class HubAcpEnvironmentBridgeProvider(
     public override suspend fun captureProcess(agentId: AgentId): AcpProcessRetirement? =
         currentMount()?.acp?.captureProcess(agentId)
 
-    public override suspend fun openTransport(
-        environmentId: String, command: String, args: List<String>, agentId: AgentId?,
-    ): Pair<Long, AcpTransport> = open(environmentId, command, args, agentId, agentId?.let(invocationIdForAgent))
-
-    public override suspend fun openTransport(
-        environmentId: String, command: String, args: List<String>, agentId: AgentId, invocationId: String,
-    ): Pair<Long, AcpTransport> {
-        require(invocationId.isNotBlank()) { "An agent-bound ACP bridge needs an invocation ID." }
-        return open(environmentId, command, args, agentId, invocationId)
+    public override suspend fun probe(
+        environmentId: String,
+        command: String,
+        args: List<String>,
+        cwd: String?,
+        timeoutMs: Long,
+    ): AcpLocalProbeOutcome {
+        require(command.isNotBlank()) { "ACP probe command must not be blank." }
+        val mount = currentMount() ?: return AcpLocalProbeOutcome.Disconnected
+        if (!mount.canDispatch(environmentId)) return AcpLocalProbeOutcome.Disconnected
+        return mount.acp.probe(
+            id = EnvironmentId(environmentId),
+            command = command,
+            args = args,
+            cwd = cwd ?: "/tmp",
+            timeoutMs = timeoutMs.coerceIn(1L, MaxAcpLocalProbeTimeoutMillis),
+        )
     }
 
-    private suspend fun open(
-        environmentId: String, command: String, args: List<String>, agentId: AgentId?, invocationId: String?,
-    ): Pair<Long, AcpTransport> {
-        require(command.isNotBlank()) { "ACP bridge command must not be blank." }
-        val mount = currentMount() ?: error("The ACP environment is no longer available.")
-        if (!mount.canDispatch(environmentId)) throw AcpEnvironmentOfflineException(environmentId)
-        val url = if (agentId == null) "" else mount.backendUrl().trim().also {
-            check(it.isNotEmpty()) { "The ACP backend URL is not available." }
-        }
-        val lease = agentId?.let { id ->
-            checkNotNull(currentCoroutineContext()[AcpTurn]?.takeIf { it.agentId == id }).lease
-        }
-        return mount.acp.open(EnvironmentId(environmentId), command, args, agentId, invocationId, url, lease)
-    }
-}
+    private fun requireCallClient(): AcpLocalCallClient? = currentMount()?.acp?.localCallClient()
 
-public class RemoteAcpTransport(
-    public override val bridgeId: String,
-    private val send: suspend (ByteArray) -> Unit,
-    private val consume: suspend (suspend (ByteArray) -> Unit) -> String,
-    private val complete: suspend (String) -> Unit,
-) : AcpTransport {
-    private val sendLock = Mutex()
-    private val reason = AtomicReference<String?>(null)
-    public val closed: CompletableDeferred<AcpBridgeCloseCause?> = CompletableDeferred()
-    public override val isOpen: Boolean get() = reason.get() == null
-
-    private fun checkOpen() {
-        reason.get()?.let { throw CancellationException(it) }
+    public override suspend fun acquire(target: AcpLocalTarget, mode: AcpLocalAcquireMode): AcpLocalAcquireOutcome {
+        val mount = currentMount() ?: return AcpLocalAcquireOutcome.Disconnected
+        if (!mount.canDispatch(target.call.environmentId.value)) return AcpLocalAcquireOutcome.Disconnected
+        return mount.acp.localCallClient().acquire(target, mode)
     }
 
-    public override val incomingLines: Flow<String> = flow {
-        checkOpen()
-        val decoder = AcpStreamLineDecoder(AcpStreamMaxLineBytes)
-        try {
-            consume { chunk ->
-                checkOpen()
-                // Returning from this callback acknowledges *this chunk*, including when the
-                // decoder has only a partial line. A single line may span eight Redis windows.
-                val lines = try {
-                    decoder.feed(chunk)
-                } catch (_: AcpStreamLineDecoder.LineTooLongException) {
-                    end(AcpBridgeCloseCause.OversizedLine)
-                    error(checkNotNull(reason.get()))
-                }
-                for (line in lines) {
-                    checkOpen()
-                    emit(line)
-                }
-            }
-            // Only a clean process exit finishes d2c. Keep the stream alive until the WS
-            // replica sees the receipt and retires the route, rather than racing its read
-            // with our own cancellation of both endpoints.
-            complete("")
-            closed.await()
-        } catch (failure: java.io.IOException) {
-            checkOpen()
-            throw failure
-        } finally {
-            end(AcpBridgeCloseCause.ConsumerStopped)
-        }
+    public override suspend fun stagePrompt(binding: AcpCallBinding, stageId: String, payloadBytes: ByteArray): AcpLocalStageOutcome =
+        requireCallClient()?.stagePrompt(binding, stageId, payloadBytes) ?: AcpLocalStageOutcome.Stale(stageId)
+
+    public override suspend fun abortStage(binding: AcpCallBinding, stageId: String) {
+        requireCallClient()?.abortStage(binding, stageId)
     }
 
-    public override suspend fun sendLine(jsonRpcLine: String): Unit = sendLock.withLock {
-        checkOpen()
-        val line = (jsonRpcLine + '\n').encodeToByteArray()
-        require(line.size - 1 <= AcpStreamMaxLineBytes) { "ACP JSON-RPC line exceeds 32 MiB" }
-        try {
-            send(line)
-        } catch (failure: Throwable) {
-            // A failed write may have published a prefix. Never append a new RPC to it.
-            end(AcpBridgeCloseCause.LostOwner)
-            throw failure
-        }
+    public override suspend fun recordCommitIntent(binding: AcpCallBinding, intent: AcpPromptCommitIntent): Boolean =
+        requireCallClient()?.recordCommitIntent(binding, intent) == true
+
+    public override suspend fun recordCommitted(binding: AcpCallBinding, commit: AcpPromptCommit): Boolean =
+        requireCallClient()?.recordCommitted(binding, commit) == true
+
+    public override suspend fun authorizePrompt(
+        binding: AcpCallBinding,
+        stageId: String,
+        commit: AcpPromptCommit,
+        writeTimeoutMs: Long,
+        isCompact: Boolean,
+    ): Boolean = requireCallClient()?.authorizePrompt(binding, stageId, commit, writeTimeoutMs, isCompact) == true
+
+    public override suspend fun cancelPrompt(
+        binding: AcpCallBinding,
+        cancelSeq: Int,
+        cancelUnfencedConfirmed: Boolean,
+        allowCancellingPhase: Boolean,
+    ): AcpLocalCancelStatus =
+        requireCallClient()?.cancelPrompt(binding, cancelSeq, cancelUnfencedConfirmed, allowCancellingPhase)
+            ?: AcpLocalCancelStatus.Stale
+
+    public override suspend fun writeConfig(
+        binding: AcpCallBinding,
+        opId: String,
+        configId: String,
+        value: String,
+        timeoutMs: Long,
+    ): AcpLocalConfigOutcome =
+        requireCallClient()?.writeConfig(binding, opId, configId, value, timeoutMs)
+            ?: AcpLocalConfigOutcome.Disconnected
+
+    public override fun observeEventChunks(binding: AcpCallBinding): Flow<EnvironmentControlFrame.AcpLocalEventChunk> = flow {
+        val client = requireCallClient() ?: return@flow
+        emitAll(client.observeEventChunks(binding))
     }
 
-    public fun disconnect(diagnostic: String) {
-        if (reason.compareAndSet(null, diagnostic)) closed.complete(null)
+    public override suspend fun ackEvents(binding: AcpCallBinding, ackedChunks: Long) {
+        requireCallClient()?.ackEvents(binding, ackedChunks)
     }
 
-    private fun end(cause: AcpBridgeCloseCause) {
-        if (reason.compareAndSet(null, cause.diagnostic(bridgeId))) closed.complete(cause)
+    public override suspend fun release(call: AcpCallIdentity, attachmentGeneration: Long?, retireAfterUse: Boolean) {
+        requireCallClient()?.release(call, attachmentGeneration, retireAfterUse)
     }
 
-    public fun closeUrgently(): Unit = end(AcpBridgeCloseCause.LostOwner)
+    public override suspend fun lookupLiveBinding(
+        agentId: AgentId,
+        envId: String,
+        generation: Long,
+        clientId: String,
+        cwd: String,
+        launchHash: String,
+        externalSessionId: String?,
+    ): Pair<AcpCallIdentity, AcpCallBinding>? =
+        requireCallClient()?.lookupLiveBinding(agentId, envId, generation, clientId, cwd, launchHash, externalSessionId)
 
-    public override fun close(): Unit = end(AcpBridgeCloseCause.LocalClose)
+    public override suspend fun clearSettledCall(call: AcpCallIdentity): Boolean =
+        requireCallClient()?.clearSettledCall(call) == true
+
+    public override suspend fun hasLiveProcess(agentId: AgentId, invocationId: String, envId: String, generation: Long): Boolean =
+        hasLiveBridge(agentId, invocationId, envId, generation)
+
+    public override suspend fun captureRetirement(agentId: AgentId): AcpRetirement? =
+        captureProcess(agentId)?.action
+
+    public override suspend fun publishConfigProjection(
+        binding: AcpCallBinding,
+        launchHash: String,
+        configRev: Long,
+        options: List<io.github.stream29.kodex.acp.contract.AcpConfigOption>,
+    ): Boolean = requireCallClient()?.publishConfigProjection(binding, launchHash, configRev, options) == true
+
+    public override suspend fun reconcileWatchdogSettled(agentId: AgentId, expiredTurnLeaseId: String?): Boolean =
+        requireCallClient()?.reconcileWatchdogSettled(agentId, expiredTurnLeaseId) == true
+
+    public override suspend fun requestTermination(agentId: AgentId) {
+        requireCallClient()?.requestTermination(agentId)
+    }
 }

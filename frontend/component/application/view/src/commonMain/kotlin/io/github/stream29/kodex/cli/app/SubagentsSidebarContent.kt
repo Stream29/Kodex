@@ -50,7 +50,8 @@ public actual fun SubagentsSidebarContent(
     val notice = when {
         state == SubagentsSidebarState.Draft -> "Open a session to see its subagents."
         failure != null || rows.isNotEmpty() -> null
-        controls == null -> "Loading subagents…"
+        ready == null -> "Loading subagents…"
+        ready.query != target && ready.refreshing -> "Loading subagents…"
         target.includeCompleted -> "No subagents"
         else -> "No active subagents"
     }

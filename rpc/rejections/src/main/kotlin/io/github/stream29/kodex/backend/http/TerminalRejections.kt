@@ -15,7 +15,9 @@ public fun TerminalRejected.toBusinessRejected(): BusinessRejected = when (this)
             TerminalReason.SHELL_STDIN_CLOSED -> BusinessErrorCode.SHELL_STDIN_CLOSED
             TerminalReason.GENERATION_EXHAUSTED -> BusinessErrorCode.GENERATION_EXHAUSTED
             TerminalReason.OUTPUT_NOT_RETAINED -> BusinessErrorCode.OUTPUT_NOT_RETAINED
+            TerminalReason.OUTPUT_INCOMPLETE -> BusinessErrorCode.UNAVAILABLE
             TerminalReason.OFFSET_OUT_OF_RANGE -> BusinessErrorCode.OFFSET_OUT_OF_RANGE
+            TerminalReason.BUSY -> BusinessErrorCode.BUSY
             TerminalReason.UNAVAILABLE -> BusinessErrorCode.UNAVAILABLE
         },
         effect = BusinessEffect.NotApplied,

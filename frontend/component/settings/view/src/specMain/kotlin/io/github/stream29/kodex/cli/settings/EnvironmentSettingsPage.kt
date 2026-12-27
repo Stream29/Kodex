@@ -64,6 +64,7 @@ public interface EnvironmentDialogRenderer {
 public expect fun EnvironmentSettingsPage(
     viewModel: EnvironmentSettingsViewModel,
     renderer: SettingsRenderer,
+    transferAction: ResourceScopeTransferAction? = null,
 ): Unit
 
 @Composable

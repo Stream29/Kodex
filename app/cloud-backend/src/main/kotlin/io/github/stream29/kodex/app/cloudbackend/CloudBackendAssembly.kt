@@ -34,6 +34,8 @@ import io.github.stream29.kodex.agentturn.core.TurnWatchdog
 import io.github.stream29.kodex.app.backend.persistence.CloudAgentCliHostLiveness
 import io.github.stream29.kodex.app.backend.persistence.CloudCommandAdmission
 import io.github.stream29.kodex.app.backend.persistence.CloudEnvironmentAuth
+import io.github.stream29.kodex.app.backend.persistence.CloudCommitHints
+import io.github.stream29.kodex.app.backend.persistence.bindCloudCommitHints
 import io.github.stream29.kodex.app.backend.persistence.CloudStorage
 import io.github.stream29.kodex.app.backend.persistence.PostgresAcpClientConfigStore
 import io.github.stream29.kodex.agentstorage.postgres.activeAgentOwner
@@ -45,7 +47,10 @@ import io.github.stream29.kodex.app.backend.persistence.CloudMembershipRuntime
 import io.github.stream29.kodex.auth.TenantMembershipService
 import io.github.stream29.kodex.identity.currentUser
 import io.github.stream29.kodex.identity.userContextElement
+import io.github.stream29.kodex.app.backend.persistence.PostgresAdminStore
 import io.github.stream29.kodex.app.backend.persistence.PostgresAuthTokenStore
+import io.github.stream29.kodex.app.backend.persistence.broadcastTenantDeletionInvalidation
+import io.github.stream29.kodex.app.backend.persistence.publishClusterInstanceHeartbeat
 import io.github.stream29.kodex.app.backend.persistence.PostgresDeviceAuthStore
 import io.github.stream29.kodex.app.backend.persistence.PostgresEnvironmentShellStore
 import io.github.stream29.kodex.app.backend.persistence.PostgresEnvironmentStore
@@ -216,8 +221,10 @@ internal class CloudBackendAssembly(
     private var providerManager: ProviderManager? = null
     private var remoteService: RemoteMcpService? = null
     private var manager: McpBackendManager? = null
+    private var commitHints: CloudCommitHints? = null
     private var storage: CloudStorage? = null
     private var cliAssetService: CloudCliAssetService? = null
+    private val subscriptionsRef = AtomicReference<CloudBusinessSubscriptions?>(null)
 
     fun beginDrain() {
         draining = true
@@ -257,17 +264,20 @@ internal class CloudBackendAssembly(
             },
             { executions?.cancel() }, { executions?.join() }, { backgroundScope.cancelAndJoin() },
             { bridges?.close() }, { notificationSource.onFact = null }, { notifications?.closeAndJoin() },
-            { withContext(Dispatchers.IO) { webPush?.close() } },
+            { webPush?.closeAndJoin() },
             { frontendHooks?.closeAndJoin() }, { manager?.close() }, { remoteService?.close() }, closeHub, closeApi,
             { probe?.close() }, { terminalStore?.close() }, { cliAssetService?.close() },
             { storage?.closeAndDrain() }, { persistenceScope.cancelAndJoin() }, { notificationSource.close() },
-            { providerManager?.close() }, { owner.cancelAndJoin() }, { client?.close() }, { loginClient?.close() },
+            { providerManager?.close() }, { commitHints?.closeAndJoin() }, { owner.cancelAndJoin() }, { client?.close() }, { loginClient?.close() },
         )
     }
 
     suspend fun <R> assemble(block: suspend CoroutineScope.(CloudBackendHandle) -> R): R {
         ensureAdmission()
         val namespace = config.commandAdmissionNamespace
+        val hints = bindCloudCommitHints(
+            database, sharedRedis, namespace, runsWorker = role.runsWorker, runsApi = role.runsApi,
+        ).also { commitHints = it }
         val bus = sharedRedis.bus
         val onRevoked = authRevocationPublisher(sharedRedis, namespace)
         val tokenStore = PostgresAuthTokenStore(database, onRevoked = onRevoked)
@@ -277,7 +287,10 @@ internal class CloudBackendAssembly(
         val login = OpenAiLoginClient().also { loginClient = it }
         val api = createClient().also { client = it }
         val providers = ProviderManager(
-            backgroundScope, PostgresProviderStore(database, sharedRedis, namespace),
+            backgroundScope, PostgresProviderStore(
+                database, sharedRedis, namespace, externalChanges = hints.providerChanges,
+                fallbackResyncInterval = kotlin.time.Duration.INFINITE, // Manager owns the 30s resync.
+            ),
             bindSettings = unified::bind, loginClient = login, openAiClient = api,
             listModels = { id, protocol, extras, snapshot ->
                 listModels(id, protocol, extras, snapshot, ::ProviderCatalogSnapshot)
@@ -303,6 +316,7 @@ internal class CloudBackendAssembly(
             backendUrlProvider = resolvedBackendUrl::get,
             agentCliRegistry = effectiveRegistry,
             redis = sharedRedis, bus = bus, namespace = namespace, replicaId = effectiveRegistry.replicaId,
+            enableTerminalOutputPull = true,
         )
         closeHub = {
             activeHub.channel.closeAdmission()
@@ -323,6 +337,7 @@ internal class CloudBackendAssembly(
         val environmentTerminalStore = RedisEnvironmentTerminalStore(
             redis = sharedRedis, bus = bus, namespace = "${config.turnKeyPrefix.trimEnd(':')}:env-terminal",
             inventory = environmentConnectStore,
+            outputPullPort = activeHub.terminalOutputPullPort,
         ).also { terminalStore = it }
         environmentBridge.attachHub(activeHub, resolvedBackendUrl::get)
         environmentBridge.attachDatabase(database)
@@ -347,8 +362,13 @@ internal class CloudBackendAssembly(
         }
         val executionAdmission = cloudExecutionAdmission(environmentBridge, providers, acpClientConfigService::bindClientConfig)
         val clock = Clock.System
+        val acpBridges = AcpBridgeQueries(acpEnvironments, acpClientConfigService, database::activeAgentOwner, storageForAgent)
+        bridges = acpBridges
+        activeHub.channel.onAcpEnvironmentDisconnected = acpBridges::onEnvironmentDisconnected
         val execution = if (role.runsWorker) createLlmProvider(
-            persistenceScope, acpClientConfigService, acpEnvironments, storageForAgent,
+            configService = acpClientConfigService,
+            environments = acpEnvironments,
+            acpCalls = acpEnvironments,
             injectKodexSystemPrompt = config.injectKodexSystemPrompt,
             client = api,
             providerResolver = { providers.execution(currentUser()).resolveLlmExecutionTarget(it) },
@@ -357,10 +377,7 @@ internal class CloudBackendAssembly(
             admission = executionAdmission,
             clock = clock,
         ) else null
-        val acpBridges = execution?.second ?: AcpBridgeQueries(acpEnvironments, acpClientConfigService, database::activeAgentOwner, storageForAgent)
-        bridges = acpBridges
-        activeHub.channel.onAcpEnvironmentDisconnected = acpBridges::onEnvironmentDisconnected
-        val runtimeFactory = execution?.let { (llm, _) ->
+        val runtimeFactory = execution?.let { llm ->
             val writer = checkNotNull(turnStreaming)
             val executionHooks = CloudExecutionReconfigureHooks(database::terminalAuthFloor, environmentBridge, acpBridges)
             ownerBoundAgentRuntimeFactory(database::activeAgentOwner) { user, storage, isSubagent, loadAgentPath, readAgentState, readAcpHistoryBound ->
@@ -398,21 +415,29 @@ internal class CloudBackendAssembly(
             environments = { environmentConnectStore.snapshot(currentUser()) },
             environmentChanges = environmentBridge.getEnvironmentsFlow(),
             acpClientConfigService = acpClientConfigService, acpUsage = acpUsage, acpBridges = acpBridges,
+            sharedHints = hints,
         ).also { storage = it }
         sessionStore = persistence.sessions
-        val removal = CloudMembershipRuntime(database, turnStore, effectiveRegistry, acpBridges, persistence.catalog,
+        val removal = CloudMembershipRuntime(database, turnStore, effectiveRegistry, acpBridges, persistence::refreshAfterMemberRemoval,
             activeHub.channel::reverifyActiveConnections)
         val users = PostgresUserTenantStore(database, removal, onRevoked)
+        val adminStore = PostgresAdminStore(database, clock)
         val membership = TenantMembershipService(users, removal)
-        membership.resumeRemovals()
         if (role.runsWorker) backgroundScope.launch(CoroutineName("cloud-member-removal-recovery")) {
+            suspend fun runRecoverySweep() {
+                membership.resumeRemovals()
+                for (finished in adminStore.finishPendingTenantDeletions()) {
+                    broadcastTenantDeletionInvalidation(sharedRedis, namespace, finished, activeHub.owners)
+                }
+            }
+            runRecoverySweep()
             while (isActive) {
                 delay(1.minutes)
-                membership.resumeRemovals()
+                runRecoverySweep()
             }
         }
         val repository: KodexSessionRepository = sessionStore
-        val waits = PostgresEventWaits(database, persistence.listenHub, environmentTerminalStore::pendingExits)
+        val waits = PostgresEventWaits(database, persistence.hints, environmentTerminalStore::pendingExits)
         val terminalEvents = PostgresTerminalEvents(database, waits)
         val hookStore = PostgresUserNotificationHookStore(database)
         val hooks = CloudNotificationHookDispatcher(
@@ -423,22 +448,20 @@ internal class CloudBackendAssembly(
             executeHook = activeHub::executeBackendHook,
         ).also { notifications = it; it.start() }
         val pushStore = PostgresWebPushSubscriptionStore(database)
-        val pushService = CloudWebPushService(
-            config = webPushConfig,
-            store = pushStore,
-            ownerOf = database::activeAgentOwner,
-            resolvePendingQuestion = { agentId, revertClock, askId ->
-                resolveNotification(repository, TurnFact.AskCreated(agentId, revertClock, askId)) is Notification.QuestionAsked
-            },
-        ).also { webPush = it; it.start() }
+        val pushService = webPushConfig?.let { pushConfig ->
+            CloudWebPushService(
+                config = pushConfig,
+                store = pushStore,
+                ownerOf = database::activeAgentOwner,
+                resolvePendingQuestion = { fact ->
+                    resolveNotification(repository, fact) is Notification.QuestionAsked
+                },
+            ).also { webPush = it; it.start() }
+        }
         notificationSource.onFact = { fact ->
             submitNotification("hook", fact) { hooks.submit(fact) }
             if (fact is TurnFact.AskCreated) {
-                if (webPushConfig != null) {
-                    submitNotification("web push", fact) {
-                        pushService.enqueueAskCreated(fact.agentId, fact.revertClock, fact.askId)
-                    }
-                }
+                pushService?.enqueueAskCreated(fact)
                 if (onQuestionAskedFact != null) {
                     submitNotification("web push callback", fact) { onQuestionAskedFact(fact) }
                 }
@@ -454,6 +477,19 @@ internal class CloudBackendAssembly(
             return startCloudTurnWorkers(persistence, tokenStore, activeHub, environmentTerminalStore, terminalEvents)
         }
         CloudTelemetry.active()?.startActiveAgentsSampling(backgroundScope) { turnStore.listActiveAgents(null).size }
+        CloudTelemetry.active()?.startCapacitySampling(backgroundScope, database)
+        backgroundScope.launch(CoroutineName("cloud-instance-heartbeat")) {
+            publishClusterInstanceHeartbeat(
+                redis = sharedRedis,
+                instanceId = activeHub.replicaId,
+                role = role.wireValue,
+                version = protocolVersion,
+                clock = clock,
+                isReady = { !unavailable() && (workerReady == null || turnWakeupSource?.isReady == true) },
+                isDraining = isDraining,
+                sseStreams = { subscriptionsRef.get()?.snapshot()?.open ?: 0 },
+            )
+        }
         if (!role.runsApi) {
             val listener = CloudWorkerProbeServer {
                 runReadinessChecks(
@@ -597,7 +633,9 @@ internal class CloudBackendAssembly(
                     environmentTerminalStore, terminalEvents,
                 )
                 val cliDrain = CliDrain()
-                val businessSubscriptions = CloudBusinessSubscriptions(owner, config)
+                val businessSubscriptions = CloudBusinessSubscriptions(owner, config).also {
+                    subscriptionsRef.set(it)
+                }
                 val businessAuthentication = CloudBusinessAuthentication(
                     protocolVersion, config, trustedProxies, database, tokenStore, effectiveRegistry,
                     CloudAgentCliHostLiveness(database, activeHub::activeGeneration, turnStore, acpBridges, environmentTerminalStore),
@@ -726,7 +764,9 @@ internal class CloudBackendAssembly(
                                 acpClientConfigService, acpUsage, shellCatalog,
                                 mcp, mcpLogin, oauth, configurations, environmentConnectStore, environmentBridge,
                                 { controls.observeTurnErrors().flowOn(userContextElement(it)) }, frontendErrorHookDispatcher::enqueue,
-                                { persistence.unifiedSessionCatalogNonce.flowOn(userContextElement(it)) }, persistence.catalog,
+                                { persistence.observeOwnerCatalog(it) },
+                                { persistence.observeOwnerCatalogInvalidations(it) },
+                                persistence.catalog,
                             )
                             business.registerEnvironmentFileContent { activeHub }
                             business.registerAgentDomains(agent, sessions, asks)
@@ -756,7 +796,8 @@ internal class CloudBackendAssembly(
                             }
                         }
 
-                        installCloudAgentTerminalReportRoutes(terminalOperations)
+                        installCloudAgentTerminalMetadataRoutes(terminalOperations)
+                        installCloudAgentRetiredTerminalReportRoute()
                         installCloudAgentFileTransferRoutes(activeHub.channel.fileTransfers)
 
                         installCloudStaticWebRoutes(config, webAssets = webAssets)
@@ -819,7 +860,7 @@ internal class CloudBackendAssembly(
             database = database,
             scope = workerScope,
             turnStore = turnStore,
-            wakeups = persistence.listenHub.outboxWakeups,
+            wakeups = persistence.hints.outboxWakeups,
             admissionWindowMs = minOf(30_000L, (turnStore.deduplicationTtlMs / 2L).coerceAtLeast(1L)),
             onDeadLetterAlert = { agentId, commandId, reason ->
                 serverLogger.error { "Wakeup outbox dead-lettered for agent=${agentId.value} commandId=$commandId reason=$reason" }
@@ -835,7 +876,18 @@ internal class CloudBackendAssembly(
         val watchdog = TurnWatchdog(
             turnStore = turnStore,
             activeOwner = database::activeAgentOwner,
-            inspectEntry = { inspectClaimedPostgresAgentSnapshot(database, it, turnStore, onTurnSettled = onTurnSettled) },
+            inspectEntry = { entry ->
+                inspectClaimedPostgresAgentSnapshot(database, entry, turnStore, onTurnSettled = onTurnSettled).also {
+                    runCatching {
+                        activeHub.acp.reconcileWatchdogSettled(entry.agentId, entry.expiredTurn?.leaseId?.value)
+                    }.onFailure { failure ->
+                        if (failure is CancellationException) throw failure
+                        serverLogger.warn(failure.forDiagnosticLog()) {
+                            "Failed to reconcile settled ACP call record for agent=${entry.agentId.value}."
+                        }
+                    }
+                }
+            },
         )
         val worker = TurnWakeupWorker(source = checkNotNull(turnWakeupSource), prefetch = config.turnWakeupPrefetch,
             activeOwner = database::activeAgentOwner) { agentId ->

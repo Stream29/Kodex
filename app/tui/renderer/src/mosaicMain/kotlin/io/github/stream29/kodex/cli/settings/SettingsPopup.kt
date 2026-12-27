@@ -12,22 +12,19 @@ import io.github.stream29.kodex.app.environmentsettings.EnvironmentSettingsDialo
 import io.github.stream29.kodex.app.mcpsettings.McpEditorDraft
 import io.github.stream29.kodex.app.mcpsettings.McpManualAuthorization
 import io.github.stream29.kodex.app.mcpsettings.McpSettingsDialog
-import io.github.stream29.kodex.app.sessionrename.contract.SessionRenameViewModel
 import io.github.stream29.kodex.app.settings.contract.*
 import io.github.stream29.kodex.frontend.component.widgets.ui.UiAction
+import io.github.stream29.kodex.frontend.component.widgets.ui.UiActionRole
+import io.github.stream29.kodex.frontend.component.widgets.ui.UiChoiceOption
 import io.github.stream29.kodex.frontend.component.widgets.ui.UiActions
 import io.github.stream29.kodex.frontend.component.widgets.ui.UiProse
 import io.github.stream29.kodex.frontend.component.widgets.ui.UiText
 import io.github.stream29.kodex.frontend.component.widgets.ui.UiTextInput
 import io.github.stream29.kodex.frontend.component.widgets.ui.UiTextRole
-import io.github.stream29.kodex.app.workingdirectory.contract.WorkingDirectoryViewModel
 import io.github.stream29.kodex.cli.app.terminalClipboardControlSequence
 import io.github.stream29.kodex.app.tui.components.*
 import io.github.stream29.kodex.app.tui.renderer.components.*
 import io.github.stream29.kodex.frontend.component.widgets.components.*
-import io.github.stream29.kodex.app.tui.renderer.sessionrename.SessionRenamePopup
-import io.github.stream29.kodex.frontend.component.settings.view.sessionrename.SessionRenamePresentation
-import io.github.stream29.kodex.app.tui.renderer.workingdirectory.WorkingDirectoryPopup
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 
 @Composable
@@ -65,7 +62,8 @@ internal fun rememberTwoChoiceDropdowns(firstKey: String, secondKey: String): Se
 private class MosaicSettingsRoot(
     private val box: BoxScope,
     private val providers: SettingsDropdownGroup,
-) : SettingsRootRenderer {
+) : SettingsRootRenderer, SettingsChrome {
+    override val chrome: SettingsChrome get() = this
     private val preferences = MosaicSettingsRenderer()
     override val fields = SettingsPageFields(
         preferences = preferences,
@@ -87,25 +85,8 @@ private class MosaicSettingsRoot(
 
     @Composable
     override fun Frame(
-        selectedPage: SettingsNavState, navigation: List<SettingsNavigationEntry>,
-        onSelect: (SettingsNavState) -> Unit, onDismiss: () -> Unit,
-        banner: @Composable () -> Unit, content: @Composable () -> Unit,
-    ) {
-        Frame(
-            selectedPage = selectedPage,
-            routeKey = Unit,
-            navigation = navigation,
-            onSelect = onSelect,
-            onDismiss = onDismiss,
-            onEscape = onDismiss,
-            banner = banner,
-            content = content,
-        )
-    }
-
-    @Composable
-    override fun Frame(
-        selectedPage: SettingsNavState, routeKey: Any, navigation: List<SettingsNavigationEntry>,
+        selectedPage: SettingsNavState, routeKey: Any, userLabel: String, tenantLabel: String, detailTitle: String?,
+        navigation: List<SettingsNavigationEntry>,
         onSelect: (SettingsNavState) -> Unit, onDismiss: () -> Unit, onEscape: () -> Unit,
         banner: @Composable () -> Unit, content: @Composable () -> Unit,
     ) = with(box) {
@@ -182,17 +163,6 @@ private class MosaicSettingsRoot(
                     }
                     key(selectedPage, routeKey) {
                         SettingsPageViewport(contentWidth, scroll) {
-                            if (selectedPage.section == SettingsSectionId.Resources && routeKey == Unit) {
-                                TuiDialogActionRow(Modifier.fillMaxWidth().background(SettingsNavigationBackground)) {
-                                    ResourcesTab.entries.forEach { tab ->
-                                        SettingsNavigationButton(
-                                            tab.tabLabel, selected = selectedPage.resourcesTab == tab,
-                                            modifier = Modifier.width(tab.tabLabel.length + 2),
-                                            onClick = { onSelect(selectedPage.copy(resourcesTab = tab)) },
-                                        )
-                                    }
-                                }
-                            }
                             content()
                         }
                     }
@@ -202,6 +172,68 @@ private class MosaicSettingsRoot(
                 }
             }
         }
+    }
+
+    @Composable
+    override fun ResourceTabs(state: SettingsNavState, onSelect: (SettingsNavState) -> Unit) {
+        TuiDialogActionRow(Modifier.fillMaxWidth().background(SettingsNavigationBackground)) {
+            ResourcesTab.entries.forEach { tab ->
+                SettingsNavigationButton(
+                    tab.tabLabel, selected = state.resourcesTab == tab, modifier = Modifier.width(tab.tabLabel.length + 2),
+                    onClick = { onSelect(state.copy(resourcesTab = tab)) },
+                )
+            }
+        }
+    }
+
+    @Composable
+    override fun PageHeader(title: String, back: (@Composable () -> Unit)?, actions: (@Composable () -> Unit)?) {
+        back?.invoke()
+        preferences.SectionHeader(title) { actions?.invoke() }
+    }
+
+    @Composable
+    override fun IdentityHero(scope: SettingsScope, name: String, id: String, badge: String, actions: @Composable () -> Unit) {
+        preferences.SectionHeader(name, actions)
+        UiText(badge, UiTextRole.Supporting)
+        access.CopyableText(id, "Copy ${scope.name.lowercase()} ID")
+    }
+
+    @Composable
+    override fun InfoStrip(message: String, locked: Boolean, actions: (@Composable () -> Unit)?) {
+        UiProse(if (locked) "Read-only: $message" else message, UiTextRole.Supporting)
+        actions?.invoke()
+    }
+
+    @Composable
+    override fun SharedChoice(scope: SettingsScope, field: SharedPreferenceField, enabled: Boolean, onSelect: (String) -> Unit) {
+        val personal = scope == SettingsScope.User
+        preferences.Choice(
+            field.key, field.label, field.options.map { UiChoiceOption(it.key, it.displayLabel, it.enabled) },
+            field.selectedKey, onSelect, enabled, if (personal && field.isOverridden) "User override" else null,
+        )
+        if (personal && field.canReset) Action(
+            "Reset ${field.label}", SettingsActionPresentation.Icon.Reset, UiActionRole.Normal, enabled,
+        ) { onSelect("default") }
+    }
+
+    @Composable
+    override fun DirectoryList(paths: List<String>, rejected: List<String>, actions: @Composable (String) -> Unit) {
+        for (path in paths) key(path) {
+            UiProse(if (path in rejected) "Rejected: $path" else path)
+            actions(path)
+        }
+    }
+
+    @Composable
+    override fun Action(label: String, presentation: SettingsActionPresentation, role: UiActionRole, enabled: Boolean, onClick: () -> Unit) {
+        val text = when (presentation) {
+            SettingsActionPresentation.Standard -> label
+            SettingsActionPresentation.Outlined -> "[$label]"
+            SettingsActionPresentation.Icon.Reset -> "Reset"
+            SettingsActionPresentation.Icon.Remove -> "Remove"
+        }
+        preferences.Action(text, onClick, enabled, false, role)
     }
 
     @Composable
@@ -240,16 +272,6 @@ private class MosaicSettingsRoot(
         SettingsModalFrame.Providers -> 92
         SettingsModalFrame.UsageReset -> 84
         SettingsModalFrame.Access -> 92
-    }
-
-    @Composable
-    override fun Rename(viewModel: SessionRenameViewModel, onDismiss: () -> Unit) = with(box) {
-        SessionRenamePopup(viewModel, onDismiss, onDismiss, SessionRenamePresentation.Labeled, onFailure = {})
-    }
-
-    @Composable
-    override fun Directory(viewModel: WorkingDirectoryViewModel, onDismiss: () -> Unit) = with(box) {
-        WorkingDirectoryPopup(viewModel, onDismiss, {})
     }
 }
 
@@ -336,9 +358,10 @@ internal class MosaicEnvironmentDialogs(private val box: BoxScope) : Environment
 internal class MosaicMcpDialogs(private val box: BoxScope) : McpDialogRenderer {
     @Composable override fun Editor(
         editor: McpSettingsDialog.Editing, environments: List<EnvironmentDescriptor>,
+        isReadOnly: () -> Boolean,
         onDraftChange: ((McpEditorDraft) -> McpEditorDraft) -> Unit,
         onDismiss: () -> Unit, onSave: () -> Unit,
-    ) { with(box) { McpServerEditorDialog(editor, environments, onDraftChange, onDismiss, onSave) } }
+    ) { with(box) { McpServerEditorDialog(editor, environments, isReadOnly, onDraftChange, onDismiss, onSave) } }
 
     @Composable override fun Deleting(
         server: McpServerSettingsState, error: String?, deleting: Boolean, onDismiss: () -> Unit, onConfirm: () -> Unit,
@@ -373,11 +396,12 @@ internal class MosaicMcpDialogs(private val box: BoxScope) : McpDialogRenderer {
 @Composable
 internal fun BoxScope.McpServerEditorDialog(
     editor: McpSettingsDialog.Editing, environments: List<EnvironmentDescriptor>,
+    isReadOnly: () -> Boolean,
     onDraftChange: ((McpEditorDraft) -> McpEditorDraft) -> Unit,
     onDismiss: () -> Unit, onSave: () -> Unit,
 ) {
     val renderer = rememberTwoChoiceDropdowns(McpChoiceField.Transport.name, McpChoiceField.TargetEnvironment.name).renderer
-    McpEditorContent(editor, renderer, environments, onDraftChange, onDismiss, onSave) { title, dismiss, footer, content ->
+    McpEditorContent(editor, renderer, environments, isReadOnly, onDraftChange, onDismiss, onSave) { title, dismiss, footer, content ->
         SettingsModalDialogFrame(title, 84, dismiss, footer = footer, content = content)
     }
     with(renderer) { Menus() }

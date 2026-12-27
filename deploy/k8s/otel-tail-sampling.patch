@@ -1,0 +1,26 @@
+spec:
+  template:
+    spec:
+      containers:
+        - name: collector
+          args:
+            - --config=/etc/otelcol-contrib/config.yaml
+            - --config=env:KODEX_TRACE_OVERLAY
+          env:
+            - name: KODEX_TRACE_OVERLAY
+              value: |
+                processors:
+                  tail_sampling:
+                    decision_wait: 10s
+                    num_traces: 1024
+                    expected_new_traces_per_sec: 64
+                    policies:
+                      - {name: error, type: status_code, status_code: {status_codes: [ERROR]}}
+                      - {name: business, type: string_attribute, string_attribute: {key: kodex.outcome, values: [error, timeout, slowwriter]}}
+                      - {name: async, type: ottl_condition, ottl_condition: {error_mode: propagate, span: ["kind != SPAN_KIND_SERVER"]}}
+                      - {name: slow, type: latency, latency: {threshold_ms: 1000}}
+                      - {name: normal, type: probabilistic, probabilistic: {sampling_percentage: 10}}
+                service:
+                  pipelines:
+                    traces:
+                      processors: [memory_limiter, filter/kodex, transform/allowlist, tail_sampling, batch]

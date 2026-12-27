@@ -48,7 +48,7 @@ public class SessionGroupNonces(private val redis: SharedRedisClient? = null) : 
             client.bus.withSubscription(CatalogRefreshBus.Channel, Channel.CONFLATED, BufferOverflow.SUSPEND) { events ->
                 do {
                     emit(Unit)
-                } while (withTimeoutOrNull(30_000L) { events.receiveCatching() }?.isClosed != true)
+                } while (!events.receiveCatching().isClosed)
             }
         }.retryWhen { cause, attempt ->
             // The bus restores established subscriptions; retry transient setup failures here.

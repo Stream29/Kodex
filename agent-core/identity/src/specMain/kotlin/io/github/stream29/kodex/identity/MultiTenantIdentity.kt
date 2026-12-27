@@ -28,7 +28,11 @@ public value class UserId(public val value: String) {
 @Serializable
 public enum class TenantRole {
     @SerialName("owner") Owner,
-    @SerialName("member") Member,
+    @SerialName("admin") Admin,
+    @SerialName("member") Member;
+
+    public val canManageTenant: Boolean
+        get() = this == Owner || this == Admin
 }
 
 @Serializable
@@ -63,8 +67,20 @@ public expect fun ResourceOwner.isVisibleTo(caller: UserContext): Boolean
 public expect fun ResourceOwner.canWriteBy(caller: UserContext): Boolean
 
 /**
+ * Resolves the target ownership for transferring a resource from [current] to [targetScope].
+ * Strictly closed on `{User(caller.userId, caller.tenantId), Tenant(caller.tenantId)}` for callers
+ * with [TenantRole.canManageTenant]. Idempotent when [current] already matches [targetScope];
+ * returns null for members, peer-owned private resources, cross-tenant resources, and [ResourceOwner.Platform].
+ */
+public expect fun resolveResourceScopeTransfer(
+    caller: UserContext,
+    current: ResourceOwner,
+    targetScope: ResourceScope,
+): ResourceOwner?
+
+/**
  * Omitted scope is personal. Returns null for AgentCli (not a device credential) or
- * an explicit tenant request other than an Owner approving an EnvironmentAgent.
+ * an explicit tenant request other than an Owner or Admin approving an EnvironmentAgent.
  */
 public expect fun resolveDeviceAuthOwner(
     role: TokenRole,

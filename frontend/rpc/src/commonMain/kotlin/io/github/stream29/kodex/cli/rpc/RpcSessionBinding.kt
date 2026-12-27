@@ -105,7 +105,18 @@ internal class RpcSessionBinding private constructor(
     val llmRequestMeta: StateFlow<LlmRequestMeta?> = publishedCore.projectState { it?.core?.llmRequestMeta }
     val tokenCount: StateFlow<LlmRequestMeta?> = llmRequestMeta
     val latestResponseTpsSample: StateFlow<ResponseTpsSample?> = publishedCore.projectState { snapshot ->
-        snapshot?.core?.latestResponseTpsSample?.let { ResponseTpsSample(it.outputTokens, it.elapsedNanoseconds, it.timingScope) }
+        snapshot?.core?.latestResponseTpsSample?.let {
+            ResponseTpsSample(
+                outputTokens = it.outputTokens,
+                elapsedNanoseconds = it.elapsedNanoseconds,
+                timingScope = it.timingScope,
+                estimateMode = it.estimateMode,
+                decodeTps = it.decodeTps,
+                effectiveE2eTps = it.effectiveE2eTps,
+                fixedOverheadNs = it.fixedOverheadNs,
+                windowSampleCount = it.windowSampleCount,
+            )
+        }
     }
     val acpConfigOptions: StateFlow<List<AcpConfigOption>> = core.acpConfigOptions
 

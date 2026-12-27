@@ -36,6 +36,9 @@ public interface ShellClient : CoroutineScope, AutoCloseable {
      * falling back to a private temporary script file when platform or shell inline command limits
      * require one.
      *
+     * Set [interactiveOutput] to retain output for independent [InteractiveStdout] readers,
+     * regardless of [tty]. This cannot be combined with continuous [requireOutputAck] reporting.
+     *
      * @throws ProcessException when the client is closed, [command] is blank, a required temporary
      * script cannot be created, the platform cannot create the requested PTY, or process startup
      * fails.
@@ -51,6 +54,7 @@ public interface ShellClient : CoroutineScope, AutoCloseable {
         tty: Boolean = false,
         login: Boolean = false,
         requireOutputAck: Boolean = false,
+        interactiveOutput: Boolean = false,
     ): ProcessSession = throw ProcessException("This shell client does not implement resolved shell commands.")
 
     /** Cancels the client and all owned process sessions. */

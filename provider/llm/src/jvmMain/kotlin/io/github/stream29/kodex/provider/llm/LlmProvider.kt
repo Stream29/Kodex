@@ -2,7 +2,7 @@ package io.github.stream29.kodex.provider.llm
 
 import io.github.stream29.kodex.acp.backend.AcpClientConfigService
 import io.github.stream29.kodex.acp.backend.AcpEnvironmentBridgeProvider
-import io.github.stream29.kodex.agentruntime.contract.AcpBridgeRegistry
+import io.github.stream29.kodex.acp.backend.AcpLocalCallClient
 import io.github.stream29.kodex.agentstate.contract.AgentContextPrefixSource
 import io.github.stream29.kodex.agentstate.contract.GeminiExecutionTarget
 import io.github.stream29.kodex.agentstate.contract.ProviderExecutionTarget
@@ -12,7 +12,6 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
-import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
 import io.github.stream29.kodex.identity.UserContext
 import io.github.stream29.kodex.openai.CompactionPhase
@@ -21,17 +20,14 @@ import io.github.stream29.kodex.openai.CompactionTrigger
 import io.github.stream29.kodex.openai.ToolSpec
 import io.github.stream29.kodex.openai.client.contract.OpenAiClient
 import io.github.stream29.kodex.provider.llm.acp.AcpLlmProvider
-import io.github.stream29.kodex.provider.llm.acp.DefaultAcpBridgeRegistry
 import io.github.stream29.kodex.provider.llm.gemini.GeminiLlmProvider
 import io.github.stream29.kodex.provider.llm.responses.ResponsesLlmProvider
 import kotlin.time.Clock
-import kotlinx.coroutines.CoroutineScope
 
 public actual fun createLlmProvider(
-    scope: CoroutineScope,
     configService: AcpClientConfigService,
     environments: AcpEnvironmentBridgeProvider,
-    storageForAgent: suspend (AgentId) -> KodexAgentStorage,
+    acpCalls: AcpLocalCallClient,
     injectKodexSystemPrompt: Boolean,
     client: OpenAiClient,
     providerResolver: suspend (String) -> ProviderExecutionTarget?,
@@ -39,20 +35,34 @@ public actual fun createLlmProvider(
     admission: ExecutionAdmission,
     clock: Clock,
     activeOwner: suspend (AgentId) -> UserContext?,
-): Pair<LlmProvider, AcpBridgeRegistry> {
-    val registry = DefaultAcpBridgeRegistry(scope, configService, environments, storageForAgent, activeOwner, injectKodexSystemPrompt)
-    return BackendLlmProvider(client, providerResolver, geminiProviderResolver, registry, admission, clock) to registry
-}
+): LlmProvider = BackendLlmProvider(
+    client = client,
+    providerResolver = providerResolver,
+    geminiProviderResolver = geminiProviderResolver,
+    configService = configService,
+    environments = environments,
+    acpCalls = acpCalls,
+    activeOwner = activeOwner,
+    injectKodexSystemPrompt = injectKodexSystemPrompt,
+    admission = admission,
+    clock = clock,
+)
 
 private class BackendLlmProvider(
     private val client: OpenAiClient,
     private val providerResolver: suspend (String) -> ProviderExecutionTarget?,
     private val geminiProviderResolver: suspend (String) -> GeminiExecutionTarget?,
-    private val registry: DefaultAcpBridgeRegistry,
+    private val configService: AcpClientConfigService,
+    private val environments: AcpEnvironmentBridgeProvider,
+    private val acpCalls: AcpLocalCallClient,
+    private val activeOwner: suspend (AgentId) -> UserContext?,
+    private val injectKodexSystemPrompt: Boolean,
     override val admission: ExecutionAdmission,
     private val clock: Clock,
 ) : LlmProvider {
-    override suspend fun retire(agentId: AgentId) = registry.closeAgent(agentId)
+    override suspend fun retire(agentId: AgentId) {
+        acpCalls.requestTermination(agentId)
+    }
 
     override fun openTurn(
         agentId: AgentId,
@@ -66,7 +76,17 @@ private class BackendLlmProvider(
             ResponsesLlmProvider(client, specs, providerResolver, clock)
         }
         private val gemini by lazy { GeminiLlmProvider(geminiProviderResolver, specs, clock) }
-        private val acp by lazy { AcpLlmProvider(agentId, registry, readAcpHistoryBound) }
+        private val acp by lazy {
+            AcpLlmProvider(
+                agentId = agentId,
+                configService = configService,
+                envProvider = environments,
+                callClient = acpCalls,
+                activeOwner = activeOwner,
+                injectKodexSystemPrompt = injectKodexSystemPrompt,
+                readHistoryBound = readAcpHistoryBound,
+            )
+        }
 
         private fun protocol(settings: KodexAgentSettings): LlmProtocol = when (settings.runner) {
             is AgentRunnerSettings.Responses -> responses.value

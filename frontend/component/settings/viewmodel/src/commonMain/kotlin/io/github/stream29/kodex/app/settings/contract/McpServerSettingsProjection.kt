@@ -10,6 +10,7 @@ public actual fun McpManagedServerState.asMcpServerSettingsState(): McpServerSet
         serverId = serverId,
         owner = owner,
         readOnly = readOnly,
+        editGeneration = editGeneration,
         transport = transport,
         enabled = enabled,
         authentication = authentication,

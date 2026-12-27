@@ -174,6 +174,9 @@ internal class ResponseAttemptObservation {
                     ?.let { first -> requestSentAt?.let { first.receivedAt - it } }
                     ?.takeIf { it.isFinite() && it.isPositive() }
                     ?.inWholeNanoseconds?.takeIf { it > 0 }
+                val totalElapsed = requestSentAt?.let { receivedAt - it }
+                    ?.takeIf { it.isFinite() && it.isPositive() }
+                    ?.inWholeNanoseconds?.takeIf { it in 1L until Long.MAX_VALUE }
                 endAttempt()
                 return ObservedResponseEvent(
                     event,
@@ -183,6 +186,7 @@ internal class ResponseAttemptObservation {
                         reportedTotalTokens = event.response.usage?.totalTokens ?: decoded.partialTotalTokens,
                         ttftNanoseconds = ttft,
                         reasoningRemovals = decoded.reasoningRemovals,
+                        totalElapsedNanoseconds = totalElapsed,
                     ),
                     receivedAt = receivedAt,
                 )

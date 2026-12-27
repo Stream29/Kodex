@@ -8,6 +8,7 @@ import io.github.stream29.kodex.app.sessionrename.contract.SessionRenameViewMode
 import io.github.stream29.kodex.app.workingdirectory.contract.WorkingDirectoryViewModel
 import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
+import io.github.stream29.kodex.openai.CompactionBudget
 import kotlinx.coroutines.flow.StateFlow
 
 /** The exact target's current revision and inputs for session management. */
@@ -38,10 +39,25 @@ public sealed interface SessionSettingsDataState {
     public data object Unavailable : SessionSettingsDataState
     /** Opened with a captured session target whose initial snapshot is not ready yet. */
     public data object Loading : SessionSettingsDataState
-    /** Captured session target snapshot is ready. */
-    public data class Available(public val snapshot: SessionSettingsSnapshot) : SessionSettingsDataState
+    /** The editor supplies the read-only budget and feedback for this exact snapshot, outside its revision. */
+    public data class Available(
+        public val snapshot: SessionSettingsSnapshot,
+        public val compaction: SessionCompaction? = null,
+        public val limitUpdate: SessionLimitUpdateState = SessionLimitUpdateState.Idle,
+    ) : SessionSettingsDataState
     /** Captured session target expired mid-flight (closed, deleted, or rebound). */
     public data object Expired : SessionSettingsDataState
+}
+
+/** A ready model may still have an unknown threshold. ACP has no host budget. */
+public sealed interface SessionCompaction {
+    public data object CatalogNotReady : SessionCompaction
+    public data object Ineligible : SessionCompaction
+    public data class Ready(
+        public val providerDefault: CompactionBudget,
+        public val current: CompactionBudget,
+        public val automaticCompactionDisabled: Boolean,
+    ) : SessionCompaction
 }
 
 /** Bound to an exact persisted target. Delayed writes must never resolve the active tab again. */
@@ -63,11 +79,11 @@ public class SessionWorkingDirectoryPicker(public val selection: WorkingDirector
 /** The exact child owns the draft; stale callbacks cannot edit or dismiss a replacement. */
 public class SessionSettingsRename(public val viewModel: SessionRenameViewModel)
 
-/** The source is owned; the former runtime inputs remain accepted by the frontend factory. */
+/** The editor owns the source and observes the shared provider catalogs. */
 @Suppress("UNUSED_PARAMETER")
 public class SessionSettingsDependencies(
     public val source: SessionSettingsDataSource,
-    providerCatalogs: StateFlow<List<ProviderCatalogEntry>>,
+    public val providerCatalogs: StateFlow<List<ProviderCatalogEntry>>,
     acpClients: StateFlow<List<AcpClientConfig>>? = null,
     environments: StateFlow<List<EnvironmentDescriptor>>? = null,
     defaultNewSessionSettings: StateFlow<KodexNewSessionSettings>? = null,
@@ -78,7 +94,8 @@ public class SessionSettingsDependencies(
 /** Transient feedback for the current session's auto-compaction token limit submission. */
 public sealed interface SessionLimitUpdateState {
     public data object Idle : SessionLimitUpdateState
-    public data class Saving(public val requestedLimit: Long?) : SessionLimitUpdateState
+    /** Each submission owns a distinct handle, even when the requested value is the same. */
+    public class Saving(public val requestedLimit: Long?) : SessionLimitUpdateState
     /** Current observed value; does not attribute a concurrent settings commit to this command. */
     public data class Applied(public val limit: Long?) : SessionLimitUpdateState
     public data class Failed(public val message: String) : SessionLimitUpdateState
@@ -88,7 +105,6 @@ public sealed interface SessionLimitUpdateState {
 public interface SessionSettingsViewModel : AutoCloseable {
     public val state: StateFlow<SessionSettingsDataState>
     public val rename: StateFlow<SessionSettingsRename?>
-    public val limitUpdateState: StateFlow<SessionLimitUpdateState>
     public fun updateAutoCompactionTokenLimit(expectedRevision: Long, limit: Long?): Unit
     public fun requestRename(expectedRevision: Long): Unit
     public fun dismissRename(expected: SessionSettingsRename): Boolean

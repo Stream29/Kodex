@@ -14,9 +14,7 @@ import io.github.stream29.kodex.env.protocol.StdioMcpDispatchAdmission
 import io.github.stream29.kodex.identity.UserContext
 import io.github.stream29.kodex.identity.currentUser
 import io.github.stream29.kodex.identity.userContextElement
-import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
@@ -49,39 +47,6 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 
 private val relayLogger = KotlinLogging.logger {}
-private const val SlowAcpRelayThresholdMs: Long = 3_000L
-private val AcpRelayAttemptSequence = AtomicLong(0L)
-
-private fun anonymousRelayAcpBridgeToken(bridgeId: String): String {
-    if (bridgeId.isEmpty()) return "none"
-    val digest = MessageDigest.getInstance("SHA-256").digest(bridgeId.toByteArray(Charsets.UTF_8))
-    val chars = CharArray(12)
-    val hex = "0123456789abcdef"
-    for (i in 0 until 6) {
-        val b = digest[i].toInt() and 0xff
-        chars[i * 2] = hex[b ushr 4]
-        chars[i * 2 + 1] = hex[b and 0x0f]
-    }
-    return String(chars)
-}
-
-private fun emitAcpRelaySummaryIfNeeded(
-    role: String,
-    bridgeToken: String,
-    generationRelation: String,
-    ownerResult: String,
-    forward: String,
-    lastCompletedStage: String,
-    elapsedMs: Long,
-    outcome: String,
-) {
-    if (outcome == "ok" && elapsedMs < SlowAcpRelayThresholdMs) return
-    val attemptToken = "acpr-${AcpRelayAttemptSequence.incrementAndGet()}"
-    val msg = "acp_bridge_relay attemptToken=$attemptToken bridgeToken=$bridgeToken role=$role " +
-        "generationRelation=$generationRelation ownerResult=$ownerResult retirePollCount=0 " +
-        "forward=$forward lastCompletedStage=$lastCompletedStage elapsedMs=$elapsedMs outcome=$outcome"
-    if (outcome == "ok") relayLogger.info { msg } else relayLogger.warn { msg }
-}
 
 internal class RelayCallerCancelled : CancellationException("Cancelled by remote caller")
 
@@ -200,7 +165,7 @@ internal class RelayByteBudget(private val maxBytes: Long) {
     }
 }
 
-// Never serialize DispatchCall or AcpBridgeOpen: both may contain owner-issued credentials.
+// Never serialize DispatchCall: it may contain owner-issued credentials.
 @Serializable
 internal data class EnvironmentCommandRequest(
     val caller: UserContext,
@@ -274,6 +239,8 @@ public interface CommandRoute {
     public suspend fun release(key: String)
     public suspend fun claim(key: String, entryId: String): CommandClaim
     public suspend fun admit(key: String): Boolean
+    /** Identifies an ACP preparation entry whose payload and admission belong to the ACP relay. */
+    public fun isAcpPreparationKey(key: String): Boolean = false
     public suspend fun finish(key: String, reply: String)
 }
 
@@ -364,60 +331,6 @@ internal suspend fun flushRelayFailures(
                 report(key, failure)
             }
         }
-    }
-}
-
-public suspend fun EnvironmentChannel.forwardAcpOpen(liveOwner: EnvironmentOwner, request: AcpOpenRequest) {
-    val startedAt = TimeSource.Monotonic.markNow()
-    val forward = if (liveOwner.replicaId == replicaId) "local" else "remote"
-    val bridgeToken = anonymousRelayAcpBridgeToken(request.bridgeId)
-    var lastCompletedStage = "init"
-    var ownerResult = "unknown"
-    var outcome = "ok"
-    try {
-        check(request.caller == currentUser() && liveOwner.permits(request.caller)) { "Environment unavailable." }
-        lastCompletedStage = "authorized"
-        if (liveOwner.replicaId == replicaId) {
-            val live = synchronized(stateLock) {
-                liveSessions[request.environmentId]?.takeIf { it.phase == SessionPhase.Live && it.owner(replicaId) == liveOwner }
-            }
-            if (live == null) {
-                ownerResult = "rejected"
-                error("The environment connection changed or the ACP open request expired.")
-            }
-            lastCompletedStage = "local_session_resolved"
-            openAcp(live, request)
-            ownerResult = "opening"
-            lastCompletedStage = "local_dispatched"
-            return
-        }
-        val route = commands.route(request.environmentId, liveOwner, config.deadTimeoutMillis)
-        val result = route.enqueue("${route.stream}:acp:${request.bridgeId}", "open", Json.encodeToString(request))
-        lastCompletedStage = "enqueued_${result.name.lowercase()}"
-        ownerResult = if (result == CommandEnqueueResult.Enqueued) "opening" else "rejected"
-        result.requireAcpEnqueued()
-        lastCompletedStage = "remote_enqueued"
-    } catch (failure: Throwable) {
-        if (ownerResult == "unknown") ownerResult = "rejected"
-        outcome = if (failure is CancellationException) "cancelled" else "failed_${failure::class.simpleName ?: "error"}"
-        throw failure
-    } finally {
-        emitAcpRelaySummaryIfNeeded(
-            role = "forward",
-            bridgeToken = bridgeToken,
-            generationRelation = "same",
-            ownerResult = ownerResult,
-            forward = forward,
-            lastCompletedStage = lastCompletedStage,
-            elapsedMs = startedAt.elapsedNow().inWholeMilliseconds,
-            outcome = outcome,
-        )
-    }
-}
-
-internal fun CommandEnqueueResult.requireAcpEnqueued() {
-    check(this == CommandEnqueueResult.Enqueued) {
-        "The environment connection changed or the ACP open request expired."
     }
 }
 
@@ -608,76 +521,31 @@ internal suspend fun EnvironmentChannel.runEnvironmentCommands(live: LiveAgentSe
         val pending = PendingRelayHead(key)
         pendingHead.set(pending)
         try {
-            if (kind == "open") {
-                val startedAt = TimeSource.Monotonic.markNow()
-                var bridgeToken = anonymousRelayAcpBridgeToken(key.substringAfterLast(":acp:", ""))
-                var lastCompletedStage = "peeked"
-                var ownerResult = "unknown"
-                var outcome = "ok"
-                var claimedBodyRan = false
-                try {
-                    val entered = relayByteBudget.processClaim(bytes, pending.cancelled, { route.claim(key, entryId) }) { payload ->
-                        claimedBodyRan = true
-                        lastCompletedStage = "claimed"
+            if (kind == "call" && route.isAcpPreparationKey(key)) {
+                var replyJson: String? = null
+                val entered = relayByteBudget.processClaim(bytes, pending.cancelled, { route.claim(key, entryId) }) { payload ->
+                    val handler = admitAcpPreparation
+                    if (handler == null) {
+                        replyJson = """{"receipt":"unknown"}"""
+                    } else {
                         try {
-                            val request = Json.decodeFromString<AcpOpenRequest>(payload)
-                            bridgeToken = anonymousRelayAcpBridgeToken(request.bridgeId)
-                            lastCompletedStage = "decoded"
-                            if (request.environmentId != live.environmentId || !live.owner(replicaId).permits(request.caller)) {
-                                ownerResult = "rejected"
-                                outcome = "env_or_caller_mismatch"
-                            } else {
-                                lastCompletedStage = "permitted"
-                                if (route.admit(key)) {
-                                    lastCompletedStage = "admitted"
-                                    openAcp(live, request)
-                                    ownerResult = "opening"
-                                    lastCompletedStage = "dispatched_local"
-                                } else {
-                                    ownerResult = "rejected"
-                                    outcome = "admit_rejected"
-                                }
-                            }
+                            replyJson = handler(live, key, payload, config.deadTimeoutMillis)
                         } catch (failure: Exception) {
                             failure.rethrowRelayCancellation()
-                            ownerResult = "rejected"
-                            outcome = "failed_${failure::class.simpleName ?: "error"}"
-                            relayLogger.warn(diagnostics.forLog(failure)) { "Relayed ACP open failed for ${live.environmentId}." }
+                            relayLogger.warn(diagnostics.forLog(failure)) { "ACP preparation admission failed for ${live.environmentId}." }
+                            replyJson = """{"receipt":"unknown"}"""
                         }
                     }
-                    when (entered) {
-                        null -> {
-                            droppedEntryId = entryId
-                            ownerResult = "rejected"
-                            outcome = "dropped_cancelled"
-                        }
-                        false -> {
-                            ownerResult = "rejected"
-                            outcome = "lost_owner"
-                            detachLostOwnership(live)
-                            return false
-                        }
-                        true -> if (!claimedBodyRan) {
-                            ownerResult = "rejected"
-                            outcome = "claim_skipped"
-                        }
-                    }
-                    return true
-                } catch (cancelled: CancellationException) {
-                    outcome = "cancelled"
-                    throw cancelled
-                } finally {
-                    emitAcpRelaySummaryIfNeeded(
-                        role = "consume",
-                        bridgeToken = bridgeToken,
-                        generationRelation = "same",
-                        ownerResult = ownerResult,
-                        forward = "remote",
-                        lastCompletedStage = lastCompletedStage,
-                        elapsedMs = startedAt.elapsedNow().inWholeMilliseconds,
-                        outcome = outcome,
-                    )
                 }
+                when (entered) {
+                    null -> droppedEntryId = entryId
+                    false -> {
+                        detachLostOwnership(live)
+                        return false
+                    }
+                    true -> replyJson?.let { finishRelayedReply(live, route, key, it) }
+                }
+                return true
             }
 
             if (!awaitSlot(pending.cancelled)) {
@@ -808,7 +676,31 @@ internal suspend fun EnvironmentChannel.runEnvironmentCommands(live: LiveAgentSe
 
     // Cancellation must not wait for a permit, a payload read or the tail of the command stream.
     val monitor = launch {
-        followRelay(live, "${route.stream}:cancel", recheck, pollWhileUnsubscribed = true) {
+        pollRelay(
+            live, recheck, pollWhileUnsubscribed = true,
+            withSubscription = { block ->
+                owners.withSubscription("${route.stream}:cancel", capacity = 1) { remoteSignals ->
+                    val merged = Channel<Unit>(Channel.CONFLATED)
+                    coroutineScope {
+                        val forwardRemote = launch {
+                            for (signal in remoteSignals) merged.trySend(Unit)
+                            merged.close()
+                        }
+                        val forwardAcp = launch {
+                            for (signal in live.acpMonitorWakeup) merged.trySend(Unit)
+                        }
+                        try {
+                            block(merged)
+                        } finally {
+                            forwardRemote.cancel()
+                            forwardAcp.cancel()
+                            merged.close()
+                        }
+                    }
+                }
+            },
+            onFailure = { relayLogger.warn(diagnostics.forLog(it)) { "Relay read failed on ${route.stream}:cancel; retrying." } },
+        ) {
             val head = pendingHead.get()
             val activeKeys = active.keys
             val allKeys = buildList(activeKeys.size + if (head != null) 1 else 0) {
@@ -823,6 +715,7 @@ internal suspend fun EnvironmentChannel.runEnvironmentCommands(live: LiveAgentSe
                     }
                 }
             }
+            onAcpMonitorTick?.invoke(live)
             false
         }
     }
@@ -937,17 +830,3 @@ internal suspend fun commitRelayReply(
         retire(failure)
     }
 }
-
-
-@Serializable
-public data class AcpOpenRequest(
-    public val caller: UserContext,
-    public val environmentId: EnvironmentId,
-    public val bridgeId: String,
-    public val workerReplicaId: String,
-    public val agentId: Int?,
-    public val invocationId: String?,
-    public val command: String,
-    public val args: List<String>,
-    public val backendUrl: String,
-)

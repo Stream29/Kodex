@@ -11,7 +11,5 @@ dependencies {
     implementation(project(":agent-core-turn"))
     implementation(project(":scheduler-contract"))
     api(libs.kotlinx.coroutines.core)
-    implementation(libs.postgresql)
-    implementation(libs.hikaricp)
     implementation(libs.kotlin.logging)
 }

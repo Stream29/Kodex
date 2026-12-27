@@ -41,16 +41,6 @@ internal fun JsonObject.stringField(name: String): String? = get(name).textOrNul
 private fun JsonElement?.textOrNull(): String? =
     (this as? JsonPrimitive)?.takeIf { it.isString }?.content
 
-/** Clean decoded JSON strings, not the serialized escapes (which may occur literally in a tool result). */
-internal fun JsonObject.withoutNul(): JsonObject =
-    JsonObject(entries.associate { (key, value) -> key.withoutNul() to value.withoutNulValue() })
-
-private fun JsonElement.withoutNulValue(): JsonElement = when (this) {
-    is JsonObject -> withoutNul()
-    is JsonArray -> JsonArray(map { it.withoutNulValue() })
-    is JsonPrimitive -> if (isString) JsonPrimitive(content.withoutNul()) else this
-}
-
 internal class AcpToolProjection(private val callId: String, call: JsonObject) {
     private val name = call.stringField("name")
     private val title = call.stringField("title") ?: name ?: callId

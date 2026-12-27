@@ -13,9 +13,14 @@ public inline fun <T> credentialOperation(operation: String, action: () -> T): T
 } catch (rejected: PasskeyRejected) {
     throw rejected
 } catch (failure: PostgresFailure) {
-    val state = failure.sqlState?.takeIf { it.matches(Regex("[0-9A-Z]{5}")) }
-    val projected = credentialFailure("$operation: ${failure.kind}${state?.let { " SQLSTATE $it" }.orEmpty()}", failure)
-    throw PostgresFailure(failure.kind, state, requireNotNull(projected.message), projected)
+    throw failure.redactCredentials(operation)
 } catch (failure: Exception) {
     throw credentialFailure(operation, failure)
+}
+
+@PublishedApi
+internal fun PostgresFailure.redactCredentials(operation: String): PostgresFailure {
+    val state = sqlState?.takeIf { it.matches(Regex("[0-9A-Z]{5}")) }
+    val projected = credentialFailure("$operation: $kind${state?.let { " SQLSTATE $it" }.orEmpty()}", this)
+    return PostgresFailure(kind, state, requireNotNull(projected.message), projected)
 }

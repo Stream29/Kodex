@@ -24,7 +24,9 @@ import io.github.stream29.kodex.backend.http.toBusinessRejected
 import io.github.stream29.kodex.backend.http.rejectBusiness
 import io.github.stream29.kodex.cli.server.contract.CliAskAddress
 import io.github.stream29.kodex.cli.usage.contract.CliCommandId
+import io.github.stream29.kodex.cli.usage.contract.CliScope
 import io.github.stream29.kodex.cli.server.contract.CliContract
+import io.github.stream29.kodex.rpc.contract.http.ResourceRef
 import io.github.stream29.kodex.cli.server.contract.ParsedStaticArgs
 import io.github.stream29.kodex.cli.server.contract.formatCliArg
 import io.github.stream29.kodex.cli.server.contract.parseKeyValuePair
@@ -129,6 +131,20 @@ private fun CliHandlers.registerEnvironmentCommands(backend: CliCoreBackend) {
             CliEnvironmentRemoveOutput.serializer(),
             CliEnvironmentRemoveOutput(envName = target.displayName, removed = removed),
         )
+    }
+
+    command(CliCommandId.EnvironmentTransferScope) { args ->
+        val targetName = args.positionals.single().also { if (it.isBlank()) cliUsage("Environment name must not be blank.") }
+        val targetScope = CliScope.parse(args.option("--target-scope"), settingsRead = false)?.owner
+            ?: cliUsage("--target-scope must be user or tenant.")
+        val target = try {
+            resolveEnvironmentByName(backend.getEnvironments(), targetName)
+        } catch (rejected: CliOperationRejected) {
+            return@command operationFailure(rejected.code, rejected.diagnostic, "resolve_environment", CliOperationOutcome.Rejected)
+        }
+        val ref = ResourceRef.Environment(target.environmentId)
+        val owner = backend.transferResourceScope(ref, targetScope)
+        cliJson(CliResourceScopeTransferOutput.serializer(), CliResourceScopeTransferOutput(ref, owner))
     }
 }
 

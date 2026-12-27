@@ -1,4 +1,4 @@
-# Redis 7 single-replica StatefulSet + headless Service.
+# Redis 8 single-replica StatefulSet + headless Service.
 # Memory budget: maxmemory 256mb + noeviction; 768Mi limit reserves headroom for BGREWRITEAOF fork/COW.
 # Migration note: Redis 7+ ignores dump.rdb when appendonly=yes on an empty AOF directory.
 # During quiescent RDB import, temporarily set KODEX_REDIS_APPENDONLY="no" in kodex-runtime-config,
@@ -22,11 +22,11 @@ data:
     maxmemory-policy noeviction
     appendonly yes
     appendfsync everysec
+    aof-use-rdb-preamble yes
     auto-aof-rewrite-percentage 100
     auto-aof-rewrite-min-size 64mb
-    save 900 1
-    save 300 10
-    save 60 10000
+    save ""
+    include /etc/redis/probe/user.conf
 ---
 apiVersion: v1
 kind: Service
@@ -133,7 +133,17 @@ spec:
               mountPath: /etc/redis/redis.conf
               subPath: redis.conf
               readOnly: true
+            - name: redis-probe-user
+              mountPath: /etc/redis/probe
+              readOnly: true
       volumes:
+        - name: redis-probe-user
+          secret:
+            secretName: kodex-redis-probe
+            defaultMode: 0440
+            items:
+              - key: user.conf
+                path: user.conf
         - name: redis-data
           persistentVolumeClaim:
             claimName: redis-data

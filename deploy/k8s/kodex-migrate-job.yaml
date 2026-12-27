@@ -1,9 +1,18 @@
-# One-shot PostgreSQL schema migration & read-only role grant Job template.
+# Initialize an empty PostgreSQL schema to v28, upgrade v27 -> v28 in one transaction, or verify v28.
 # Cross-protocol / schema upgrade workflow:
-#   1. Stop writes and scale kodex-api and kodex-worker to 0 replicas.
-#   2. Remove any prior completed kodex-migrate Job, pin the target release image, and apply this Job.
+#   1. Stop writes and scale kodex-api, kodex-worker, and kodex-admin to 0 replicas (and ensure no restart/recovery/relay runs).
+#   2. For schemas below v27, run scripts/maintenance/v22-to-v23.sql through v26-to-v27.sql sequentially offline first (see each .md).
+#      For v27 -> v28, pin the target release image and run with the schema owner role in --pg-user.
+#      When the runtime writer differs from the owner, pass it via --pg-app-role (defaults to --pg-user).
+#      Alternatively run scripts/maintenance/v27-to-v28.sql offline first (see its .md), then run this Job to verify.
+#      Remove any prior completed kodex-migrate Job before applying.
 #   3. Wait for `kubectl -n kodex wait --for=condition=complete job/kodex-migrate --timeout=600s`.
-#   4. Verify schema version and permissions before starting new kodex-api and kodex-worker workloads.
+#      Migrate timeouts satisfy lock_timeout (30s) < statement_budget (420s) < socketTimeout (480s) < Job (600s).
+#   4. Verify v28 (no cloud_providers.generation, cloud_mcp_servers.http_epoch present, five v25 metadata
+#      indexes valid, three-role CHECK constraints, users_single_active_owner_idx valid, catalog_frontier parity,
+#      32-slot catalog_owner_revision, tenants.deleting_at + tenants_deleting_at_idx, cloud_admin_audit_logs,
+#      singleton cloud_system_policy row, and role isolation including kodex_sql_ro denial on admin tables/sequence).
+#      Start matching workloads (including kodex-admin) and check readiness and existing sessions.
 apiVersion: batch/v1
 kind: Job
 metadata:
@@ -41,6 +50,8 @@ spec:
             - --pg-database
             - kodex
             - --pg-user
+            - kodex_app
+            - --pg-app-role
             - kodex_app
             - --pg-ro-user
             - kodex_sql_ro

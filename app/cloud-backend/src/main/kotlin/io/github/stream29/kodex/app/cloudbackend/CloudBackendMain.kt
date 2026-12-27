@@ -24,8 +24,8 @@ import io.github.stream29.kodex.agentstorage.postgres.PostgresCredentials
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentstorage.postgres.PostgresPoolConfig
 import io.github.stream29.kodex.agentstorage.postgres.PostgresSslMode
-import io.github.stream29.kodex.app.backend.persistence.schema.canGrantReadOnlySqlRole
-import io.github.stream29.kodex.app.backend.persistence.schema.grantReadOnlySqlRole
+import io.github.stream29.kodex.app.backend.persistence.schema.MigrateSocketTimeoutSeconds
+import io.github.stream29.kodex.app.backend.persistence.schema.PostgresSchemaVersion
 import io.github.stream29.kodex.app.backend.persistence.schema.migrateKodexPostgresSchema
 import io.github.stream29.kodex.app.backend.persistence.schema.requireKodexPostgresSchema
 import io.github.stream29.kodex.app.backend.persistence.schema.verifyReadOnlySqlRole
@@ -51,7 +51,6 @@ import io.github.stream29.kodex.environment.host.PersistedEnvironmentRecord
 import io.github.stream29.kodex.identity.ResourceScope
 import io.github.stream29.kodex.identity.TenantId
 import io.github.stream29.kodex.identity.UserId
-import io.github.stream29.kodex.identity.isVisibleTo
 import io.github.stream29.kodex.identity.validUserId
 import io.github.stream29.kodex.openai.client.OpenAiClient
 import io.github.stream29.kodex.openai.client.OpenAiClientConfig
@@ -163,6 +162,7 @@ internal abstract class PostgresCliCommand(name: String) : CoreCliktCommand(name
     protected fun openPostgresDatabase(
         includeReadOnly: Boolean = true,
         role: CloudBackendRole = CloudBackendRole.All,
+        socketTimeoutSeconds: Int = 30,
     ): PostgresDatabase {
         val ssl = parsePostgresSslMode(pgSslMode)
         val config = PostgresConfig(
@@ -172,6 +172,7 @@ internal abstract class PostgresCliCommand(name: String) : CoreCliktCommand(name
             schema = pgSchema,
             sslMode = ssl,
             sslRootCert = pgSslRootCert,
+            socketTimeoutSeconds = socketTimeoutSeconds,
         ).withPoolSizes(
             appMaxPoolSize = pgPoolMaxSize,
             readOnlyMaxPoolSize = pgRoPoolMaxSize
@@ -206,17 +207,29 @@ internal abstract class PostgresCliCommand(name: String) : CoreCliktCommand(name
 }
 
 private class MigrateCommand : PostgresCliCommand(name = "migrate") {
-    override fun help(context: Context): String = "Initialize or migrate the PostgreSQL schema and exit."
+    private val pgAppRole: String? by option(
+        "--pg-app-role",
+        envvar = "KODEX_PG_APP_ROLE",
+        help = "Application writer role name (defaults to --pg-user when single-role; pass explicitly when split-role)",
+    )
+
+    override fun help(context: Context): String =
+        "Initialize an empty PostgreSQL schema to v$PostgresSchemaVersion, upgrade v27 -> v$PostgresSchemaVersion " +
+            "in one transaction, or verify v$PostgresSchemaVersion idempotently (with writers stopped). " +
+            "For v22–v26, run scripts/maintenance/v22-to-v23.sql through v26-to-v27.sql sequentially offline first."
 
     override fun run() {
-        openPostgresDatabase(includeReadOnly = false).use { database ->
-            migrateKodexPostgresSchema(database)
-            pgRoUser?.takeIf { database.config.readOnlyPoolEnabled && it.isNotBlank() }?.let { roUser ->
-                if (canGrantReadOnlySqlRole(database, roUser, enforceReadOnlyRole = false)) {
-                    grantReadOnlySqlRole(database, roUser, enforceReadOnlyRole = false)
-                }
-                verifyReadOnlySqlRole(database, roUser)
-            }
+        val resolvedAppRole = pgAppRole?.trim()?.takeIf(String::isNotEmpty) ?: pgUser
+        val resolvedRoRole = pgRoUser?.trim()?.takeIf(String::isNotEmpty)
+        openPostgresDatabase(
+            includeReadOnly = false,
+            socketTimeoutSeconds = MigrateSocketTimeoutSeconds,
+        ).use { database ->
+            migrateKodexPostgresSchema(
+                database = database,
+                appRole = resolvedAppRole,
+                readOnlyRole = resolvedRoRole,
+            )
         }
     }
 }
@@ -559,6 +572,8 @@ internal open class ServeCommand(
         val telemetry = if (telemetryEnabled) CloudTelemetry.create(
             enabled = true,
             serviceRole = role.wireValue,
+            pgCapacityEnabled = role == CloudBackendRole.Worker &&
+                System.getenv("KODEX_PG_CAPACITY_ENABLED").equals("true", ignoreCase = true),
             profilingEnabled = System.getenv("KODEX_JFR_PROFILING_ENABLED").equals("true", ignoreCase = true),
             endpoint = System.getenv("KODEX_OTEL_EXPORTER_OTLP_ENDPOINT"),
             bearerToken = System.getenv("KODEX_OTEL_EXPORTER_OTLP_BEARER_TOKEN"),
@@ -623,7 +638,15 @@ internal open class ServeCommand(
                                     publicKey = vapidPublicKey,
                                     privateKey = vapidPrivateKey,
                                     subject = vapidSubject,
+                                    proxyUrl = System.getenv("KODEX_WEB_PUSH_PROXY_URL"),
                                 )
+                                val pushMode = when {
+                                    vapidPublicKey == null && vapidPrivateKey == null && vapidSubject == null -> "disabled"
+                                    webPushConfig == null -> "invalid"
+                                    webPushConfig.proxy == null -> "direct"
+                                    else -> "proxy"
+                                }
+                                cliLogger.info { "Web Push: $pushMode" }
                                 try {
                                     val assembly = CloudBackendAssembly(
                                         scope = this,
@@ -731,7 +754,7 @@ internal class EnvListCommand : UserScopedCommand(name = "list") {
 
     override fun run() {
         withAccount { database, _, account ->
-            val environments = PostgresEnvironmentStore(database).listEnvironments().filter { it.owner.isVisibleTo(account.user) }
+            val environments = PostgresEnvironmentStore(database).listVisibleEnvironments(account.user)
             echo(CliJson.encodeToString(ListSerializer(PersistedEnvironmentRecord.serializer()), environments))
         }
     }

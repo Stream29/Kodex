@@ -8,9 +8,9 @@ import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.environment.host.EnvironmentInventory
 import io.github.stream29.kodex.identity.currentUser
 import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
+import io.github.stream29.kodex.rpc.models.EnvironmentTerminalOutputFrame
 import io.github.stream29.kodex.rpc.models.TerminalLifecycle
 import io.github.stream29.kodex.terminal.TerminalStore
-import io.github.stream29.kodex.terminal.requireChunk
 import io.github.stream29.kodex.utils.shellclient.StdoutSlice
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
@@ -23,8 +23,8 @@ public fun CliHandlers.registerCliTerminalFollowCommand(backend: TerminalStore, 
         val terminal = backend.get(ref) ?: rejectBusiness(BusinessErrorCode.SHELL_NOT_REGISTERED)
         inventory.bindEnvironment(currentUser(), EnvironmentId(terminal.environmentId))
             ?: rejectBusiness(BusinessErrorCode.SHELL_NOT_REGISTERED)
-        backend.readOutput(ref, offset, 0u).requireChunk()
-        return CliResult.Stream(backend.streamTerminalFollow(ref, offset))
+        val stream = backend.openFollowOutput(ref, offset)
+        return CliResult.Stream(stream.projectTerminalFollow(ref, offset))
     }
     resumeTerminal = { cursor -> open(parseTerminalRef(cursor.terminalId), cursor.offset) }
     followTerminal = { args ->
@@ -47,7 +47,7 @@ internal data class CliTerminalFollowLine(
     val text: String,
 )
 
-private fun TerminalStore.streamTerminalFollow(
+private fun Flow<EnvironmentTerminalOutputFrame>.projectTerminalFollow(
     ref: EnvironmentTerminalRef,
     startOffset: ULong,
 ): Flow<CliStreamFrame> = flow<CliStreamFrame> {
@@ -55,7 +55,8 @@ private fun TerminalStore.streamTerminalFollow(
     // The store advances by raw bytes; the CLI cursor advances only through rendered code points.
     var pending: ByteArray? = null
     var checkpoint = startOffset
-    followOutput(ref, startOffset).collect { frame ->
+    var finished = false
+    collect { frame ->
         val slice = pending?.let { prefix ->
             frame.slice.copy(head = prefix + frame.slice.head, offset = frame.slice.offset - prefix.size.toULong())
         } ?: frame.slice
@@ -79,6 +80,7 @@ private fun TerminalStore.streamTerminalFollow(
             )
             val text = CliJson.encodeToString(CliTerminalFollowLine.serializer(), line) + "\n"
             if (done) {
+                finished = true
                 emit(CliStreamFrame.TerminalResult(text, "", 0))
             } else {
                 emit(CliStreamFrame.TerminalOutput(text, rendered.nextOffset))
@@ -87,6 +89,9 @@ private fun TerminalStore.streamTerminalFollow(
             emit(CliStreamFrame.TerminalOutput("", rendered.nextOffset))
         }
         checkpoint = rendered.nextOffset
+    }
+    if (!finished) {
+        emit(CliStreamFrame.TerminalResult("", "${BusinessErrorCode.UNAVAILABLE.name}\n", 1))
     }
 }.catch { failure ->
     if (failure is CancellationException || failure !is Exception) throw failure

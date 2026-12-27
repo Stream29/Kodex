@@ -170,7 +170,7 @@ internal val LUA_START_TURN = turnScript("""
     redis.call('DEL', queued)
     redis.call('ZADD', watchdog, deadline, member)
     redis.call('PUBLISH', turnEvents, 'changed')
-    redis.call('PUBLISH', activeTurnsEvents, 'changed')
+    redis.call('PUBLISH', activeTurnsEvents, member)
     return deadline
 """)
 
@@ -194,7 +194,7 @@ internal val LUA_ACQUIRE_PARKED_STOP_LEASE = turnScript("""
     redis.call('DEL', queued)
     redis.call('ZADD', watchdog, deadline, member)
     redis.call('PUBLISH', turnEvents, 'changed')
-    redis.call('PUBLISH', activeTurnsEvents, 'changed')
+    redis.call('PUBLISH', activeTurnsEvents, member)
     return deadline
 """)
 
@@ -283,7 +283,7 @@ internal val LUA_RELEASE_TURN = turnScript("""
       redis.call('DEL', turn)
       disarm()
       redis.call('PUBLISH', turnEvents, 'changed')
-      redis.call('PUBLISH', activeTurnsEvents, 'changed')
+      redis.call('PUBLISH', activeTurnsEvents, member)
       return 'OK_ACTIVE'
     elseif cancelling and ARGV[9] ~= '1' then
       return 'CANCELLING_UNSETTLED'
@@ -297,7 +297,7 @@ internal val LUA_RELEASE_TURN = turnScript("""
       queueWakeup()
     end
     redis.call('PUBLISH', turnEvents, 'changed')
-    redis.call('PUBLISH', activeTurnsEvents, 'changed')
+    redis.call('PUBLISH', activeTurnsEvents, member)
     if cancelling then return 'OK_CANCELLING' end
     return 'OK_ACTIVE'
 """)
@@ -398,7 +398,7 @@ internal val LUA_CLAIM_EXPIRED_WATCHDOG = RedisLuaScript("""
     $CLOCK
     local watchdog, states, claims = KEYS[1], KEYS[2], KEYS[3]
     local activeTurnsEvents = KEYS[4]
-    local evicted = false
+    local evictedMembers = {}
     local now = nowMs(ARGV[1])
     local deadline = now + tonumber(ARGV[2])
     local expired = redis.call('ZRANGEBYSCORE', watchdog, '-inf', now, 'LIMIT', 0, ARGV[3])
@@ -411,7 +411,7 @@ internal val LUA_CLAIM_EXPIRED_WATCHDOG = RedisLuaScript("""
       redis.call('ZADD', watchdog, deadline, member)
       redis.call('HSET', claims, member, ARGV[5])
       if previous and firstEviction then
-        evicted = true
+        evictedMembers[#evictedMembers + 1] = member
         local sealedKey = base .. ':sealed_stream'
         local sealedWake = redis.call('HGET', sealedKey, 'wakeupChannel')
         if sealedWake then
@@ -424,7 +424,11 @@ internal val LUA_CLAIM_EXPIRED_WATCHDOG = RedisLuaScript("""
       result[#result + 1] = previous and '1' or '0'
       result[#result + 1] = previous or ''
     end
-    if evicted then redis.call('PUBLISH', activeTurnsEvents, 'changed') end
+    if #evictedMembers > 256 then
+      redis.call('PUBLISH', activeTurnsEvents, '*')
+    elseif #evictedMembers > 0 then
+      redis.call('PUBLISH', activeTurnsEvents, table.concat(evictedMembers, ','))
+    end
     return result
 """.trimIndent())
 
@@ -477,7 +481,7 @@ internal val LUA_CLEAR_DELETED_AGENT_WORK = turnScript("""
     disarm()
     if wasLive then
       redis.call('PUBLISH', turnEvents, 'changed')
-      redis.call('PUBLISH', activeTurnsEvents, 'changed')
+      redis.call('PUBLISH', activeTurnsEvents, member)
     end
     return 1
 """)

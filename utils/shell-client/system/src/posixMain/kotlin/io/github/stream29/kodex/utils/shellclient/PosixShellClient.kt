@@ -306,7 +306,7 @@ private suspend fun startPosixPtyProcess(
             sessionJob = sessionJob,
             scriptObservation = scriptObservation,
             awaitHandoff = awaitHandoff,
-            requireOutputAck = command.requireOutputAck,
+            outputBuffer = command.outputBuffer(sessionScope),
         )
     } catch (failure: Throwable) {
         val pendingHandshake = handshake
@@ -496,12 +496,12 @@ private class PosixPtySession(
     private val sessionJob: CompletableJob,
     private val scriptObservation: ShellScriptObservation?,
     private val awaitHandoff: suspend () -> Unit,
-    requireOutputAck: Boolean = false,
+    outputBuffer: MutableStdoutBuffer,
 ) : StartedShellSession, ManagedShellSession, NativeManagedProcessHandle {
     override val stdout: StdoutBuffer
-        field = MutableStdoutBuffer(scope, requireOutputAck = requireOutputAck)
-    override val exitCode: Deferred<Int>
-        field = CompletableDeferred()
+        field = outputBuffer
+    private val exit = ShellExit(sessionJob, outputBuffer)
+    override val exitCode: Deferred<Int> = exit.code
     override val abnormalDecision: Deferred<NativeProcessTeardownDecision>
         get() = child.abnormalDecision
     private val terminationRequested = CompletableDeferred<Unit>()
@@ -548,6 +548,11 @@ private class PosixPtySession(
                             readerFailure = outputReaderFailure.load(),
                             awaitHandoff = awaitHandoff,
                             awaitScriptHandoff = { scriptObservation?.handoff?.await() },
+                            validateDrain = {
+                                if (stdout is InteractiveStdout && outputReader.isCancelled) {
+                                    ProcessException("PTY output reader was cancelled before drain.")
+                                } else null
+                            },
                         )) {
                             is ManagedNaturalReleaseAdmission.Reject -> {
                                 fail(admission.failure)
@@ -567,7 +572,7 @@ private class PosixPtySession(
                         releaseCleanup.attempt { child.close() }
                         releaseFailure = releaseCleanup.failure
                         val decided = if (child.abnormalDecision.isCompleted) child.abnormalDecision.getCompleted() else null
-                        if (decided != null && (decided.kind == NativeProcessTeardownKind.TimedOut || decided.reason != null)) {
+                        if (decided != null && decided.isFailure) {
                             fail(decided.reason ?: ProcessException("PTY process timed out before natural release."))
                             return@launch
                         }
@@ -575,20 +580,23 @@ private class PosixPtySession(
                             fail(it)
                             return@launch
                         }
-                        sessionJob.ensureActive()
-                        stdout.signalTerminal()
-                        exitCode.complete(outcome.code)
-                        cleanupJob.cancel()
-                        sessionJob.complete()
+                        complete(outcome.code)
                     }
 
                     is ManagedObserveOutcome.Abnormal -> {
                         val decided = outcome.decision
+                        val failure = decided.reason ?: if (decided.kind == NativeProcessTeardownKind.TimedOut) {
+                            ProcessException("PTY process timed out after exit.")
+                        } else null
+                        if (failure != null) {
+                            exit.reject(failure)
+                            stdout.freeze(incomplete = true)
+                        }
                         stdout.releaseOutputBackpressure()
                         terminal.requestClose()
                         stdinWriter.abort(decided.reason ?: processCancellation())
-                        if (decided.kind == NativeProcessTeardownKind.TimedOut || decided.reason != null) {
-                            fail(decided.reason ?: ProcessException("PTY process timed out after exit."))
+                        if (failure != null) {
+                            fail(failure)
                         } else {
                             finishAfterTermination()
                         }
@@ -616,7 +624,7 @@ private class PosixPtySession(
         val code = child.await()
         scriptObservation?.confirmExited()
         val decided = if (child.abnormalDecision.isCompleted) child.abnormalDecision.getCompleted() else null
-        if (decided != null && (decided.kind == NativeProcessTeardownKind.TimedOut || decided.reason != null)) {
+        if (decided != null && decided.isFailure) {
             fail(decided.reason ?: ProcessException("PTY process timed out after exit."))
             return
         }
@@ -628,9 +636,14 @@ private class PosixPtySession(
             fail(it)
             return
         }
-        sessionJob.ensureActive()
-        stdout.signalTerminal()
-        exitCode.complete(code)
+        complete(code)
+    }
+
+    private suspend fun complete(code: Int) {
+        exit.publish(code)?.let {
+            sessionJob.cancel(processCancellation(it))
+            return
+        }
         cleanupJob.cancel()
         sessionJob.complete()
     }
@@ -663,7 +676,11 @@ private class PosixPtySession(
         stdinWriter.close()
     }
 
+    private val NativeProcessTeardownDecision.isFailure: Boolean
+        get() = kind == NativeProcessTeardownKind.TimedOut || reason != null
+
     override fun close() {
+        exit.freezeForClose(child)
         child.claimTermination()
         stdout.releaseOutputBackpressure()
         if (exitCode.isCompleted || !terminationRequested.complete(Unit)) return
@@ -712,14 +729,16 @@ private class PosixPtySession(
     }
 
     private fun fail(failure: Throwable) {
-        if (exitCode.completeExceptionally(failure)) sessionJob.cancel(processCancellation(failure))
+        exit.fail(failure)?.let { sessionJob.cancel(processCancellation(it)) }
     }
 
     private suspend fun releaseAfterSessionEnd() = withContext(NonCancellable) {
         if (!exitCode.isCompleted || exitCode.isCancelled) {
             @OptIn(kotlinx.coroutines.InternalCoroutinesApi::class)
             val cancellation = sessionJob.getCancellationException()
-            exitCode.completeExceptionally(cancellation)
+            exit.reject(cancellation)
+            exit.publish()
+            if (!exitCode.isCancelled) return@withContext
             val primary = exitCode.completedFailure()
             releaseFailure?.let(cleanup::record)
             if (!child.released.isCompleted) {

@@ -283,7 +283,7 @@ private fun PostgresDatabase.terminalRecovery(store: RedisEnvironmentTerminalSto
     root = { owner -> suspendTransaction { lookupRootAgentId(owner) } },
     adjudicate = { ref, dispatchTicket ->
         suspend fun readExit(): DynamicEventBody.TerminalExited? = suspendTransaction {
-            PostgresEventLedger(this, schema).read(DynamicEventId.Exited(ref).encode())?.payload?.body
+            PostgresEventLedger(this).read(DynamicEventId.Exited(ref).encode())?.payload?.body
         } as? DynamicEventBody.TerminalExited
 
         val initialExit = readExit()

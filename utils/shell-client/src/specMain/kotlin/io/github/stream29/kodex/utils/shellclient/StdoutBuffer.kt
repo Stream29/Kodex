@@ -4,6 +4,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.io.Buffer
 import kotlinx.io.readByteArray
 import kotlinx.serialization.Serializable
+import kotlin.time.ComparableTimeMark
 
 /** Fixed default output retention budget (`1 MiB`) for one [StdoutBuffer]. */
 public const val StdoutBufferDefaultQuotaByteCount: Int = 1_024 * 1_024
@@ -80,6 +81,44 @@ public interface StdoutBuffer {
      * Non-suspending and idempotent.
      */
     public fun releaseOutputBackpressure()
+}
+
+/**
+ * Pull-only retention. May outlive the process, including after an I/O failure.
+ * [read] remains a raw byte read; use [snapshot] for UTF-8 and terminal cursor semantics.
+ */
+public interface InteractiveStdout : StdoutBuffer {
+    /** Frozen before exit publication. The first seal wins even when termination races exit. */
+    public val seal: StateFlow<Seal?>
+
+    /**
+     * Attach one retention owner. The first finisher notifies it outside the byte lock before
+     * publishing [seal]. A late attachment receives the frozen result immediately. The handler
+     * must be non-blocking and non-throwing.
+     */
+    public fun onSeal(handler: (Seal) -> Unit)
+
+    /** Detach only this exact handler. A notification already claimed by the finisher may still run. */
+    public fun removeSealHandler(handler: (Seal) -> Unit)
+
+    /** Captures bytes, logical length and seal under one lock. A null slice means offset > total. */
+    public suspend fun snapshot(offset: ULong, limit: UInt): Snapshot
+
+    /** Freeze before an explicit local kill. Does not itself close the process or claim an exit. */
+    public fun freezeForTermination(): Seal
+
+    public class Seal(
+        public val totalByteCount: ULong,
+        public val retainedByteCount: Int,
+        public val incomplete: Boolean,
+        public val sealedAt: ComparableTimeMark,
+    )
+
+    public class Snapshot(
+        public val totalByteCount: ULong,
+        public val slice: StdoutSlice?,
+        public val seal: Seal?,
+    )
 }
 
 /**

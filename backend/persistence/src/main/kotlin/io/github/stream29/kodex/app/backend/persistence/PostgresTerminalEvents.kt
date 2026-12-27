@@ -18,7 +18,7 @@ import io.github.stream29.kodex.eventbus.contract.*
 import io.github.stream29.kodex.eventbus.postgres.*
 import io.github.stream29.kodex.rpc.models.AgentCliHostKey
 import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
-import io.github.stream29.kodex.rpc.models.TerminalLifecycle
+import io.github.stream29.kodex.rpc.models.TerminalCommandLifecycle
 import io.github.stream29.kodex.terminal.*
 import kotlin.time.Duration.Companion.seconds
 import org.jetbrains.exposed.v1.core.eq
@@ -65,18 +65,17 @@ public class PostgresTerminalEvents(
         throw exhausted
     }
 
-    override suspend fun awaitExit(ref: EnvironmentTerminalRef, timeoutSeconds: Long): TerminalLifecycle {
+    override suspend fun awaitExit(ref: EnvironmentTerminalRef, timeoutSeconds: Long): TerminalCommandLifecycle {
         val result = waits.await(listOf(DynamicEventId.Exited(ref)), timeoutSeconds.seconds)
-        if (result is EventOutcome.TimedOut) return TerminalLifecycle.Running
+        if (result is EventOutcome.TimedOut) return TerminalCommandLifecycle.Running
         if (result !is EventOutcome.Occurred) throw TerminalRejected.Local(TerminalReason.UNAVAILABLE)
         val exit = result.decodeBody()
         if (exit == DynamicEventBody.TargetDeleted) throw TerminalRejected.Local(TerminalReason.UNAVAILABLE)
         check(exit is DynamicEventBody.TerminalExited && exit.terminalId == ref)
         return when (exit.status) {
-            StableTerminalExitedEvent.Status.Exited -> TerminalLifecycle.Exited(checkNotNull(exit.exitCode))
-            StableTerminalExitedEvent.Status.Killed -> TerminalLifecycle.Killed
-            StableTerminalExitedEvent.Status.Disconnected ->
-                throw TerminalRejected.Local(TerminalReason.UNAVAILABLE, "Terminal ${ref.value} disconnected; exit status is unknown.")
+            StableTerminalExitedEvent.Status.Exited -> TerminalCommandLifecycle.Exited(checkNotNull(exit.exitCode))
+            StableTerminalExitedEvent.Status.Killed -> TerminalCommandLifecycle.Killed
+            StableTerminalExitedEvent.Status.Disconnected -> TerminalCommandLifecycle.Disconnected
         }
     }
 
@@ -93,7 +92,7 @@ public class PostgresTerminalEvents(
                 select(tenantId).where { environmentId eq event.environmentId }.singleOrNull()?.get(tenantId)
             }?.let(::TenantId) ?: return@suspendTransaction
             if (creator != null && activeAgentOwner(creator, lock = true)?.tenantId != tenant) return@suspendTransaction
-            PostgresEventLedger(this, database.schema, tenant).emit(
+            PostgresEventLedger(this, tenant).emit(
                 DynamicEventId.Exited(event.ref).encode(), payload, pgClockTimestamp(),
             )
         }

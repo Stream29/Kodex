@@ -12,6 +12,7 @@ import io.github.stream29.kodex.auth.TenantStore
 import io.github.stream29.kodex.auth.UserPasswordRecord
 import io.github.stream29.kodex.auth.UserStore
 import io.github.stream29.kodex.auth.requireMemberTransition
+import io.github.stream29.kodex.auth.requireOwnershipTransfer
 import io.github.stream29.kodex.eventbus.contract.DynamicEventId
 import io.github.stream29.kodex.eventbus.contract.parseDynamicEventIdOrNull
 import io.github.stream29.kodex.eventbus.postgres.cancelScheduleJobsInOrder
@@ -69,13 +70,28 @@ internal fun ResultRow.userContext(): UserContext = UserContext(
 )
 
 internal fun activeUser(id: UserId, lock: Boolean = false): UserContext? = with(AuthUsers) {
-    val query = select(userId, tenantId, role).where { (userId eq id.value) and deletingAt.isNull() }
+    val query = select(userId, tenantId, role).where { (userId eq id.value) and isActive() }
     (if (lock) query.forUpdate() else query).singleOrNull()?.userContext()
 }
 
-internal fun lockCaller(caller: UserContext, ownerOnly: Boolean = false): UserContext {
+internal fun JdbcTransaction.lockTenant(tenantId: TenantId, forUpdate: Boolean = false) {
+    val mode = if (forUpdate) "FOR UPDATE" else "FOR SHARE"
+    (connection.connection as Connection).prepareStatement(
+        "SELECT 1 FROM tenants WHERE tenant_id = ? AND deleting_at IS NULL $mode",
+    ).use { stmt ->
+        stmt.setString(1, tenantId.value)
+        stmt.executeQuery().use { rows ->
+            if (!rows.next()) throw AuthRejected(AuthReason.FORBIDDEN)
+        }
+    }
+}
+
+internal fun lockCaller(caller: UserContext, managerOnly: Boolean = false, ownerOnly: Boolean = false): UserContext {
     val current = activeUser(caller.userId, lock = true)
-    if (current != caller || (ownerOnly && current.role != TenantRole.Owner)) throw AuthRejected(AuthReason.FORBIDDEN)
+    if (current != caller ||
+        (managerOnly && !current.role.canManageTenant) ||
+        (ownerOnly && current.role != TenantRole.Owner)
+    ) throw AuthRejected(AuthReason.FORBIDDEN)
     return current
 }
 
@@ -137,7 +153,8 @@ public class PostgresUserTenantStore(
 
     override suspend fun rename(caller: UserContext, name: String) {
         database.suspendTransaction {
-            lockCaller(caller, ownerOnly = true)
+            lockTenant(caller.tenantId, forUpdate = true)
+            lockCaller(caller, managerOnly = true)
             AuthTenants.update({ AuthTenants.tenantId eq caller.tenantId.value }) {
                 it[AuthTenants.name] = name
                 it[updatedAt] = Clock.System.now()
@@ -152,10 +169,11 @@ public class PostgresUserTenantStore(
         }
     }
 
-    private fun lockMembers(caller: UserContext): List<ResultRow> = with(AuthUsers) {
+    private fun lockMembers(caller: UserContext, ownerOnly: Boolean = false): List<ResultRow> = with(AuthUsers) {
         val rows = select(userId, tenantId, role, deletingAt).where { tenantId eq caller.tenantId.value }
             .orderBy(userId).forUpdate().toList()
-        if (caller.role != TenantRole.Owner || rows.none { it[deletingAt] == null && it.userContext() == caller }) {
+        val allowed = if (ownerOnly) caller.role == TenantRole.Owner else caller.role.canManageTenant
+        if (!allowed || rows.none { it[deletingAt] == null && it.userContext() == caller }) {
             throw AuthRejected(AuthReason.FORBIDDEN)
         }
         rows
@@ -165,13 +183,38 @@ public class PostgresUserTenantStore(
 
     override suspend fun changeRole(caller: UserContext, target: UserId, role: TenantRole) {
         database.suspendTransaction {
+            lockTenant(caller.tenantId, forUpdate = false)
             requireMemberTransition(caller, lockMembers(caller).active(), target, role)
             AuthUsers.update({ AuthUsers.userId eq target.value }) { it[AuthUsers.role] = role.name.lowercase() }
         }
         onRevoked(target)
     }
 
+    override suspend fun transferOwnership(caller: UserContext, target: UserId) {
+        database.suspendTransaction {
+            lockTenant(caller.tenantId, forUpdate = true)
+            val active = lockMembers(caller, ownerOnly = true).active()
+            requireOwnershipTransfer(caller, active, target)
+            // Demote the outgoing owner before promoting the target so the partial unique index holds throughout.
+            check(
+                AuthUsers.update({
+                    (AuthUsers.userId eq caller.userId.value) and (AuthUsers.tenantId eq caller.tenantId.value) and
+                        (AuthUsers.role eq "owner") and AuthUsers.deletingAt.isNull()
+                }) { it[role] = "admin" } == 1,
+            )
+            check(
+                AuthUsers.update({
+                    (AuthUsers.userId eq target.value) and (AuthUsers.tenantId eq caller.tenantId.value) and
+                        AuthUsers.deletingAt.isNull()
+                }) { it[role] = "owner" } == 1,
+            )
+        }
+        onRevoked(caller.userId)
+        onRevoked(target)
+    }
+
     override suspend fun beginRemoval(caller: UserContext, target: UserId): RemovalFence = database.suspendTransaction {
+        lockTenant(caller.tenantId, forUpdate = false)
         val members = lockMembers(caller)
         val existing = members.singleOrNull { it[AuthUsers.userId] == target.value }?.get(AuthUsers.deletingAt)
         val timestamp = existing ?: run {
@@ -217,6 +260,15 @@ public class PostgresUserTenantStore(
         jdbc.cancelAwaitTimeouts(agents)
         cancelScheduleJobsInOrder(schedules)
         check(AuthUsers.deleteWhere { match } == 1)
+        insertAdminAuditLogTx(
+            tx = this,
+            sourceIp = "worker",
+            action = "user.delete.finish",
+            targetType = "user",
+            targetId = owner.userId.value,
+            outcome = "succeeded",
+            rawDetail = mapOf("tenantId" to owner.tenantId.value),
+        )
         cleanup
     }
 }

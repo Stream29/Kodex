@@ -24,6 +24,8 @@ spec-api:
     active: true
     forbiddenTestModulePrefixes:
       # Application hosts, executables, and UI renderers.
+      - 'app/admin-backend/'
+      - 'app/admin-web/'
       - 'app/cloud-backend/'
       - 'app/web/'
       - 'app/web/renderer/'

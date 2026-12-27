@@ -43,6 +43,7 @@ public object AgentsTable : Table("agents") {
     public val cwdEnvironment: Column<String> = text("cwd_environment")
     public val cwdPath: Column<String> = text("cwd_path")
     public val providerConfig: Column<AgentProviderConfig> = registerColumn("provider_config", AgentProviderConfigColumnType())
+    public val catalogFrontier: Column<String?> = text("catalog_frontier").nullable()
 
     override val primaryKey: PrimaryKey = PrimaryKey(agentId)
 }

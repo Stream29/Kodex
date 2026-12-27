@@ -618,11 +618,11 @@ public class PostgresOAuthAttemptStore(
                    FROM cloud_oauth_attempts a JOIN users u ON u.tenant_id=a.tenant_id
                      AND u.user_id=COALESCE(a.context_json::jsonb->>'initiator', a.user_id)
                    WHERE a.state=? AND $interactive AND a.status='PENDING' AND a.expires_at > clock_timestamp()
-                     AND u.deleting_at IS NULL AND (a.owner_kind='user' OR u.tenant_role='owner')""", state,
+                     AND u.deleting_at IS NULL AND (a.owner_kind='user' OR u.tenant_role IN ('owner', 'admin'))""", state,
             ) { stmt ->
                 stmt.executeQuery().use { rows ->
                     if (!rows.next()) return@suspendTransaction null
-                    val role = if (rows.getString(5) == "owner") TenantRole.Owner else TenantRole.Member
+                    val role = tenantRole(rows.getString(5))
                     UserContext(UserId(rows.getString(4)), TenantId(rows.getString(2)), role) to
                         resourceOwner(rows.getString(1), rows.getString(2), rows.getString(3))
                 }

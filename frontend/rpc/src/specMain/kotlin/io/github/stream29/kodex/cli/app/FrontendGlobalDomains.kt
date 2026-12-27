@@ -1,5 +1,7 @@
 package io.github.stream29.kodex.cli.app
 
+import io.github.stream29.kodex.app.sessioncatalog.contract.CatalogInvalidation
+import io.github.stream29.kodex.app.sessioncatalog.contract.CatalogInvalidationSource
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupReads
 import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.SidebarSettingsViewModel
 import io.github.stream29.kodex.app.pathpicker.contract.DirectoryPickerViewModel
@@ -14,6 +16,7 @@ import io.github.stream29.kodex.rpc.contract.http.GlobalBusiness
 import io.github.stream29.kodex.rpc.models.OAuthTarget
 import io.github.stream29.kodex.identity.ResourceScope
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 
@@ -31,6 +34,8 @@ public class FrontendGlobalDomains internal constructor(
     public val sessionGroups: SessionGroupReads,
     public val catalogChanges: SharedFlow<Long>,
     public val recentDirectories: RecentDirectoriesRegistry,
+    public val catalogInvalidations: CatalogInvalidationSource? = null,
+    public val tabInvalidations: Flow<Pair<CatalogInvalidation, Long?>>? = null,
 )
 
 public expect suspend fun FrontendApplicationContext.openFrontendGlobalDomains(

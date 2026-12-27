@@ -50,6 +50,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.retryWhen
 import kotlinx.coroutines.withTimeoutOrNull
 import java.net.BindException
@@ -62,6 +63,7 @@ import java.util.concurrent.CompletionException
 import java.util.concurrent.ExecutionException
 
 private const val TURN_ERROR_CHANNEL_CAPACITY: Int = 16
+private const val MAX_ACTIVE_TURN_HINT_KEYS: Int = 256
 
 internal class RedisTurnStoreImpl(
     private val sharedClient: SharedRedisClient,
@@ -277,11 +279,77 @@ internal class RedisTurnStoreImpl(
         return value
     }
 
-    override fun activeAgentInvalidations(): Flow<Unit> = flow {
+    override fun activeAgentInvalidations(): Flow<Unit> = activeAgentIdInvalidations().map { }
+
+    override fun activeAgentIdInvalidations(): Flow<Set<AgentId>?> = flow {
         checkOpen()
-        pubSubBus.withSubscription(keys.activeTurnsChannel, Channel.CONFLATED, BufferOverflow.SUSPEND, until = closed) { events ->
-            emit(Unit)
-            for (event in events) emit(Unit)
+        val accLock = Any()
+        val pendingIds = LinkedHashSet<AgentId>()
+        var overflow = false
+        val wake = Channel<Unit>(Channel.CONFLATED)
+
+        fun recordOverflow() {
+            synchronized(accLock) {
+                pendingIds.clear()
+                overflow = true
+            }
+            wake.trySend(Unit)
+        }
+
+        fun recordPayload(payload: String) {
+            if (payload.isEmpty() || payload == "*") {
+                recordOverflow()
+                return
+            }
+            var bad = false
+            synchronized(accLock) {
+                if (overflow) return@synchronized
+                for (token in payload.split(',')) {
+                    val value = token.toIntOrNull()
+                    if (value == null || value < 0) {
+                        bad = true
+                        break
+                    }
+                    pendingIds.add(AgentId(value))
+                    if (pendingIds.size > MAX_ACTIVE_TURN_HINT_KEYS) {
+                        bad = true
+                        break
+                    }
+                }
+                if (bad) {
+                    pendingIds.clear()
+                    overflow = true
+                }
+            }
+            wake.trySend(Unit)
+        }
+
+        pubSubBus.withSubscription(
+            channelName = keys.activeTurnsChannel,
+            onEvent = { event ->
+                when (event) {
+                    is RedisPubSubEvent.Message -> recordPayload(event.payload)
+                    RedisPubSubEvent.Reconnected -> recordOverflow()
+                }
+            },
+            onClose = { wake.close() },
+            until = closed,
+        ) {
+            emit(null)
+            for (ignored in wake) {
+                val batch: Set<AgentId>? = synchronized(accLock) {
+                    when {
+                        overflow -> {
+                            overflow = false
+                            pendingIds.clear()
+                            null
+                        }
+                        pendingIds.isEmpty() -> return@synchronized emptySet()
+                        else -> LinkedHashSet(pendingIds).also { pendingIds.clear() }
+                    }
+                }
+                if (batch == null || batch.isNotEmpty()) emit(batch)
+            }
         }
     }.retryWhen { cause, attempt ->
         currentCoroutineContext().ensureActive()

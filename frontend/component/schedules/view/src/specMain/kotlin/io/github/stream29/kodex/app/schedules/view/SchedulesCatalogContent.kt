@@ -3,12 +3,20 @@ package io.github.stream29.kodex.app.schedules.view
 import io.github.stream29.kodex.app.sessioncatalog.contract.*
 import androidx.compose.runtime.Composable
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.app.schedules.ScheduleDialogState
 import io.github.stream29.kodex.app.schedules.ScheduleSessionGroup
 import io.github.stream29.kodex.app.schedules.SchedulesCatalogState
 import io.github.stream29.kodex.app.schedules.SchedulesCatalogViewModel
 
 @Composable
 public expect fun ScheduleMessageInput(message: String, enabled: Boolean, onChange: (String) -> Unit)
+
+@Composable
+public expect fun ScheduleDialogActions(
+    state: ScheduleDialogState,
+    onDismiss: () -> Unit,
+    onSubmit: () -> Unit,
+)
 
 /** Shared command wiring; Session actions never use Schedule IDs or raw numeric session IDs. */
 public interface SchedulesCatalogActions {

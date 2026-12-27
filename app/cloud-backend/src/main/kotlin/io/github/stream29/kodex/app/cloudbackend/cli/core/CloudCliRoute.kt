@@ -18,6 +18,7 @@ import io.github.stream29.kodex.app.cloudbackend.translateAuthRejection
 import io.github.stream29.kodex.app.cloudbackend.withClientDisconnectCancellation
 import io.github.stream29.kodex.auth.CallerIdentity
 import io.github.stream29.kodex.identity.userContextElement
+import io.github.stream29.kodex.terminal.TerminalCallerVerifier
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.BusinessRejected
 import io.github.stream29.kodex.backend.http.BusinessSseKeepalive
@@ -211,7 +212,12 @@ internal fun Route.installCloudCliRoute(
                     )
                 }
                 return@post drain.serve(call) {
-                    withContext(userContextElement(identity.user)) {
+                    val verifyCaller = TerminalCallerVerifier {
+                        if (!translateAuthRejection { identity.credential.verify() }) {
+                            rejectBusiness(BusinessErrorCode.UNAUTHENTICATED)
+                        }
+                    }
+                    withContext(userContextElement(identity.user) + verifyCaller) {
                         call.executeCli(context, execute, drain.draining, sseWriteTimeout, sseKeepaliveInterval)
                     }
                 }

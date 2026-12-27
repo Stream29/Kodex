@@ -13,6 +13,7 @@ import androidx.compose.foundation.MutatePriority
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -42,8 +43,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.LayoutDirection
 import io.github.stream29.kodex.app.sessiontabbar.contract.*
-import io.github.stream29.kodex.app.settings.contract.SettingsIdentity
-import io.github.stream29.kodex.cli.settings.SettingsScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
@@ -53,16 +52,13 @@ import kotlinx.coroutines.launch
 
 @Composable
 internal fun WorkspaceTopBar(
-    identity: SettingsIdentity,
-    signOut: BrowserSignOutAction?,
-    onOpenSettings: (SettingsScope) -> Unit,
+    onOpenSettings: () -> Unit,
     tabs: @Composable (Dp) -> Unit,
 ) {
     Column(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surfaceContainer)
         .semantics { contentDescription = "Workspace top bar" }) {
         BoxWithConstraints(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp)) {
-            val showTitle = maxWidth >= 520.dp
-            val accountWidth = minOf(maxWidth * 0.48f, 260.dp)
+            val showTitle = maxWidth >= 372.dp
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
                 if (showTitle) {
                     Text(
@@ -74,7 +70,10 @@ internal fun WorkspaceTopBar(
                     )
                 }
                 BoxWithConstraints(Modifier.weight(1f)) { tabs(minOf(maxWidth, MaximumTabWidth)) }
-                WorkspaceAccountMenu(identity, signOut, onOpenSettings, Modifier.widthIn(max = accountWidth))
+                SettingsEntry(
+                    onOpenSettings,
+                    Modifier.sceneFocusAnchor().semantics { contentDescription = "Global settings" },
+                )
             }
         }
         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f))
@@ -277,41 +276,52 @@ private class ComposeSessionTabBarRenderer(
                 },
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            CompactTextButton(
-                onClick = onSelect,
-                interactionSource = interaction,
-                colors = ButtonDefaults.textButtonColors(
-                    containerColor = when {
-                        selected -> colors.secondaryContainer
-                        hovered -> colors.onSurface.copy(alpha = 0.08f)
-                        else -> Color.Transparent
-                    },
-                    contentColor = when {
-                        selected -> colors.onSecondaryContainer
-                        hovered -> colors.onSurface
-                        else -> colors.onSurfaceVariant
-                    },
-                ),
-                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                modifier = Modifier.widthIn(max = (tabMaximum - closeWidth).coerceAtLeast(0.dp)).focusRequester(focus)
-                    .semantics {
-                        this[SemanticsProperties.ContentDescription] = listOf(label, "Session tab: ${tab.identity.value}")
-                        role = Role.Tab
-                        this.selected = selected
-                        stateDescription = when (summary?.displayRunning) { true -> "Running"; false -> "Idle"; null -> "Unknown" }
-                    },
-            ) {
-                if (running) {
-                    RunningSpinner()
-                    Spacer(Modifier.width(5.dp))
+            Box(Modifier.widthIn(max = (tabMaximum - closeWidth).coerceAtLeast(0.dp))) {
+                CompactTextButton(
+                    onClick = onSelect,
+                    interactionSource = interaction,
+                    colors = ButtonDefaults.textButtonColors(
+                        containerColor = when {
+                            selected -> colors.secondaryContainer
+                            hovered -> colors.onSurface.copy(alpha = 0.08f)
+                            else -> Color.Transparent
+                        },
+                        contentColor = when {
+                            selected -> colors.onSecondaryContainer
+                            hovered -> colors.onSurface
+                            else -> colors.onSurfaceVariant
+                        },
+                    ),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                    modifier = Modifier.focusRequester(focus)
+                        .semantics {
+                            this[SemanticsProperties.ContentDescription] = listOf(label, "Session tab: ${tab.identity.value}")
+                            role = Role.Tab
+                            this.selected = selected
+                            stateDescription = when (summary?.displayRunning) { true -> "Running"; false -> "Idle"; null -> "Unknown" }
+                        },
+                ) {
+                    if (running) {
+                        RunningSpinner()
+                        Spacer(Modifier.width(5.dp))
+                    }
+                    Text(
+                        label,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = if (selected) FontWeight.Medium else FontWeight.Normal,
+                    )
                 }
-                Text(
-                    label,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    style = MaterialTheme.typography.labelLarge,
-                    fontWeight = if (selected) FontWeight.Medium else FontWeight.Normal,
-                )
+                if (selected) {
+                    Box(
+                        Modifier
+                            .align(Alignment.BottomCenter)
+                            .width(20.dp)
+                            .height(3.dp)
+                            .background(colors.primary, RoundedCornerShape(2.dp)),
+                    )
+                }
             }
             CompactTextButton(
                 onClick = onClose,

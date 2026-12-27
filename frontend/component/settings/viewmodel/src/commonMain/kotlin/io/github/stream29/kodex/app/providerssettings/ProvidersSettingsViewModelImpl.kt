@@ -27,6 +27,8 @@ import io.github.stream29.kodex.app.usagereset.contract.UsageResetDependencies
 import io.github.stream29.kodex.app.usagereset.contract.UsageResetViewModel
 import io.github.stream29.kodex.app.usagereset.createUsageResetViewModel
 import io.github.stream29.kodex.backend.http.BusinessCallException
+import io.github.stream29.kodex.backend.http.BusinessCallFailure
+import io.github.stream29.kodex.backend.http.BusinessEffect
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.env.protocol.ConnectionGeneration
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
@@ -85,6 +87,7 @@ private class DefaultProvidersSettingsViewModel(
     private val providerScope get() = context.writeScope.takeIf { context.tab == ResourcesTab.Providers }
     private val acpScope get() = context.writeScope.takeIf { context.tab == ResourcesTab.Acp }
     private var nextToken: Long = 1L
+    private var inlineUpdateToken = 0L
     private var nextConnectionTestEpoch = 0L
     private val connectionTestTrackers = mutableMapOf<String, ConnectionTestTracker>()
     private var nextCatalogRefreshEpoch = 0L
@@ -156,7 +159,7 @@ private class DefaultProvidersSettingsViewModel(
             val provider = entry.provider
             if (providerScope != null && !provider.readOnly) entry else entry.copy(provider = provider.copy(
                 readOnly = true, baseUrl = null, apiKeyMasked = null, accountId = null, email = null,
-                planType = null, lastError = null, lastRefreshAt = null, generation = 0,
+                planType = null, lastError = null, lastRefreshAt = null,
             ))
         }
         val platformLabels = if (context.owner is ResourceOwner.Tenant) {
@@ -186,7 +189,7 @@ private class DefaultProvidersSettingsViewModel(
             route = nextRoute,
             returnFocusProviderId = if (detailDeleted) null else nextReturnFocus,
             detailUsage = if (detailDeleted) SettingsAccountUsageState.Unavailable else current.detailUsage,
-            detailUpdating = if (detailDeleted) false else current.detailUpdating,
+            detailUpdating = current.detailUpdating && detailProvider?.readOnly == false,
             detailError = if (detailDeleted) null else current.detailError,
             showAllEffectiveModels = if (detailDeleted) false else current.showAllEffectiveModels,
             dialog = nextDialog,
@@ -241,6 +244,7 @@ private class DefaultProvidersSettingsViewModel(
         acpCatalogEpoch++
         mutableState.value = mutableState.value.copy(
             dialog = ProvidersDialog.Hidden,
+            detailUpdating = false,
             acpClientsLoading = false,
             detailUsage = SettingsAccountUsageState.Unavailable,
             returnFocusProviderId = null,
@@ -437,86 +441,6 @@ private class DefaultProvidersSettingsViewModel(
     private inline fun <reified D : ProvidersDialog> admissibleDialog(token: Long): D? =
         admissibleDialogOrNull(token) as? D
 
-    override fun reloadDialog(token: Long) {
-        if (!active) return
-        when (mutableState.value.dialog) {
-            is ProvidersDialog.EditConnection -> {
-                val current = admissibleDialog<ProvidersDialog.EditConnection>(token) ?: return
-                if (!current.generationConflict) return
-                val provider = providerForReload(current.providerId, current.expectedGeneration, current.token) ?: return
-                mutableState.value = mutableState.value.copy(
-                    dialog = current.copy(
-                        expectedGeneration = provider.generation,
-                        draft = provider.toConnectionDraft(),
-                        saving = false,
-                        error = null,
-                        generationConflict = false,
-                    ),
-                )
-            }
-            is ProvidersDialog.EditImageModel -> {
-                val current = admissibleDialog<ProvidersDialog.EditImageModel>(token) ?: return
-                if (!current.generationConflict) return
-                val provider = providerForReload(current.providerId, current.expectedGeneration, current.token) ?: return
-                mutableState.value = mutableState.value.copy(
-                    dialog = current.copy(
-                        expectedGeneration = provider.generation,
-                        imageModel = provider.imageModel.orEmpty(),
-                        saving = false,
-                        error = null,
-                        generationConflict = false,
-                    ),
-                )
-            }
-            is ProvidersDialog.EditRule -> {
-                val current = admissibleDialog<ProvidersDialog.EditRule>(token) ?: return
-                if (!current.generationConflict) return
-                val provider = providerForReload(current.providerId, current.expectedGeneration, current.token) ?: return
-                val ruleIndex = current.ruleIndex
-                if (ruleIndex != null && ruleIndex !in provider.modelOverrides.indices) {
-                    mutableState.value = mutableState.value.copy(
-                        dialog = ProvidersDialog.Hidden,
-                        detailError = "Override rule was removed elsewhere.",
-                    )
-                    return
-                }
-                val nextDialog = if (ruleIndex == null) {
-                    current.copy(
-                        expectedGeneration = provider.generation,
-                        baseRules = provider.modelOverrides,
-                        saving = false,
-                        error = null,
-                        generationConflict = false,
-                    )
-                } else {
-                    current.copy(
-                        expectedGeneration = provider.generation,
-                        baseRules = provider.modelOverrides,
-                        draft = provider.modelOverrides[ruleIndex].toRuleDraft(),
-                        saving = false,
-                        error = null,
-                        generationConflict = false,
-                    )
-                }
-                mutableState.value = mutableState.value.copy(dialog = nextDialog)
-            }
-            is ProvidersDialog.AddExtraModel -> {
-                val current = admissibleDialog<ProvidersDialog.AddExtraModel>(token) ?: return
-                if (!current.generationConflict) return
-                val provider = providerForReload(current.providerId, current.expectedGeneration, current.token) ?: return
-                mutableState.value = mutableState.value.copy(
-                    dialog = current.copy(
-                        expectedGeneration = provider.generation,
-                        saving = false,
-                        error = null,
-                        generationConflict = false,
-                    ),
-                )
-            }
-            else -> Unit
-        }
-    }
-
     override fun dismissDetailError() {
         if (!active) return
         mutableState.value = mutableState.value.copy(detailError = null)
@@ -608,7 +532,6 @@ private class DefaultProvidersSettingsViewModel(
                         scope = targetScope,
                         protocol = draft.protocol,
                         id = null,
-                        expectedGeneration = null,
                         label = label,
                         baseUrl = baseUrl,
                         apiKey = apiKey,
@@ -644,8 +567,7 @@ private class DefaultProvidersSettingsViewModel(
             dialog = ProvidersDialog.EditConnection(
                 token = token,
                 providerId = provider.id,
-                expectedGeneration = provider.generation,
-                draft = provider.toConnectionDraft(),
+                original = provider.toConnectionDraft(),
             ),
         )
     }
@@ -672,7 +594,7 @@ private class DefaultProvidersSettingsViewModel(
                 showProviderUpdateError(token, "Base URL is required.")
                 return
             }
-            trimmed
+            trimmed.takeUnless { it == current.original.baseUrl.trim() }
         } else {
             null
         }
@@ -681,29 +603,27 @@ private class DefaultProvidersSettingsViewModel(
         } else {
             null
         }
-        val providerId = current.providerId
+        val changedLabel = label.takeUnless { it == current.original.label.trim() }
+        val geminiStore = draft.geminiStore.takeIf {
+            draft.protocol == ProviderProtocol.GeminiInteractions && it != current.original.geminiStore
+        }
+        if (changedLabel == null && baseUrl == null && apiKey == null && geminiStore == null) {
+            closeDialogIfCurrent(token)
+            return
+        }
         submitProviderUpdate(
             token = token,
             fallbackError = "Could not update connection settings.",
             buildRequest = {
                 UpdateProviderRequest(
-                    id = providerId,
-                    expectedGeneration = current.expectedGeneration,
-                    label = label,
+                    id = current.providerId,
+                    label = changedLabel,
                     baseUrl = baseUrl,
                     apiKey = apiKey,
-                    geminiStore = draft.geminiStore.takeIf { draft.protocol == ProviderProtocol.GeminiInteractions },
+                    geminiStore = geminiStore,
                 )
             },
-            onSuccess = { _ ->
-                val nextDialog = if (currentDialogToken() == token) ProvidersDialog.Hidden else mutableState.value.dialog
-                mutableState.value = mutableState.value.copy(
-                    dialog = nextDialog,
-                    testStates = removeConnectionTest(providerId),
-                    catalogRefreshStates = if (draft.protocol.isApiKey) removeCatalogRefresh(providerId)
-                    else mutableState.value.catalogRefreshStates,
-                )
-            },
+            onSuccess = { closeDialogIfCurrent(token) },
         )
     }
 
@@ -717,7 +637,6 @@ private class DefaultProvidersSettingsViewModel(
             dialog = ProvidersDialog.EditImageModel(
                 token = token,
                 providerId = provider.id,
-                expectedGeneration = provider.generation,
                 imageModel = provider.imageModel.orEmpty(),
             ),
         )
@@ -739,7 +658,6 @@ private class DefaultProvidersSettingsViewModel(
             buildRequest = {
                 UpdateProviderRequest(
                     id = current.providerId,
-                    expectedGeneration = current.expectedGeneration,
                     imageModel = ProviderImageModelPatch(normalized),
                 )
             },
@@ -747,7 +665,7 @@ private class DefaultProvidersSettingsViewModel(
         )
     }
 
-    // --- Cloud Providers: Instant CAS Controls ---
+    // --- Cloud Providers: Immediate updates ---
 
     override fun toggleProviderCapability(providerId: String, capability: ProviderCapability, enabled: Boolean) {
         if (!active) return
@@ -767,7 +685,6 @@ private class DefaultProvidersSettingsViewModel(
             providerId = providerId,
             request = UpdateProviderRequest(
                 id = providerId,
-                expectedGeneration = provider.generation,
                 capabilities = next,
             ),
             fallbackError = "Could not update provider capabilities.",
@@ -798,7 +715,6 @@ private class DefaultProvidersSettingsViewModel(
             providerId = providerId,
             request = UpdateProviderRequest(
                 id = providerId,
-                expectedGeneration = provider.generation,
                 compactionStrategy = strategy,
             ),
             fallbackError = "Could not update compaction strategy.",
@@ -816,7 +732,6 @@ private class DefaultProvidersSettingsViewModel(
             dialog = ProvidersDialog.AddExtraModel(
                 token = token,
                 providerId = provider.id,
-                expectedGeneration = provider.generation,
                 modelId = "",
             ),
         )
@@ -852,7 +767,6 @@ private class DefaultProvidersSettingsViewModel(
                 }
                 UpdateProviderRequest(
                     id = current.providerId,
-                    expectedGeneration = current.expectedGeneration,
                     extraModelIds = nextIds,
                 )
             },
@@ -869,7 +783,6 @@ private class DefaultProvidersSettingsViewModel(
             providerId = providerId,
             request = UpdateProviderRequest(
                 id = providerId,
-                expectedGeneration = provider.generation,
                 extraModelIds = nextIds,
             ),
             fallbackError = "Could not remove extra model ID.",
@@ -885,7 +798,6 @@ private class DefaultProvidersSettingsViewModel(
             dialog = ProvidersDialog.EditRule(
                 token = token,
                 providerId = provider.id,
-                expectedGeneration = provider.generation,
                 baseRules = provider.modelOverrides,
                 ruleIndex = null,
                 draft = RuleDraft(),
@@ -904,7 +816,6 @@ private class DefaultProvidersSettingsViewModel(
             dialog = ProvidersDialog.EditRule(
                 token = token,
                 providerId = provider.id,
-                expectedGeneration = provider.generation,
                 baseRules = rules,
                 ruleIndex = ruleIndex,
                 draft = rule.toRuleDraft(),
@@ -937,7 +848,6 @@ private class DefaultProvidersSettingsViewModel(
             buildRequest = {
                 UpdateProviderRequest(
                     id = current.providerId,
-                    expectedGeneration = current.expectedGeneration,
                     modelOverrides = nextRules,
                 )
             },
@@ -968,7 +878,6 @@ private class DefaultProvidersSettingsViewModel(
             buildRequest = {
                 UpdateProviderRequest(
                     id = current.providerId,
-                    expectedGeneration = current.expectedGeneration,
                     modelOverrides = nextRules,
                 )
             },
@@ -977,12 +886,10 @@ private class DefaultProvidersSettingsViewModel(
                 if (after != null && after.token == token) {
                     val nextDialog = if (targetIndex in updated.modelOverrides.indices) {
                         after.copy(
-                            expectedGeneration = updated.generation,
                             baseRules = updated.modelOverrides,
                             ruleIndex = targetIndex,
                             saving = false,
                             error = null,
-                            generationConflict = false,
                         )
                     } else {
                         ProvidersDialog.Hidden
@@ -1007,7 +914,6 @@ private class DefaultProvidersSettingsViewModel(
             buildRequest = {
                 UpdateProviderRequest(
                     id = current.providerId,
-                    expectedGeneration = current.expectedGeneration,
                     modelOverrides = nextRules,
                 )
             },
@@ -1023,7 +929,6 @@ private class DefaultProvidersSettingsViewModel(
         val provider = findProvider(providerId) ?: return
         val tracker = ConnectionTestTracker(
             epoch = ++nextConnectionTestEpoch,
-            generation = provider.generation,
             connection = provider.catalogConnection(),
         )
         connectionTestTrackers[providerId] = tracker
@@ -1031,6 +936,7 @@ private class DefaultProvidersSettingsViewModel(
             testStates = mutableState.value.testStates + (providerId to ProviderConnectionTestState.Testing),
         )
         scope.launch {
+            if (!isCurrentConnectionTest(providerId, tracker)) return@launch
             try {
                 val result = dataSource.testProviderConnection(providerId, targetScope)
                 if (!isCurrentConnectionTest(providerId, tracker)) return@launch
@@ -1063,8 +969,7 @@ private class DefaultProvidersSettingsViewModel(
     private fun isCurrentConnectionTest(providerId: String, tracker: ConnectionTestTracker): Boolean {
         if (!active || connectionTestTrackers[providerId] != tracker) return false
         val current = findProvider(providerId) ?: return false
-        return current.generation == tracker.generation &&
-            current.catalogConnection() == tracker.connection
+        return current.catalogConnection() == tracker.connection
     }
 
     private fun removeConnectionTest(
@@ -1080,16 +985,17 @@ private class DefaultProvidersSettingsViewModel(
         catalogs: List<ProviderCatalogEntry>,
     ): Map<String, ProviderConnectionTestState> {
         if (current.testStates.isEmpty() && connectionTestTrackers.isEmpty()) return current.testStates
+        val previous = current.providerCatalogs.associateBy { it.provider.id }
         val byId = catalogs.associateBy { it.provider.id }
         var retained = current.testStates
         val trackedIds = (current.testStates.keys + connectionTestTrackers.keys).toList()
         for (id in trackedIds) {
-            val nextProvider = byId[id]?.provider
+            val before = previous[id]
+            val next = byId[id]
             val tracker = connectionTestTrackers[id]
-            val valid = nextProvider != null &&
-                tracker != null &&
-                nextProvider.generation == tracker.generation &&
-                nextProvider.catalogConnection() == tracker.connection
+            val valid = before != null && next != null && !next.provider.readOnly &&
+                next.provider.catalogConnection() == tracker?.connection &&
+                !next.catalogStatus.wasResetFrom(before.catalogStatus)
             if (!valid) {
                 retained = removeConnectionTest(id, retained)
             }
@@ -1640,6 +1546,7 @@ private class DefaultProvidersSettingsViewModel(
             dialog = ProvidersDialog.Hidden,
             testStates = emptyMap(),
             catalogRefreshStates = emptyMap(),
+            detailUpdating = false,
             detailUsage = SettingsAccountUsageState.Unavailable,
             acpClientUsage = null,
             closed = true,
@@ -1690,36 +1597,29 @@ private class DefaultProvidersSettingsViewModel(
         fallbackError: String,
     ) {
         val targetScope = providerScope ?: return
-        val isCurrentDetail = (mutableState.value.route as? ProvidersRoute.ProviderDetail)?.providerId == providerId
-        if (isCurrentDetail) {
-            mutableState.value = mutableState.value.copy(detailUpdating = true, detailError = null)
+        val origin = context
+        val detail = ProvidersRoute.ProviderDetail(providerId)
+        if (mutableState.value.route != detail) return
+        val scoped = request.copy(scope = targetScope)
+        val token = nextToken++
+        inlineUpdateToken = token
+        mutableState.value = mutableState.value.copy(detailUpdating = true, detailError = null)
+        fun current(): Boolean = active && context === origin && inlineUpdateToken == token &&
+            mutableState.value.detailUpdating && mutableState.value.route == detail
+        fun settle(error: String?) {
+            if (current()) mutableState.value = mutableState.value.copy(detailUpdating = false, detailError = error)
         }
         scope.launch {
+            if (!current()) return@launch
             try {
-                dataSource.updateProvider(request.copy(scope = targetScope))
-                ensureActive()
-                if (!active) return@launch
-                if ((mutableState.value.route as? ProvidersRoute.ProviderDetail)?.providerId == providerId) {
-                    mutableState.value = mutableState.value.copy(detailUpdating = false, detailError = null)
-                }
-            } catch (cancelled: CancellationException) {
-                throw cancelled
+                dataSource.updateProvider(scoped)
             } catch (failure: Throwable) {
-                if (active && (mutableState.value.route as? ProvidersRoute.ProviderDetail)?.providerId == providerId) {
-                    val message = if (failure.isProviderGenerationConflict()) {
-                        ProviderGenerationConflictMessage
-                    } else {
-                        failure.diagnosticMessage(fallbackError)
-                    }
-                    mutableState.value = mutableState.value.copy(
-                        detailUpdating = false,
-                        detailError = message,
-                    )
-                }
-                if (!failure.isProviderGenerationConflict()) {
-                    dataSource.reportFailure(failure)
-                }
+                settle(if (failure.updateNotApplied()) failure.diagnosticMessage(fallbackError) else UnconfirmedProviderUpdate)
+                if (failure is CancellationException) throw failure
+                dataSource.reportFailure(failure)
+                return@launch
             }
+            settle(null)
         }
     }
 
@@ -1729,58 +1629,55 @@ private class DefaultProvidersSettingsViewModel(
         buildRequest: () -> UpdateProviderRequest,
         onSuccess: (ProviderSummary) -> Unit,
     ) {
+        val targetScope = providerScope ?: return
+        val origin = context
         val request = try {
-            buildRequest()
+            buildRequest().copy(scope = targetScope)
         } catch (invalid: IllegalArgumentException) {
             showProviderUpdateError(token, invalid.message ?: "Invalid provider update.")
             return
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: Throwable) {
-            handleProviderUpdateFailure(token, failure, fallbackError)
+            showProviderUpdateError(token, failure.diagnosticMessage(fallbackError))
+            dataSource.reportFailure(failure)
             return
         }
-        val targetScope = providerScope ?: return
-        findProvider(request.id) ?: return
-        updateProviderEditDialog(token) { it.copy(saving = true, error = null) }
-        scope.launch {
-            try {
-                val updated = dataSource.updateProvider(request.copy(scope = targetScope))
-                ensureActive()
-                if (!active) return@launch
-                onSuccess(updated)
-            } catch (cancelled: CancellationException) {
-                if (active) {
-                    updateProviderEditDialog(token) { it.copy(saving = false) }
-                }
-                throw cancelled
-            } catch (failure: Throwable) {
-                handleProviderUpdateFailure(token, failure, fallbackError)
-            }
+        val provider = findProvider(request.id) ?: return
+        val connectionEdit = mutableState.value.dialog is ProvidersDialog.EditConnection
+        fun current(): Boolean = active && context === origin && currentDialogToken() == token &&
+            mutableState.value.route == ProvidersRoute.ProviderDetail(request.id)
+        fun clearConnectionFeedback() {
+            // The write can outlive the dialog, but feedback belongs to this resource context only.
+            if (!connectionEdit || !active || context !== origin) return
+            mutableState.value = mutableState.value.copy(
+                testStates = removeConnectionTest(request.id),
+                catalogRefreshStates = if (provider.protocol.isApiKey) removeCatalogRefresh(request.id)
+                else mutableState.value.catalogRefreshStates,
+            )
         }
-    }
-
-    private fun handleProviderUpdateFailure(
-        token: Long,
-        failure: Throwable,
-        fallbackError: String,
-    ) {
-        if (failure.isProviderGenerationConflict()) {
-            if (active) {
-                updateProviderEditDialog(token) {
-                    it.copy(
-                        saving = false,
-                        error = ProviderGenerationConflictMessage,
-                        generationConflict = true,
+        if (!current()) return
+        updateProviderEditDialog(token, saving = true, error = null)
+        scope.launch {
+            if (!current()) return@launch
+            val updated = try {
+                dataSource.updateProvider(request)
+            } catch (failure: Throwable) {
+                if (failure.updateNotApplied()) {
+                    if (current()) showProviderUpdateError(token, failure.diagnosticMessage(fallbackError))
+                } else {
+                    clearConnectionFeedback()
+                    if (current()) mutableState.value = mutableState.value.copy(
+                        dialog = ProvidersDialog.Hidden, detailError = UnconfirmedProviderUpdate,
                     )
                 }
+                if (failure is CancellationException) throw failure
+                dataSource.reportFailure(failure)
+                return@launch
             }
-            return
+            clearConnectionFeedback()
+            if (current()) onSuccess(updated)
         }
-        if (active) {
-            showProviderUpdateError(token, failure.diagnosticMessage(fallbackError))
-        }
-        dataSource.reportFailure(failure)
     }
 
     private fun startUsageObservation(state: ProvidersSettingsState, next: OAuthUsageObservation?) {
@@ -1876,7 +1773,7 @@ private class DefaultProvidersSettingsViewModel(
     }
 
     private fun showProviderUpdateError(token: Long, message: String) {
-        updateProviderEditDialog(token) { it.copy(saving = false, error = message) }
+        updateProviderEditDialog(token, saving = false, error = message)
     }
 
     private fun closeDialogIfCurrent(token: Long) {
@@ -1885,63 +1782,15 @@ private class DefaultProvidersSettingsViewModel(
         }
     }
 
-    private fun providerForReload(
-        providerId: String,
-        expectedGeneration: Long,
-        token: Long,
-    ): ProviderSummary? {
-        val provider = findProvider(providerId) ?: run {
-            navigateToOverview()
-            return null
-        }
-        if (provider.generation <= expectedGeneration) {
-            updateProviderEditDialog(token) {
-                it.copy(error = ProviderReloadWaitingMessage, generationConflict = true)
-            }
-            return null
-        }
-        return provider
-    }
-
-    private fun updateProviderEditDialog(
-        token: Long,
-        transform: (ProviderEditDialogState) -> ProviderEditDialogState,
-    ) {
+    private fun updateProviderEditDialog(token: Long, saving: Boolean, error: String?) {
+        if (currentDialogToken() != token) return
         val next = when (val current = mutableState.value.dialog) {
-            is ProvidersDialog.EditConnection -> if (current.token == token) {
-                val state = transform(ProviderEditDialogState(current.saving, current.error, current.generationConflict))
-                current.copy(
-                    saving = state.saving,
-                    error = state.error,
-                    generationConflict = state.generationConflict,
-                )
-            } else null
-            is ProvidersDialog.EditImageModel -> if (current.token == token) {
-                val state = transform(ProviderEditDialogState(current.saving, current.error, current.generationConflict))
-                current.copy(
-                    saving = state.saving,
-                    error = state.error,
-                    generationConflict = state.generationConflict,
-                )
-            } else null
-            is ProvidersDialog.EditRule -> if (current.token == token) {
-                val state = transform(ProviderEditDialogState(current.saving, current.error, current.generationConflict))
-                current.copy(
-                    saving = state.saving,
-                    error = state.error,
-                    generationConflict = state.generationConflict,
-                )
-            } else null
-            is ProvidersDialog.AddExtraModel -> if (current.token == token) {
-                val state = transform(ProviderEditDialogState(current.saving, current.error, current.generationConflict))
-                current.copy(
-                    saving = state.saving,
-                    error = state.error,
-                    generationConflict = state.generationConflict,
-                )
-            } else null
-            else -> null
-        } ?: return
+            is ProvidersDialog.EditConnection -> current.copy(saving = saving, error = error)
+            is ProvidersDialog.EditImageModel -> current.copy(saving = saving, error = error)
+            is ProvidersDialog.EditRule -> current.copy(saving = saving, error = error)
+            is ProvidersDialog.AddExtraModel -> current.copy(saving = saving, error = error)
+            else -> return
+        }
         mutableState.value = mutableState.value.copy(dialog = next)
     }
 
@@ -1964,14 +1813,8 @@ private class DefaultProvidersSettingsViewModel(
     }
 }
 
-private data class ProviderEditDialogState(
-    val saving: Boolean,
-    val error: String?,
-    val generationConflict: Boolean,
-)
-
-private const val ProviderReloadWaitingMessage: String =
-    "Waiting for the latest provider snapshot. Try reloading again."
+private const val UnconfirmedProviderUpdate =
+    "The update may have been applied. Check the current settings before editing again."
 
 private fun ProvidersDialog.targetProviderId(): String? = when (this) {
     is ProvidersDialog.EditConnection -> providerId
@@ -2067,17 +1910,12 @@ private fun buildCompactionStrategy(
     CompactionStrategyKind.Disabled -> ProviderCompactionStrategy.Disabled
 }
 
-private fun Throwable.isProviderGenerationConflict(): Boolean {
-    var current: Throwable? = this
-    var depth = 0
-    while (current != null && depth++ < 8) {
-        if (current is BusinessCallException && current.reportedError?.code == BusinessErrorCode.PROVIDER_GENERATION_CONFLICT) {
-            return true
-        }
-        current = current.cause
+private fun Throwable.updateNotApplied(): Boolean =
+    when (val result = (this as? BusinessCallException)?.failure) {
+        BusinessCallFailure.NotSent -> true
+        is BusinessCallFailure.Reported -> result.error.effect == BusinessEffect.NotApplied
+        else -> false
     }
-    return false
-}
 
 private fun Throwable.diagnosticMessage(fallback: String): String = settingsDiagnostic(fallback)
 
@@ -2093,7 +1931,6 @@ private fun ProviderSummary.accountConnection(): ProviderAccountConnection =
 
 private data class ConnectionTestTracker(
     val epoch: Long,
-    val generation: Long,
     val connection: CatalogConnectionSignature,
 )
 
@@ -2106,7 +1943,7 @@ private class CatalogRefreshTracker(
 }
 
 private fun List<ProviderCatalogEntry>.refreshableCatalog(id: String): ProviderCatalogEntry? =
-    firstOrNull { it.provider.id == id && it.canRefreshCatalog }
+    firstOrNull { it.provider.id == id && !it.provider.readOnly && it.canRefreshCatalog }
 
 private data class CatalogConnectionSignature(
     val protocol: ProviderProtocol,
@@ -2115,17 +1952,13 @@ private data class CatalogConnectionSignature(
     val baseUrl: String?,
     val apiKeyMasked: String?,
     val account: ProviderAccountConnection,
-    val apiKeyGeneration: Long?,
 )
 
-// A same-account OAuth renewal can itself cause Superseded; keep apiKeyGeneration null for OAuth
-// so token renewals never clear cooldown, while any API key generation change prevents stale
-// in-flight or settled feedback from crossing a same-mask key rotation.
+// A same-mask key rotation is not observable here unless the stream also shows a catalog reset.
 private fun ProviderSummary.catalogConnection(): CatalogConnectionSignature =
     CatalogConnectionSignature(
         protocol, ProviderCapability.Llm in capabilities, ProviderCapability.WebSearch in capabilities,
         baseUrl, apiKeyMasked, accountConnection(),
-        generation.takeIf { protocol.isApiKey },
     )
 
 private data class CatalogRefreshAnchor(

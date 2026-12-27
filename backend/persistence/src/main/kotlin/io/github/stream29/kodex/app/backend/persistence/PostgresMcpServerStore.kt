@@ -3,12 +3,20 @@ package io.github.stream29.kodex.app.backend.persistence
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
+import io.github.stream29.kodex.backend.http.BusinessRejected
 import io.github.stream29.kodex.backend.http.rejectBusiness
 import io.github.stream29.kodex.identity.ResourceOwner
+import io.github.stream29.kodex.identity.ResourceScope
 import io.github.stream29.kodex.identity.UserContext
 import io.github.stream29.kodex.identity.isDownwardClosedReference
 import io.github.stream29.kodex.identity.isVisibleTo
+import io.github.stream29.kodex.mcp.backend.BoundMcpSettings
+import io.github.stream29.kodex.mcp.backend.McpHttpBinding
+import io.github.stream29.kodex.mcp.backend.isHttpClient
+import io.github.stream29.kodex.mcp.backend.sameConnectionAs
 import io.github.stream29.kodex.mcp.cloud.McpServerRef
+import io.github.stream29.kodex.mcp.cloud.RemoteMcpService
+import io.github.stream29.kodex.mcp.cloud.matchesHttpBinding
 import io.github.stream29.kodex.mcp.cloud.projectFor
 import io.github.stream29.kodex.mcp.contract.McpAuthenticationState
 import io.github.stream29.kodex.mcp.contract.McpClient
@@ -24,7 +32,6 @@ import io.github.stream29.kodex.mcp.contract.McpServerConfiguration
 import io.github.stream29.kodex.mcp.contract.McpServerConfiguration.Stdio
 import io.github.stream29.kodex.mcp.contract.McpServerConfiguration.StreamableHttp
 import io.github.stream29.kodex.mcp.contract.McpServerDraft
-import io.github.stream29.kodex.mcp.contract.McpService
 import io.github.stream29.kodex.mcp.contract.McpSettings
 import io.github.stream29.kodex.mcp.contract.invalidatedMcpOAuthServerNames
 import io.github.stream29.kodex.mcp.contract.matchesPreparationTarget
@@ -87,9 +94,16 @@ internal class McpWrite(
     }
 }
 
-internal data class McpRow(val ref: McpServerRef, val config: McpServerConfiguration) {
+internal data class McpRow(val ref: McpServerRef, val config: McpServerConfiguration, val httpEpoch: Long) {
     val serverId get() = ref.serverId
     val http get() = config as? StreamableHttp
+
+    fun invalidatesHttp(next: McpRow, loginCommit: Boolean): Boolean {
+        val before = http ?: return next.http != null
+        val after = next.http ?: return true
+        return ref.owner != next.ref.owner || ref.name != next.ref.name || before.enabled != after.enabled ||
+            !before.sameConnectionAs(after) || (loginCommit && before.oauth != after.oauth)
+    }
 }
 
 private fun ResultSet.mcpRow(): McpRow {
@@ -97,7 +111,9 @@ private fun ResultSet.mcpRow(): McpRow {
     val ref = McpServerRef(getString("server_id"), owner, getString("name"), getLong("generation"))
     val config = Json.decodeFromString<McpServerConfiguration>(getString("config_json"))
     val oauth = getString("oauth_state_json")?.let { Json.decodeFromString<McpOAuthConfiguration>(it) }
-    return McpRow(ref, if (config is StreamableHttp) config.copy(oauth = oauth) else config)
+    val epoch = getLong("http_epoch")
+    check(!wasNull() && epoch in 0..ref.generation)
+    return McpRow(ref, if (config is StreamableHttp) config.copy(oauth = oauth) else config, epoch)
 }
 
 internal fun JdbcTransaction.requireMcpServer(owner: ResourceOwner, name: String): McpRow = statement(
@@ -109,10 +125,20 @@ internal fun JdbcTransaction.requireMcpServer(owner: ResourceOwner, name: String
     }
 }
 
-internal fun JdbcTransaction.mcpById(owner: ResourceOwner, id: String, lock: Boolean = false): McpRow? = statement(
-    "SELECT * FROM cloud_mcp_servers WHERE $oauthOwnerSql AND server_id=?" + if (lock) " FOR UPDATE" else "",
-    *owner.oauthArgs, id,
-) { stmt -> stmt.executeQuery().use { if (it.next()) it.mcpRow() else null } }
+internal fun JdbcTransaction.mcpById(
+    owner: ResourceOwner,
+    id: String,
+    lock: Boolean = false,
+    requireActiveTenant: Boolean = false,
+): McpRow? {
+    val activeTenantClause = if (requireActiveTenant) {
+        " AND EXISTS (SELECT 1 FROM tenants t WHERE t.tenant_id = cloud_mcp_servers.tenant_id AND t.deleting_at IS NULL)"
+    } else ""
+    return statement(
+        "SELECT * FROM cloud_mcp_servers WHERE $oauthOwnerSql AND server_id=?$activeTenantClause" + if (lock) " FOR UPDATE" else "",
+        *owner.oauthArgs, id,
+    ) { stmt -> stmt.executeQuery().use { if (it.next()) it.mcpRow() else null } }
+}
 
 private fun McpServerConfiguration.enabled(value: Boolean): McpServerConfiguration = when (this) {
     is StreamableHttp -> copy(enabled = value)
@@ -122,16 +148,14 @@ private fun McpServerConfiguration.enabled(value: Boolean): McpServerConfigurati
 private data class McpSnapshot(
     val rows: Map<String, McpRow>,
     override val mcpServers: Map<String, McpServerConfiguration>,
-) : McpSettings {
+) : BoundMcpSettings {
+    override val httpBindings = rows.filterValues { it.http != null }
+        .mapValues { (_, row) -> McpHttpBinding(row.httpEpoch, row.ref.name) }
     val configurations = rows.mapValues { it.value.config }
 
-    // A stale manager state can still describe the previous binding or even another transport.
-    val unavailable = projectMcpServers(
-        configurations.filterKeys { it !in mcpServers }, emptyMap(), emptyMap(),
-    ).map { state ->
-        if (state.enabled) state.copy(connection = McpClientState.Failed(McpClientFailureReason.EnvironmentOffline))
-        else state
-    }
+    // Derive once per snapshot without participating in snapshot equality.
+    val base = projectMcpServers(configurations, emptyMap(), emptyMap())
+        .associateBy(McpManagedServerState::serverName)
 }
 
 // Identity distinguishes two attempts with identical sanitized diagnostics.
@@ -174,11 +198,27 @@ private class McpManagement(
         return if (current == snapshot && retained == failures) this else McpManagement(current, retained)
     }
 
-    override fun bind(states: List<McpManagedServerState>): List<McpManagedServerState> =
-        states.asSequence().filter { it.serverName in snapshot.mcpServers }
-            .plus(snapshot.unavailable)
-            .mapNotNull { snapshot.rows.getValue(it.serverName).ref.bind(it) }
-            .toList()
+    override fun bind(states: List<McpManagedServerState>): List<McpManagedServerState> {
+        val byId = states.associateBy(McpManagedServerState::serverName)
+        return snapshot.base.mapNotNull { (id, baseState) ->
+            val selected = if (id !in snapshot.mcpServers) {
+                // A stale manager state can still describe the previous binding or even another transport.
+                if (baseState.enabled) baseState.copy(connection = McpClientState.Failed(McpClientFailureReason.EnvironmentOffline))
+                else baseState
+            } else {
+                val candidate = byId[id]
+                if (
+                    candidate != null &&
+                    candidate.copy(
+                        authentication = baseState.authentication,
+                        connection = baseState.connection,
+                        toolCount = baseState.toolCount,
+                    ) == baseState
+                ) candidate else baseState
+            }
+            snapshot.rows.getValue(id).ref.bind(selected)
+        }
+    }
 }
 
 /** Invalid legacy or subsequently revoked bindings remain editable but must not reach a daemon. */
@@ -187,8 +227,9 @@ private suspend fun PostgresDatabase.readMcpSnapshot(): McpSnapshot = suspendTra
         """SELECT m.*, e.owner_kind AS env_kind, e.user_id AS env_user, e.tenant_id AS env_tenant
            FROM cloud_mcp_servers m LEFT JOIN cloud_environments e
              ON e.environment_id=m.config_json->>'environment_id' AND e.revoked_at IS NULL
-           WHERE m.user_id IS NULL OR EXISTS (SELECT 1 FROM users u WHERE u.user_id=m.user_id
-                                             AND u.tenant_id=m.tenant_id AND u.deleting_at IS NULL)""",
+           WHERE EXISTS (SELECT 1 FROM tenants t WHERE t.tenant_id=m.tenant_id AND t.deleting_at IS NULL)
+             AND (m.user_id IS NULL OR EXISTS (SELECT 1 FROM users u WHERE u.user_id=m.user_id
+                                               AND u.tenant_id=m.tenant_id AND u.deleting_at IS NULL))""",
     ) { stmt ->
         stmt.executeQuery().use { rows ->
             val byId = mutableMapOf<String, McpRow>()
@@ -240,32 +281,59 @@ public class PostgresMcpServerStore private constructor(
     public fun reference(caller: UserContext, name: String): McpServerRef? = snapshot.value.rows.values
         .singleOrNull { it.ref.name == name && it.ref.owner.isVisibleTo(caller) }?.ref
 
-    public fun servers(caller: UserContext, manager: McpManager): Flow<List<McpManagedServerState>> =
+    public fun servers(
+        caller: UserContext,
+        manager: McpManager,
+        includeEditGeneration: Boolean = false,
+    ): Flow<List<McpManagedServerState>> =
         manager.servers.map { states ->
-            states.mapNotNull { it.projectFor(caller) }.sortedBy { it.serverName }
+            states.mapNotNull { state ->
+                state.projectFor(caller)?.let { projected ->
+                    if (includeEditGeneration && !projected.readOnly) projected
+                    else projected.copy(editGeneration = null)
+                }
+            }.sortedBy { it.serverName }
         }.distinctUntilChanged()
 
-    public fun clients(caller: UserContext, service: McpService): Map<String, McpClient> {
+    public fun clients(caller: UserContext, service: RemoteMcpService): Map<String, McpClient> {
         val current = snapshot.value
         return buildMap {
             for ((id, client) in service.clients.value) {
-                if (current.mcpServers[id]?.enabled != true) continue
+                if (!service.canBind(current, id, client)) continue
                 val row = current.rows.getValue(id)
+                val binding = current.httpBindings[id]
                 val bound = row.ref.bind(caller, client) { write ->
+                    fun unavailable(message: String): Nothing {
+                        if (write) throw IllegalArgumentException(message)
+                        rejectBusiness(BusinessErrorCode.UNAVAILABLE, message)
+                    }
+
+                    val httpTool = !write && binding != null
                     database.suspendTransaction {
                         if (write) requireResourceWrite(caller, row.ref.owner)
-                        // Reject retained handles after a membership deletion, rename or credential change.
+                        val guard = if (httpTool) {
+                            """http_epoch=? AND name COLLATE "C"=?
+                               AND config_json->>'type'='streamable_http'
+                               AND coalesce(config_json->'enabled', 'true'::jsonb)='true'::jsonb"""
+                        } else "generation=?"
+                        val expected = if (httpTool) arrayOf<Any>(binding.epoch, binding.name)
+                            else arrayOf(row.ref.generation)
                         statement(
-                            """SELECT 1 FROM cloud_mcp_servers WHERE $oauthOwnerSql AND server_id=? AND generation=?
+                            """SELECT 1 FROM cloud_mcp_servers WHERE $oauthOwnerSql AND server_id=? AND $guard
                                AND tenant_id=? AND (user_id IS NULL OR user_id=?)
+                               AND EXISTS (SELECT 1 FROM tenants WHERE tenant_id=? AND deleting_at IS NULL)
                                AND EXISTS (SELECT 1 FROM users WHERE user_id=? AND tenant_id=? AND deleting_at IS NULL)""",
-                            *row.ref.owner.oauthArgs, id, row.ref.generation, caller.tenantId.value, caller.userId.value,
-                            caller.userId.value, caller.tenantId.value,
+                            *row.ref.owner.oauthArgs, id, *expected, caller.tenantId.value, caller.userId.value,
+                            caller.tenantId.value, caller.userId.value, caller.tenantId.value,
                         ) { stmt ->
-                            require(stmt.executeQuery().use { it.next() }) { "MCP server is unavailable." }
+                            if (!stmt.executeQuery().use { it.next() }) unavailable("MCP server is unavailable.")
                         }
-                        (row.config as? Stdio)?.let { requireEnvironmentBinding(row.ref.owner, it.environmentId) }
+                        (row.config as? Stdio)?.let {
+                            requireEnvironmentBinding(row.ref.owner, it.environmentId, ::unavailable)
+                        }
                     }
+                    // The same connection may have published a different tool directory during the read.
+                    if (httpTool && !service.isPublishedHttp(id, client)) unavailable("MCP server is unavailable.")
                 } ?: continue
                 put(row.ref.name, bound)
             }
@@ -337,49 +405,141 @@ public class PostgresMcpServerStore private constructor(
         }
     }
 
+    private fun JdbcTransaction.requireMcpServer(owner: ResourceOwner, expected: McpServerRef): McpRow =
+        requireMcpServer(owner, expected.name).also { row ->
+            if (row.ref != expected) {
+                rejectBusiness(
+                    BusinessErrorCode.MCP_SERVER_CONFLICT,
+                    "The MCP server changed. No changes were applied. Review the current settings before trying again.",
+                )
+            }
+        }
+
+    /** @param expected The captured editor reference, or null to create a new server. */
     public suspend fun save(
         caller: UserContext, owner: ResourceOwner, draft: McpServerDraft, expected: McpServerRef? = null,
-    ): McpServerRef {
-        val name = resolveMcpServerName(draft.serverName, expected?.name)
-        return checkNotNull(edit(caller, owner, expected) { old ->
-            val config = draft.toConfiguration(old?.config, preserveOAuth = old?.ref?.name == name)
-            McpRow(old?.ref?.copy(name = name) ?: McpServerRef(UUID.randomUUID().toString(), owner, name, 0), config)
-        })
-    }
+    ): McpServerRef = checkNotNull(edit(caller, owner, select = { expected?.let { requireMcpServer(owner, it) } }) { old ->
+        val name = resolveMcpServerName(draft.serverName, old?.ref?.name)
+        val config = draft.toConfiguration(old?.config, preserveOAuth = old?.ref?.name == name)
+        old?.copy(ref = old.ref.copy(name = name), config = config)
+            ?: McpRow(McpServerRef(UUID.randomUUID().toString(), owner, name, 0), config, httpEpoch = 0)
+    })
 
     public suspend fun setEnabled(caller: UserContext, expected: McpServerRef, enabled: Boolean): McpServerRef =
-        checkNotNull(edit(caller, expected.owner, expected, requireStdioBinding = enabled) { old ->
+        setEnabled(caller, expected.owner, enabled) { requireMcpServer(expected.owner, expected) }
+
+    public suspend fun setEnabled(
+        caller: UserContext, owner: ResourceOwner, name: String, enabled: Boolean,
+    ): McpServerRef = setEnabled(caller, owner, enabled) { requireMcpServer(owner, name) }
+
+    private suspend fun setEnabled(
+        caller: UserContext, owner: ResourceOwner, enabled: Boolean, select: JdbcTransaction.() -> McpRow,
+    ): McpServerRef =
+        checkNotNull(edit(caller, owner, select, requireStdioBinding = enabled) { old ->
             checkNotNull(old)
             old.copy(config = old.config.enabled(enabled))
         })
 
     public suspend fun delete(caller: UserContext, expected: McpServerRef) {
-        edit(caller, expected.owner, expected) { null }
+        delete(caller, expected.owner) { requireMcpServer(expected.owner, expected) }
+    }
+
+    public suspend fun delete(caller: UserContext, owner: ResourceOwner, name: String) {
+        delete(caller, owner) { requireMcpServer(owner, name) }
+    }
+
+    private suspend fun delete(caller: UserContext, owner: ResourceOwner, select: JdbcTransaction.() -> McpRow) {
+        edit(caller, owner, select) { null }
+    }
+
+    private fun JdbcTransaction.requireMcpReconnectWrite(caller: UserContext, owner: ResourceOwner) {
+        requireResourceWrite(caller, owner) { rejectBusiness(BusinessErrorCode.FORBIDDEN_SCOPE) }
+    }
+
+    public suspend fun resolveWriteTarget(
+        caller: UserContext,
+        owner: ResourceOwner,
+        name: String,
+        rejectForbiddenScope: Boolean = false,
+    ): McpServerRef = database.suspendTransaction {
+        if (rejectForbiddenScope) requireMcpReconnectWrite(caller, owner)
+        else requireResourceWrite(caller, owner)
+        requireMcpServer(owner, name).ref
+    }
+
+    public suspend fun reconnect(caller: UserContext, ref: McpServerRef, manager: McpManager) {
+        manager.reconnect(ref.serverId) { client ->
+            database.suspendTransaction {
+                requireMcpReconnectWrite(caller, ref.owner)
+                val row = mcpById(ref.owner, ref.serverId)
+                    ?.takeIf { it.ref.name == ref.name }
+                    ?: rejectBusiness(BusinessErrorCode.MCP_SERVER_NOT_FOUND)
+                if (!row.config.enabled) rejectBusiness(BusinessErrorCode.MCP_SERVER_DISABLED)
+                if (client != null && (client.isHttpClient || row.http != null)) {
+                    val expected = McpHttpBinding(row.httpEpoch, row.ref.name)
+                    if (!client.matchesHttpBinding(ref.serverId, row.config, expected)) {
+                        rejectBusiness(BusinessErrorCode.UNAVAILABLE, "MCP server is unavailable.")
+                    }
+                }
+            }
+        }
     }
 
     public suspend fun logout(caller: UserContext, owner: ResourceOwner, name: String, login: McpLogin) {
-        val id = database.suspendTransaction {
-            requireResourceWrite(caller, owner)
-            requireMcpServer(owner, name).serverId
-        }
+        val id = resolveWriteTarget(caller, owner, name).serverId
         withContext(McpWrite(caller, owner, id, name, logout = true)) { login.logoutMcpServer(id, busy = false) }
     }
 
+    public suspend fun transferScope(
+        caller: UserContext,
+        serverName: String,
+        targetScope: ResourceScope,
+    ): ResourceOwner {
+        val (owner, changed) = database.suspendTransaction {
+            requireScopeTransfer(caller)
+            val old = statement(
+                "SELECT * FROM cloud_mcp_servers WHERE tenant_id=? AND name=? FOR UPDATE",
+                caller.tenantId.value, serverName,
+            ) { stmt ->
+                stmt.executeQuery().use { rows ->
+                    if (!rows.next()) rejectBusiness(BusinessErrorCode.MCP_SERVER_NOT_FOUND)
+                    rows.mcpRow()
+                }
+            }
+            val nextOwner = resolveAuthorizedScopeTransfer(caller, old.ref.owner, targetScope)
+            if (nextOwner == old.ref.owner) return@suspendTransaction old.ref.owner to false
+            try {
+                persist(old, old.copy(ref = old.ref.copy(owner = nextOwner)))
+            } catch (conflict: BusinessRejected) {
+                if (conflict.code != BusinessErrorCode.INVALID_SETTINGS) throw conflict
+                rejectBusiness(BusinessErrorCode.RESOURCE_NAME_CONFLICT, "MCP server name is already in use.")
+            }
+            nextOwner to true
+        }
+        if (changed) afterCommit(emptyList())
+        return owner
+    }
+
+    /**
+     * @param select Locks the target after authorization; returns null only for creation.
+     * @param transform Receives null on creation and returns null for deletion.
+     * @return The saved reference, or null after deletion.
+     */
     private suspend fun edit(
-        caller: UserContext, owner: ResourceOwner, expected: McpServerRef?,
+        caller: UserContext, owner: ResourceOwner, select: JdbcTransaction.() -> McpRow?,
         requireStdioBinding: Boolean = true,
         transform: (McpRow?) -> McpRow?,
     ): McpServerRef? {
         val (next, cancelled) = database.suspendTransaction {
             requireResourceWrite(caller, owner)
-            val old = expected?.let { requireMcpServer(owner, it.name) }
-            require(old?.ref == expected) { "MCP server changed." }
+            val old = select()
             val new = transform(old)
             val before = old?.let { mapOf(it.ref.name to it.config) }.orEmpty()
             val after = new?.let { mapOf(it.ref.name to it.config) }.orEmpty()
             validateMcpConfigurationUpdate(before, after)
-            if (requireStdioBinding) {
-                (new?.config as? Stdio)?.let { requireEnvironmentBinding(owner, it.environmentId) }
+            val config = new?.config
+            if (requireStdioBinding && config is Stdio && !isEnvironmentBindingAvailable(owner, config.environmentId)) {
+                rejectBusiness(BusinessErrorCode.INVALID_ENVIRONMENT_OR_DIRECTORY, "The MCP server environment is unavailable.")
             }
             if (new == old) return@suspendTransaction old?.ref to null
             val result = persist(old, new)
@@ -440,7 +600,7 @@ public class PostgresMcpServerStore private constructor(
                     // A concurrent prepare may have won admission while dynamic registration was in flight.
                     rejectBusiness(BusinessErrorCode.OAUTH_BUSY)
                 }
-                persist(old, old.copy(config = http))
+                persist(old, old.copy(config = http), loginCommit = commit != null)
             }
             if (commit != null) {
                 check(commit.binding.permits(checkNotNull(access).caller, owner, OAuthTarget.Mcp(old.ref.name)))
@@ -459,7 +619,7 @@ public class PostgresMcpServerStore private constructor(
     }
 }
 
-private fun JdbcTransaction.persist(old: McpRow?, new: McpRow?): McpServerRef? {
+private fun JdbcTransaction.persist(old: McpRow?, new: McpRow?, loginCommit: Boolean = false): McpServerRef? {
     if (new == null) {
         val ref = checkNotNull(old).ref
         statement("DELETE FROM cloud_mcp_servers WHERE $oauthOwnerSql AND server_id=? AND generation=?",
@@ -479,10 +639,13 @@ private fun JdbcTransaction.persist(old: McpRow?, new: McpRow?): McpServerRef? {
             ) { check(it.executeUpdate() == 1) }
             return ref
         }
+        val invalidation = if (old.invalidatesHttp(new, loginCommit)) 1L else 0L
         statement(
-            """UPDATE cloud_mcp_servers SET name=?, config_json=?::jsonb, oauth_state_json=?::jsonb,
-               updated_at=now(), generation=generation+1 WHERE $oauthOwnerSql AND server_id=? AND generation=?""",
-            ref.name, config, oauth, *ref.owner.oauthArgs, ref.serverId, ref.generation,
+            """UPDATE cloud_mcp_servers SET owner_kind=?, user_id=?, name=?, config_json=?::jsonb, oauth_state_json=?::jsonb,
+               updated_at=now(), generation=generation+1, http_epoch=http_epoch+?
+               WHERE $oauthOwnerSql AND server_id=? AND generation=?""",
+            ref.owner.dbKind, ref.owner.dbUserId, ref.name, config, oauth, invalidation,
+            *old.ref.owner.oauthArgs, old.serverId, old.ref.generation,
         ) { check(it.executeUpdate() == 1) }
         return ref.copy(generation = ref.generation + 1)
     } catch (failure: SQLException) {

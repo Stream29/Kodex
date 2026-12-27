@@ -13,6 +13,8 @@ public actual fun UiTextInput(
     label: String,
     enabled: Boolean,
     autoFocus: Boolean,
+    readOnly: Boolean,
+    isReadOnly: () -> Boolean,
     onSubmit: () -> Unit,
 ) {
     val input = remember { TextInputCursorState(text) }
@@ -28,6 +30,8 @@ public actual fun UiTextInput(
         label = label,
         enabled = enabled,
         autoFocus = autoFocus,
+        readOnly = readOnly,
+        isReadOnly = isReadOnly,
         multiline = false,
         maximumLines = 1,
     )

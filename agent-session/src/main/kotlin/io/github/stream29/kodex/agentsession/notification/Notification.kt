@@ -3,10 +3,9 @@ package io.github.stream29.kodex.agentsession.notification
 import io.github.stream29.kodex.agentsession.contract.AgentReadService
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AssistantMessage
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CommitType
 import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
+import io.github.stream29.kodex.agentstorage.contract.TimelineHead
 import io.github.stream29.kodex.agentturn.contract.TurnError
 import io.github.stream29.kodex.eventing.router.TurnFact
 
@@ -45,13 +44,8 @@ public suspend fun resolveNotification(agents: AgentReadService, fact: TurnFact)
         val rootId = record.rootAgentId
         when (fact) {
             is TurnFact.AskCreated -> {
-                val snapshot = storage.getLastCommitsIn(
-                    1L..Long.MAX_VALUE,
-                    setOf(CommitType.SnapshotAskUser),
-                    limit = 1,
-                    expectedRevertClock = fact.revertClock,
-                ).lastOrNull()?.commit as? AskUserSnapshot ?: return null
-                val entry = snapshot.entries.firstOrNull { it.askId == fact.askId && it.isPending } ?: return null
+                val entry = storage.readAskUserAt(fact.askId, TimelineHead(fact.revertClock, Long.MAX_VALUE))
+                    ?.takeIf { it.isPending } ?: return null
                 Notification.QuestionAsked(rootId, entry)
             }
             is TurnFact.TurnCompleted -> {

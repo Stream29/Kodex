@@ -16,7 +16,6 @@ import io.github.stream29.kodex.app.session.contract.AgentTabRole
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupFocus
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupKey
 import io.github.stream29.kodex.cli.settings.SettingsNavState
-import io.github.stream29.kodex.cli.settings.SettingsScope
 import io.github.stream29.kodex.cli.settings.SettingsSectionId
 import io.github.stream29.kodex.app.settings.contract.SessionSettingsViewModel
 import io.github.stream29.kodex.frontend.component.history.view.HistorySubagentNavigation
@@ -230,8 +229,8 @@ public actual fun rememberApplicationRootActions(
             override fun openSharedSettings() = command {
                 viewModel.openSettings(SettingsNavState(section = SettingsSectionId.SharedSettings))
             }
-            override fun openAccountSettings(scope: SettingsScope) = command {
-                viewModel.openSettings(SettingsNavState(scope))
+            override fun openGlobalSettings() = command {
+                viewModel.openSettings(SettingsNavState())
             }
             override fun browseAgentWorkingDirectory(target: AgentPageActionTarget) = command {
                 viewModel.openWorkingDirectory(target)

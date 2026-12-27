@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -23,6 +24,7 @@ import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.LocalMinimumInteractiveComponentSize
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -42,6 +44,7 @@ import io.github.stream29.kodex.app.ui.browser.browserMonospaceFontFamily
 import io.github.stream29.kodex.app.ui.compose.FocusRingTone
 import io.github.stream29.kodex.app.ui.compose.KodexSelectionContainer
 import io.github.stream29.kodex.app.ui.compose.LocalSceneFocusScope
+import io.github.stream29.kodex.app.ui.compose.LocalSettingsVisualScope
 import io.github.stream29.kodex.app.ui.compose.sceneFocusAnchor
 import io.github.stream29.kodex.app.ui.compose.kodexFocusBorder
 import io.github.stream29.kodex.app.ui.compose.rememberInitialFocusModifier
@@ -86,8 +89,9 @@ internal fun BrowserUiProgressBar(
     val clamped = fraction.coerceIn(0f, 1f)
     val indicatorColor = when (tone) {
         UiBadgeTone.Error -> colors.error
-        UiBadgeTone.Warning -> colors.tertiary
-        UiBadgeTone.Positive, UiBadgeTone.Neutral -> colors.primary
+        UiBadgeTone.Warning -> colors.warning
+        UiBadgeTone.Positive -> colors.success
+        UiBadgeTone.Neutral -> colors.primary
     }
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
         Row(
@@ -106,7 +110,7 @@ internal fun BrowserUiProgressBar(
             Text(
                 text = valueText,
                 style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
-                color = if (tone == UiBadgeTone.Error) colors.error else colors.onSurfaceVariant,
+                color = indicatorColor,
                 maxLines = 1,
             )
         }
@@ -232,15 +236,19 @@ internal fun BrowserUiAction(
     val admitted by rememberUpdatedState(enabled)
     val invoke by rememberUpdatedState(onClick)
     val click = { if (admitted) invoke() }
-    val buttonShape = RoundedCornerShape(6.dp)
+    val settings = LocalSettingsVisualScope.current
+    val buttonShape = if (settings) CircleShape else RoundedCornerShape(6.dp)
     val (focus, border) = kodexFocusBorder(enabled, when (role) {
         UiActionRole.Primary -> FocusRingTone.OnPrimary
         UiActionRole.Destructive -> FocusRingTone.Error
         else -> FocusRingTone.Primary
-    }, primaryShape = buttonShape)
+    }, primaryShape = buttonShape, idleBorder = if (settings && role == UiActionRole.Destructive) {
+        BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = if (enabled) 1f else 0.38f))
+    } else null)
     val modifier = rememberInitialFocusModifier(autoFocus, enabled)
         .sceneFocusAnchor(enabled && (autoFocus || LocalSceneFocusScope.current?.root == false), fallback = !autoFocus)
         .then(focus)
+        .then(if (settings) Modifier.height(40.dp) else Modifier)
     CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides 32.dp) {
       when (role) {
         UiActionRole.Primary -> Button(
@@ -267,7 +275,11 @@ internal fun BrowserUiAction(
             border = border,
             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
         ) { Text(label) }
-        UiActionRole.Destructive -> TextButton(
+        UiActionRole.Destructive -> if (settings) OutlinedButton(
+            click, modifier, enabled = enabled, shape = buttonShape, border = border,
+            colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error),
+            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp),
+        ) { Text(label) } else TextButton(
             click,
             modifier.padding(start = if (LocalInlineUiActions.current) 4.dp else 0.dp)
                 .defaultMinSize(minWidth = 1.dp, minHeight = 32.dp),

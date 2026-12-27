@@ -20,15 +20,23 @@ import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent
 import io.github.stream29.kodex.agentturn.contract.StopResult
 import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
 import io.github.stream29.kodex.backend.http.BusinessJson
+import io.github.stream29.kodex.env.protocol.EnvironmentId
+import io.github.stream29.kodex.identity.ResourceOwner
 import io.github.stream29.kodex.identity.ResourceScope
 import io.github.stream29.kodex.identity.TenantId
 import io.github.stream29.kodex.identity.TenantRole
 import io.github.stream29.kodex.identity.UserId
+import io.github.stream29.kodex.mcp.contract.McpAuthenticationState
+import io.github.stream29.kodex.mcp.contract.McpManagedServerState
 import io.github.stream29.kodex.mcp.contract.McpSecretDraft
 import io.github.stream29.kodex.mcp.contract.McpServerDraft
+import io.github.stream29.kodex.mcp.contract.McpTransportKind
+import io.github.stream29.kodex.rpc.contract.http.BusinessRequests
+import io.github.stream29.kodex.rpc.contract.http.ResourceRef
 import io.github.stream29.kodex.rpc.contract.http.StatelessAgentRoutes
 import io.github.stream29.kodex.rpc.contract.http.decodeValue
 import io.github.stream29.kodex.rpc.contract.http.encodeValue
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -57,10 +65,50 @@ class FrontendHttpModelGoldenTest {
             tenantId = TenantId("t"), tenantName = "Tenant", role = TenantRole.Member)
         assertEquals(session, BusinessJson.decode(codec, private))
         assertJsonEquals(private, BusinessJson.encode(codec, session))
+        val adminWire = private.replace(""""role":"member"""", """"role":"admin"""")
+        val adminSession = session.copy(role = TenantRole.Admin)
+        assertEquals(adminSession, BusinessJson.decode(codec, adminWire))
+        assertJsonEquals(adminWire, BusinessJson.encode(codec, adminSession))
+        val transfer = TransferTenantOwnershipRequest(UserId("next-owner"))
+        val transferWire = """{"targetUserId":"next-owner"}"""
+        assertEquals(transfer, BusinessJson.decode(TransferTenantOwnershipRequest.serializer(), transferWire))
+        assertJsonEquals(transferWire, BusinessJson.encode(TransferTenantOwnershipRequest.serializer(), transfer))
         assertFailsWith<SerializationException> { BusinessJson.decode(codec, private.replace("true", "false")) }
         assertFailsWith<SerializationException> { BusinessJson.decode(codec, public.replace("false", "true")) }
         assertJsonEquals("""{"user_id":"u","password":"sample"}""",
             BusinessJson.encode(PasswordLoginRequest.serializer(), PasswordLoginRequest(UserId("u"), "sample")))
+    }
+
+    @Test
+    fun resourceScopeTransferUsesClosedResourceRefCoproduct() {
+        val codec = BusinessRequests.TransferResourceScope.serializer()
+        val cases = listOf(
+            ResourceRef.Provider("p-1") to """{"type":"provider","providerId":"p-1"}""",
+            ResourceRef.Environment(EnvironmentId("env-1")) to """{"type":"environment","environmentId":"env-1"}""",
+            ResourceRef.McpServer("mcp-1") to """{"type":"mcp_server","serverName":"mcp-1"}""",
+            ResourceRef.AcpClient("acp-1") to """{"type":"acp_client","clientId":"acp-1"}""",
+        )
+        for ((ref, refJson) in cases) {
+            for ((scope, scopeJson) in listOf(ResourceScope.User to "user", ResourceScope.Tenant to "tenant")) {
+                val request = BusinessRequests.TransferResourceScope(ref, scope)
+                val wire = """{"resource":$refJson,"targetScope":"$scopeJson"}"""
+                assertJsonEquals(wire, BusinessJson.encode(codec, request))
+                assertEquals(request, BusinessJson.decode(codec, wire))
+            }
+        }
+        assertFailsWith<SerializationException> {
+            BusinessJson.decode(codec, """{"resource":{"type":"unknown","id":"x"},"targetScope":"tenant"}""")
+        }
+        assertFailsWith<SerializationException> {
+            BusinessJson.decode(codec, """{"resource":{"type":"provider","providerId":"p-1"},"targetScope":"platform"}""")
+        }
+        val ownerCodec = ResourceOwner.serializer()
+        val tenantOwner = ResourceOwner.Tenant(TenantId("w"))
+        assertEquals(tenantOwner, BusinessJson.decode(ownerCodec, """{"type":"tenant","tenantId":"w"}"""))
+        assertJsonEquals("""{"type":"tenant","tenantId":"w"}""", BusinessJson.encode(ownerCodec, tenantOwner))
+        val userOwner = ResourceOwner.User(UserId("u"), TenantId("w"))
+        assertEquals(userOwner, BusinessJson.decode(ownerCodec, """{"type":"user","userId":"u","tenantId":"w"}"""))
+        assertJsonEquals("""{"type":"user","userId":"u","tenantId":"w"}""", BusinessJson.encode(ownerCodec, userOwner))
     }
 
     @Test
@@ -77,18 +125,112 @@ class FrontendHttpModelGoldenTest {
 
     @Test
     fun mcpDraftHasAnExplicitEditTargetAndWriteOnlySecretOperations() {
-        val wire = """{"expected":{"serverName":"old","serverId":"s"},"scope":"tenant",
-            "draft":{"type":"streamable_http","serverName":"next","description":"","enabled":true,
-            "configuration":{"url":"https://example.invalid","oauth":null,
-                "headers":{"A":{"type":"keep"},"B":{"type":"replace","value":"sample"}}}}}"""
         val codec = SaveMcpServerRequest.serializer()
-        val request = BusinessJson.decode(codec, wire)
-        assertEquals(ResourceScope.Tenant, request.scope)
-        assertEquals(McpServerEditTarget("old", "s"), request.expected)
-        val draft = assertIs<McpServerDraft.StreamableHttp>(request.draft)
-        assertEquals(McpSecretDraft.Keep, draft.configuration.headers["A"])
-        assertEquals(McpSecretDraft.Replace("sample"), draft.configuration.headers["B"])
-        assertJsonEquals(wire, BusinessJson.encode(codec, request))
+        val draftWire = """{"type":"streamable_http","serverName":"next","description":"","enabled":true,
+            "configuration":{"url":"https://example.invalid","oauth":null,
+                "headers":{"A":{"type":"keep"},"B":{"type":"replace","value":"sample"}}}}"""
+        for (generation in listOf(0L, 9_007_199_254_740_993L, -1L)) {
+            val wire = """{"expected":{"target":{"serverName":"old","serverId":"s"},"generation":"$generation"},"scope":"tenant","draft":$draftWire}"""
+            val request = BusinessJson.decode(codec, wire)
+            assertEquals(ResourceScope.Tenant, request.scope)
+            assertEquals(McpServerExpectation(McpServerTarget("old", "s"), generation), request.expected)
+            val draft = assertIs<McpServerDraft.StreamableHttp>(request.draft)
+            assertEquals(McpSecretDraft.Keep, draft.configuration.headers["A"])
+            assertEquals(McpSecretDraft.Replace("sample"), draft.configuration.headers["B"])
+            assertJsonEquals(wire, BusinessJson.encode(codec, request))
+        }
+        val createDraft = BusinessJson.decode(codec, """{"draft":$draftWire}""")
+        assertEquals(null, createDraft.expected)
+        assertEquals(null, createDraft.scope)
+        val explicitNullCreate = BusinessJson.decode(codec, """{"expected":null,"scope":null,"draft":$draftWire}""")
+        assertEquals(null, explicitNullCreate.expected)
+        assertEquals(null, explicitNullCreate.scope)
+        assertJsonEquals("""{"expected":null,"scope":null,"draft":$draftWire}""", BusinessJson.encode(codec, createDraft))
+        for (invalidExpected in listOf(
+            """{"serverName":"old","serverId":"s"}""",
+            """{"target":{"serverName":"old","serverId":"s"},"generation":0}""",
+            """{"target":{"serverName":"old","serverId":"s"}}""",
+            """{"target":{"serverName":"old","serverId":"s"},"generation":null}""",
+            """{"generation":"0"}""",
+            """{"target":null,"generation":"0"}""",
+            """{"target":{"serverName":"old"},"generation":"0"}""",
+            """{"target":{"serverId":"s"},"generation":"0"}""",
+            """{"target":{"serverName":"old","serverId":null},"generation":"0"}""",
+            """{"target":{"serverName":null,"serverId":"s"},"generation":"0"}""",
+        )) {
+            assertFailsWith<SerializationException>(invalidExpected) {
+                BusinessJson.decode(codec, """{"expected":$invalidExpected,"scope":"tenant","draft":$draftWire}""")
+            }
+        }
+    }
+
+    @Test
+    @OptIn(ExperimentalSerializationApi::class)
+    fun mcpManagedServerStateEditGenerationOmitsNullAndUsesDecimalStrings() {
+        val codec = McpManagedServerState.serializer()
+        val strictJson = Json {
+            encodeDefaults = true
+            explicitNulls = true
+            ignoreUnknownKeys = false
+        }
+        val state = McpManagedServerState(
+            serverName = "example",
+            transport = McpTransportKind.StreamableHttp,
+            enabled = true,
+            authentication = McpAuthenticationState.NotConfigured,
+            connection = null,
+            toolCount = 0,
+        )
+        val strictWire = strictJson.encodeToString(codec, state)
+        assertFalse("editGeneration" in Json.parseToJsonElement(strictWire).jsonObject)
+        assertEquals(state, strictJson.decodeFromString(codec, strictWire))
+        val businessNullWire = BusinessJson.encode(codec, state)
+        assertFalse("editGeneration" in Json.parseToJsonElement(businessNullWire).jsonObject)
+        assertEquals(state, BusinessJson.decode(codec, businessNullWire))
+        for (generation in listOf(0L, 9_007_199_254_740_993L, -1L)) {
+            val versioned = state.copy(editGeneration = generation)
+            val wire = BusinessJson.encode(codec, versioned)
+            val node = Json.parseToJsonElement(wire).jsonObject.getValue("editGeneration").jsonPrimitive
+            assertTrue(node.isString)
+            assertEquals(generation.toString(), node.content)
+            assertEquals(versioned, BusinessJson.decode(codec, wire))
+        }
+        val bareNumberWire = JsonObject(
+            Json.parseToJsonElement(businessNullWire).jsonObject + ("editGeneration" to JsonPrimitive(0)),
+        ).toString()
+        assertFailsWith<SerializationException> { BusinessJson.decode(codec, bareNumberWire) }
+    }
+
+    @Test
+    fun mcpCommandsRequireBothPartsOfTheSelectedTarget() {
+        val command = BusinessRequests.McpServerCommand.serializer()
+        val toggle = BusinessRequests.SetMcpServerEnabled.serializer()
+        for (id in listOf("a", "b")) {
+            val target = McpServerTarget("same", id)
+            val wire = """{"serverName":"same","serverId":"$id"}"""
+            val scoped = """{"target":$wire,"scope":"tenant"}"""
+            val enabled = """{"target":$wire,"enabled":true,"scope":"tenant"}"""
+            val request = BusinessRequests.McpServerCommand(target, ResourceScope.Tenant)
+            val update = BusinessRequests.SetMcpServerEnabled(target, true, ResourceScope.Tenant)
+            assertEquals(request, BusinessJson.decode(command, scoped))
+            assertJsonEquals(scoped, BusinessJson.encode(command, request))
+            assertEquals(update, BusinessJson.decode(toggle, enabled))
+            assertJsonEquals(enabled, BusinessJson.encode(toggle, update))
+            assertEquals(request.copy(scope = null), BusinessJson.decode(command, """{"target":$wire}"""))
+            assertEquals(update.copy(scope = null), BusinessJson.decode(toggle, """{"target":$wire,"enabled":true}"""))
+        }
+        for (invalid in listOf(
+            "",
+            """"serverName":"same",""",
+            """"target":null,""",
+            """"target":{"serverName":"same"},""",
+            """"target":{"serverId":"a"},""",
+            """"target":{"serverName":"same","serverId":null},""",
+            """"target":{"serverName":null,"serverId":"a"},""",
+        )) {
+            assertFailsWith<SerializationException> { BusinessJson.decode(command, """{${invalid}"scope":"user"}""") }
+            assertFailsWith<SerializationException> { BusinessJson.decode(toggle, """{${invalid}"enabled":false,"scope":"user"}""") }
+        }
     }
 
     @Test

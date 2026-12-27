@@ -38,6 +38,7 @@ import io.github.stream29.kodex.app.ui.compose.openBrowserExternalUrl
 import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.ApplicationViewModel
 import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.ApplicationPopupState
 import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.FrontendToastHost
+import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.SessionOpenResult
 import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.SidebarLocalSeed
 import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.SidebarSettingsViewModel
 import io.github.stream29.kodex.backend.http.BusinessCallException
@@ -117,8 +118,23 @@ private sealed interface WorkspaceExitReason {
 @JsFun("() => !document.hidden && document.visibilityState === 'visible'")
 private external fun clearPageVisible(): Boolean
 
+private fun onPushPageHidden(onHidden: () -> Unit): AutoCloseable {
+    val hide: (Event) -> Unit = { onHidden() }
+    val visibility: (Event) -> Unit = { if (!clearPageVisible()) onHidden() }
+    window.addEventListener("pagehide", hide)
+    document.addEventListener("visibilitychange", visibility)
+    if (!clearPageVisible()) onHidden()
+    return AutoCloseable {
+        window.removeEventListener("pagehide", hide)
+        document.removeEventListener("visibilitychange", visibility)
+    }
+}
+
 @JsFun("() => globalThis.kodexBrowserAuth?.pushAdmitted?.() ?? false")
 private external fun pushAdmitted(): Boolean
+
+@JsFun("read => globalThis.kodexBrowserAuth?.registerQuestionWindowAction?.(read) ?? null")
+private external fun registerQuestionWindowAction(read: () -> String): (() -> Unit)?
 
 @JsFun("(key, fingerprint) => globalThis.kodexBrowserAuth.inspectBrowserPush(key, fingerprint)")
 private external fun inspectBrowserPush(key: String, fingerprint: String?): Promise<JsString>
@@ -126,42 +142,39 @@ private external fun inspectBrowserPush(key: String, fingerprint: String?): Prom
 @JsFun("key => globalThis.kodexBrowserAuth.subscribeBrowserPush(key)")
 private external fun subscribeBrowserPush(key: String): Promise<JsString>
 
+private external interface QuestionTarget : JsAny {
+    val root: Int
+    val binding: String
+    val version: String
+}
+
+@JsFun("(a, b) => a === b")
+private external fun sameQuestionTarget(a: QuestionTarget, b: QuestionTarget): Boolean
+
 @JsFun("(open, refresh) => globalThis.kodexBrowserAuth?.watchBrowserPush?.(open, refresh) ?? null")
 private external fun watchBrowserPush(
-    open: (Int, String, String, Int) -> Unit, refresh: () -> Unit,
+    open: (QuestionTarget, () -> Boolean, () -> Boolean) -> Unit, refresh: () -> Unit,
 ): (() -> Unit)?
 
 @Composable
-private fun rememberBrowserPush(session: ActiveWorkspaceSession, protocol: String) = remember(session, protocol) {
-    browserPush(
-        session.scope, browserWebPushClient(protocol),
-        acceptsCommands = { session.acceptsCommands() && pushAdmitted() },
-        inspect = { key, fingerprint -> BrowserPushCheck.valueOf(inspectBrowserPush(key, fingerprint).await().toString()) },
-        subscribe = { key ->
-            Json.decodeFromString(WebPushRegistration.serializer(), subscribeBrowserPush(key).await().toString())
-        },
-    )
-}.also { push ->
+private fun BrowserPushEffect(session: ActiveWorkspaceSession) {
+    val push = session.push
     DisposableEffect(session, push) {
-        push.refresh()
-        val unregister = watchBrowserPush({ root, binding, version, generation ->
-            session.scope.launch {
-                try {
-                    val viewModel = session.workspace.viewModel ?: return@launch
-                    if (session.barrier.controller?.awaitTabsRestored() == false) return@launch
-                    if (!isBrowserSessionGenerationCurrent(generation) || !push.canOpen(root, binding, version)) return@launch
-                    if (isBrowserSessionGenerationCurrent(generation) && session.acceptsCommands() && pushAdmitted()) {
-                        viewModel.openSession(AgentId(root))
-                    }
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (_: Throwable) {
-                    // A notification is only a hint. Never resurrect a missing or unreadable session.
-                }
-            }
-        }, push::refresh)
-        onDispose { unregister?.invoke() }
+        push.refreshWorkspace()
+        var attempt: Job? = null
+        val unregister = watchBrowserPush({ target, current, clear ->
+            attempt?.cancel()
+            attempt = session.openQuestion(target, current, clear)
+        }, push::refreshWorkspace)
+        onDispose {
+            unregister?.invoke()
+            attempt?.cancel()
+        }
     }
+}
+
+private class SignOutRequest(val target: ActiveWorkspaceSession) {
+    var checking by mutableStateOf(true)
 }
 
 private class ActiveWorkspaceSession(
@@ -169,9 +182,92 @@ private class ActiveWorkspaceSession(
     val barrier: BrowserLocalPersistenceBarrier,
     val exitSignal: CompletableDeferred<WorkspaceExitReason>,
     val scope: CoroutineScope,
-    private val revoke: (ActiveWorkspaceSession) -> Unit,
+    protocolVersion: String,
+    private val revoke: (ActiveWorkspaceSession, Boolean) -> Unit,
     private val isPublished: (ActiveWorkspaceSession) -> Boolean,
 ) {
+    val push = browserPush(
+        scope, browserWebPushClient(protocolVersion),
+        acceptsCommands = { acceptsCommands() && pushAdmitted() },
+        pageVisible = { clearPageVisible() },
+        onPageHidden = ::onPushPageHidden,
+        inspect = { key, fingerprint -> BrowserPushCheck.valueOf(inspectBrowserPush(key, fingerprint).await().toString()) },
+        subscribe = { key ->
+            Json.decodeFromString(WebPushRegistration.serializer(), subscribeBrowserPush(key).await().toString())
+        },
+    )
+
+    // The selection intent belongs to the click, not to any one listener or session check.
+    private var question: Question? = null
+
+    private inner class Question(val target: QuestionTarget, private val clear: () -> Boolean) {
+        val request = scope.async {
+            try {
+                requireNotNull(workspace.viewModel).beginSessionOpen(AgentId(target.root))
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Throwable) {
+                finish()
+                null
+            }
+        }
+
+        fun finish() {
+            if (clear() && question === this) question = null
+        }
+    }
+
+    fun openQuestion(target: QuestionTarget, current: () -> Boolean, clear: () -> Boolean): Job? {
+        if (!current() || !acceptsCommands() || !pushAdmitted()) return null
+        val click = question?.takeIf { sameQuestionTarget(it.target, target) }
+            ?: Question(target, clear).also { question = it }
+        return scope.launch {
+            fun admitted() = isActive && current() && acceptsCommands() && pushAdmitted()
+            val intent = click.request.await() ?: return@launch
+            if (!admitted() || barrier.controller?.awaitTabsRestored() == false) return@launch
+            while (admitted()) {
+                val pending = push.pendingChange()
+                if (pending != null) {
+                    pending()
+                    continue
+                }
+                val valid = try {
+                    push.checkOpen(target.root, target.binding, target.version)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (failure: Throwable) {
+                    if (failure.isRetryableFrontendReadFailure()) return@launch
+                    null
+                }
+                if (!admitted()) return@launch
+                if (valid == null) return@launch click.finish()
+                var blocked = push.pendingChange()
+                if (blocked == null) {
+                    val result = try {
+                        intent.tryOpen {
+                            if (!admitted()) return@tryOpen false
+                            blocked = push.pendingChange()
+                            blocked == null && valid()
+                        }
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: Throwable) {
+                        // Selection may already have been published. Never replay it.
+                        return@launch click.finish()
+                    }
+                    if (result != SessionOpenResult.Recheck) return@launch click.finish()
+                    if (!admitted()) return@launch
+                    if (blocked == null) {
+                        if (!valid()) click.finish()
+                        return@launch
+                    }
+                }
+                // Remember the exact write even if it finished during tab cleanup.
+                blocked?.invoke()
+            }
+        }
+    }
+
     private var exiting = false
     private var clearJob: Job? = null
     private val clearUi = MutableStateFlow<BrowserDataClearUi>(BrowserDataClearUi.Idle)
@@ -190,11 +286,11 @@ private class ActiveWorkspaceSession(
 
     fun expire(diagnostic: String) = exit(WorkspaceExitReason.Expired(diagnostic))
 
-    fun exit(reason: WorkspaceExitReason) {
+    fun exit(reason: WorkspaceExitReason, interruptedBeforeMount: Boolean = false) {
         if (exiting || exitSignal.isCompleted) return
         exiting = true
         try {
-            if (reason is WorkspaceExitReason.Expired) revoke(this)
+            if (reason is WorkspaceExitReason.Expired) revoke(this, interruptedBeforeMount)
         } finally {
             exitSignal.complete(reason)
             workspace.cancelRequests()
@@ -348,7 +444,7 @@ internal interface CloudBrowserHost {
     fun currentSessionGeneration(): Int = 0
     fun isSessionGenerationCurrent(generation: Int): Boolean = true
     fun onSignOutStarted() {}
-    fun onSessionRevoked() {}
+    fun onSessionRevoked(interruptedBeforeMount: Boolean = false) {}
     fun requestUpdateCheck(conflict: Boolean) {}
     fun acceptWorkspaceUpgrade(): Boolean = false
     fun reloadForUpdateNow() { window.location.reload() }
@@ -428,6 +524,7 @@ private class BrowserCloudHost(private val protocolVersion: String) : CloudBrows
             tenantName = result.tenantName,
             role = when (result.role) {
                 "owner" -> TenantRole.Owner
+                "admin" -> TenantRole.Admin
                 "member" -> TenantRole.Member
                 else -> null
             },
@@ -443,8 +540,8 @@ private class BrowserCloudHost(private val protocolVersion: String) : CloudBrows
         notifyBrowserSignOutStarted()
     }
 
-    override fun onSessionRevoked() {
-        revokeBrowserSessionUi()
+    override fun onSessionRevoked(interruptedBeforeMount: Boolean) {
+        revokeBrowserSessionUi(interruptedBeforeMount)
     }
 
     override fun requestUpdateCheck(conflict: Boolean) {
@@ -558,8 +655,7 @@ internal fun CloudBrowserApplication(
     var retry by remember { mutableStateOf(0) }
     var tokenLabel by remember { mutableStateOf<String?>(null) }
     var signingOut by remember { mutableStateOf(false) }
-    var checkingSignOutDrafts by remember { mutableStateOf(false) }
-    var pendingSignOutConfirmation by remember { mutableStateOf<ActiveWorkspaceSession?>(null) }
+    var signOutRequest by remember { mutableStateOf<SignOutRequest?>(null) }
     var signOutFailure by remember { mutableStateOf<String?>(null) }
     var activeWorkspace by remember { mutableStateOf<ActiveWorkspaceSession?>(null) }
     var message by remember { mutableStateOf<String?>(null) }
@@ -575,6 +671,13 @@ internal fun CloudBrowserApplication(
     }
 
     DisposableEffect(host) {
+        val unregister = registerQuestionWindowAction {
+            when {
+                phase == CloudAuthPhase.Authenticated && signingOut -> "focus-only"
+                phase == CloudAuthPhase.ReloadRequired -> "skip"
+                else -> "deliver"
+            }
+        }
         host.setKotlinResumeHook {
             if (phase == CloudAuthPhase.Unavailable) {
                 retryDelay = 1_000L
@@ -582,6 +685,7 @@ internal fun CloudBrowserApplication(
             }
         }
         onDispose {
+            unregister?.invoke()
             host.setKotlinResumeHook(null)
         }
     }
@@ -644,8 +748,7 @@ internal fun CloudBrowserApplication(
                 }
 
                 signingOut = false
-                checkingSignOutDrafts = false
-                pendingSignOutConfirmation = null
+                signOutRequest = null
                 signOutFailure = null
                 val userId = requireNotNull(status.userId)
                 val backendInstanceId = requireNotNull(status.backendInstanceId)
@@ -673,17 +776,16 @@ internal fun CloudBrowserApplication(
                             }
                         } ?: (null to null)
                         if (!host.isSessionGenerationCurrent(sessionGeneration)) {
-                            host.onSessionRevoked()
+                            host.onSessionRevoked(interruptedBeforeMount = true)
                             exitSignal.complete(WorkspaceExitReason.Expired("Session changed while loading local data."))
                         }
                         var currentSession: ActiveWorkspaceSession? = null
                         if (!exitSignal.isCompleted) host.withWorkspace(
                             validateSession = { current ->
-                                if (!host.isSessionGenerationCurrent(sessionGeneration) ||
-                                    current.backendInstanceId != backendInstanceId || current.userId != userId ||
+                                val changed = current.backendInstanceId != backendInstanceId || current.userId != userId ||
                                     current.tenantId != tenantId || current.role != role
-                                ) {
-                                    host.onSessionRevoked()
+                                if (changed || !host.isSessionGenerationCurrent(sessionGeneration)) {
+                                    host.onSessionRevoked(interruptedBeforeMount = !changed)
                                     exitSignal.complete(WorkspaceExitReason.Expired("Session changed while opening the workspace."))
                                     throw CancellationException("Stale workspace partition")
                                 }
@@ -693,7 +795,9 @@ internal fun CloudBrowserApplication(
                             onUpgradeRequired = {
                                 val session = currentSession
                                 if (session != null && activeWorkspace === session) {
-                                    host.acceptWorkspaceUpgrade()
+                                    host.acceptWorkspaceUpgrade().also { accepted ->
+                                        if (accepted) session.push.requireUpgrade()
+                                    }
                                 } else {
                                     false
                                 }
@@ -738,23 +842,31 @@ internal fun CloudBrowserApplication(
                             }
                             fun unpublish(session: ActiveWorkspaceSession?) = cleanup {
                                 if (activeWorkspace === session) activeWorkspace = null
-                                if (pendingSignOutConfirmation === session) pendingSignOutConfirmation = null
+                                if (signOutRequest?.target === session) signOutRequest = null
                                 tokenLabel = null
                             }
-                            fun revoke(session: ActiveWorkspaceSession) {
+                            fun revoke(session: ActiveWorkspaceSession, interruptedBeforeMount: Boolean) {
                                 if (currentSession !== session) return
                                 unpublish(session)
-                                cleanup(host::onSessionRevoked)
+                                cleanup { host.onSessionRevoked(interruptedBeforeMount) }
                             }
                             try {
                                 coroutineScope {
-                                    val session = ActiveWorkspaceSession(app, barrier, exitSignal, this, ::revoke) { candidate ->
+                                    val session = ActiveWorkspaceSession(
+                                        app, barrier, exitSignal, this, protocolVersion, ::revoke,
+                                    ) { candidate ->
                                         phase == CloudAuthPhase.Authenticated && activeWorkspace === candidate
                                     }
                                     currentSession = session
                                     try {
                                         if (!host.isSessionGenerationCurrent(sessionGeneration)) {
-                                            session.expire("Session changed while opening the workspace.")
+                                            val changed = app.viewModel?.identity?.value?.let {
+                                                it.userId != userId || it.tenantId != tenantId || it.role != role
+                                            } == true
+                                            session.exit(
+                                                WorkspaceExitReason.Expired("Session changed while opening the workspace."),
+                                                interruptedBeforeMount = !changed && app.authenticationExpired.value == null,
+                                            )
                                             return@coroutineScope
                                         }
                                         app.viewModel?.let { viewModel ->
@@ -871,8 +983,7 @@ internal fun CloudBrowserApplication(
                     }
                 } finally {
                     activeWorkspace = null
-                    checkingSignOutDrafts = false
-                    pendingSignOutConfirmation = null
+                    signOutRequest = null
                     tokenLabel = null
                 }
 
@@ -962,9 +1073,11 @@ internal fun CloudBrowserApplication(
         }
     }
 
-    fun performSignOut(target: ActiveWorkspaceSession) {
-        if (signingOut || !target.acceptsCommands()) return
-        pendingSignOutConfirmation = null
+    fun finishSignOutRequest(request: SignOutRequest, proceed: Boolean) {
+        val target = request.target
+        if (signOutRequest !== request || signingOut || activeWorkspace !== target || !target.acceptsCommands()) return
+        signOutRequest = null
+        if (!proceed) return
         signingOut = true
         signOutFailure = null
         try {
@@ -983,24 +1096,25 @@ internal fun CloudBrowserApplication(
     }
 
     fun requestSignOut(target: ActiveWorkspaceSession) {
-        if (signingOut || checkingSignOutDrafts || pendingSignOutConfirmation != null || !target.acceptsCommands()) return
+        if (signingOut || signOutRequest != null || activeWorkspace !== target || !target.acceptsCommands()) return
+        val request = SignOutRequest(target)
+        signOutRequest = request
         signOutFailure = null
-        checkingSignOutDrafts = true
         target.scope.launch {
             val hasDrafts = try {
                 target.barrier.hasUnsentDrafts()
             } catch (cancelled: CancellationException) {
+                if (signOutRequest === request) signOutRequest = null
                 throw cancelled
             } catch (_: Throwable) {
+                // Inspection is best effort; a failed read does not block sign-out.
                 false
-            } finally {
-                if (activeWorkspace === target) checkingSignOutDrafts = false
             }
-            if (signingOut || !target.acceptsCommands()) return@launch
+            if (signOutRequest !== request || activeWorkspace !== target || !target.acceptsCommands()) return@launch
             if (hasDrafts) {
-                pendingSignOutConfirmation = target
+                request.checking = false
             } else {
-                performSignOut(target)
+                finishSignOutRequest(request, proceed = true)
             }
         }
     }
@@ -1040,6 +1154,8 @@ internal fun CloudBrowserApplication(
             when {
                 authenticatedSession != null -> key(authenticatedSession) {
                     val authenticatedApp = authenticatedSession.workspace
+                    val request = signOutRequest?.takeIf { it.target === authenticatedSession }
+                    val confirmation = request?.takeUnless { it.checking }
                     val localStore = authenticatedSession.barrier.store
                     if (authenticatedApp.viewModel != null) {
                         DisposableEffect(authenticatedSession) {
@@ -1047,10 +1163,11 @@ internal fun CloudBrowserApplication(
                             onDispose { registration.close() }
                         }
                     }
+                    BrowserPushEffect(authenticatedSession)
                     CompositionLocalProvider(
                         LocalClientLocalStore provides localStore,
                         LocalBrowserDataClear provides authenticatedSession.action,
-                        LocalBrowserPushSettings provides rememberBrowserPush(authenticatedSession, protocolVersion),
+                        LocalBrowserPushSettings provides authenticatedSession.push,
                     ) {
                         Box(Modifier.weight(1f).fillMaxWidth()) {
                             authenticatedApp.content(
@@ -1058,23 +1175,17 @@ internal fun CloudBrowserApplication(
                                 BrowserSessionDisplay(
                                     label = tokenLabel,
                                     signOut = BrowserSignOutAction(
-                                        pending = signingOut || checkingSignOutDrafts,
+                                        pending = signingOut || request?.checking == true,
                                         failure = signOutFailure,
                                         request = { requestSignOut(authenticatedSession) },
-                                        confirmationMessage = if (pendingSignOutConfirmation === authenticatedSession) {
+                                        confirmationMessage = confirmation?.let {
                                             "Signing out clears the unsent drafts and saved tabs for this account on this backend."
-                                        } else {
-                                            null
                                         },
-                                        confirm = {
-                                            if (pendingSignOutConfirmation === authenticatedSession) {
-                                                performSignOut(authenticatedSession)
-                                            }
+                                        confirm = confirmation?.let { ticket ->
+                                            { finishSignOutRequest(ticket, proceed = true) }
                                         },
-                                        dismissConfirmation = {
-                                            if (pendingSignOutConfirmation === authenticatedSession) {
-                                                pendingSignOutConfirmation = null
-                                            }
+                                        dismissConfirmation = confirmation?.let { ticket ->
+                                            { finishSignOutRequest(ticket, proceed = false) }
                                         },
                                     ),
                                 ),
@@ -1225,8 +1336,8 @@ private external fun isBrowserSessionGenerationCurrent(generation: Int): Boolean
 @JsFun("() => { globalThis.kodexBrowserAuth?.onSignOutStarted?.(); }")
 private external fun notifyBrowserSignOutStarted()
 
-@JsFun("() => { globalThis.kodexBrowserAuth?.onSessionRevoked?.(); }")
-private external fun revokeBrowserSessionUi()
+@JsFun("interrupted => { globalThis.kodexBrowserAuth?.onSessionRevoked?.(interrupted); }")
+private external fun revokeBrowserSessionUi(interruptedBeforeMount: Boolean)
 
 @JsFun("() => globalThis.kodexBrowserAuth?.captureWorkspaceExit?.() ?? null")
 private external fun captureBrowserWorkspaceExit(): ((Boolean) -> Unit)?

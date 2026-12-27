@@ -1,19 +1,28 @@
 package io.github.stream29.kodex.app.backend.persistence.schema
 
+import io.github.stream29.kodex.agentstorage.postgres.CatalogPrivateFunctions
 import io.github.stream29.kodex.agentstorage.postgres.CorePrivateTables
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentstorage.postgres.PostgresV18HistorySql
 import io.github.stream29.kodex.agentstorage.postgres.PostgresV18TablesSql
 import io.github.stream29.kodex.agentstorage.postgres.PostgresV22OwnershipSql
+import io.github.stream29.kodex.agentstorage.postgres.PostgresV27CatalogSql
 import io.github.stream29.kodex.agentstorage.postgres.ReadOnlyFunctions
 
 import io.github.stream29.kodex.eventbus.postgres.quotePostgresIdentifier
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CommitType
 import io.github.stream29.kodex.scheduler.postgres.scheduledJobsDdl
 import java.sql.Connection
+import kotlin.time.Duration.Companion.seconds
+import kotlin.time.TimeSource
 // The same catalog contract drives fresh-schema detection, validation and private-table grants.
 private val CloudColumns = mapOf(
-    "tenants" to arrayOf("tenant_id:text!", "name:text!", "created_at:timestamptz!", "updated_at:timestamptz!"),
+    "tenants" to arrayOf("tenant_id:text!", "name:text!", "created_at:timestamptz!", "updated_at:timestamptz!", "deleting_at:timestamptz"),
+    "cloud_admin_audit_logs" to arrayOf(
+        "audit_id:int8!", "occurred_at:timestamptz!", "source_ip:text!", "action:text!",
+        "target_type:text!", "target_id:text!", "outcome:text!", "detail_json:jsonb!",
+    ),
+    "cloud_system_policy" to arrayOf("singleton:bool!", "invitations_enabled:bool!", "updated_at:timestamptz!"),
     "users" to arrayOf(
         "user_id:text!", "tenant_id:text!", "display_name:text!", "password_hash:text!", "password_updated_at:timestamptz!",
         "tenant_role:text!", "deleting_at:timestamptz", "created_at:timestamptz!",
@@ -36,6 +45,7 @@ private val CloudColumns = mapOf(
     "cloud_mcp_servers" to arrayOf(
         "server_id:text!", "owner_kind:text!", "tenant_id:text!", "user_id:text", "name:text!", "config_json:jsonb!",
         "oauth_state_json:jsonb", "generation:int8!", "created_at:timestamptz!", "updated_at:timestamptz!",
+        "http_epoch:int8!",
     ),
     "cloud_backend_metadata" to arrayOf("singleton_key:int4!", "backend_instance_id:text!", "created_at:timestamptz!"),
     "cloud_environments" to arrayOf(
@@ -75,7 +85,7 @@ private val CloudColumns = mapOf(
         "gemini_store:bool",
         "account_id:text", "email:text", "subscription_plan:text", "access_token:text", "refresh_token:text",
         "id_token:text", "expires_at:timestamptz", "last_refresh_at:timestamptz", "health:text!", "last_error:text",
-        "generation:int8!", "created_at:timestamptz!", "updated_at:timestamptz!",
+        "created_at:timestamptz!", "updated_at:timestamptz!",
     ),
     "cloud_oauth_attempts" to arrayOf(
         "owner_kind:text!", "tenant_id:text!", "user_id:text",
@@ -137,6 +147,7 @@ private fun coreDdlForSchema(schema: String): List<String> {
         add("INSERT INTO $s.schema_version (version) VALUES ($PostgresSchemaVersion)")
         add("SET LOCAL search_path TO $s, pg_catalog, pg_temp")
         add(resource("cloud-v22"))
+        add(resource("cloud-v24-mcp"))
         // Reuse the historical base definitions only on a proven-empty schema.
         add(resource("cloud-v11"))
         add(resource("cloud-v21-web-push"))
@@ -247,14 +258,31 @@ private fun coreDdlForSchema(schema: String): List<String> {
         add(resource("cloud-v22-columns"))
         add(resource("cloud-v22-constraints"))
         add(PostgresV22OwnershipSql)
+        add("ALTER TABLE $s.cloud_providers DROP COLUMN generation RESTRICT")
+        add(resource("cloud-v25-metadata-indexes"))
+        add(resource("cloud-v26-tenant-roles"))
+        add(PostgresV27CatalogSql)
+        add(resource("cloud-v28-admin"))
         add("REVOKE ALL PRIVILEGES ON TABLE $privateTableList FROM PUBLIC")
         add("REVOKE ALL PRIVILEGES ON TABLE ${PublicReadOnlyRelations.joinToString { "$s.${quotePostgresIdentifier(it)}" }} FROM PUBLIC")
         add("REVOKE ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA $s FROM PUBLIC")
     }
 }
 
+/** Predecessor PostgreSQL schema version supported by [migrateKodexPostgresSchema]. */
+internal const val PredecessorSchemaVersion: Int = 27
+
 /** Target PostgreSQL schema version for the Cloud JVM Backend store. */
-public const val PostgresSchemaVersion: Int = 22
+public const val PostgresSchemaVersion: Int = 28
+
+/** Lock wait timeout (< statement budget < socket timeout < Job 600s deadline) for migrate only. */
+public const val MigrateLockTimeoutSeconds: Int = 30
+
+/** Total SQL statement budget (< socket timeout < Job 600s deadline) for migrate only. */
+public const val MigrateStatementBudgetSeconds: Int = 420
+
+/** Socket read timeout applied only to the dedicated migrate connection. */
+public const val MigrateSocketTimeoutSeconds: Int = 480
 
 /** Creates the core schema on a fresh schema; refuses to overwrite existing Kodex relations. */
 public fun initializeKodexPostgresSchema(database: PostgresDatabase) {
@@ -275,12 +303,143 @@ public fun requireCloudSettingsSchema(database: PostgresDatabase) {
     }
 }
 
-/** Initializes fresh schemas or validates an offline-upgraded schema. Apply v21-to-v22.sql before this job. */
-public fun migrateKodexPostgresSchema(database: PostgresDatabase) {
-    ensureKodexPostgresSchema(database)
+/**
+ * Initializes a fresh schema to v28, upgrades v27 -> v28 in a single transaction, or verifies an
+ * existing v28 schema idempotently (verify-only, no writes). Role grants and verification run on
+ * the same migration connection and transaction before commit.
+ */
+public fun migrateKodexPostgresSchema(
+    database: PostgresDatabase,
+    appRole: String? = null,
+    readOnlyRole: String? = null,
+) {
+    val budgetDeadline = TimeSource.Monotonic.markNow() + MigrateStatementBudgetSeconds.seconds
+    database.transaction {
+        val jdbc = connection.connection as Connection
+        fun applyRemainingBudget() {
+            val remainingMs = (-budgetDeadline.elapsedNow()).inWholeMilliseconds
+            check(remainingMs > 0L) {
+                "Migration exceeded ${MigrateStatementBudgetSeconds}s statement budget; rolling back."
+            }
+            jdbc.createStatement().use { stmt ->
+                stmt.execute("SET LOCAL statement_timeout = '${remainingMs}ms'")
+            }
+        }
+        jdbc.createStatement().use { stmt ->
+            stmt.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            stmt.execute("SET LOCAL lock_timeout = '${MigrateLockTimeoutSeconds}s'")
+        }
+        applyRemainingBudget()
+        var catalog = PostgresSchemaCatalog(jdbc, database.config.schema)
+        catalog.rejectLegacySessions()
+        val s = quotePostgresIdentifier(catalog.schema)
+        val resolvedAppRole = appRole?.trim()?.takeIf(String::isNotEmpty)
+        val resolvedRoRole = readOnlyRole?.trim()?.takeIf(String::isNotEmpty)
+        val existing = (CoreRelations + RetiredTables).filter { catalog.hasRelation(it) }
+        if (existing.isEmpty()) {
+            val ddl = coreDdlForSchema(catalog.schema)
+            jdbc.createStatement().use { stmt -> ddl.forEach { stmt.execute(it) } }
+            catalog = PostgresSchemaCatalog(jdbc, catalog.schema)
+            revokeDefaultReaderGrants(jdbc, catalog, CoreRelations - SubagentDirectory)
+            revokeCatalogPrivateFunctionsFromDefaults(jdbc, catalog)
+            if (resolvedAppRole != null) {
+                grantFreshAppRoleIfSeparate(jdbc, catalog, resolvedAppRole)
+            }
+            applyReadOnlyGrantsInTx(jdbc, catalog, resolvedRoRole)
+            if (!catalog.hasRelation(SubagentDirectory)) installSubagentDirectory(jdbc, catalog)
+            requireCoreSchema(jdbc, catalog)
+            verifyCatalogAppRolePrivileges(jdbc, catalog, resolvedAppRole)
+            verifyAdminAppRolePrivileges(jdbc, catalog, resolvedAppRole)
+            verifyDefaultAndRequestedReaders(jdbc, catalog, resolvedRoRole)
+            return@transaction
+        }
+        check(catalog.hasRelation("schema_version")) {
+            "Cannot migrate PostgreSQL schema '${catalog.schema}': schema_version is missing (found $existing)."
+        }
+        jdbc.createStatement().use { stmt -> stmt.execute("LOCK TABLE $s.schema_version IN ACCESS EXCLUSIVE MODE") }
+        applyRemainingBudget()
+        val version = jdbc.createStatement().use { stmt ->
+            stmt.executeQuery("SELECT singleton, version FROM $s.schema_version").use { rs ->
+                check(rs.next() && rs.getBoolean(1)) {
+                    "Expected a single singleton=true row in '$s.schema_version'."
+                }
+                val v = rs.getInt(2)
+                check(!rs.next()) { "Expected a single row in '$s.schema_version'." }
+                v
+            }
+        }
+        when (version) {
+            PredecessorSchemaVersion -> {
+                val hasDeletingAtIdx = jdbc.prepareStatement(
+                    "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_class WHERE relnamespace = ? AND relname = 'tenants_deleting_at_idx')",
+                ).use { stmt ->
+                    stmt.setLong(1, catalog.namespaceOid)
+                    stmt.executeQuery().use { it.next() && it.getBoolean(1) }
+                }
+                check(
+                    !catalog.hasColumn("tenants", "deleting_at") &&
+                        !catalog.hasRelation("cloud_admin_audit_logs") &&
+                        !catalog.hasRelation("cloud_system_policy") &&
+                        !hasDeletingAtIdx,
+                ) {
+                    "Inconsistent v$PredecessorSchemaVersion schema '${catalog.schema}': admin panel objects already exist."
+                }
+                jdbc.createStatement().use { stmt ->
+                    stmt.execute("LOCK TABLE ONLY $s.tenants IN ACCESS EXCLUSIVE MODE")
+                }
+                applyRemainingBudget()
+                // Fail fast if predecessor v25/v26/v27 invariants are missing before running v28 DDL.
+                requireStrictV25MetadataIndexes(jdbc, catalog)
+                requireStrictV26TenantRoles(jdbc, catalog)
+                requireStrictCatalogProjection(jdbc, catalog)
+                verifyCatalogBackfillParity(jdbc, catalog)
+                jdbc.createStatement().use { stmt ->
+                    stmt.execute("SET LOCAL search_path TO $s, pg_catalog, pg_temp")
+                    stmt.execute(checkNotNull(PostgresSchemaCatalog::class.java.getResource("/cloud-v28-admin.sql")).readText())
+                }
+                applyRemainingBudget()
+                catalog = PostgresSchemaCatalog(jdbc, catalog.schema)
+                revokeDefaultReaderGrants(jdbc, catalog, setOf("cloud_admin_audit_logs", "cloud_system_policy"))
+                if (resolvedAppRole != null) {
+                    grantAdminTablesToAppRoleIfSeparate(jdbc, catalog, resolvedAppRole)
+                }
+                applyReadOnlyGrantsInTx(jdbc, catalog, resolvedRoRole)
+                requireCoreSchema(jdbc, catalog, expectedVersion = PredecessorSchemaVersion)
+                verifyCatalogBackfillParity(jdbc, catalog)
+                verifyCatalogAppRolePrivileges(jdbc, catalog, resolvedAppRole)
+                verifyAdminAppRolePrivileges(jdbc, catalog, resolvedAppRole)
+                verifyDefaultAndRequestedReaders(jdbc, catalog, resolvedRoRole)
+                val advanced = jdbc.createStatement().use { stmt ->
+                    stmt.executeUpdate(
+                        "UPDATE $s.schema_version SET version = $PostgresSchemaVersion WHERE singleton IS TRUE AND version = $PredecessorSchemaVersion",
+                    )
+                }
+                check(advanced == 1) { "Failed to advance schema_version from v$PredecessorSchemaVersion to v$PostgresSchemaVersion." }
+                jdbc.createStatement().use { stmt ->
+                    stmt.executeQuery("SELECT singleton, version FROM $s.schema_version").use { rs ->
+                        check(rs.next() && rs.getBoolean(1) && rs.getInt(2) == PostgresSchemaVersion && !rs.next()) {
+                            "Unexpected schema_version state after upgrade."
+                        }
+                    }
+                }
+            }
+            PostgresSchemaVersion -> {
+                // Verify-only re-entry: no DDL, GRANT, REVOKE or UPDATE.
+                requireCoreSchema(jdbc, catalog)
+                verifyCatalogBackfillParity(jdbc, catalog)
+                verifyCatalogAppRolePrivileges(jdbc, catalog, resolvedAppRole)
+                verifyAdminAppRolePrivileges(jdbc, catalog, resolvedAppRole)
+                verifyDefaultAndRequestedReaders(jdbc, catalog, resolvedRoRole)
+            }
+            else -> error(
+                "Unsupported PostgreSQL schema version v$version on '${catalog.schema}'. " +
+                    "Expected v$PredecessorSchemaVersion or v$PostgresSchemaVersion.",
+            )
+        }
+    }
 }
 
-/** Initializes or validates v22 and installs the optional owner-managed G106 index. */
+/** Validates v28 (or initializes an empty schema) and installs the optional owner-managed G106 index. Never upgrades v27. */
 public fun ensureKodexPostgresSchema(database: PostgresDatabase) {
     database.transaction {
         ensureCoreSchema(connection.connection as Connection, database.config.schema, initializeOnly = false)
@@ -360,13 +519,20 @@ private fun installSubagentDirectory(connection: Connection, catalog: PostgresSc
     }
 }
 
-private fun requireCoreSchema(connection: Connection, catalog: PostgresSchemaCatalog) = with(catalog) {
+private fun requireCoreSchema(
+    connection: Connection,
+    catalog: PostgresSchemaCatalog,
+    expectedVersion: Int? = PostgresSchemaVersion,
+) = with(catalog) {
     requireTable("schema_version", "singleton:bool!", "version:int4!")
+    requireStrictSchemaVersionAndProviderLayout(connection, catalog)
     val s = quotePostgresIdentifier(schema)
-    connection.createStatement().use { stmt ->
-        stmt.executeQuery("SELECT version FROM $s.schema_version WHERE singleton").use { rs ->
-            check(rs.next() && rs.getInt(1) == PostgresSchemaVersion) {
-                "Expected PostgreSQL schema v$PostgresSchemaVersion. Run the applicable maintenance migration before startup."
+    if (expectedVersion != null) {
+        connection.createStatement().use { stmt ->
+            stmt.executeQuery("SELECT singleton, version FROM $s.schema_version").use { rs ->
+                check(rs.next() && rs.getBoolean(1) && rs.getInt(2) == expectedVersion && !rs.next()) {
+                    "Expected PostgreSQL schema v$expectedVersion. Run the applicable maintenance migration before startup."
+                }
             }
         }
     }
@@ -379,6 +545,11 @@ private fun requireCoreSchema(connection: Connection, catalog: PostgresSchemaCat
         "revert_clock:int8!", "turn_clock:int8!", "turn_open:bool!",
         "cwd_environment:text!", "cwd_path:text!", "provider_config:jsonb!",
         "ask_clock:int8!", "terminal_session_clock:int8!", "terminal_auth_floor:int8!",
+        "catalog_frontier:text",
+    )
+    requireTable(
+        "catalog_owner_revision",
+        "tenant_id:text!", "owner_user_id:text!", "slot:int2!", "revision:xid8!",
     )
     requireTable(
         "agent_commits",
@@ -455,7 +626,7 @@ private fun requireCoreSchema(connection: Connection, catalog: PostgresSchemaCat
         statement.setLong(1, namespaceOid)
         statement.executeQuery().use { rows ->
             check(rows.next() && rows.getBoolean(1)) {
-                "PostgreSQL v22 isolation policies, views or ownership triggers are missing."
+                "PostgreSQL v$PostgresSchemaVersion isolation policies, views or ownership triggers are missing."
             }
         }
     }
@@ -473,6 +644,18 @@ private fun requireCoreSchema(connection: Connection, catalog: PostgresSchemaCat
     requireCheck("agents", "agents_cwd_environment_check")
     requireCheck("agents", "agents_cwd_path_check")
     requireCheck("agents", "agents_provider_config_check", listOf("'responses'", "'acp'", "'gemini_interactions'", "'model'"))
+    requireCheck(
+        "agents",
+        "agents_catalog_frontier_check",
+        listOf(
+            "parent_agent_id IS NULL", "catalog_frontier IS NOT NULL",
+            "'tool_pending'", "'await_pending'", "'empty'", "'error'",
+            "'completed_success'", "'resuming'", "'user_message'", "'tool_completed'", "'assistant_commentary'",
+        ),
+    )
+    requireConstraint("catalog_owner_revision", "PRIMARY KEY (tenant_id, owner_user_id, slot)")
+    requireConstraint("catalog_owner_revision", "FOREIGN KEY (owner_user_id, tenant_id) REFERENCES users(user_id, tenant_id) ON DELETE CASCADE")
+    requireCheck("catalog_owner_revision", "catalog_owner_revision_slot_check", listOf("slot", "0", "31"))
     requireCheck("agent_commits", "agent_commits_responses_provider_id_check")
     requireConstraint("agent_commits", "PRIMARY KEY (id)")
     requireConstraint("agent_commits", "UNIQUE (agent_id, commit_index, part_index) INCLUDE (commit_type)", "idx_agent_commits_agent_index_part")
@@ -501,10 +684,12 @@ private fun requireCoreSchema(connection: Connection, catalog: PostgresSchemaCat
         "agents",
         "idx_agents_parent", "idx_agents_unarchived_updated", "idx_agents_roots", "idx_agents_roots_cwd",
         "idx_agents_acp_client_config", "idx_agents_responses_provider", "idx_agents_turn_open",
-        "idx_agents_owner_unarchived_updated", "idx_agents_tenant",
+        "idx_agents_owner_unarchived_updated", "idx_agents_tenant_owner_env", "idx_agents_roots_owner_env_cwd",
     )
+    rejectIndex("agents", "idx_agents_tenant")
     rejectIndex("agents", "idx_agents_roots_completion")
     rejectIndex("agents", "idx_agents_unclosed_turn")
+    requireStrictCatalogProjection(connection, catalog)
     requireIndexes("agent_commits", "idx_agent_commits_agent_type_index")
     requireUniqueIndex("agent_commits", "idx_agent_commits_source_event", listOf("source_event_id IS NOT NULL"))
     requireIndexes("acp_client_configs", "idx_acp_client_configs_env")
@@ -518,13 +703,16 @@ private fun requireCoreSchema(connection: Connection, catalog: PostgresSchemaCat
 
     for ((name, columns) in CloudColumns) requireTable(name, *columns)
     requireConstraint("tenants", "PRIMARY KEY (tenant_id)")
+    requireIndexes("tenants", "tenants_deleting_at_idx")
+    requireAdminPanelSchema(connection, catalog)
     requireConstraint("users", "PRIMARY KEY (user_id)")
     requireConstraint("users", "UNIQUE (user_id, tenant_id)")
     requireConstraint("users", "FOREIGN KEY (tenant_id) REFERENCES tenants(tenant_id) ON DELETE RESTRICT")
-    requireCheck("users", "users_tenant_role_check", listOf("'owner'", "'member'"))
+    requireCheck("users", "users_tenant_role_check", listOf("'owner'", "'admin'", "'member'"))
+    requireUniqueIndex("users", "users_single_active_owner_idx", listOf("(tenant_id)", "tenant_role = 'owner'", "deleting_at IS NULL"))
     requireConstraint("tenant_invitations", "PRIMARY KEY (invite_id)")
     requireConstraint("tenant_invitations", "UNIQUE (token_hash)")
-    requireCheck("tenant_invitations", "tenant_invitations_role_check", listOf("'owner'", "'member'"))
+    requireCheck("tenant_invitations", "tenant_invitations_role_check", listOf("'owner'", "'admin'", "'member'"))
     for (column in listOf("invited_by", "accepted_user_id")) {
         requireConstraint("tenant_invitations", "FOREIGN KEY ($column) REFERENCES users(user_id) ON DELETE SET NULL")
     }
@@ -590,9 +778,350 @@ private fun requireCoreSchema(connection: Connection, catalog: PostgresSchemaCat
     requireConstraint("cloud_device_auth", "PRIMARY KEY (device_code_hash)")
     requireConstraint("cloud_device_auth", "UNIQUE (user_code)")
     requireConstraint("cloud_passkey_challenges", "PRIMARY KEY (challenge)")
+    requireStrictV25MetadataIndexes(connection, catalog)
+    requireStrictV26TenantRoles(connection, catalog)
     connection.createStatement().use { stmt ->
         stmt.executeQuery("SELECT 1 FROM $s.cloud_backend_metadata WHERE singleton_key = 1").use { rs ->
             check(rs.next()) { "Missing backend identity in '$schema.cloud_backend_metadata'." }
+        }
+    }
+}
+
+private fun requireAdminPanelSchema(connection: Connection, catalog: PostgresSchemaCatalog) = with(catalog) {
+    requireConstraint("cloud_admin_audit_logs", "PRIMARY KEY (audit_id)")
+    requireCheck("cloud_admin_audit_logs", "cloud_admin_audit_logs_outcome_check", listOf("'succeeded'", "'accepted'", "'rejected'", "'failed'"))
+    requireIndexes("cloud_admin_audit_logs", "cloud_admin_audit_logs_occurred_idx", "cloud_admin_audit_logs_target_idx")
+    requireConstraint("cloud_system_policy", "PRIMARY KEY (singleton)")
+    requireCheck("cloud_system_policy", "cloud_system_policy_singleton_check", listOf("singleton"))
+    connection.prepareStatement(
+        """SELECT EXISTS (
+               SELECT FROM pg_catalog.pg_index x
+               JOIN pg_catalog.pg_class t ON t.oid = x.indrelid
+               JOIN pg_catalog.pg_class i ON i.oid = x.indexrelid
+               WHERE t.relnamespace = ? AND i.relnamespace = ?
+                 AND t.relname = 'tenants' AND i.relname = 'tenants_deleting_at_idx'
+                 AND t.relkind = 'r' AND t.relpersistence = 'p' AND NOT t.relrowsecurity
+                 AND x.indisvalid AND x.indisready AND x.indislive AND NOT x.indisunique
+                 AND pg_catalog.pg_get_expr(x.indpred, x.indrelid) = '(deleting_at IS NOT NULL)'
+           ) AND EXISTS (
+               SELECT FROM pg_catalog.pg_attribute a
+               JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
+               WHERE c.relnamespace = ? AND c.relname = 'cloud_admin_audit_logs'
+                 AND a.attname = 'audit_id' AND NOT a.attisdropped AND a.attidentity = 'a'
+           ) AND (SELECT count(*) FROM ${quotePostgresIdentifier(schema)}.cloud_system_policy) = 1
+             AND EXISTS (SELECT FROM ${quotePostgresIdentifier(schema)}.cloud_system_policy WHERE singleton IS TRUE)""",
+    ).use { stmt ->
+        stmt.setLong(1, catalog.namespaceOid)
+        stmt.setLong(2, catalog.namespaceOid)
+        stmt.setLong(3, catalog.namespaceOid)
+        stmt.executeQuery().use { rows ->
+            check(rows.next() && rows.getBoolean(1)) {
+                "PostgreSQL schema '${catalog.schema}' is not current. Missing v28 tenants_deleting_at_idx predicate, audit identity column, or singleton cloud_system_policy row."
+            }
+        }
+    }
+}
+
+private fun requireStrictV25MetadataIndexes(connection: Connection, catalog: PostgresSchemaCatalog) {
+    val sql = """
+        SELECT count(*)
+        FROM (VALUES
+            ('cloud_environments', 'idx_cloud_environments_tenant_user', ARRAY['tenant_id', 'user_id']::text[], NULL::text),
+            ('cloud_device_tokens', 'idx_cloud_device_tokens_user', ARRAY['user_id']::text[], '(user_id IS NOT NULL)'),
+            ('cloud_providers', 'idx_cloud_providers_user', ARRAY['user_id']::text[], '(user_id IS NOT NULL)'),
+            ('cloud_browser_sessions', 'idx_cloud_browser_sessions_user', ARRAY['user_id']::text[], NULL::text),
+            ('cloud_browser_sessions', 'idx_cloud_browser_sessions_revoked', ARRAY['revoked_at']::text[], '(revoked_at IS NOT NULL)')
+        ) AS spec(tbl, idx, cols, pred)
+        WHERE EXISTS (
+            SELECT FROM pg_catalog.pg_index x
+            JOIN pg_catalog.pg_class t ON t.oid = x.indrelid
+            JOIN pg_catalog.pg_class i ON i.oid = x.indexrelid
+            JOIN pg_catalog.pg_am am ON am.oid = i.relam
+            WHERE t.relnamespace = ? AND i.relnamespace = ?
+              AND t.relname = spec.tbl AND i.relname = spec.idx
+              AND t.relkind = 'r' AND t.relpersistence = 'p' AND i.relkind = 'i'
+              AND x.indisvalid AND x.indisready AND x.indislive
+              AND NOT x.indisprimary AND NOT x.indisunique AND NOT x.indisexclusion
+              AND NOT x.indnullsnotdistinct
+              AND am.amname = 'btree'
+              AND x.indexprs IS NULL
+              AND x.indnkeyatts = pg_catalog.cardinality(spec.cols)
+              AND x.indnatts = pg_catalog.cardinality(spec.cols)
+              AND pg_catalog.array_length(x.indkey::int2[], 1) = pg_catalog.cardinality(spec.cols)
+              AND pg_catalog.array_length(x.indoption::int2[], 1) = pg_catalog.cardinality(spec.cols)
+              AND pg_catalog.array_length(x.indcollation::oid[], 1) = pg_catalog.cardinality(spec.cols)
+              AND pg_catalog.array_length(x.indclass::oid[], 1) = pg_catalog.cardinality(spec.cols)
+              AND NOT EXISTS (
+                  SELECT FROM pg_catalog.unnest(x.indkey::int2[]) AS k(attnum) WHERE k.attnum <= 0
+              )
+              AND (
+                  SELECT pg_catalog.array_agg(a.attname::text ORDER BY k.ord)
+                  FROM pg_catalog.unnest(x.indkey::int2[]) WITH ORDINALITY AS k(attnum, ord)
+                  JOIN pg_catalog.pg_attribute a ON a.attrelid = x.indrelid AND a.attnum = k.attnum AND NOT a.attisdropped
+              ) = spec.cols
+              AND (
+                  SELECT pg_catalog.array_agg(o.opt ORDER BY o.ord)
+                  FROM pg_catalog.unnest(x.indoption::int2[]) WITH ORDINALITY AS o(opt, ord)
+              ) = pg_catalog.array_fill(0::int2, ARRAY[pg_catalog.cardinality(spec.cols)])
+              AND NOT EXISTS (
+                  SELECT FROM pg_catalog.unnest(x.indkey::int2[]) WITH ORDINALITY AS k(attnum, ord)
+                  LEFT JOIN pg_catalog.unnest(x.indcollation::oid[]) WITH ORDINALITY AS c(coll, ord) ON c.ord = k.ord
+                  LEFT JOIN pg_catalog.pg_attribute a ON a.attrelid = x.indrelid AND a.attnum = k.attnum AND NOT a.attisdropped
+                  WHERE a.attnum IS NULL OR c.coll IS NULL OR a.attcollation IS DISTINCT FROM c.coll
+              )
+              AND NOT EXISTS (
+                  SELECT FROM pg_catalog.unnest(x.indkey::int2[]) WITH ORDINALITY AS k(attnum, ord)
+                  LEFT JOIN pg_catalog.unnest(x.indclass::oid[]) WITH ORDINALITY AS o(opc, ord) ON o.ord = k.ord
+                  LEFT JOIN pg_catalog.pg_attribute a ON a.attrelid = x.indrelid AND a.attnum = k.attnum AND NOT a.attisdropped
+                  LEFT JOIN pg_catalog.pg_opclass op ON op.oid = o.opc
+                  WHERE a.attnum IS NULL OR op.oid IS NULL
+                    OR op.opcnamespace IS DISTINCT FROM 'pg_catalog'::regnamespace
+                    OR op.opcmethod IS DISTINCT FROM am.oid
+                    OR op.opcintype IS DISTINCT FROM a.atttypid
+                    OR NOT op.opcdefault
+              )
+              AND (
+                  (spec.pred IS NULL AND x.indpred IS NULL)
+                  OR (spec.pred IS NOT NULL AND x.indpred IS NOT NULL AND pg_catalog.pg_get_expr(x.indpred, x.indrelid) = spec.pred)
+              )
+        )
+    """.trimIndent()
+    connection.prepareStatement(sql).use { stmt ->
+        stmt.setLong(1, catalog.namespaceOid)
+        stmt.setLong(2, catalog.namespaceOid)
+        stmt.executeQuery().use { rows ->
+            check(rows.next() && rows.getInt(1) == 5) {
+                "PostgreSQL schema '${catalog.schema}' is not current. Missing or invalid required v25 metadata indexes."
+            }
+        }
+    }
+}
+
+private fun requireStrictV26TenantRoles(connection: Connection, catalog: PostgresSchemaCatalog) {
+    val indexSql = """
+        SELECT count(*)
+        FROM pg_catalog.pg_index x
+        JOIN pg_catalog.pg_class t ON t.oid = x.indrelid
+        JOIN pg_catalog.pg_class i ON i.oid = x.indexrelid
+        JOIN pg_catalog.pg_am am ON am.oid = i.relam
+        WHERE t.relnamespace = ? AND i.relnamespace = ?
+          AND t.relname = 'users' AND i.relname = 'users_single_active_owner_idx'
+          AND t.relkind = 'r' AND t.relpersistence = 'p' AND i.relkind = 'i'
+          AND x.indisvalid AND x.indisready AND x.indislive
+          AND NOT x.indisprimary AND x.indisunique AND NOT x.indisexclusion
+          AND NOT x.indnullsnotdistinct
+          AND am.amname = 'btree'
+          AND x.indexprs IS NULL
+          AND x.indnkeyatts = 1 AND x.indnatts = 1
+          AND pg_catalog.array_length(x.indkey::int2[], 1) = 1
+          AND pg_catalog.array_length(x.indoption::int2[], 1) = 1
+          AND pg_catalog.array_length(x.indcollation::oid[], 1) = 1
+          AND pg_catalog.array_length(x.indclass::oid[], 1) = 1
+          AND NOT EXISTS (
+              SELECT FROM pg_catalog.unnest(x.indkey::int2[]) AS k(attnum) WHERE k.attnum <= 0
+          )
+          AND (
+              SELECT pg_catalog.array_agg(a.attname::text ORDER BY k.ord)
+              FROM pg_catalog.unnest(x.indkey::int2[]) WITH ORDINALITY AS k(attnum, ord)
+              JOIN pg_catalog.pg_attribute a ON a.attrelid = x.indrelid AND a.attnum = k.attnum AND NOT a.attisdropped
+          ) = ARRAY['tenant_id']::text[]
+          AND (
+              SELECT pg_catalog.array_agg(o.opt ORDER BY o.ord)
+              FROM pg_catalog.unnest(x.indoption::int2[]) WITH ORDINALITY AS o(opt, ord)
+          ) = ARRAY[0::int2]
+          AND NOT EXISTS (
+              SELECT FROM pg_catalog.unnest(x.indkey::int2[]) WITH ORDINALITY AS k(attnum, ord)
+              LEFT JOIN pg_catalog.unnest(x.indcollation::oid[]) WITH ORDINALITY AS c(coll, ord) ON c.ord = k.ord
+              LEFT JOIN pg_catalog.unnest(x.indclass::oid[]) WITH ORDINALITY AS o(opc, ord) ON o.ord = k.ord
+              LEFT JOIN pg_catalog.pg_attribute a ON a.attrelid = x.indrelid AND a.attnum = k.attnum AND NOT a.attisdropped
+              LEFT JOIN pg_catalog.pg_opclass op ON op.oid = o.opc
+              WHERE a.attnum IS NULL OR c.coll IS NULL OR a.attcollation IS DISTINCT FROM c.coll
+                 OR op.oid IS NULL
+                 OR op.opcnamespace IS DISTINCT FROM 'pg_catalog'::regnamespace
+                 OR op.opcmethod IS DISTINCT FROM am.oid
+                 OR op.opcintype IS DISTINCT FROM a.atttypid
+                 OR NOT op.opcdefault
+          )
+          AND x.indpred IS NOT NULL
+          AND pg_catalog.pg_get_expr(x.indpred, x.indrelid) = '((tenant_role = ''owner''::text) AND (deleting_at IS NULL))'
+    """.trimIndent()
+    connection.prepareStatement(indexSql).use { stmt ->
+        stmt.setLong(1, catalog.namespaceOid)
+        stmt.setLong(2, catalog.namespaceOid)
+        stmt.executeQuery().use { rows ->
+            check(rows.next() && rows.getInt(1) == 1) {
+                "PostgreSQL schema '${catalog.schema}' is not current. Missing or invalid required v26 users_single_active_owner_idx index."
+            }
+        }
+    }
+    val checkSql = """
+        SELECT count(*)
+        FROM (VALUES
+            ('users', 'users_tenant_role_check', 'CHECK ((tenant_role = ANY (ARRAY[''owner''::text, ''admin''::text, ''member''::text])))'),
+            ('tenant_invitations', 'tenant_invitations_role_check', 'CHECK ((role = ANY (ARRAY[''owner''::text, ''admin''::text, ''member''::text])))')
+        ) AS spec(tbl, con, def)
+        WHERE EXISTS (
+            SELECT FROM pg_catalog.pg_constraint k
+            JOIN pg_catalog.pg_class c ON c.oid = k.conrelid
+            WHERE c.relnamespace = ? AND c.relname = spec.tbl
+              AND k.conname = spec.con AND k.contype = 'c' AND k.convalidated
+              AND pg_catalog.pg_get_constraintdef(k.oid) = spec.def
+        )
+    """.trimIndent()
+    connection.prepareStatement(checkSql).use { stmt ->
+        stmt.setLong(1, catalog.namespaceOid)
+        stmt.executeQuery().use { rows ->
+            check(rows.next() && rows.getInt(1) == 2) {
+                "PostgreSQL schema '${catalog.schema}' is not current. Missing or invalid required v26 three-role CHECK constraints."
+            }
+        }
+    }
+}
+
+private fun requireStrictSchemaVersionAndProviderLayout(connection: Connection, catalog: PostgresSchemaCatalog) {
+    val schemaVersionOid = catalog.relationOid("schema_version")
+    val providersOid = catalog.relationOid("cloud_providers")
+    val tenantsOid = catalog.relationOid("tenants")
+    val usersOid = catalog.relationOid("users")
+    check(schemaVersionOid != null && providersOid != null && tenantsOid != null && usersOid != null) {
+        "PostgreSQL schema '${catalog.schema}' is missing schema_version, cloud_providers, tenants or users."
+    }
+    val quotedSchema = quotePostgresIdentifier(catalog.schema)
+    val sql = """
+        SELECT
+            EXISTS (
+                SELECT FROM pg_catalog.pg_constraint k
+                WHERE k.conrelid = ? AND k.convalidated AND k.contype = 'p'
+                  AND pg_catalog.pg_get_constraintdef(k.oid) = 'PRIMARY KEY (singleton)'
+            )
+            AND EXISTS (
+                SELECT FROM pg_catalog.pg_constraint k
+                WHERE k.conrelid = ? AND k.convalidated AND k.contype = 'c'
+                  AND pg_catalog.pg_get_constraintdef(k.oid) = 'CHECK (singleton)'
+            )
+            AND EXISTS (
+                SELECT FROM pg_catalog.pg_constraint k
+                WHERE k.conrelid = ? AND k.convalidated AND k.contype = 'p' AND k.confrelid = 0
+                  AND pg_catalog.pg_get_constraintdef(k.oid) = 'PRIMARY KEY (id)'
+            )
+            AND EXISTS (
+                SELECT FROM pg_catalog.pg_constraint k
+                WHERE k.conrelid = ? AND k.convalidated AND k.contype = 'f' AND k.confrelid = ?
+                  AND pg_catalog.pg_get_constraintdef(k.oid) IN (
+                      'FOREIGN KEY (tenant_id) REFERENCES tenants(tenant_id) ON DELETE CASCADE',
+                      'FOREIGN KEY (tenant_id) REFERENCES ' || ? || '.tenants(tenant_id) ON DELETE CASCADE'
+                  )
+            )
+            AND EXISTS (
+                SELECT FROM pg_catalog.pg_constraint k
+                WHERE k.conrelid = ? AND k.convalidated AND k.contype = 'f' AND k.confrelid = ?
+                  AND pg_catalog.pg_get_constraintdef(k.oid) IN (
+                      'FOREIGN KEY (user_id, tenant_id) REFERENCES users(user_id, tenant_id) ON DELETE CASCADE',
+                      'FOREIGN KEY (user_id, tenant_id) REFERENCES ' || ? || '.users(user_id, tenant_id) ON DELETE CASCADE'
+                  )
+            )
+            AND NOT EXISTS (
+                SELECT FROM pg_catalog.pg_constraint k
+                WHERE k.conrelid = ? AND k.conname = 'uq_cloud_providers_label'
+            )
+            AND (
+                SELECT count(*) FROM (VALUES
+                    ('cloud_providers_owner_check',
+                        'CHECK ((((owner_kind = ''platform''::text) AND (tenant_id IS NULL) AND (user_id IS NULL)) OR ((owner_kind = ''tenant''::text) AND (tenant_id IS NOT NULL) AND (user_id IS NULL)) OR ((owner_kind = ''user''::text) AND (tenant_id IS NOT NULL) AND (user_id IS NOT NULL))))'),
+                    ('chk_cloud_providers_protocol',
+                        'CHECK ((protocol = ANY (ARRAY[''chatgpt_oauth''::text, ''codex_api''::text, ''deepseek_responses''::text, ''gemini_interactions''::text])))'),
+                    ('chk_cloud_providers_gemini_store',
+                        'CHECK ((((protocol = ''gemini_interactions''::text) = (gemini_store IS NOT NULL)) AND ((protocol <> ''gemini_interactions''::text) OR (base_url = ''https://generativelanguage.googleapis.com/v1beta''::text))))'),
+                    ('chk_cloud_providers_health',
+                        'CHECK ((health = ANY (ARRAY[''active''::text, ''refresh_failed''::text])))'),
+                    ('chk_cloud_providers_credentials',
+                        'CHECK ((((protocol = ''chatgpt_oauth''::text) AND (base_url IS NULL) AND (api_key IS NULL) AND (access_token IS NOT NULL) AND (refresh_token IS NOT NULL) AND (last_refresh_at IS NOT NULL)) OR ((protocol = ANY (ARRAY[''codex_api''::text, ''deepseek_responses''::text, ''gemini_interactions''::text])) AND (base_url IS NOT NULL) AND (api_key IS NOT NULL) AND (access_token IS NULL) AND (refresh_token IS NULL) AND (id_token IS NULL) AND (expires_at IS NULL) AND (last_refresh_at IS NULL) AND (account_id IS NULL) AND (email IS NULL) AND (subscription_plan IS NULL))))')
+                ) AS r(name, def)
+                WHERE EXISTS (
+                    SELECT FROM pg_catalog.pg_constraint k
+                    WHERE k.conrelid = ? AND k.convalidated AND k.contype = 'c'
+                      AND k.conname = r.name AND pg_catalog.pg_get_constraintdef(k.oid) = r.def
+                )
+            ) = 5
+            AND (
+                SELECT count(*) FROM (VALUES
+                    ('uq_cloud_providers_tenant_label', ARRAY['tenant_id', 'label']::text[], ARRAY[0, 0]::int2[], '(tenant_id IS NOT NULL)'),
+                    ('uq_cloud_providers_platform_label', ARRAY['label']::text[], ARRAY[0]::int2[], '(owner_kind = ''platform''::text)')
+                ) AS r(name, cols, opts, pred)
+                WHERE EXISTS (
+                    SELECT FROM pg_catalog.pg_index x
+                    JOIN pg_catalog.pg_class i ON i.oid = x.indexrelid
+                    JOIN pg_catalog.pg_am am ON am.oid = i.relam
+                    WHERE x.indrelid = ? AND i.relname = r.name
+                      AND x.indisunique AND x.indisvalid AND x.indisready AND x.indislive
+                      AND NOT x.indnullsnotdistinct
+                      AND am.amname = 'btree' AND x.indexprs IS NULL
+                      AND x.indnkeyatts = pg_catalog.cardinality(r.cols)
+                      AND x.indnatts = pg_catalog.cardinality(r.cols)
+                      AND (
+                          SELECT pg_catalog.array_agg(o.opt ORDER BY o.ord)
+                          FROM pg_catalog.unnest(x.indoption::int2[]) WITH ORDINALITY AS o(opt, ord)
+                      ) = r.opts
+                      AND pg_catalog.pg_get_expr(x.indpred, x.indrelid) = r.pred
+                      AND (
+                          SELECT pg_catalog.array_agg(a.attname::text ORDER BY u.ord)
+                          FROM pg_catalog.unnest(x.indkey::int2[]) WITH ORDINALITY AS u(attnum, ord)
+                          JOIN pg_catalog.pg_attribute a ON a.attrelid = x.indrelid AND a.attnum = u.attnum AND NOT a.attisdropped
+                      ) = r.cols
+                      AND NOT EXISTS (
+                          SELECT FROM pg_catalog.unnest(x.indclass::oid[]) AS u(opc)
+                          LEFT JOIN pg_catalog.pg_opclass op ON op.oid = u.opc
+                          LEFT JOIN pg_catalog.pg_namespace opn ON opn.oid = op.opcnamespace
+                          WHERE opn.nspname IS DISTINCT FROM 'pg_catalog' OR op.opcname IS DISTINCT FROM 'text_ops'
+                      )
+                      AND NOT EXISTS (
+                          SELECT FROM pg_catalog.unnest(x.indkey::int2[]) WITH ORDINALITY AS k(attnum, ord)
+                          LEFT JOIN pg_catalog.unnest(x.indcollation::oid[]) WITH ORDINALITY AS c(coll, ord) ON c.ord = k.ord
+                          LEFT JOIN pg_catalog.pg_attribute a ON a.attrelid = x.indrelid AND a.attnum = k.attnum AND NOT a.attisdropped
+                          WHERE a.attcollation IS DISTINCT FROM c.coll
+                      )
+                )
+            ) = 2
+            AND EXISTS (
+                SELECT FROM pg_catalog.pg_trigger t
+                JOIN pg_catalog.pg_proc p ON p.oid = t.tgfoid
+                WHERE t.tgrelid = ? AND t.tgname = 'cloud_providers_require_label'
+                  AND NOT t.tgisinternal AND t.tgconstraint = 0
+                  AND t.tgenabled IN ('O', 'A') AND t.tgtype = 23 AND t.tgqual IS NULL
+                  AND (
+                      SELECT pg_catalog.array_agg(a.attname::text ORDER BY a.attname::text)
+                      FROM pg_catalog.unnest(t.tgattr::int2[]) AS u(attnum)
+                      JOIN pg_catalog.pg_attribute a ON a.attrelid = t.tgrelid AND a.attnum = u.attnum AND NOT a.attisdropped
+                  ) = ARRAY['label', 'owner_kind', 'tenant_id']::text[]
+                  AND p.pronamespace = ? AND p.proname = 'require_provider_label'
+                  AND p.prorettype = 'pg_catalog.trigger'::pg_catalog.regtype
+                  AND p.pronargs = 0 AND NOT p.proisstrict AND p.provolatile = 'v'
+                  AND EXISTS (
+                      SELECT FROM pg_catalog.unnest(coalesce(p.proconfig, ARRAY[]::text[])) AS cfg
+                      WHERE cfg LIKE 'search_path=%'
+                  )
+            )
+    """.trimIndent()
+    connection.prepareStatement(sql).use { stmt ->
+        var i = 1
+        stmt.setLong(i++, schemaVersionOid)
+        stmt.setLong(i++, schemaVersionOid)
+        stmt.setLong(i++, providersOid)
+        stmt.setLong(i++, providersOid)
+        stmt.setLong(i++, tenantsOid)
+        stmt.setString(i++, quotedSchema)
+        stmt.setLong(i++, providersOid)
+        stmt.setLong(i++, usersOid)
+        stmt.setString(i++, quotedSchema)
+        stmt.setLong(i++, providersOid)
+        stmt.setLong(i++, providersOid)
+        stmt.setLong(i++, providersOid)
+        stmt.setLong(i++, providersOid)
+        stmt.setLong(i, catalog.namespaceOid)
+        stmt.executeQuery().use { rows ->
+            check(rows.next() && rows.getBoolean(1)) {
+                "PostgreSQL schema '${catalog.schema}' is not current. Strict v$PostgresSchemaVersion schema_version or cloud_providers constraints, indexes or label trigger check failed."
+            }
         }
     }
 }
@@ -608,20 +1137,28 @@ public fun canGrantReadOnlySqlRole(
     enforceReadOnlyRole: Boolean = true,
 ): Boolean = database.transaction {
     val jdbc = connection.connection as Connection
-    val catalog = PostgresSchemaCatalog(jdbc, database.config.schema)
+    canGrantReadOnlySqlRoleOn(jdbc, PostgresSchemaCatalog(jdbc, database.config.schema), roleName, enforceReadOnlyRole)
+}
+
+private fun canGrantReadOnlySqlRoleOn(
+    jdbc: Connection,
+    catalog: PostgresSchemaCatalog,
+    roleName: String,
+    enforceReadOnlyRole: Boolean,
+): Boolean {
     val isSuperuser = jdbc.createStatement().use { stmt ->
         stmt.executeQuery("SELECT rolsuper FROM pg_catalog.pg_roles WHERE rolname = current_user").use { rs ->
             rs.next() && rs.getBoolean(1)
         }
     }
-    if (isSuperuser) return@transaction true
+    if (isSuperuser) return true
     val ownsSchema = jdbc.prepareStatement(
         "SELECT pg_catalog.pg_has_role(current_user, nspowner, 'USAGE') FROM pg_catalog.pg_namespace WHERE oid = ?",
     ).use { stmt ->
         stmt.setLong(1, catalog.namespaceOid)
         stmt.executeQuery().use { rs -> rs.next() && rs.getBoolean(1) }
     }
-    if (!ownsSchema) return@transaction false
+    if (!ownsSchema) return false
     val ownsAllObjects = jdbc.prepareStatement(
         """
         SELECT NOT EXISTS (
@@ -635,9 +1172,9 @@ public fun canGrantReadOnlySqlRole(
         stmt.setLong(1, catalog.namespaceOid)
         stmt.executeQuery().use { rs -> rs.next() && rs.getBoolean(1) }
     }
-    if (!ownsAllObjects) return@transaction false
-    if (!enforceReadOnlyRole) return@transaction true
-    jdbc.prepareStatement(
+    if (!ownsAllObjects) return false
+    if (!enforceReadOnlyRole) return true
+    return jdbc.prepareStatement(
         """
         SELECT EXISTS (
             SELECT 1 FROM pg_catalog.pg_roles cur, pg_catalog.pg_roles target
@@ -655,38 +1192,53 @@ public fun canGrantReadOnlySqlRole(
 /**
  * Grants the minimal `kodex agent sql` privileges: schema usage and SELECT on
  * `agents`, `agent_commits`, `session_catalog_view`, `agent_timeline_preview_view`, and `acp_client_configs` only,
- * and revokes all managed relations and sequences from `PUBLIC`.
+ * and revokes all managed relations, sequences, and private catalog functions from `PUBLIC`.
  */
 public fun grantReadOnlySqlRole(
     database: PostgresDatabase,
     roleName: String,
     enforceReadOnlyRole: Boolean = true,
 ) {
-    val schemaIdent = quotePostgresIdentifier(database.config.schema)
-    val roleIdent = quotePostgresIdentifier(roleName)
     database.transaction {
         val jdbc = connection.connection as Connection
-        val catalog = PostgresSchemaCatalog(jdbc, database.config.schema)
-        exec("REVOKE CREATE ON SCHEMA $schemaIdent FROM $roleIdent")
+        grantReadOnlySqlRoleOn(jdbc, PostgresSchemaCatalog(jdbc, database.config.schema), roleName, enforceReadOnlyRole)
+    }
+}
+
+private fun grantReadOnlySqlRoleOn(
+    jdbc: Connection,
+    catalog: PostgresSchemaCatalog,
+    roleName: String,
+    enforceReadOnlyRole: Boolean,
+) {
+    val schemaIdent = quotePostgresIdentifier(catalog.schema)
+    val roleIdent = quotePostgresIdentifier(roleName)
+    jdbc.createStatement().use { stmt ->
+        stmt.execute("REVOKE CREATE ON SCHEMA $schemaIdent FROM $roleIdent")
         // Table-level REVOKE also revokes the corresponding direct column grants.
         val privileges = readOnlyTablePrivileges(jdbc)
-        exec("REVOKE $privileges ON ALL TABLES IN SCHEMA $schemaIdent FROM $roleIdent")
-        exec("REVOKE ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA $schemaIdent FROM $roleIdent")
+        stmt.execute("REVOKE $privileges ON ALL TABLES IN SCHEMA $schemaIdent FROM $roleIdent")
+        stmt.execute("REVOKE ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA $schemaIdent FROM $roleIdent")
         val managedRelations = CoreRelations.filter { catalog.hasRelation(it) }
         if (managedRelations.isNotEmpty()) {
             val relations = managedRelations.joinToString { "$schemaIdent.${quotePostgresIdentifier(it)}" }
-            exec("REVOKE $privileges ON TABLE $relations FROM PUBLIC")
+            stmt.execute("REVOKE $privileges ON TABLE $relations FROM PUBLIC")
         }
-        exec("REVOKE ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA $schemaIdent FROM PUBLIC")
-        exec("GRANT USAGE ON SCHEMA $schemaIdent TO $roleIdent")
-        for (signature in ReadOnlyFunctions) exec("GRANT EXECUTE ON FUNCTION $schemaIdent.$signature TO $roleIdent")
-        exec(
+        stmt.execute("REVOKE ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA $schemaIdent FROM PUBLIC")
+        for (signature in CatalogPrivateFunctions) {
+            if (functionExists(jdbc, catalog.schema, signature)) {
+                stmt.execute("REVOKE ALL PRIVILEGES ON FUNCTION $schemaIdent.$signature FROM PUBLIC, $roleIdent")
+            }
+        }
+        stmt.execute("GRANT USAGE ON SCHEMA $schemaIdent TO $roleIdent")
+        for (signature in ReadOnlyFunctions) stmt.execute("GRANT EXECUTE ON FUNCTION $schemaIdent.$signature TO $roleIdent")
+        stmt.execute(
             "GRANT SELECT ON TABLE " +
                 PublicReadOnlyRelations.joinToString { "$schemaIdent.${quotePostgresIdentifier(it)}" } +
                 " TO $roleIdent",
         )
         if (enforceReadOnlyRole) {
-            exec("ALTER ROLE $roleIdent SET default_transaction_read_only = on")
+            stmt.execute("ALTER ROLE $roleIdent SET default_transaction_read_only = on")
         }
     }
 }
@@ -706,121 +1258,472 @@ public fun verifyReadOnlySqlRole(
 ) {
     database.transaction {
         val jdbc = connection.connection as Connection
-        val catalog = PostgresSchemaCatalog(jdbc, database.config.schema)
-        val violations = mutableListOf<String>()
+        verifyReadOnlySqlRoleOn(jdbc, PostgresSchemaCatalog(jdbc, database.config.schema), roleName)
+    }
+}
 
-        fun hasSchemaPriv(role: String, priv: String): Boolean =
-            jdbc.prepareStatement("SELECT pg_catalog.has_schema_privilege(?, ?::oid, ?)").use { stmt ->
-                stmt.setString(1, role)
-                stmt.setLong(2, catalog.namespaceOid)
-                stmt.setString(3, priv)
-                stmt.executeQuery().use { rs -> rs.next() && rs.getBoolean(1) }
-            }
+private fun verifyReadOnlySqlRoleOn(
+    jdbc: Connection,
+    catalog: PostgresSchemaCatalog,
+    roleName: String,
+) {
+    val violations = mutableListOf<String>()
 
-        fun hasTablePriv(role: String, relOid: Long, priv: String): Boolean =
-            jdbc.prepareStatement("SELECT pg_catalog.has_table_privilege(?, ?::oid, ?)").use { stmt ->
-                stmt.setString(1, role)
-                stmt.setLong(2, relOid)
-                stmt.setString(3, priv)
-                stmt.executeQuery().use { rs -> rs.next() && rs.getBoolean(1) }
-            }
-
-        fun hasSeqPriv(role: String, seqOid: Long, priv: String): Boolean =
-            jdbc.prepareStatement("SELECT pg_catalog.has_sequence_privilege(?, ?::oid, ?)").use { stmt ->
-                stmt.setString(1, role)
-                stmt.setLong(2, seqOid)
-                stmt.setString(3, priv)
-                stmt.executeQuery().use { rs -> rs.next() && rs.getBoolean(1) }
-            }
-
-        val safeReader = jdbc.prepareStatement("SELECT NOT (rolsuper OR rolbypassrls) FROM pg_catalog.pg_roles WHERE rolname = ?").use { stmt ->
-            stmt.setString(1, roleName)
+    fun hasSchemaPriv(role: String, priv: String): Boolean =
+        jdbc.prepareStatement("SELECT pg_catalog.has_schema_privilege(?, ?::oid, ?)").use { stmt ->
+            stmt.setString(1, role)
+            stmt.setLong(2, catalog.namespaceOid)
+            stmt.setString(3, priv)
             stmt.executeQuery().use { rs -> rs.next() && rs.getBoolean(1) }
         }
-        check(safeReader) { "Read-only SQL role '$roleName' must exist and must not bypass RLS." }
 
-        if (!hasSchemaPriv(roleName, "USAGE")) {
-            violations += "role '$roleName' lacks USAGE on schema '${catalog.schema}'"
+    fun hasTablePriv(role: String, relOid: Long, priv: String): Boolean =
+        jdbc.prepareStatement("SELECT pg_catalog.has_table_privilege(?, ?::oid, ?)").use { stmt ->
+            stmt.setString(1, role)
+            stmt.setLong(2, relOid)
+            stmt.setString(3, priv)
+            stmt.executeQuery().use { rs -> rs.next() && rs.getBoolean(1) }
         }
-        if (hasSchemaPriv(roleName, "CREATE")) {
-            violations += "role '$roleName' must not have CREATE on schema '${catalog.schema}'"
+
+    fun hasSeqPriv(role: String, seqOid: Long, priv: String): Boolean =
+        jdbc.prepareStatement("SELECT pg_catalog.has_sequence_privilege(?, ?::oid, ?)").use { stmt ->
+            stmt.setString(1, role)
+            stmt.setLong(2, seqOid)
+            stmt.setString(3, priv)
+            stmt.executeQuery().use { rs -> rs.next() && rs.getBoolean(1) }
         }
 
-        val allTablePrivs = readOnlyTablePrivileges(jdbc).split(',')
-        val writePrivs = allTablePrivs - "SELECT"
+    val safeReader = jdbc.prepareStatement("SELECT NOT (rolsuper OR rolbypassrls) FROM pg_catalog.pg_roles WHERE rolname = ?").use { stmt ->
+        stmt.setString(1, roleName)
+        stmt.executeQuery().use { rs -> rs.next() && rs.getBoolean(1) }
+    }
+    check(safeReader) { "Read-only SQL role '$roleName' must exist and must not bypass RLS." }
 
-        fun checkColumnPrivileges(role: String, oid: Long, rel: String, allowSelect: Boolean) {
-            val forbidden = if (allowSelect) "INSERT,UPDATE,REFERENCES" else "SELECT,INSERT,UPDATE,REFERENCES"
-            jdbc.prepareStatement("SELECT pg_catalog.has_any_column_privilege(?, ?::oid, ?)").use { stmt ->
-                stmt.setString(1, role)
-                stmt.setLong(2, oid)
-                stmt.setString(3, forbidden)
-                stmt.executeQuery().use { rs ->
-                    if (rs.next() && rs.getBoolean(1)) {
-                        val grantee = if (role == "public") "PUBLIC" else "role '$role'"
-                        violations += "$grantee has forbidden column privileges ($forbidden) on '${catalog.schema}.$rel'"
-                    }
+    if (!hasSchemaPriv(roleName, "USAGE")) {
+        violations += "role '$roleName' lacks USAGE on schema '${catalog.schema}'"
+    }
+    if (hasSchemaPriv(roleName, "CREATE")) {
+        violations += "role '$roleName' must not have CREATE on schema '${catalog.schema}'"
+    }
+
+    val allTablePrivs = readOnlyTablePrivileges(jdbc).split(',')
+    val writePrivs = allTablePrivs - "SELECT"
+
+    fun checkColumnPrivileges(role: String, oid: Long, rel: String, allowSelect: Boolean) {
+        val forbidden = if (allowSelect) "INSERT,UPDATE,REFERENCES" else "SELECT,INSERT,UPDATE,REFERENCES"
+        jdbc.prepareStatement("SELECT pg_catalog.has_any_column_privilege(?, ?::oid, ?)").use { stmt ->
+            stmt.setString(1, role)
+            stmt.setLong(2, oid)
+            stmt.setString(3, forbidden)
+            stmt.executeQuery().use { rs ->
+                if (rs.next() && rs.getBoolean(1)) {
+                    val grantee = if (role == "public") "PUBLIC" else "role '$role'"
+                    violations += "$grantee has forbidden column privileges ($forbidden) on '${catalog.schema}.$rel'"
                 }
             }
         }
+    }
 
-        for (rel in PublicReadOnlyRelations) {
-            val oid = catalog.relationOid(rel)
-            if (oid == null) {
-                violations += "missing public relation '$rel' in schema '${catalog.schema}'"
-                continue
+    for (rel in PublicReadOnlyRelations) {
+        val oid = catalog.relationOid(rel)
+        if (oid == null) {
+            violations += "missing public relation '$rel' in schema '${catalog.schema}'"
+            continue
+        }
+        if (!hasTablePriv(roleName, oid, "SELECT")) {
+            violations += "role '$roleName' lacks SELECT on '${catalog.schema}.$rel'"
+        }
+        checkColumnPrivileges(roleName, oid, rel, allowSelect = true)
+        checkColumnPrivileges("public", oid, rel, allowSelect = false)
+        if (hasTablePriv("public", oid, allTablePrivs.joinToString(","))) {
+            violations += "PUBLIC must not have table privileges on '${catalog.schema}.$rel'"
+        }
+        for (priv in writePrivs) {
+            if (hasTablePriv(roleName, oid, priv)) {
+                violations += "role '$roleName' must not have $priv on '${catalog.schema}.$rel'"
             }
-            if (!hasTablePriv(roleName, oid, "SELECT")) {
-                violations += "role '$roleName' lacks SELECT on '${catalog.schema}.$rel'"
+        }
+    }
+
+    jdbc.prepareStatement("SELECT pg_catalog.has_function_privilege(?, ?, 'EXECUTE')").use { stmt ->
+        for (signature in ReadOnlyFunctions) {
+            stmt.setString(1, roleName)
+            stmt.setString(2, "${quotePostgresIdentifier(catalog.schema)}.$signature")
+            if (!stmt.executeQuery().use { it.next() && it.getBoolean(1) }) violations += "Missing EXECUTE on $signature"
+        }
+        for (signature in CatalogPrivateFunctions) {
+            if (!functionExists(jdbc, catalog.schema, signature)) continue
+            val qualified = "${quotePostgresIdentifier(catalog.schema)}.$signature"
+            stmt.setString(1, roleName)
+            stmt.setString(2, qualified)
+            if (stmt.executeQuery().use { it.next() && it.getBoolean(1) }) {
+                violations += "role '$roleName' must not have EXECUTE on private function $signature"
             }
-            checkColumnPrivileges(roleName, oid, rel, allowSelect = true)
-            checkColumnPrivileges("public", oid, rel, allowSelect = false)
-            if (hasTablePriv("public", oid, allTablePrivs.joinToString(","))) {
-                violations += "PUBLIC must not have table privileges on '${catalog.schema}.$rel'"
+            stmt.setString(1, "public")
+            stmt.setString(2, qualified)
+            if (stmt.executeQuery().use { it.next() && it.getBoolean(1) }) {
+                violations += "PUBLIC must not have EXECUTE on private function $signature"
             }
-            for (priv in writePrivs) {
-                if (hasTablePriv(roleName, oid, priv)) {
-                    violations += "role '$roleName' must not have $priv on '${catalog.schema}.$rel'"
+        }
+    }
+
+    for (privRel in ManagedPrivateTables + "schema_version") {
+        val oid = catalog.relationOid(privRel) ?: continue
+        checkColumnPrivileges(roleName, oid, privRel, allowSelect = false)
+        checkColumnPrivileges("public", oid, privRel, allowSelect = false)
+        for (priv in allTablePrivs) {
+            if (hasTablePriv(roleName, oid, priv)) {
+                violations += "role '$roleName' must not have $priv on private table '${catalog.schema}.$privRel'"
+            }
+            if (hasTablePriv("public", oid, priv)) {
+                violations += "PUBLIC must not have $priv on private table '${catalog.schema}.$privRel'"
+            }
+        }
+    }
+
+    val seqPrivs = listOf("USAGE", "SELECT", "UPDATE")
+    for ((seqName, seqOid) in catalog.sequenceOids()) {
+        for (priv in seqPrivs) {
+            if (hasSeqPriv(roleName, seqOid, priv)) {
+                violations += "role '$roleName' must not have $priv on sequence '${catalog.schema}.$seqName'"
+            }
+            if (hasSeqPriv("public", seqOid, priv)) {
+                violations += "PUBLIC must not have $priv on sequence '${catalog.schema}.$seqName'"
+            }
+        }
+    }
+
+    check(violations.isEmpty()) {
+        "Read-only SQL role '$roleName' failed privilege verification on schema '${catalog.schema}': ${violations.joinToString("; ")}"
+    }
+}
+
+private fun roleExists(jdbc: Connection, roleName: String): Boolean =
+    jdbc.prepareStatement("SELECT pg_catalog.to_regrole(?) IS NOT NULL").use { stmt ->
+        stmt.setString(1, roleName)
+        stmt.executeQuery().use { it.next() && it.getBoolean(1) }
+    }
+
+private fun functionExists(jdbc: Connection, schema: String, signature: String): Boolean =
+    jdbc.prepareStatement("SELECT pg_catalog.to_regprocedure(?) IS NOT NULL").use { stmt ->
+        stmt.setString(1, "${quotePostgresIdentifier(schema)}.$signature")
+        stmt.executeQuery().use { it.next() && it.getBoolean(1) }
+    }
+
+private fun isRelationOwnerRole(jdbc: Connection, roleName: String, relOid: Long): Boolean =
+    jdbc.prepareStatement(
+        "SELECT current_user = ? OR pg_catalog.pg_has_role(?, c.relowner, 'USAGE') FROM pg_catalog.pg_class c WHERE c.oid = ?",
+    ).use { stmt ->
+        stmt.setString(1, roleName)
+        stmt.setString(2, roleName)
+        stmt.setLong(3, relOid)
+        stmt.executeQuery().use { it.next() && it.getBoolean(1) }
+    }
+
+private fun revokeCatalogPrivateFunctionsFromDefaults(jdbc: Connection, catalog: PostgresSchemaCatalog) {
+    val s = quotePostgresIdentifier(catalog.schema)
+    val hasDefaultReader = roleExists(jdbc, "kodex_sql_ro")
+    jdbc.createStatement().use { stmt ->
+        for (sig in CatalogPrivateFunctions) {
+            if (!functionExists(jdbc, catalog.schema, sig)) continue
+            stmt.execute("REVOKE ALL PRIVILEGES ON FUNCTION $s.$sig FROM PUBLIC")
+            if (hasDefaultReader) stmt.execute("REVOKE ALL PRIVILEGES ON FUNCTION $s.$sig FROM kodex_sql_ro")
+        }
+    }
+}
+
+private fun applyReadOnlyGrantsInTx(jdbc: Connection, catalog: PostgresSchemaCatalog, readOnlyRole: String?) {
+    val targets = buildSet {
+        if (readOnlyRole != null) add(readOnlyRole)
+        if (roleExists(jdbc, "kodex_sql_ro")) add("kodex_sql_ro")
+    }
+    for (role in targets) {
+        if (canGrantReadOnlySqlRoleOn(jdbc, catalog, role, enforceReadOnlyRole = false)) {
+            grantReadOnlySqlRoleOn(jdbc, catalog, role, enforceReadOnlyRole = false)
+        }
+    }
+}
+
+private fun verifyDefaultAndRequestedReaders(jdbc: Connection, catalog: PostgresSchemaCatalog, readOnlyRole: String?) {
+    val targets = buildSet {
+        if (readOnlyRole != null) add(readOnlyRole)
+        if (roleExists(jdbc, "kodex_sql_ro")) add("kodex_sql_ro")
+    }
+    for (role in targets) {
+        verifyReadOnlySqlRoleOn(jdbc, catalog, role)
+    }
+}
+
+private val AdminPanelTables = setOf("cloud_admin_audit_logs", "cloud_system_policy")
+
+private fun grantFreshAppRoleIfSeparate(jdbc: Connection, catalog: PostgresSchemaCatalog, appRole: String) {
+    check(roleExists(jdbc, appRole)) { "Configured app role '$appRole' does not exist." }
+    val revOid = checkNotNull(catalog.relationOid("catalog_owner_revision")) { "Missing catalog_owner_revision." }
+    if (!isRelationOwnerRole(jdbc, appRole, revOid)) {
+        val s = quotePostgresIdentifier(catalog.schema)
+        val appIdent = quotePostgresIdentifier(appRole)
+        val writableTables = (
+            CoreRelations - AdminPanelTables -
+                setOf("schema_version", "catalog_owner_revision", "session_catalog_view", "agent_timeline_preview_view", SubagentDirectory)
+            ).filter { catalog.hasRelation(it) }
+        val readOnlyForApp = setOf("schema_version", "catalog_owner_revision", "session_catalog_view", "agent_timeline_preview_view")
+            .filter { catalog.hasRelation(it) }
+        jdbc.createStatement().use { stmt ->
+            stmt.execute("GRANT USAGE ON SCHEMA $s TO $appIdent")
+            if (writableTables.isNotEmpty()) {
+                stmt.execute("GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE ${writableTables.joinToString { "$s.${quotePostgresIdentifier(it)}" }} TO $appIdent")
+            }
+            if (readOnlyForApp.isNotEmpty()) {
+                stmt.execute("GRANT SELECT ON TABLE ${readOnlyForApp.joinToString { "$s.${quotePostgresIdentifier(it)}" }} TO $appIdent")
+            }
+            stmt.execute("GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA $s TO $appIdent")
+            val allPrivs = readOnlyTablePrivileges(jdbc)
+            stmt.execute("REVOKE ${allPrivs.split(',').filter { it != "SELECT" }.joinToString(",")} ON TABLE $s.catalog_owner_revision FROM $appIdent")
+            for (sig in CatalogPrivateFunctions) {
+                if (functionExists(jdbc, catalog.schema, sig)) {
+                    stmt.execute("REVOKE ALL PRIVILEGES ON FUNCTION $s.$sig FROM $appIdent")
                 }
             }
         }
+    }
+    grantAdminTablesToAppRoleIfSeparate(jdbc, catalog, appRole)
+}
 
-        jdbc.prepareStatement("SELECT pg_catalog.has_function_privilege(?, ?, 'EXECUTE')").use { stmt ->
-            for (signature in ReadOnlyFunctions) {
-                stmt.setString(1, roleName)
-                stmt.setString(2, "${quotePostgresIdentifier(catalog.schema)}.$signature")
-                if (!stmt.executeQuery().use { it.next() && it.getBoolean(1) }) violations += "Missing EXECUTE on $signature"
+private fun grantAdminTablesToAppRoleIfSeparate(jdbc: Connection, catalog: PostgresSchemaCatalog, appRole: String) {
+    check(roleExists(jdbc, appRole)) { "Configured app role '$appRole' does not exist." }
+    val auditOid = checkNotNull(catalog.relationOid("cloud_admin_audit_logs")) { "Missing cloud_admin_audit_logs." }
+    val policyOid = checkNotNull(catalog.relationOid("cloud_system_policy")) { "Missing cloud_system_policy." }
+    val s = quotePostgresIdentifier(catalog.schema)
+    val appIdent = quotePostgresIdentifier(appRole)
+    jdbc.createStatement().use { stmt ->
+        if (!isRelationOwnerRole(jdbc, appRole, auditOid)) {
+            stmt.execute("REVOKE ALL PRIVILEGES ON TABLE $s.cloud_admin_audit_logs FROM $appIdent")
+            stmt.execute("REVOKE ALL PRIVILEGES ON SEQUENCE $s.cloud_admin_audit_logs_audit_id_seq FROM $appIdent")
+            stmt.execute("GRANT SELECT, INSERT ON TABLE $s.cloud_admin_audit_logs TO $appIdent")
+            stmt.execute("GRANT USAGE, SELECT ON SEQUENCE $s.cloud_admin_audit_logs_audit_id_seq TO $appIdent")
+        }
+        if (!isRelationOwnerRole(jdbc, appRole, policyOid)) {
+            stmt.execute("REVOKE ALL PRIVILEGES ON TABLE $s.cloud_system_policy FROM $appIdent")
+            stmt.execute("GRANT SELECT, UPDATE ON TABLE $s.cloud_system_policy TO $appIdent")
+        }
+    }
+}
+
+private fun verifyAdminAppRolePrivileges(jdbc: Connection, catalog: PostgresSchemaCatalog, appRole: String?) {
+    if (appRole == null) return
+    check(roleExists(jdbc, appRole)) { "Configured app role '$appRole' does not exist." }
+    val auditOid = checkNotNull(catalog.relationOid("cloud_admin_audit_logs")) { "Missing cloud_admin_audit_logs." }
+    val policyOid = checkNotNull(catalog.relationOid("cloud_system_policy")) { "Missing cloud_system_policy." }
+    val seqOid = checkNotNull(catalog.relationOid("cloud_admin_audit_logs_audit_id_seq")) { "Missing cloud_admin_audit_logs_audit_id_seq." }
+    fun hasTablePriv(oid: Long, priv: String): Boolean =
+        jdbc.prepareStatement("SELECT pg_catalog.has_table_privilege(?, ?::oid, ?)").use { stmt ->
+            stmt.setString(1, appRole)
+            stmt.setLong(2, oid)
+            stmt.setString(3, priv)
+            stmt.executeQuery().use { it.next() && it.getBoolean(1) }
+        }
+    fun hasSeqPriv(priv: String): Boolean =
+        jdbc.prepareStatement("SELECT pg_catalog.has_sequence_privilege(?, ?::oid, ?)").use { stmt ->
+            stmt.setString(1, appRole)
+            stmt.setLong(2, seqOid)
+            stmt.setString(3, priv)
+            stmt.executeQuery().use { it.next() && it.getBoolean(1) }
+        }
+    for (priv in listOf("SELECT", "INSERT")) {
+        check(hasTablePriv(auditOid, priv)) { "App role '$appRole' lacks $priv on '${catalog.schema}.cloud_admin_audit_logs'." }
+    }
+    for (priv in listOf("USAGE", "SELECT")) {
+        check(hasSeqPriv(priv)) { "App role '$appRole' lacks $priv on '${catalog.schema}.cloud_admin_audit_logs_audit_id_seq'." }
+    }
+    for (priv in listOf("SELECT", "UPDATE")) {
+        check(hasTablePriv(policyOid, priv)) { "App role '$appRole' lacks $priv on '${catalog.schema}.cloud_system_policy'." }
+    }
+    val allTablePrivs = readOnlyTablePrivileges(jdbc).split(',')
+    if (!isRelationOwnerRole(jdbc, appRole, auditOid)) {
+        for (priv in allTablePrivs - setOf("SELECT", "INSERT")) {
+            check(!hasTablePriv(auditOid, priv)) {
+                "Non-owner app role '$appRole' must not have $priv on '${catalog.schema}.cloud_admin_audit_logs'."
             }
         }
-
-        for (privRel in ManagedPrivateTables + "schema_version") {
-            val oid = catalog.relationOid(privRel) ?: continue
-            checkColumnPrivileges(roleName, oid, privRel, allowSelect = false)
-            checkColumnPrivileges("public", oid, privRel, allowSelect = false)
-            for (priv in allTablePrivs) {
-                if (hasTablePriv(roleName, oid, priv)) {
-                    violations += "role '$roleName' must not have $priv on private table '${catalog.schema}.$privRel'"
-                }
-                if (hasTablePriv("public", oid, priv)) {
-                    violations += "PUBLIC must not have $priv on private table '${catalog.schema}.$privRel'"
-                }
+        check(!hasSeqPriv("UPDATE")) {
+            "Non-owner app role '$appRole' must not have UPDATE on '${catalog.schema}.cloud_admin_audit_logs_audit_id_seq'."
+        }
+    }
+    if (!isRelationOwnerRole(jdbc, appRole, policyOid)) {
+        for (priv in allTablePrivs - setOf("SELECT", "UPDATE")) {
+            check(!hasTablePriv(policyOid, priv)) {
+                "Non-owner app role '$appRole' must not have $priv on '${catalog.schema}.cloud_system_policy'."
             }
         }
+    }
+}
 
-        val seqPrivs = listOf("USAGE", "SELECT", "UPDATE")
-        for ((seqName, seqOid) in catalog.sequenceOids()) {
-            for (priv in seqPrivs) {
-                if (hasSeqPriv(roleName, seqOid, priv)) {
-                    violations += "role '$roleName' must not have $priv on sequence '${catalog.schema}.$seqName'"
-                }
-                if (hasSeqPriv("public", seqOid, priv)) {
-                    violations += "PUBLIC must not have $priv on sequence '${catalog.schema}.$seqName'"
-                }
+private fun verifyCatalogAppRolePrivileges(jdbc: Connection, catalog: PostgresSchemaCatalog, appRole: String?) {
+    if (appRole == null) return
+    check(roleExists(jdbc, appRole)) { "Configured app role '$appRole' does not exist." }
+    val revOid = checkNotNull(catalog.relationOid("catalog_owner_revision")) { "Missing catalog_owner_revision." }
+    val agentsOid = checkNotNull(catalog.relationOid("agents")) { "Missing agents." }
+    val s = quotePostgresIdentifier(catalog.schema)
+    fun hasTablePriv(priv: String): Boolean =
+        jdbc.prepareStatement("SELECT pg_catalog.has_table_privilege(?, ?::oid, ?)").use { stmt ->
+            stmt.setString(1, appRole)
+            stmt.setLong(2, revOid)
+            stmt.setString(3, priv)
+            stmt.executeQuery().use { it.next() && it.getBoolean(1) }
+        }
+    for (priv in listOf("SELECT", "INSERT", "UPDATE", "DELETE")) {
+        val ok = jdbc.prepareStatement("SELECT pg_catalog.has_table_privilege(?, ?::oid, ?)").use { stmt ->
+            stmt.setString(1, appRole)
+            stmt.setLong(2, agentsOid)
+            stmt.setString(3, priv)
+            stmt.executeQuery().use { it.next() && it.getBoolean(1) }
+        }
+        check(ok) { "App role '$appRole' lacks $priv on '${catalog.schema}.agents'." }
+    }
+    check(hasTablePriv("SELECT")) { "App role '$appRole' lacks SELECT on '${catalog.schema}.catalog_owner_revision'." }
+    if (isRelationOwnerRole(jdbc, appRole, revOid)) return
+    val writePrivs = readOnlyTablePrivileges(jdbc).split(',') - "SELECT"
+    for (priv in writePrivs) {
+        check(!hasTablePriv(priv)) {
+            "Non-owner app role '$appRole' must not have $priv on '${catalog.schema}.catalog_owner_revision'."
+        }
+    }
+    jdbc.prepareStatement("SELECT pg_catalog.has_any_column_privilege(?, ?::oid, 'INSERT,UPDATE,REFERENCES')").use { stmt ->
+        stmt.setString(1, appRole)
+        stmt.setLong(2, revOid)
+        check(!stmt.executeQuery().use { it.next() && it.getBoolean(1) }) {
+            "Non-owner app role '$appRole' must not have write column privileges on '${catalog.schema}.catalog_owner_revision'."
+        }
+    }
+    jdbc.prepareStatement("SELECT pg_catalog.has_function_privilege(?, ?, 'EXECUTE')").use { stmt ->
+        for (sig in CatalogPrivateFunctions) {
+            stmt.setString(1, appRole)
+            stmt.setString(2, "$s.$sig")
+            check(!stmt.executeQuery().use { it.next() && it.getBoolean(1) }) {
+                "Non-owner app role '$appRole' must not have EXECUTE on private function $sig."
             }
         }
+    }
+}
 
-        check(violations.isEmpty()) {
-            "Read-only SQL role '$roleName' failed privilege verification on schema '${catalog.schema}': ${violations.joinToString("; ")}"
+private fun verifyCatalogBackfillParity(jdbc: Connection, catalog: PostgresSchemaCatalog) {
+    val s = quotePostgresIdentifier(catalog.schema)
+    jdbc.createStatement().use { stmt ->
+        val mismatch = stmt.executeQuery(
+            """
+            SELECT count(*) FROM $s.agents a
+            WHERE (a.parent_agent_id IS NULL AND a.catalog_frontier IS DISTINCT FROM $s.agent_history_frontier(a.agent_id))
+               OR (a.parent_agent_id IS NOT NULL AND a.catalog_frontier IS NOT NULL)
+            """.trimIndent(),
+        ).use { rs -> rs.next(); rs.getLong(1) }
+        check(mismatch == 0L) { "Catalog frontier mismatch detected on '$s.agents' (count=$mismatch)." }
+        val badUsers = stmt.executeQuery(
+            """
+            SELECT count(*) FROM $s.users u
+            WHERE (
+                SELECT count(*) FROM $s.catalog_owner_revision r
+                WHERE r.tenant_id = u.tenant_id AND r.owner_user_id = u.user_id
+            ) <> 32
+            """.trimIndent(),
+        ).use { rs -> rs.next(); rs.getLong(1) }
+        check(badUsers == 0L) { "Users missing 32 catalog_owner_revision slots on '$s' (count=$badUsers)." }
+        val orphanSlots = stmt.executeQuery(
+            """
+            SELECT count(*) FROM $s.catalog_owner_revision r
+            WHERE NOT EXISTS (
+                SELECT 1 FROM $s.users u WHERE u.tenant_id = r.tenant_id AND u.user_id = r.owner_user_id
+            )
+            """.trimIndent(),
+        ).use { rs -> rs.next(); rs.getLong(1) }
+        check(orphanSlots == 0L) { "Orphan catalog_owner_revision rows detected on '$s' (count=$orphanSlots)." }
+    }
+}
+
+private fun requireStrictCatalogProjection(connection: Connection, catalog: PostgresSchemaCatalog) {
+    val agentsOid = checkNotNull(catalog.relationOid("agents"))
+    val usersOid = checkNotNull(catalog.relationOid("users"))
+    val revOid = checkNotNull(catalog.relationOid("catalog_owner_revision"))
+    val viewOid = checkNotNull(catalog.relationOid("session_catalog_view"))
+    val sql = """
+        SELECT
+            EXISTS (
+                SELECT FROM pg_catalog.pg_index x
+                JOIN pg_catalog.pg_class i ON i.oid = x.indexrelid
+                WHERE x.indrelid = ? AND i.relname = 'idx_agents_acp_client_config'
+                  AND x.indisvalid AND x.indisready AND x.indislive
+                  AND pg_catalog.pg_get_indexdef(x.indexrelid) LIKE '%((provider_config ->> ''clientConfigId''::text)), tenant_id, owner_user_id)%'
+                  AND pg_catalog.pg_get_expr(x.indpred, x.indrelid) = '((provider_config ->> ''type''::text) = ''acp''::text)'
+            )
+            AND EXISTS (
+                SELECT FROM pg_catalog.pg_class v
+                WHERE v.oid = ?
+                  AND pg_catalog.pg_get_viewdef(v.oid) LIKE '%catalog_frontier%'
+                  AND pg_catalog.pg_get_viewdef(v.oid) NOT LIKE '%agent_history_frontier%'
+            )
+            AND EXISTS (
+                SELECT FROM pg_catalog.pg_trigger t
+                WHERE t.tgrelid = ? AND t.tgname = 'users_init_catalog_owner_revision'
+                  AND NOT t.tgisinternal AND t.tgenabled IN ('O', 'A')
+            )
+            AND EXISTS (
+                SELECT FROM pg_catalog.pg_trigger t
+                WHERE t.tgrelid = ? AND t.tgname = 'agents_catalog_revision_changed'
+                  AND NOT t.tgisinternal AND t.tgconstraint <> 0
+                  AND t.tgdeferrable AND t.tginitdeferred AND t.tgenabled IN ('O', 'A')
+                  AND (
+                      SELECT pg_catalog.array_agg(a.attname::text ORDER BY a.attname COLLATE "C")
+                      FROM pg_catalog.unnest(t.tgattr::int2[]) AS u(attnum)
+                      JOIN pg_catalog.pg_attribute a ON a.attrelid = t.tgrelid AND a.attnum = u.attnum AND NOT a.attisdropped
+                  ) = ?::text[]
+            )
+            AND EXISTS (
+                SELECT FROM pg_catalog.pg_trigger t
+                WHERE t.tgrelid = ? AND t.tgname = 'agents_catalog_revision_deleted'
+                  AND NOT t.tgisinternal AND t.tgenabled IN ('O', 'A')
+                  AND t.tgoldtable = 'removed'
+                  AND (t.tgtype & 1) = 0
+                  AND (t.tgtype & 8) <> 0
+            )
+            AND (
+                SELECT count(*) FROM pg_catalog.pg_proc p
+                WHERE p.pronamespace = ?
+                  AND p.proname IN (
+                      'bump_catalog_owner_revision', 'init_catalog_owner_revision',
+                      'record_agent_catalog_change', 'record_agent_catalog_delete'
+                  )
+                  AND p.prosecdef
+                  AND p.proconfig @> ARRAY[pg_catalog.format('search_path=pg_catalog, %I, pg_temp', ?)]
+                  AND NOT pg_catalog.has_function_privilege('public', p.oid, 'EXECUTE')
+                  AND (pg_catalog.to_regrole('kodex_sql_ro') IS NULL OR NOT pg_catalog.has_function_privilege('kodex_sql_ro', p.oid, 'EXECUTE'))
+            ) = 4
+            AND NOT pg_catalog.has_table_privilege('public', ?::oid, 'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER,MAINTAIN')
+            AND (pg_catalog.to_regrole('kodex_sql_ro') IS NULL OR NOT pg_catalog.has_table_privilege('kodex_sql_ro', ?::oid, 'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER,MAINTAIN'))
+    """.trimIndent()
+    val expectedTriggerCols = arrayOf(
+        "archived_at", "catalog_frontier", "created_at", "cwd_environment", "cwd_path",
+        "name", "provider_config", "revert_clock", "session_type", "updated_at",
+    )
+    connection.prepareStatement(sql).use { stmt ->
+        val colsArray = connection.createArrayOf("text", expectedTriggerCols)
+        try {
+            var i = 1
+            stmt.setLong(i++, agentsOid)
+            stmt.setLong(i++, viewOid)
+            stmt.setLong(i++, usersOid)
+            stmt.setLong(i++, agentsOid)
+            stmt.setArray(i++, colsArray)
+            stmt.setLong(i++, agentsOid)
+            stmt.setLong(i++, catalog.namespaceOid)
+            stmt.setString(i++, catalog.schema)
+            stmt.setLong(i++, revOid)
+            stmt.setLong(i, revOid)
+            stmt.executeQuery().use { rs ->
+                check(rs.next() && rs.getBoolean(1)) {
+                    "PostgreSQL schema '${catalog.schema}' failed strict v$PostgresSchemaVersion catalog projection, trigger, view, or privilege verification."
+                }
+            }
+        } finally {
+            colsArray.free()
         }
     }
 }

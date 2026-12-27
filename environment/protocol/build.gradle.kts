@@ -11,6 +11,7 @@ kotlin {
     sourceSets {
         named("specMain").dependencies {
             api(project(":agent-core-identity"))
+            api(project(":acp-contract"))
             api(project(":mcp-contract"))
             api(project(":tool-spawn-terminal-contract"))
             api(project(":utils-shell-client"))

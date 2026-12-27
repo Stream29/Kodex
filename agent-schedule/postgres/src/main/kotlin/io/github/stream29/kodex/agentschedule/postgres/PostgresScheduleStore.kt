@@ -1,5 +1,10 @@
 package io.github.stream29.kodex.agentschedule.postgres
 
+import io.github.stream29.kodex.scheduler.postgres.hintAfterCommit
+import io.github.stream29.kodex.scheduler.postgres.hintCatalogAfterCommit
+import io.github.stream29.kodex.scheduler.postgres.CommitHint
+import io.github.stream29.kodex.agentstorage.postgres.CatalogHintKeys
+import io.github.stream29.kodex.identity.UserId
 import io.github.stream29.kodex.agentschedule.LockedScheduleRoot
 import io.github.stream29.kodex.agentschedule.ScheduleService
 import io.github.stream29.kodex.agentschedule.ScheduleStore
@@ -26,9 +31,7 @@ import io.github.stream29.kodex.eventbus.postgres.LockOrderDriftException
 import io.github.stream29.kodex.eventbus.postgres.PostgresEventLedger
 import io.github.stream29.kodex.eventbus.postgres.RowLockMode
 import io.github.stream29.kodex.eventbus.postgres.pgClockTimestamp
-import io.github.stream29.kodex.eventbus.postgres.pgNotifyChannel
 import io.github.stream29.kodex.eventbus.postgres.scheduleFireJobRef
-import io.github.stream29.kodex.eventbus.postgres.schedulesChangedChannel
 import io.github.stream29.kodex.eventbus.postgres.suspendTransactionRetryingDrift
 import io.github.stream29.kodex.identity.TenantId
 import io.github.stream29.kodex.identity.currentUser
@@ -72,7 +75,11 @@ import java.time.OffsetDateTime
 import kotlin.time.Instant
 import kotlin.time.toKotlinInstant
 
-/** Pure PostgreSQL schedule table persistence and L0 job binding backing [ScheduleService]. */
+/**
+ * PostgreSQL schedule persistence and L0 job binding for [ScheduleService].
+ * Local writes advance [changesNonce]. Cross-process observers must also supply [scheduleWakeups]
+ * and periodically re-read the joined schedule and job; silence is not proof of freshness.
+ */
 public class PostgresScheduleStore(
     private val database: PostgresDatabase,
     private val dispatcher: CoroutineDispatcher = database.ioDispatcher,
@@ -86,15 +93,10 @@ public class PostgresScheduleStore(
         }
     }
 
-    private val schema: String = database.config.schema
     private val mutableChangesNonce = MutableStateFlow(0L)
     public val changesNonce: StateFlow<Long> = mutableChangesNonce.asStateFlow()
     private val wakeCollectorJob: Job? = scheduleWakeups?.let { flow ->
         checkNotNull(scope).launch { flow.collect { bumpChangesNonce() } }
-    }
-
-    public fun notifyChangesInTransaction(tx: JdbcTransaction) {
-        tx.pgNotifyChannel(schedulesChangedChannel(schema))
     }
 
     public fun bumpChangesNonce() {
@@ -128,7 +130,7 @@ public class PostgresScheduleStore(
             val result = database.suspendTransactionRetryingDrift(dispatcher) {
                 requireAccess()
                 committedChange = false
-                val txHandle = PgScheduleWriteTransaction(this, schema, pgClockTimestamp())
+                val txHandle = PgScheduleWriteTransaction(this, pgClockTimestamp())
                 block(txHandle).also {
                     committedChange = txHandle.changed
                 }
@@ -178,11 +180,7 @@ public class PostgresScheduleTargetGuard(
 }
 
 /** PostgreSQL wakeup outbox writer forwarding fired schedules through `eventing-postgres`. */
-public class PostgresScheduleWakeupPort(
-    private val schema: String,
-) : ScheduleWakeupPort {
-    public constructor(database: PostgresDatabase) : this(database.config.schema)
-
+public class PostgresScheduleWakeupPort : ScheduleWakeupPort {
     public override fun enqueueScheduleWakeup(
         tx: ScheduleTxContext,
         agentId: AgentId,
@@ -190,24 +188,24 @@ public class PostgresScheduleWakeupPort(
         createdAt: Instant,
     ) {
         val pgTx = tx.requirePgSchedule()
-        PostgresEventLedger(pgTx.tx, schema, checkNotNull(pgTx.lockedTenant))
+        PostgresEventLedger(pgTx.tx, checkNotNull(pgTx.lockedTenant))
             .enqueueDirectWakeup(agentId, command, createdAt)
     }
 }
 
 /** Binds L0 `schedule.fire` job execution to [service] inside the scheduler's lease-verified transaction. */
-public fun PgHandlers.bindScheduleJob(service: ScheduleService, schema: String) {
+public fun PgHandlers.bindScheduleJob(service: ScheduleService) {
     bind(FireScheduleJob) { firing ->
         PgEffect { now ->
-            fireScheduleInTx(service = service, schema = schema, scheduleId = firing.payload, now = now)
+            fireScheduleInTx(service = service, scheduleId = firing.payload, now = now)
         }
     }
 }
 
 /** L0 checks the lease after this effect and rolls back the whole transaction on lease loss. */
-public fun JdbcTransaction.fireScheduleInTx(service: ScheduleService, schema: String, scheduleId: Long, now: Instant) {
+public fun JdbcTransaction.fireScheduleInTx(service: ScheduleService, scheduleId: Long, now: Instant) {
     service.fireInTransaction(
-        tx = PgScheduleWriteTransaction(this, schema, now),
+        tx = PgScheduleWriteTransaction(this, now),
         scheduleId = scheduleId,
         now = now,
     )
@@ -238,9 +236,10 @@ public fun decodeScheduleTriggerAndRecord(row: ResultSet): ScheduleRecord {
     )
 }
 
+public data object SchedulesChanged : CommitHint
+
 internal class PgScheduleWriteTransaction(
     val tx: JdbcTransaction,
-    private val schema: String,
     override val now: Instant,
 ) : ScheduleWriteTransaction {
     var changed: Boolean = false
@@ -249,7 +248,7 @@ internal class PgScheduleWriteTransaction(
     override fun markChanged() {
         if (!changed) {
             changed = true
-            tx.pgNotifyChannel(schedulesChangedChannel(schema))
+            tx.hintAfterCommit(SchedulesChanged)
         }
     }
 
@@ -265,7 +264,9 @@ internal class PgScheduleWriteTransaction(
         it[SchedulesTable.message] = message
         it[SchedulesTable.createdAt] = createdAt
         it.setTrigger(trigger)
-    }.single()[SchedulesTable.scheduleId]
+    }.single()[SchedulesTable.scheduleId].also { scheduleId ->
+        tx.hintCatalogAfterCommit(CatalogHintKeys.schedule(scheduleId))
+    }
 
     var lockedTenant: TenantId? = null
         private set
@@ -297,6 +298,7 @@ internal class PgScheduleWriteTransaction(
             it[SchedulesTable.enabled] = enabled
             if (trigger != null) it.setTrigger(trigger)
         }
+        tx.hintCatalogAfterCommit(CatalogHintKeys.schedule(scheduleId))
     }
 
     override fun incrementFireSeq(scheduleId: Long): Long =
@@ -308,10 +310,28 @@ internal class PgScheduleWriteTransaction(
                 check(rows.next()) { "Missing schedule $scheduleId while incrementing fire_seq." }
                 rows.getLong(1)
             }
+        }.also {
+            tx.hintCatalogAfterCommit(CatalogHintKeys.schedule(scheduleId))
         }
 
     override fun deleteLockedSchedule(scheduleId: Long) {
-        check(SchedulesTable.deleteWhere { SchedulesTable.scheduleId eq scheduleId } == 1)
+        val deletedOwner = (tx.connection.connection as Connection).prepareStatement(
+            """
+            DELETE FROM schedules s
+            USING agents a
+            WHERE s.schedule_id = ? AND a.agent_id = s.root_agent_id
+            RETURNING a.tenant_id, a.owner_user_id, s.root_agent_id
+            """.trimIndent(),
+        ).use { statement ->
+            statement.setLong(1, scheduleId)
+            statement.executeQuery().use { rows ->
+                check(rows.next()) { "Missing locked schedule $scheduleId on delete." }
+                Triple(TenantId(rows.getString(1)), UserId(rows.getString(2)), AgentId(rows.getInt(3)))
+            }
+        }
+        tx.hintCatalogAfterCommit(
+            CatalogHintKeys.deletedSchedule(deletedOwner.first, deletedOwner.second, deletedOwner.third),
+        )
     }
 
     override fun queryScheduleRecord(scheduleId: Long): ScheduleRecord? =

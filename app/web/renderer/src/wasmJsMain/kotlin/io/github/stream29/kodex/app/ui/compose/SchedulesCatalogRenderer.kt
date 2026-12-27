@@ -29,6 +29,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.app.schedules.*
+import io.github.stream29.kodex.app.schedules.view.ScheduleDialogActions
 import io.github.stream29.kodex.app.schedules.view.ScheduleDialogHost
 import io.github.stream29.kodex.app.schedules.view.ScheduleMessageInput
 import io.github.stream29.kodex.app.schedules.view.SchedulesCatalogActions
@@ -314,15 +315,22 @@ private fun ScheduleMutationDialog(
         if (deleting) {
             UiText("Delete “${state.baseline.scheduleDisplayTitle()}” from ${readSummary(state.rootAgentId)?.displayTitle() ?: "Session ${state.rootAgentId}"}?")
         } else {
-            UiTextInput(
-                draft.description,
-                { value -> handle.updateDraft { it.copy(description = value) } },
-                "Description",
-                autoFocus = true,
-                enabled = state.canEdit,
-            )
-            ScheduleMessageInput(draft.message, state.canEdit) { value ->
-                handle.updateDraft { it.copy(message = value) }
+            val validationIssue = state.validationIssue
+            fun fieldError(field: ScheduleEditField): String? =
+                validationIssue?.takeIf { it.field == field }?.message
+            WithBrowserEditorError(fieldError(ScheduleEditField.Description)) {
+                UiTextInput(
+                    draft.description,
+                    { value -> handle.updateDraft { it.copy(description = value) } },
+                    "Description",
+                    autoFocus = true,
+                    enabled = state.canEdit,
+                )
+            }
+            WithBrowserEditorError(fieldError(ScheduleEditField.Message)) {
+                ScheduleMessageInput(draft.message, state.canEdit) { value ->
+                    handle.updateDraft { it.copy(message = value) }
+                }
             }
             Row(
                 Modifier.fillMaxWidth().toggleable(draft.enabled, enabled = state.canEdit, role = Role.Switch) { checked ->
@@ -356,7 +364,7 @@ private fun ScheduleMutationDialog(
                 }
             }
             when (draft.mode) {
-                ScheduleEditMode.At ->
+                ScheduleEditMode.At -> WithBrowserEditorError(fieldError(ScheduleEditField.At)) {
                     UiTextInput(
                         draft.at,
                         { value -> handle.updateDraft { it.copy(at = value) } },
@@ -364,7 +372,8 @@ private fun ScheduleMutationDialog(
                         onSubmit = submit,
                         enabled = state.canEdit,
                     )
-                ScheduleEditMode.DelaySeconds ->
+                }
+                ScheduleEditMode.DelaySeconds -> WithBrowserEditorError(fieldError(ScheduleEditField.DelaySeconds)) {
                     UiTextInput(
                         draft.delaySeconds,
                         { value -> handle.updateDraft { it.copy(delaySeconds = value) } },
@@ -372,29 +381,24 @@ private fun ScheduleMutationDialog(
                         onSubmit = submit,
                         enabled = state.canEdit,
                     )
+                }
                 ScheduleEditMode.Cron -> {
-                    UiTextInput(
-                        draft.cron,
-                        { value -> handle.updateDraft { it.copy(cron = value) } },
-                        "Cron expression",
-                        onSubmit = submit,
-                        enabled = state.canEdit,
-                    )
+                    WithBrowserEditorError(fieldError(ScheduleEditField.Cron)) {
+                        UiTextInput(
+                            draft.cron,
+                            { value -> handle.updateDraft { it.copy(cron = value) } },
+                            "Cron expression",
+                            onSubmit = submit,
+                            enabled = state.canEdit,
+                        )
+                    }
                     UiText("CRON_TZ=Asia/Shanghai 0 9 * * 1-5", UiTextRole.Supporting)
                 }
             }
         }
-        state.validationError?.let { UiText(it, UiTextRole.Error) }
+        state.validationIssue?.takeIf { it.field == null }?.let { UiText(it.message, UiTextRole.Error) }
         state.actionError?.let { UiText(it, UiTextRole.Error) }
-        UiActions {
-            UiAction("Cancel", onDismiss, enabled = state.canDismiss, autoFocus = deleting)
-            UiAction(
-                if (deleting) { if (state.pending) "Deleting…" else "Delete" } else { if (state.pending) "Saving…" else "Save" },
-                submit,
-                enabled = state.canSubmit,
-                role = if (deleting) UiActionRole.Destructive else UiActionRole.Primary,
-            )
-        }
+        ScheduleDialogActions(state, onDismiss, submit)
     }
 }
 

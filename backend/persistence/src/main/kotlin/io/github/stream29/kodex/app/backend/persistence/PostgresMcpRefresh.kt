@@ -166,13 +166,13 @@ public class PostgresMcpRefresh internal constructor(private val settings: Postg
     }
 
     private suspend fun credential(server: McpServerRef): Initialized? = settings.database.suspendTransaction {
-        mcpById(server.owner, server.serverId)?.http?.oauth as? Initialized
+        mcpById(server.owner, server.serverId, requireActiveTenant = true)?.http?.oauth as? Initialized
     }
 
     private suspend fun claim(server: McpServerRef, old: Initialized, id: String): RefreshClaim? {
         val claimContextJson = """{"claim":"${UUID.randomUUID()}"}"""
         return settings.database.suspendTransaction {
-            val current = mcpById(server.owner, server.serverId, lock = true)
+            val current = mcpById(server.owner, server.serverId, lock = true, requireActiveTenant = true)
             if (current?.http?.oauth != old) return@suspendTransaction null
             statement(
                 """DELETE FROM cloud_oauth_attempts WHERE $oauthOwnerSql AND attempt_id LIKE 'refresh:%'
@@ -220,7 +220,7 @@ public class PostgresMcpRefresh internal constructor(private val settings: Postg
                     }
                 }
             }
-            val latest = mcpById(server.owner, server.serverId)?.http?.oauth as? Initialized
+            val latest = mcpById(server.owner, server.serverId, requireActiveTenant = true)?.http?.oauth as? Initialized
             WaitSnapshot(row, latest)
         }
 

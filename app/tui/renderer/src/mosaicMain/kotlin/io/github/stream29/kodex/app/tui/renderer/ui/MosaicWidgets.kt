@@ -92,11 +92,15 @@ internal object MosaicUiRenderer : UiRenderer {
         val clamped = fraction.coerceIn(0f, 1f)
         val barColor = when (tone) {
             UiBadgeTone.Error -> TuiTheme.colorScheme.error
-            UiBadgeTone.Warning -> TuiTheme.colorScheme.primary
+            UiBadgeTone.Warning -> TuiTheme.colorScheme.warning
             UiBadgeTone.Positive -> TuiTheme.colorScheme.success
             UiBadgeTone.Neutral -> TuiTheme.colorScheme.primary
         }
-        val valueColor = if (tone == UiBadgeTone.Error) TuiTheme.colorScheme.error else TuiTheme.colorScheme.onSurfaceVariant
+        val status = when (tone) {
+            UiBadgeTone.Warning -> "Warning "
+            UiBadgeTone.Error -> "Error "
+            else -> ""
+        }
         val terminalColumns = LocalTerminalState.current.size.columns.coerceAtLeast(1)
         Column(Modifier.fillMaxWidth()) {
             EllipsizedTextWithTrailingContent(
@@ -107,8 +111,8 @@ internal object MosaicUiRenderer : UiRenderer {
             ) {
                 Text(
                     value = " $valueText",
-                    color = valueColor,
-                    textStyle = TuiTheme.typography.supporting,
+                    color = barColor,
+                    textStyle = if (status.isEmpty()) TuiTheme.typography.supporting else TuiTheme.typography.label,
                 )
             }
             SubcomposeLayout(Modifier.fillMaxWidth()) { constraints ->
@@ -117,15 +121,12 @@ internal object MosaicUiRenderer : UiRenderer {
                 } else {
                     terminalColumns
                 }
-                val innerWidth = (availableWidth - 2).coerceIn(1, 24)
+                val prefix = if (availableWidth >= 12) status else status.take(1)
+                val barWidth = availableWidth - prefix.length
+                val innerWidth = if (barWidth >= 4) (barWidth - 2).coerceAtMost(24) else barWidth
                 val filled = (clamped * innerWidth).roundToInt().coerceIn(0, innerWidth)
-                val empty = (innerWidth - filled).coerceAtLeast(0)
-                val barText = if (availableWidth >= 4) {
-                    "[" + "█".repeat(filled) + "░".repeat(empty) + "]"
-                } else {
-                    "█".repeat((clamped * availableWidth).roundToInt().coerceIn(0, availableWidth))
-                        .padEnd(availableWidth, '░')
-                }
+                val cells = "█".repeat(filled).padEnd(innerWidth, '░')
+                val barText = if (barWidth >= 4) "$prefix[$cells]" else "$prefix$cells"
                 val placeable = subcompose(ProgressBarSlot) {
                     Text(
                         value = barText,

@@ -5,10 +5,15 @@ package io.github.stream29.kodex.clientagent
 
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentOperation
 import io.github.stream29.kodex.env.protocol.EnvironmentOperationResult
 import io.github.stream29.kodex.env.protocol.ExecutionCallId
 import io.github.stream29.kodex.env.protocol.OsPlatform
+import io.github.stream29.kodex.env.protocol.TerminalOutputFollowChunkBytes
+import io.github.stream29.kodex.env.protocol.TerminalOutputPullError
+import io.github.stream29.kodex.env.protocol.TerminalOutputPullStatus
+import io.github.stream29.kodex.env.protocol.encodeTerminalOutputChunk
 import io.github.stream29.kodex.tool.applypatch.applyWith
 import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
 import io.github.stream29.kodex.utils.applypatch.UpdateFileHunk
@@ -18,6 +23,7 @@ import io.github.stream29.kodex.utils.kotlinxiocoroutines.CoroutineFileSystem
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem
 import io.github.stream29.kodex.utils.processclient.ProcessClient
 import io.github.stream29.kodex.utils.processclient.ProcessCommand
+import io.github.stream29.kodex.utils.shellclient.InteractiveStdout
 import io.github.stream29.kodex.utils.shellclient.ManagedShellSession
 import io.github.stream29.kodex.utils.shellclient.ProcessSession
 import io.github.stream29.kodex.utils.shellclient.ProcessStdinClosedException
@@ -28,9 +34,11 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
@@ -87,22 +95,25 @@ public actual class DefaultClientAgentExecutor internal constructor(
     private val processMutex: Mutex = Mutex()
     private val transientCalls = linkedMapOf<ExecutionCallId, Job>()
     private val activeTerminals: MutableMap<EnvironmentTerminalRef, ManagedTerminal> = linkedMapOf()
+    internal val terminalOutputs = TerminalOutputRegistry(ownerScope)
 
     @Volatile
-    private var terminalReportTransport: TerminalReportTransport? = null
+    private var terminalReporting: TerminalMetadataBinding? = null
 
-    internal fun bindTerminalReportTransport(transport: TerminalReportTransport?) {
-        terminalReportTransport = transport
+    internal fun bindTerminalMetadataTransport(environmentId: EnvironmentId, transport: TerminalMetadataTransport?) {
+        terminalReporting = transport?.let { TerminalMetadataBinding(environmentId, it) }
     }
 
     public actual override fun attachTerminalReportHttpClient(
+        environmentId: EnvironmentId,
         httpClient: HttpClient,
         backendHttpBaseUrl: String,
         token: String,
     ) {
         fileTransferClient = ClientAgentFileTransferClient(httpClient, backendHttpBaseUrl, token)
-        bindTerminalReportTransport(
-            HttpTerminalReportTransport(
+        bindTerminalMetadataTransport(
+            environmentId,
+            HttpTerminalMetadataTransport(
                 httpClient = httpClient,
                 httpBaseUrl = backendHttpBaseUrl,
                 token = token,
@@ -114,7 +125,9 @@ public actual class DefaultClientAgentExecutor internal constructor(
 
     public actual override fun hostUserHomeDirectory(): Path? = pathResolver.effectiveUserHomePhysical()
 
-    internal suspend fun activeTerminalCount(): Int = processMutex.withLock { activeTerminals.size }
+    internal suspend fun activeTerminalCount(): Int = processMutex.withLock {
+        activeTerminals.values.count { it.handoff.isCompleted }
+    }
 
     public actual override suspend fun execute(
         callId: ExecutionCallId,
@@ -125,6 +138,7 @@ public actual class DefaultClientAgentExecutor internal constructor(
         is EnvironmentOperation.SpawnTerminal -> executeSpawnTerminal(operation, injectedEnv)
         is EnvironmentOperation.WriteTerminal -> executeWriteTerminal(operation)
         is EnvironmentOperation.KillTerminal -> executeKillTerminal(operation)
+        is EnvironmentOperation.ReadTerminalOutput -> executeReadTerminalOutput(operation)
         is EnvironmentOperation.RunOneShotCommand -> withTransientCall(callId) { executeRunOneShotCommand(operation) }
         is EnvironmentOperation.ProbeShells -> handleProbeShells()
         is EnvironmentOperation.ApplyPatch -> executeApplyPatch(operation)
@@ -209,6 +223,7 @@ public actual class DefaultClientAgentExecutor internal constructor(
 
     public actual override fun close() {
         try {
+            terminalOutputs.close()
             processClient.close()
             shellClient.close()
         } finally {
@@ -239,7 +254,9 @@ public actual class DefaultClientAgentExecutor internal constructor(
         } else {
             operation.env + injectedEnv
         }
-        val transport = terminalReportTransport
+        // Pin the authenticated binding and the original ticket together across launch and retries.
+        val reporting = terminalReporting
+        val dispatch = reporting?.let { TerminalDispatch(it.environmentId, operation.dispatchTicket) }
         val process = shellClient.launchShellCommand(
             shell = operation.shellSpec,
             command = operation.command,
@@ -247,112 +264,119 @@ public actual class DefaultClientAgentExecutor internal constructor(
             environment = mergedEnv,
             tty = operation.tty,
             login = operation.login,
-            requireOutputAck = transport != null,
+            requireOutputAck = false,
+            interactiveOutput = reporting != null,
         )
 
-        var handedOff = false
-        var duplicate = false
+        handOffTerminal(
+            terminalId = operation.terminalId,
+            process = process,
+            dispatch = dispatch,
+            metadataTransport = reporting?.transport,
+        )
+        return EnvironmentOperationResult.SpawnTerminalStarted
+    }
+
+    private suspend fun handOffTerminal(
+        terminalId: EnvironmentTerminalRef,
+        process: ProcessSession,
+        dispatch: TerminalDispatch?,
+        metadataTransport: TerminalMetadataTransport?,
+    ) {
+        val managed = ManagedTerminal(terminalId, process, dispatch)
         try {
-            val managed = ManagedTerminal(operation.terminalId, process)
-            duplicate = processMutex.withLock {
-                if (!ownerScope.isActive) {
-                    throw CancellationException("Client agent executor is closed")
-                }
-                if (operation.terminalId in activeTerminals) {
-                    true
-                } else {
-                    val lifecycleJob = ownerScope.launch(start = CoroutineStart.LAZY) {
-                        watchManagedTerminal(managed)
-                    }
-                    val reporterJob = transport?.let { activeTransport ->
-                        ownerScope.launch(start = CoroutineStart.LAZY) {
-                            runManagedTerminalReporter(managed, activeTransport)
-                        }
-                    }
-                    managed.lifecycleJob = lifecycleJob
-                    managed.reporterJob = reporterJob
-                    activeTerminals[operation.terminalId] = managed
-                    lifecycleJob.start()
-                    reporterJob?.start()
-                    handedOff = true
-                    false
-                }
+            val output = process.stdout
+            // Identity is not a mode switch. Interactive terminals report metadata only.
+            if (output is InteractiveStdout) {
+                check(dispatch != null && metadataTransport != null)
+            } else {
+                check(metadataTransport == null)
             }
+            // Reserve the ref before touching the registry. A short process may notify onSeal
+            // inline; writes and termination wait outside the mutex for this exact handoff.
+            processMutex.withLock {
+                ownerScope.ensureActive()
+                if (terminalId in activeTerminals) {
+                    throw ClientAgentToolException(
+                        code = "DUPLICATE_TERMINAL",
+                        message = "Terminal ${terminalId.value} is already running on this environment",
+                    )
+                }
+                activeTerminals[terminalId] = managed
+            }
+            val lifecycle = ownerScope.async(start = CoroutineStart.LAZY) { watchManagedTerminal(managed) }
+            managed.lifecycleJob = lifecycle
+            managed.reporterJob = if (output is InteractiveStdout) {
+                val reporter = TerminalMetadataReporter(
+                    managed.terminalId,
+                    checkNotNull(managed.dispatch),
+                    checkNotNull(metadataTransport),
+                    terminalReportHeartbeatMillis,
+                    output.totalByteCount,
+                    output.seal,
+                    managed.process.exitCode,
+                    isKilled = { managed.killed },
+                    onGone = { handleReporterGone(managed) },
+                )
+                ownerScope.launch(start = CoroutineStart.LAZY) { reporter.run() }
+            } else {
+                null
+            }
+            ownerScope.ensureActive()
+            if (output is InteractiveStdout) {
+                val identity = checkNotNull(managed.dispatch)
+                terminalOutputs.register(identity.environmentId, terminalId, identity.dispatchTicket, output)
+            }
+            managed.handoff.complete(true)
+            lifecycle.start()
+            managed.reporterJob?.start()
         } catch (failure: Throwable) {
-            if (!handedOff) {
+            if (!managed.handoff.isCompleted) {
                 withContext(NonCancellable) {
-                    terminateAndAwaitProcess(process, context = "unhanded terminal ${operation.terminalId.value}")
+                    managed.lifecycleJob?.cancel()
+                    managed.reporterJob?.cancel()
+                    evictTerminalIfSame(managed)
+                    managed.handoff.complete(false)
+                    terminateAndAwaitProcess(process, context = "unhanded terminal ${terminalId.value}")
                 }
             }
             throw failure
         }
-        if (duplicate) {
-            withContext(NonCancellable) {
-                terminateAndAwaitProcess(process, context = "duplicate terminal ${operation.terminalId.value}")
-            }
-            throw ClientAgentToolException(
-                code = "DUPLICATE_TERMINAL",
-                message = "Terminal ${operation.terminalId.value} is already running on this environment",
-            )
-        }
-
-        return EnvironmentOperationResult.SpawnTerminalStarted
     }
 
-    private suspend fun watchManagedTerminal(managed: ManagedTerminal) {
+    // The single release observer belongs to the executor, not to the reporter or a kill caller.
+    private suspend fun watchManagedTerminal(managed: ManagedTerminal): TerminationOutcome {
+        val process = managed.process
         try {
-            val managedShell = managed.process as? ManagedShellSession
-            if (managedShell != null) {
-                managed.process.exitCode.join()
-                managed.process.scope.coroutineContext[Job]?.join()
-                managedShell.awaitRelease()
-            } else {
-                managed.process.exitCode.await()
-                managed.process.scope.coroutineContext[Job]?.join()
-            }
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (failure: Exception) {
-            ExecutorLogger.warn {
-                "Could not confirm exit cleanup for terminal ${managed.terminalId.value}; retaining registration: " +
-                    failure.safeClientAgentCause()
-            }
-            return
-        }
-        withContext(NonCancellable) {
+            process.exitCode.join()
             managed.stdinClosed = true
-            evictTerminalIfSame(managed)
+            process.scope.coroutineContext.job.join()
+            if (process is ManagedShellSession) {
+                process.awaitRelease()
+            } else {
+                readExitCode(process, "terminal ${managed.terminalId.value}")
+            }
+        } catch (failure: Exception) {
+            currentCoroutineContext().ensureActive()
+            val message = "Could not confirm exit cleanup for terminal ${managed.terminalId.value}; retaining registration: " +
+                failure.safeClientAgentCause()
+            ExecutorLogger.warn { message }
+            return TerminationOutcome.Unconfirmed(message, failure)
         }
-    }
-
-    private suspend fun runManagedTerminalReporter(
-        managed: ManagedTerminal,
-        transport: TerminalReportTransport,
-    ) {
-        try {
-            runTerminalReportLoop(
-                terminalId = managed.terminalId,
-                process = managed.process,
-                transport = transport,
-                isKilled = { managed.killed },
-                onGone = { handleReporterGone(managed) },
-                heartbeatMillis = terminalReportHeartbeatMillis,
-            )
-        } finally {
-            // Release output backpressure so a live process is never stalled if HTTP reporting stops;
-            // do not set stdinClosed or evict activeTerminals because stopping HTTP reporting does not exit the process.
-            managed.process.stdout.releaseOutputBackpressure()
-        }
+        withContext(NonCancellable) { evictTerminalIfSame(managed) }
+        return TerminationOutcome.Confirmed
     }
 
     private suspend fun executeWriteTerminal(
         operation: EnvironmentOperation.WriteTerminal,
     ): EnvironmentOperationResult.WriteTerminalAccepted {
         val managed = processMutex.withLock { activeTerminals[operation.terminalId] }
-            ?: throw ClientAgentToolException(
+        if (managed == null || !managed.handoff.await()) {
+            throw ClientAgentToolException(
                 code = "SHELL_NOT_REGISTERED",
                 message = "Terminal ${operation.terminalId.value} does not exist or has exited",
             )
+        }
         managed.ensureStdinOpen()
         var writeStarted = false
         try {
@@ -406,6 +430,53 @@ public actual class DefaultClientAgentExecutor internal constructor(
         return EnvironmentOperationResult.WriteTerminalAccepted
     }
 
+    private suspend fun executeReadTerminalOutput(
+        operation: EnvironmentOperation.ReadTerminalOutput,
+    ): EnvironmentOperationResult.TerminalOutputChunk {
+        if (operation.observedTotal != null && operation.limit > TerminalOutputFollowChunkBytes) {
+            throw ClientAgentToolException(
+                code = TerminalOutputPullError.InvalidCursor,
+                message = "Follow limit exceeds $TerminalOutputFollowChunkBytes bytes for ${operation.terminalId.value}",
+            )
+        }
+        val envId = terminalReporting?.environmentId
+            ?: return EnvironmentOperationResult.TerminalOutputChunk(status = TerminalOutputPullStatus.NotRetained)
+        val snapshot = try {
+            if (operation.observedTotal == null || operation.limit == 0u) {
+                terminalOutputs.snapshot(
+                    environmentId = envId,
+                    ref = operation.terminalId,
+                    dispatchTicket = operation.dispatchTicket,
+                    offset = operation.offset,
+                    limit = operation.limit,
+                )
+            } else {
+                terminalOutputs.follow(
+                    environmentId = envId,
+                    ref = operation.terminalId,
+                    dispatchTicket = operation.dispatchTicket,
+                    offset = operation.offset,
+                    observedTotal = operation.observedTotal,
+                )
+            }
+        } catch (_: IllegalArgumentException) {
+            throw ClientAgentToolException(
+                code = TerminalOutputPullError.InvalidCursor,
+                message = "Invalid terminal output cursor for ${operation.terminalId.value}",
+            )
+        } ?: return EnvironmentOperationResult.TerminalOutputChunk(status = TerminalOutputPullStatus.NotRetained)
+        val slice = snapshot.slice ?: return EnvironmentOperationResult.TerminalOutputChunk(
+            status = TerminalOutputPullStatus.OffsetOutOfRange,
+            totalByteCount = snapshot.totalByteCount,
+        )
+        val seal = snapshot.seal
+        return encodeTerminalOutputChunk(
+            slice = slice,
+            sealed = seal != null,
+            sealIncomplete = seal?.incomplete == true,
+        )
+    }
+
     private suspend fun executeKillTerminal(
         operation: EnvironmentOperation.KillTerminal,
     ): EnvironmentOperationResult.KillTerminalAccepted {
@@ -433,51 +504,36 @@ public actual class DefaultClientAgentExecutor internal constructor(
         }
     }
 
-    @OptIn(kotlinx.coroutines.DelicateCoroutinesApi::class)
     private suspend fun terminateManagedTerminal(
         managed: ManagedTerminal,
         fromReporter: Boolean,
     ): TerminationOutcome {
-        val attempt: CompletableDeferred<TerminationOutcome>
-        val isLeader: Boolean
-        val reporterToCancel: Job?
-        val closedOutcome = processMutex.withLock {
-            // Atomically claim POSIX termination before exposing killed/activeTermination or releasing ACK;
-            // no callbacks or suspension happen here. Subsequent close() still wakes streams and closes master.
-            val existing = managed.activeTermination
-            if (existing == null) (managed.process as? ManagedShellSession)?.requestTerminate()
-            managed.killed = true
-            managed.stdinClosed = true
-            reporterToCancel = if (!fromReporter) managed.reporterJob else null
-            if (existing != null) {
-                attempt = existing
-                isLeader = false
-                null
-            } else if (!ownerScope.isActive) {
-                attempt = CompletableDeferred()
-                isLeader = false
-                TerminationOutcome.Unconfirmed("Client agent executor is closed")
-            } else {
-                val created = CompletableDeferred<TerminationOutcome>()
-                managed.activeTermination = created
-                attempt = created
+        if (!managed.handoff.await()) return TerminationOutcome.Unconfirmed("Terminal handoff failed")
+        var isLeader = false
+        val attempt = processMutex.withLock {
+            // A delayed 410 or disconnect snapshot must not affect a replacement with the same ref.
+            if (activeTerminals[managed.terminalId] !== managed) return TerminationOutcome.Confirmed
+            managed.activeTermination ?: run {
+                if (!ownerScope.isActive) return TerminationOutcome.Unconfirmed("Client agent executor is closed")
+                managed.stdinClosed = true
                 isLeader = true
-                null
+                CompletableDeferred<TerminationOutcome>().also { managed.activeTermination = it }
             }
         }
-        if (closedOutcome != null) {
-            if (managed.process !is ManagedShellSession) managed.process.stdout.releaseOutputBackpressure()
-            reporterToCancel?.cancel()
-            return closedOutcome
-        }
-        if (reporterToCancel != null) {
-            reporterToCancel.cancel()
-        }
         if (isLeader) {
-            ownerScope.launch(start = CoroutineStart.ATOMIC) {
+            // Start immediately, but keep ownership independent of the caller. Freeze can
+            // synchronously notify observers. Neither it nor cancellation runs under processMutex.
+            ownerScope.launch(start = CoroutineStart.UNDISPATCHED) {
                 val outcome = try {
-                    awaitManagedTerminationSettlement(managed.process, context = "terminal ${managed.terminalId.value}")
-                    TerminationOutcome.Confirmed
+                    val process = managed.process
+                    (process.stdout as? InteractiveStdout)?.freezeForTermination()
+                    (process as? ManagedShellSession)?.requestTerminate()
+                    // The legacy reporter releases ACK backpressure when it sees killed or stops.
+                    managed.killed = true
+                    if (!fromReporter) managed.reporterJob?.cancel()
+                    if (process !is ManagedShellSession) process.stdout.releaseOutputBackpressure()
+                    process.close()
+                    checkNotNull(managed.lifecycleJob).await()
                 } catch (cancelled: CancellationException) {
                     TerminationOutcome.Unconfirmed(
                         message = "Termination of terminal ${managed.terminalId.value} was cancelled before exit confirmation",
@@ -489,16 +545,7 @@ public actual class DefaultClientAgentExecutor internal constructor(
                         cause = failure,
                     )
                 }
-                withContext(NonCancellable) {
-                    processMutex.withLock {
-                        if (outcome is TerminationOutcome.Confirmed) {
-                            evictTerminalIfSameLocked(managed)
-                        } else if (managed.process !is ManagedShellSession && managed.activeTermination === attempt) {
-                            managed.activeTermination = null
-                        }
-                    }
-                    attempt.complete(outcome)
-                }
+                attempt.complete(outcome)
             }
         }
         // Keep the single in-flight termination running across a 3s observation timeout so retries
@@ -636,33 +683,6 @@ public actual class DefaultClientAgentExecutor internal constructor(
         throw IllegalStateException("Could not read exit code for $context", failure)
     }
 
-    private suspend fun awaitManagedTerminationSettlement(
-        process: ProcessSession,
-        context: String,
-    ) {
-        val managedShell = process as? ManagedShellSession
-        if (managedShell == null) process.stdout.releaseOutputBackpressure()
-        val closeFailure = try {
-            process.close()
-            null
-        } catch (failure: Exception) {
-            currentCoroutineContext().ensureActive()
-            IllegalStateException("Could not close $context", failure)
-        }
-        if (managedShell != null) {
-            process.exitCode.join()
-            process.scope.coroutineContext[Job]?.join()
-            managedShell.awaitRelease()
-        } else {
-            try {
-                readExitCode(process, context)
-            } finally {
-                process.scope.coroutineContext[Job]?.join()
-            }
-        }
-        if (closeFailure != null) throw closeFailure
-    }
-
     private suspend fun terminateAndAwaitProcess(
         process: ProcessSession,
         context: String = "shell process",
@@ -722,10 +742,17 @@ private sealed interface TerminationOutcome {
     data class Unconfirmed(val message: String, val cause: Throwable? = null) : TerminationOutcome
 }
 
+private class TerminalMetadataBinding(
+    val environmentId: EnvironmentId,
+    val transport: TerminalMetadataTransport,
+)
+
 private class ManagedTerminal(
     val terminalId: EnvironmentTerminalRef,
     val process: ProcessSession,
+    val dispatch: TerminalDispatch?,
 ) {
+    val handoff = CompletableDeferred<Boolean>()
     val stdinMutex: Mutex = Mutex()
 
     @Volatile
@@ -734,7 +761,7 @@ private class ManagedTerminal(
     @Volatile
     var stdinClosed: Boolean = false
 
-    var lifecycleJob: Job? = null
+    var lifecycleJob: Deferred<TerminationOutcome>? = null
 
     var reporterJob: Job? = null
 

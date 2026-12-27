@@ -8,7 +8,7 @@ import io.github.stream29.kodex.env.protocol.EnvironmentOperation
 import io.github.stream29.kodex.env.protocol.RemoteCallState
 import io.github.stream29.kodex.rpc.models.AgentCliHostKey
 import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
-import io.github.stream29.kodex.rpc.models.TerminalLifecycle
+import io.github.stream29.kodex.rpc.models.TerminalCommandLifecycle
 import io.github.stream29.kodex.utils.shellclient.LoweredShellLaunch
 
 public data class AllocatedTerminalRef(
@@ -39,5 +39,5 @@ public interface TerminalEnvironmentPort {
 
 public interface TerminalEventPort {
     public suspend fun allocateRef(host: AgentCliHostKey?): AllocatedTerminalRef
-    public suspend fun awaitExit(ref: EnvironmentTerminalRef, timeoutSeconds: Long): TerminalLifecycle
+    public suspend fun awaitExit(ref: EnvironmentTerminalRef, timeoutSeconds: Long): TerminalCommandLifecycle
 }

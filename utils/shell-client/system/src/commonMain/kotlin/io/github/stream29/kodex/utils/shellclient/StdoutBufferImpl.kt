@@ -1,5 +1,7 @@
 package io.github.stream29.kodex.utils.shellclient
 
+import kotlinx.atomicfu.locks.SynchronizedObject
+import kotlinx.atomicfu.locks.synchronized
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -12,6 +14,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlin.time.TimeSource
 
 /**
  * Writable side of a [StdoutBuffer].
@@ -25,7 +28,14 @@ internal interface MutableStdoutBuffer : StdoutBuffer {
     fun signalTerminal()
 
     fun abort(cause: Throwable)
+
+    /** Synchronous because close, cancellation and I/O failure callbacks cannot suspend. */
+    fun freeze(incomplete: Boolean) {}
 }
+
+internal fun RawProcessCommand.outputBuffer(scope: CoroutineScope): MutableStdoutBuffer =
+    if (interactiveOutput) InteractiveStdoutBuffer()
+    else MutableStdoutBuffer(scope, requireOutputAck = requireOutputAck)
 
 /** Creates the internal writable side while exposing [StdoutBuffer] to readers. */
 internal fun MutableStdoutBuffer(
@@ -171,6 +181,201 @@ private class MutableStdoutBufferImpl(
 }
 
 private val EmptyByteArray: ByteArray = ByteArray(0)
+
+/**
+ * Interactive output only. Unlike the raw [StdoutBuffer] used by other processes, keep the
+ * entire stream until the first overflow. Readers own their copies, never the backing arrays.
+ */
+internal class InteractiveStdoutBuffer : MutableStdoutBuffer, InteractiveStdout {
+    private companion object {
+        const val Quota = 256 * 1024
+        const val Edge = Quota / 10
+    }
+
+    private val lock = SynchronizedObject()
+    private val publishedTotal = MutableStateFlow(0uL)
+    private val publishedSeal = MutableStateFlow<InteractiveStdout.Seal?>(null)
+    override val totalByteCount = publishedTotal.asStateFlow()
+    override val seal = publishedSeal.asStateFlow()
+    private var total = 0uL
+    private var prefix = EmptyByteArray
+    private val suffix = RingBytes(Edge)
+    private var frozen: InteractiveStdout.Seal? = null
+    private var sealHandler: ((InteractiveStdout.Seal) -> Unit)? = null
+
+    override fun onSeal(handler: (InteractiveStdout.Seal) -> Unit) {
+        val existing = synchronized(lock) {
+            check(sealHandler == null)
+            if (frozen == null) sealHandler = handler
+            frozen
+        }
+        if (existing != null) handler(existing)
+    }
+
+    override fun removeSealHandler(handler: (InteractiveStdout.Seal) -> Unit) {
+        synchronized(lock) {
+            if (sealHandler === handler) sealHandler = null
+        }
+    }
+
+    override suspend fun append(bytes: ByteArray) {
+        currentCoroutineContext().ensureActive()
+        val size = synchronized(lock) {
+            if (frozen != null) return
+            appendLocked(bytes)
+            total
+        }
+        // Resuming a collector must never run arbitrary code under the byte lock.
+        publishedTotal.update { maxOf(it, size) }
+    }
+
+    private fun appendLocked(bytes: ByteArray) {
+        check(bytes.size.toULong() <= ULong.MAX_VALUE - total) { "Terminal output offset overflow." }
+        val next = total + bytes.size.toULong()
+        when {
+            next <= Quota.toULong() -> {
+                prefix = prefix.growIfNeeded(next.toInt(), Quota)
+                bytes.copyInto(prefix, destinationOffset = total.toInt())
+            }
+            total <= Quota.toULong() -> {
+                // First overflow can occur in a single write. Never concatenate the whole delta.
+                val oldSize = total.toInt()
+                val head = prefix.copyOf(Edge)
+                if (oldSize < Edge) bytes.copyInto(head, oldSize, 0, Edge - oldSize)
+                val end = completeEnd(0, Edge) { head[it] }
+                val aligned = if (end == Edge) head else head.copyOf(end)
+                val fromOld = (Edge - bytes.size).coerceAtLeast(0)
+                if (fromOld > 0) suffix.append(prefix, oldSize - fromOld, fromOld)
+                suffix.append(bytes, 0, bytes.size)
+                prefix = aligned
+            }
+            else -> suffix.append(bytes, 0, bytes.size)
+        }
+        total = next
+    }
+
+    /** First seal wins, including on abort. Charge the actual stored bytes, not the logical span. */
+    private fun finish(incomplete: Boolean): InteractiveStdout.Seal {
+        val (result, handler) = synchronized(lock) {
+            // Only the first finisher owns notification and publication, even on synchronous re-entry.
+            frozen?.let { return it }
+            if (total < prefix.size.toULong()) prefix = prefix.copyOf(total.toInt())
+            val first = InteractiveStdout.Seal(
+                total, prefix.size + suffix.size, incomplete, TimeSource.Monotonic.markNow(),
+            )
+            frozen = first
+            val pending = sealHandler
+            sealHandler = null
+            first to pending
+        }
+        try {
+            handler?.invoke(result)
+        } finally {
+            publishedTotal.value = result.totalByteCount
+            publishedSeal.value = result
+        }
+        return result
+    }
+
+    override fun freeze(incomplete: Boolean) { finish(incomplete) }
+    override fun freezeForTermination(): InteractiveStdout.Seal = finish(incomplete = false)
+    override fun signalTerminal() = freeze(incomplete = false)
+    override fun abort(cause: Throwable) = freeze(incomplete = true)
+    override fun releaseOutputBackpressure() = Unit
+    override suspend fun acknowledgeOutput(offset: ULong): Boolean = synchronized(lock) { offset <= total }
+    override suspend fun tryRewindAcknowledgedOutput(offset: ULong): Boolean = synchronized(lock) {
+        offset <= total && (suffix.size == 0 || offset >= total - suffix.size.toULong())
+    }
+
+    override suspend fun snapshot(offset: ULong, limit: UInt): InteractiveStdout.Snapshot {
+        currentCoroutineContext().ensureActive()
+        return synchronized(lock) {
+            val slice = if (offset > total) null else sliceLocked(offset, limit, align = true)
+            InteractiveStdout.Snapshot(total, slice, frozen)
+        }
+    }
+
+    override suspend fun read(offset: ULong, limit: UInt): StdoutSlice {
+        currentCoroutineContext().ensureActive()
+        return synchronized(lock) {
+            sliceLocked(minOf(offset, total), limit, align = false)
+        }
+    }
+
+    private fun sliceLocked(offset: ULong, requested: UInt, align: Boolean): StdoutSlice {
+        if (offset == total || requested == 0u) {
+            return StdoutSlice(EmptyByteArray, EmptyByteArray, 0uL, offset, offset, total)
+        }
+        val limit = minOf(requested, Quota.toUInt()).toInt()
+        val headEnd = minOf(total, prefix.size.toULong())
+        var start = offset
+        var cursor = offset
+        var head = EmptyByteArray
+        var tail = EmptyByteArray
+        var omitted = 0uL
+        if (cursor < headEnd) {
+            val first = if (align) skipContinuation(cursor.toInt(), headEnd.toInt()) { prefix[it] } else cursor.toInt()
+            val bound = minOf(headEnd.toInt(), first + limit)
+            val end = if (align) completeEnd(first, bound) { prefix[it] } else bound
+            start = first.toULong()
+            head = prefix.copyOfRange(first, end)
+            cursor = end.toULong()
+            if (frozen != null && bound.toULong() == total && cursor < total) {
+                omitted = total - cursor
+                cursor = total
+            }
+        }
+
+        val remaining = limit - head.size
+        if (cursor >= headEnd && cursor < total && remaining > 0) {
+            val base = total - suffix.size.toULong()
+            val aligned = if (align) skipContinuation(0, suffix.size) { suffix[it] } else 0
+            val tailStart = base + aligned.toULong()
+            val first = if (cursor < tailStart) {
+                omitted = tailStart - cursor
+                aligned
+            } else if (align) {
+                skipContinuation((cursor - base).toInt(), suffix.size) { suffix[it] }.also {
+                    start = base + it.toULong()
+                }
+            } else (cursor - base).toInt()
+            val bound = minOf(suffix.size, first + remaining)
+            val end = if (align) completeEnd(first, bound) { suffix[it] } else bound
+            val chunk = suffix.slice(first, end - first)
+            if (omitted == 0uL) head = chunk else tail = chunk
+            cursor = base + end.toULong()
+            // A slice represents only one gap. Drain a partial end after a nonempty tail
+            // on the next read rather than moving those missing bytes ahead of the tail.
+            if (frozen != null && chunk.isEmpty() && bound == suffix.size) {
+                omitted += total - cursor
+                cursor = total
+            }
+        }
+        return StdoutSlice(head, tail, omitted, start, cursor, total)
+    }
+
+    private inline fun skipContinuation(start: Int, end: Int, byteAt: (Int) -> Byte): Int {
+        var i = start
+        while (i < minOf(start + 3, end) && byteAt(i).isContinuation()) i++
+        return i
+    }
+
+    /** Only a short trailing sequence needs deferral. Leave malformed bytes for text projection. */
+    private inline fun completeEnd(start: Int, end: Int, byteAt: (Int) -> Byte): Int {
+        var i = end - 1
+        while (i >= start && end - i <= 4 && byteAt(i).isContinuation()) i--
+        if (i < start || end - i > 4) return end
+        val width = when (byteAt(i).toInt() and 0xff) {
+            in 0xc2..0xdf -> 2
+            in 0xe0..0xef -> 3
+            in 0xf0..0xf4 -> 4
+            else -> 1
+        }
+        return if (end - i < width) i else end
+    }
+
+    private fun Byte.isContinuation(): Boolean = (toInt() and 0xc0) == 0x80
+}
 
 /**
  * Non-destructive bounded stream retaining leading `head` (`headTailRetentionPercent` of [quotaByteCount])
@@ -336,6 +541,8 @@ private class RingBytes(
     private var start: Int = 0
     var size: Int = 0
         private set
+
+    operator fun get(index: Int): Byte = buffer[(start + index) % capacity]
 
     fun append(bytes: ByteArray, offset: Int, length: Int) {
         if (length <= 0 || capacity == 0) return

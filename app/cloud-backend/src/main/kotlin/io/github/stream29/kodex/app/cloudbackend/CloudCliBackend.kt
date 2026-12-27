@@ -67,9 +67,11 @@ import io.github.stream29.kodex.backend.http.requireWriteOwner
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentNameMatch
 import io.github.stream29.kodex.environment.host.EnvironmentInventory
+import io.github.stream29.kodex.identity.ResourceOwner
 import io.github.stream29.kodex.identity.ResourceScope
 import io.github.stream29.kodex.identity.UserContext
 import io.github.stream29.kodex.identity.currentUser
+import io.github.stream29.kodex.rpc.contract.http.ResourceRef
 import io.github.stream29.kodex.mcp.contract.McpClient
 import io.github.stream29.kodex.mcp.cloud.RemoteMcpService
 import io.github.stream29.kodex.mcp.backend.McpLogin
@@ -123,7 +125,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
 import kotlinx.serialization.json.JsonObject
 
-private const val ProviderPreferencesHint = "Check User settings > Shared settings > Provider preferences."
+private const val ProviderPreferencesHint = "Check Settings > User > Shared settings > Provider preferences."
 
 internal class CloudCliBackend(
     private val database: PostgresDatabase,
@@ -461,15 +463,12 @@ internal class CloudCliBackend(
 
     override suspend fun getMcpServers() = admission.read {
         refreshMcpAuthorizing()
-        mcpStore.servers(user, mcp).first()
+        mcpStore.servers(user, mcp, includeEditGeneration = false).first()
     }
-    override fun observeMcpServers() = admission.read { mcpStore.servers(user, mcp) }
+    override fun observeMcpServers() = admission.read { mcpStore.servers(user, mcp, includeEditGeneration = false) }
     override suspend fun saveMcpServer(request: SaveMcpServerRequest) = admission.run {
         val owner = user.requireWriteOwner(request.scope)
-        val expected = request.expected?.let { target ->
-            mcpStore.requireServer(user, owner, target.serverName).takeIf { it.serverId == target.serverId }
-                ?: rejectBusiness(BusinessErrorCode.MCP_SERVER_NOT_FOUND)
-        }
+        val expected = request.expected?.toServerRef(owner)
         try {
             settingsOutcome(BusinessErrorCode.INVALID_ENVIRONMENT_OR_DIRECTORY) {
                 mcpStore.save(user, owner, request.draft, expected)
@@ -481,13 +480,13 @@ internal class CloudCliBackend(
         Unit
     }
     override suspend fun deleteMcpServer(serverName: String, scope: ResourceScope) = admission.run {
-        val ref = mcpStore.requireServer(user, user.requireWriteOwner(scope), serverName)
-        settingsOutcome { mcpStore.delete(user, ref) }
+        val owner = user.requireWriteOwner(scope)
+        settingsOutcome { mcpStore.delete(user, owner, serverName) }
     }
     override suspend fun setMcpServerEnabled(serverName: String, enabled: Boolean, scope: ResourceScope) = admission.run {
-        val ref = mcpStore.requireServer(user, user.requireWriteOwner(scope), serverName)
-        val saved = settingsOutcome { mcpStore.setEnabled(user, ref, enabled) }
-        mcpStore.servers(user, mcp).first().singleOrNull { it.serverId == saved.serverId && it.enabled == enabled }
+        val owner = user.requireWriteOwner(scope)
+        val saved = settingsOutcome { mcpStore.setEnabled(user, owner, serverName, enabled) }
+        mcpStore.servers(user, mcp, includeEditGeneration = false).first().singleOrNull { it.serverId == saved.serverId && it.enabled == enabled }
             ?: throw BusinessRejected(
                 BusinessErrorCode.UNAVAILABLE,
                 BusinessEffect.Accepted,
@@ -496,7 +495,10 @@ internal class CloudCliBackend(
             )
     }
     override suspend fun reconnectMcpServer(serverName: String, scope: ResourceScope) =
-        globalOutcome { admission.run { mcp.reconnect(mcpStore.requireServer(user, user.requireWriteOwner(scope), serverName).serverId) } }
+        globalOutcome { admission.run {
+            val target = mcpStore.resolveWriteTarget(user, user.requireWriteOwner(scope), serverName, rejectForbiddenScope = true)
+            mcpStore.reconnect(user, target, mcp)
+        } }
     override suspend fun logoutMcpServer(serverName: String, scope: ResourceScope) =
         globalOutcome { admission.run { mcpStore.logout(user, user.requireWriteOwner(scope), serverName, login) } }
     override suspend fun mcpClient(serverName: String): McpClient? = admission.read {
@@ -512,7 +514,7 @@ internal class CloudCliBackend(
         val parsedArguments = arguments()
         return globalOutcome {
             admission.run(cancelWithCaller = true) {
-                // The bound tool revalidates the user, server generation and stdio environment at dispatch.
+                // Recheck membership and the original HTTP publication or Stdio row and environment at dispatch.
                 val raw = tool.call(parsedArguments)
                 raw.validateImagePayloadBudget()
                 raw
@@ -543,6 +545,12 @@ internal class CloudCliBackend(
         providerWrite(providerId, scope) { providers.testConnection(user, providerId) }
     override suspend fun refreshProviderModelCatalog(providerId: String, scope: ResourceScope) =
         providerWrite(providerId, scope) { providers.catalog(user).refreshModelCatalog(providerId) }
+    override suspend fun transferResourceScope(resource: ResourceRef, targetScope: ResourceScope): ResourceOwner =
+        globalOutcome {
+            admission.run {
+                executeResourceScopeTransfer(user, resource, targetScope, providers, connectStore, mcpStore, acp)
+            }
+        }
 
     override val unboundResponsesMeansAutomatic: Boolean get() = false
     override suspend fun getNewSessionSettings() = getCreationDefaults().legacySettings()
@@ -645,7 +653,6 @@ internal class CloudCliBackend(
 
     override suspend fun startOAuthAttempt(target: OAuthTarget, scope: ResourceScope) = oauthOutcome {
         val owner = user.requireWriteOwner(scope)
-        if (target is OAuthTarget.Mcp) mcpStore.requireServer(user, owner, target.serverName)
         oauthStore.startAttempt(user, owner, target)
     }
     override suspend fun validateOAuthResume(ref: AttemptRef, target: CliOAuthResumeTarget) {

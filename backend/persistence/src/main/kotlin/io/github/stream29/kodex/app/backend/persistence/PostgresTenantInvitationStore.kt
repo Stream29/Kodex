@@ -6,6 +6,7 @@ import io.github.stream29.kodex.auth.AuthRejected
 import io.github.stream29.kodex.auth.TenantInvitationService
 import io.github.stream29.kodex.auth.TenantInvitationStore
 import io.github.stream29.kodex.identity.TenantId
+import io.github.stream29.kodex.identity.TenantRole
 import io.github.stream29.kodex.identity.UserContext
 import io.github.stream29.kodex.identity.UserId
 import io.github.stream29.kodex.rpc.models.CreateTenantInvitationRequest
@@ -22,6 +23,7 @@ import org.jetbrains.exposed.v1.core.and
 import org.jetbrains.exposed.v1.core.eq
 import org.jetbrains.exposed.v1.core.greater
 import org.jetbrains.exposed.v1.core.isNull
+import org.jetbrains.exposed.v1.jdbc.JdbcTransaction
 import org.jetbrains.exposed.v1.jdbc.deleteWhere
 import org.jetbrains.exposed.v1.jdbc.insert
 import org.jetbrains.exposed.v1.jdbc.insertIgnore
@@ -33,6 +35,7 @@ public fun cloudTenantInvitations(
     PostgresTenantInvitationStore(database),
     RedisIpAttemptLimiter(redis, namespace, "invitation-lookup", 20, 1.minutes),
     RedisIpAttemptLimiter(redis, namespace, "invitation-accept", 10, 1.minutes),
+    areInvitationsEnabled = { database.suspendTransaction { isInvitationsEnabled(lock = false) } },
 )
 
 public class PostgresTenantInvitationStore(private val database: PostgresDatabase) : TenantInvitationStore {
@@ -46,7 +49,8 @@ public class PostgresTenantInvitationStore(private val database: PostgresDatabas
     }
 
     override suspend fun list(caller: UserContext): List<TenantInvitationInfo> = database.suspendTransaction {
-        lockCaller(caller, ownerOnly = true)
+        lockTenant(caller.tenantId, forUpdate = false)
+        lockCaller(caller, managerOnly = true)
         with(AuthInvitations) {
             select(fields).where { tenantId eq caller.tenantId.value }
                 .orderBy(createdAt to SortOrder.DESC, inviteId to SortOrder.ASC).map(::invitation)
@@ -54,7 +58,8 @@ public class PostgresTenantInvitationStore(private val database: PostgresDatabas
     }
 
     override suspend fun revoke(caller: UserContext, inviteId: String): Boolean = database.suspendTransaction {
-        lockCaller(caller, ownerOnly = true)
+        lockTenant(caller.tenantId, forUpdate = false)
+        lockCaller(caller, managerOnly = true)
         AuthInvitations.deleteWhere {
             (tenantId eq caller.tenantId.value) and (AuthInvitations.inviteId eq inviteId) and acceptedAt.isNull()
         } == 1
@@ -63,7 +68,9 @@ public class PostgresTenantInvitationStore(private val database: PostgresDatabas
     override suspend fun issue(
         caller: UserContext, request: CreateTenantInvitationRequest, hash: String,
     ): TenantInvitationInfo = database.suspendTransaction {
-        lockCaller(caller, ownerOnly = true)
+        lockTenant(caller.tenantId, forUpdate = false)
+        lockCaller(caller, managerOnly = true)
+        if (request.role == TenantRole.Owner) throw AuthRejected(AuthReason.FORBIDDEN)
         val now = Clock.System.now()
         val info = TenantInvitationInfo(
             UUID.randomUUID().toString(), caller.tenantId, request.role, caller.userId,
@@ -81,9 +88,12 @@ public class PostgresTenantInvitationStore(private val database: PostgresDatabas
         info
     }
 
-    private fun pending(hash: String, lock: Boolean): TenantInvitationInfo? = with(AuthInvitations) {
+    private fun JdbcTransaction.pending(hash: String, lock: Boolean): TenantInvitationInfo? = with(AuthInvitations) {
+        if (!isInvitationsEnabled(lock = lock)) return null
         val query = select(fields).where { (tokenHash eq hash) and acceptedAt.isNull() and (expiresAt greater Clock.System.now()) }
-        (if (lock) query.forUpdate() else query).singleOrNull()?.let(::invitation)
+        val info = (if (lock) query.forUpdate() else query).singleOrNull()?.let(::invitation) ?: return null
+        if (!isTenantActive(info.tenantId.value, lock = false)) return null
+        info
     }
 
     override suspend fun pending(hash: String): TenantInvitationInfo? = database.suspendTransaction { pending(hash, false) }
@@ -91,7 +101,29 @@ public class PostgresTenantInvitationStore(private val database: PostgresDatabas
     override suspend fun accept(
         hash: String, userId: UserId, displayName: String, passwordHash: String,
     ): UserContext? = database.suspendTransaction {
+        val peek = with(AuthInvitations) {
+            select(tenantId, role).where { (tokenHash eq hash) and acceptedAt.isNull() and (expiresAt greater Clock.System.now()) }
+                .singleOrNull()
+        } ?: return@suspendTransaction null
+        val targetTenantId = peek[AuthInvitations.tenantId]
+        val targetRole = peek[AuthInvitations.role]
+        // Lock policy then tenants before re-reading the invitation so owner invitations serialize with transfers, deletes, and policy toggles.
+        if (!isInvitationsEnabled(lock = true)) throw AuthRejected(AuthReason.INVALID_INVITATION)
+        lockTenant(TenantId(targetTenantId), forUpdate = targetRole == "owner")
         val invitation = pending(hash, true) ?: return@suspendTransaction null
+        if (invitation.tenantId.value != targetTenantId || invitation.role.name.lowercase() != targetRole) {
+            return@suspendTransaction null
+        }
+        val jdbc = connection.connection as Connection
+        if (invitation.role == TenantRole.Owner) {
+            val hasActiveOwner = jdbc.prepareStatement(
+                "SELECT 1 FROM users WHERE tenant_id = ? AND tenant_role = 'owner' AND deleting_at IS NULL LIMIT 1",
+            ).use { stmt ->
+                stmt.setString(1, invitation.tenantId.value)
+                stmt.executeQuery().use { it.next() }
+            }
+            if (hasActiveOwner) throw AuthRejected(AuthReason.INVALID_INVITATION)
+        }
         val now = Clock.System.now()
         val inserted = AuthUsers.insertIgnore {
             it[AuthUsers.userId] = userId.value
@@ -104,7 +136,7 @@ public class PostgresTenantInvitationStore(private val database: PostgresDatabas
         }.insertedCount
         if (inserted != 1) return@suspendTransaction null
         // A concurrent user-id claim may have blocked the insert past expiry. Roll the user back too.
-        (connection.connection as Connection).prepareStatement(
+        jdbc.prepareStatement(
             """UPDATE tenant_invitations SET accepted_at = statement_timestamp(), accepted_user_id = ?
                WHERE invite_id = ? AND accepted_at IS NULL AND expires_at > statement_timestamp()""",
         ).use { stmt ->

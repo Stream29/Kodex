@@ -11,6 +11,7 @@ import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentOperation
 import io.github.stream29.kodex.env.protocol.OsPlatform
 import io.github.stream29.kodex.identity.ResourceOwner
+import io.github.stream29.kodex.identity.ResourceScope
 import io.github.stream29.kodex.identity.UserContext
 import io.github.stream29.kodex.utils.shellclient.AutoDetectedShell
 import kotlin.time.Duration
@@ -71,6 +72,19 @@ public interface EnvironmentStore {
     public fun bindEnvironment(caller: UserContext, environmentId: EnvironmentId): PersistedEnvironmentRecord?
     /** Returns true if a non-revoked row matched, even for the same name. Errors propagate. */
     public fun renameEnvironment(caller: UserContext, environmentId: EnvironmentId, displayName: String): Boolean
+    /** Atomically switches a non-revoked environment between the caller's private and tenant scopes. */
+    public fun transferEnvironmentScope(
+        caller: UserContext,
+        environmentId: EnvironmentId,
+        targetScope: ResourceScope,
+    ): EnvironmentScopeTransferResult
+}
+
+public sealed interface EnvironmentScopeTransferResult {
+    public data class Transferred(public val owner: ResourceOwner, public val changed: Boolean) : EnvironmentScopeTransferResult
+    public data object NotFound : EnvironmentScopeTransferResult
+    public data object Forbidden : EnvironmentScopeTransferResult
+    public data object NameConflict : EnvironmentScopeTransferResult
 }
 
 /** One live daemon connection `(environmentId, tokenId)` pair to reverify in batch. */

@@ -7,6 +7,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.WorkCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
+import io.github.stream29.kodex.app.sessioncatalog.contract.CatalogInvalidation
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupPage
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupSummary
 import io.github.stream29.kodex.app.settings.contract.ExecutionUnavailableReason
@@ -70,6 +71,7 @@ public actual val RpcWireSerializers: SerializersModule = SerializersModule {
     contextual(EnvironmentDescriptor::class, EnvironmentDescriptor.serializer())
     contextual(EnvironmentStatus::class, EnvironmentStatus.serializer())
     contextual(OsPlatform::class, OsPlatform.serializer())
+    contextual(CatalogInvalidation::class, CatalogInvalidation.serializer())
     contextual(SessionGroupSummary::class, SessionGroupSummary.serializer())
     contextual(SessionGroupPage::class, SessionGroupPage.serializer())
     contextual(SessionLifecycle::class, SessionLifecycle.serializer())

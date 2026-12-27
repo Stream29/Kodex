@@ -4,6 +4,7 @@ import androidx.compose.runtime.*
 import io.github.stream29.kodex.app.mcpsettings.*
 import io.github.stream29.kodex.app.settings.contract.McpServerSettingsState
 import io.github.stream29.kodex.app.settings.contract.McpServerSettingsStatus
+import io.github.stream29.kodex.app.settings.contract.SettingsTransferTarget
 import io.github.stream29.kodex.frontend.component.widgets.ui.*
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.mcp.contract.*
@@ -17,6 +18,7 @@ public actual fun McpSettingsPage(
     dialogRenderer: McpDialogRenderer,
     environments: StateFlow<List<EnvironmentDescriptor>>,
     loginAvailable: Boolean,
+    transferAction: ResourceScopeTransferAction?,
 ) {
     val state = viewModel.state.collectAsState().value
     if (state.closed) return
@@ -32,8 +34,8 @@ public actual fun McpSettingsPage(
                 renderer = renderer,
                 onAdd = if (state.canWrite) viewModel::add else null,
                 onOpenDetails = { viewModel.openDetail(it.serverName) },
-                onSetEnabled = { server, enabled -> viewModel.setEnabled(server.serverName, enabled) },
-                onReconnect = { server -> viewModel.reconnect(server.serverName) },
+                onSetEnabled = viewModel::setEnabled,
+                onReconnect = viewModel::reconnect,
             )
             is McpSettingsRoute.Detail -> {
                 val server = state.servers.firstOrNull { it.serverName == route.serverName }
@@ -47,8 +49,8 @@ public actual fun McpSettingsPage(
                         renderer = renderer,
                         onAdd = if (state.canWrite) viewModel::add else null,
                         onOpenDetails = { viewModel.openDetail(it.serverName) },
-                        onSetEnabled = { target, enabled -> viewModel.setEnabled(target.serverName, enabled) },
-                        onReconnect = { target -> viewModel.reconnect(target.serverName) },
+                        onSetEnabled = viewModel::setEnabled,
+                        onReconnect = viewModel::reconnect,
                     )
                 } else {
                     val manual = remember(state.authorizationRevision, server.serverName) {
@@ -66,18 +68,18 @@ public actual fun McpSettingsPage(
                         manualAuthorization = manual,
                         renderer = renderer,
                         dialogRenderer = dialogRenderer,
-                        onBack = viewModel::navigateToOverview,
                         onDismissError = viewModel::dismissDetailError,
-                        onEdit = { viewModel.edit(server.serverName) },
-                        onDelete = { viewModel.requestDelete(server.serverName) },
-                        onSetEnabled = { viewModel.setEnabled(server.serverName, !server.enabled) },
+                        onEdit = { viewModel.edit(server) },
+                        onDelete = { viewModel.requestDelete(server) },
+                        onSetEnabled = { viewModel.setEnabled(server, !server.enabled) },
                         onLogin = { viewModel.login(server.serverName) },
                         onCancelLogin = {
                             manual?.takeIf { it.isActive() }?.cancel?.invoke()
                                 ?: viewModel.cancelLogin(server.serverName)
                         },
                         onLogout = { viewModel.logout(server.serverName) },
-                        onReconnect = { viewModel.reconnect(server.serverName) },
+                        onReconnect = { viewModel.reconnect(server) },
+                        transferAction = transferAction,
                     )
                 }
             }
@@ -166,7 +168,6 @@ private fun McpDetailPageContent(
     manualAuthorization: McpManualAuthorization?,
     renderer: SettingsRenderer,
     dialogRenderer: McpDialogRenderer,
-    onBack: () -> Unit,
     onDismissError: () -> Unit,
     onEdit: () -> Unit,
     onDelete: () -> Unit,
@@ -175,17 +176,10 @@ private fun McpDetailPageContent(
     onCancelLogin: () -> Unit,
     onLogout: () -> Unit,
     onReconnect: () -> Unit,
+    transferAction: ResourceScopeTransferAction?,
 ) {
     val status = server.status
     UiColumn {
-        renderer.Action(
-            label = "← MCP",
-            onClick = onBack,
-            enabled = true,
-            autoFocus = false,
-            role = UiActionRole.Normal,
-        )
-        UiText(server.serverName, UiTextRole.Title)
         if (server.readOnly) {
             McpDetailRow("Transport", server.transport.settingsLabel())
             McpDetailRow("Status", status.settingsLabel())
@@ -319,6 +313,17 @@ private fun McpDetailPageContent(
                     autoFocus = false,
                     role = UiActionRole.Normal,
                 )
+                transferAction?.labelFor(server.owner)?.let { transferLabel ->
+                    renderer.Action(
+                        label = transferLabel,
+                        onClick = {
+                            transferAction.request(server.serverName, SettingsTransferTarget.McpServer(server.serverName), server.owner)
+                        },
+                        enabled = !isPending,
+                        autoFocus = false,
+                        role = UiActionRole.Secondary,
+                    )
+                }
                 renderer.Action(
                     label = "Delete",
                     onClick = onDelete,
@@ -383,12 +388,18 @@ public actual fun McpSettingsDialogHost(
     when (val dialog = state.dialog) {
         McpSettingsDialog.Hidden -> Unit
         is McpSettingsDialog.Editing -> key(viewModel, dialog.token) {
+            val token = dialog.token
+            val isReadOnly = {
+                val latest = viewModel.state.value
+                val current = latest.dialog
+                latest.closed || current !is McpSettingsDialog.Editing || current.token !== token || current.saving
+            }
             val inventory = if (dialog.draft.transport == McpTransportKind.Stdio) {
                 viewModel.bindingTargets(environments.collectAsState().value)
             } else emptyList()
             renderer.Editor(
-                dialog, inventory, { viewModel.updateDraft(dialog.token, it) }, { viewModel.dismiss(dialog.token) },
-                { viewModel.save(dialog.token, environments.value) },
+                dialog, inventory, isReadOnly, { viewModel.updateDraft(token, it) }, { viewModel.dismiss(token) },
+                { viewModel.save(token, environments.value) },
             )
         }
         is McpSettingsDialog.Deleting -> key(viewModel, dialog.token) {

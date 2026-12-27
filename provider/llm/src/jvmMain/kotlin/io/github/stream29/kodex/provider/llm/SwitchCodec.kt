@@ -15,7 +15,15 @@ internal class FrozenSwitchWindow(
     public val continuation: IndexedContinuation<Continuation>?,
     public val settled: List<AgentCommit.CompletedTool>,
     public val prefixSource: AgentContextPrefixSource?,
-)
+    public val resume: Boolean = true,
+) {
+    // Only a non-empty settlement pins the exact replay head under the append lock.
+    // Part zero clears pending tools; the results occupy parts 1..n before settings.
+    val handoffThrough: HistoryPosition = if (settled.isEmpty()) through else {
+        check(replayThrough < Long.MAX_VALUE) { "Agent storage index is exhausted." }
+        HistoryPosition(replayThrough + 1L, settled.size)
+    }
+}
 
 /** Provider-local compatibility and context fit checks. No request or model call is made. */
 internal interface SwitchCodec {
@@ -41,6 +49,76 @@ internal interface SwitchCodec {
     ): Boolean
 
     fun canReplay(window: List<AgentCommit>, target: KodexAgentSettings): Boolean
+
+    fun preparedPlanOrNull(): SwitchWindowPlan? = null
+}
+
+/** Resolve a single switch window decision. Prepared codecs return their precomputed decision directly. */
+internal fun SwitchCodec.switchPlan(
+    source: KodexAgentSettings,
+    target: KodexAgentSettings,
+    window: List<AgentCommit>,
+    through: HistoryPosition,
+    continuation: Continuation?,
+    retainedItems: List<CompactionRetainedItem> = emptyList(),
+    continuationValidAfterSettlement: Boolean = true,
+): SwitchWindowPlan {
+    preparedPlanOrNull()?.let { return it }
+    val reuse = continuation != null && continuationValidAfterSettlement &&
+        canReuseContinuation(source, continuation, target)
+    if (reuse) return SwitchWindowPlan(SwitchWindowMode.ReuseContinuation, through)
+    if (canReplay(window, target)) return SwitchWindowPlan(SwitchWindowMode.ReplayWindow, through)
+    return SwitchWindowPlan(
+        mode = SwitchWindowMode.ReplaceWindow,
+        boundary = through,
+        checkpoint = replacement(window, through, target, retainedItems),
+    )
+}
+
+internal enum class SwitchWindowMode {
+    ReuseContinuation,
+    ReplayWindow,
+    ReplaceWindow,
+}
+
+internal sealed interface SwitchProgressEvidence {
+    /** A legal first request exists for the known goal (zero-step or verified finite read-back). */
+    public data class Progressable(public val detail: String) : SwitchProgressEvidence
+
+    /** Evidence (goal, prefix, history expansion, or capability) is insufficient to prove progressability. */
+    public data class Unknown(public val gap: String) : SwitchProgressEvidence
+
+    /** No evaluated legal request can satisfy the target constraints or dispatch requirements. */
+    public data class Blocked(public val gap: String) : SwitchProgressEvidence
+}
+
+internal data class SwitchWindowPlan(
+    public val mode: SwitchWindowMode,
+    public val boundary: HistoryPosition,
+    public val checkpoint: CompactionPoint? = null,
+    public val progressEvidence: SwitchProgressEvidence = SwitchProgressEvidence.Unknown("Progressability not evaluated."),
+) {
+    fun buildCommits(
+        target: KodexAgentSettings,
+        continuation: Continuation?,
+        resume: Boolean,
+    ): List<AgentCommit> {
+        val reuse = mode == SwitchWindowMode.ReuseContinuation
+        return buildList {
+            add(target)
+            if (!reuse) {
+                if (mode == SwitchWindowMode.ReplaceWindow) checkpoint?.let(::add)
+                if (continuation != null) {
+                    add(Continuation.Invalid(SwitchLlmInvalidationReason, (continuation as? Continuation.Acp)?.lastDispatchedCommitIndex))
+                }
+            }
+            if (resume) add(Resume())
+        }
+    }
+
+    fun withInvalidatedContinuation(boundary: HistoryPosition = this.boundary): SwitchWindowPlan =
+        if (mode != SwitchWindowMode.ReuseContinuation) this
+        else copy(mode = SwitchWindowMode.ReplaceWindow, boundary = boundary, checkpoint = null)
 }
 
 internal data class SwitchCommitPlan(
@@ -59,19 +137,11 @@ internal fun SwitchCodec.switchCommits(
     retainedItems: List<CompactionRetainedItem> = emptyList(),
     continuationValidAfterSettlement: Boolean = true,
 ): SwitchCommitPlan {
-    val reuse = continuation != null && continuationValidAfterSettlement &&
-        canReuseContinuation(source, continuation, target)
-    val commits = buildList<AgentCommit> {
-        add(target)
-        if (!reuse) {
-            if (!canReplay(window, target)) replacement(window, through, target, retainedItems)?.let { add(it) }
-            if (continuation != null) {
-                add(Continuation.Invalid(SwitchLlmInvalidationReason, (continuation as? Continuation.Acp)?.lastDispatchedCommitIndex))
-            }
-        }
-        if (resume) add(Resume())
-    }
-    return SwitchCommitPlan(commits, reuse)
+    val plan = switchPlan(source, target, window, through, continuation, retainedItems, continuationValidAfterSettlement)
+    return SwitchCommitPlan(
+        commits = plan.buildCommits(target, continuation, resume),
+        continuationReused = plan.mode == SwitchWindowMode.ReuseContinuation,
+    )
 }
 
 private fun SwitchCodec.defaultReplacement(

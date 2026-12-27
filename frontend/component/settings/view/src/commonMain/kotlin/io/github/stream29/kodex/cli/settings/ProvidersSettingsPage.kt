@@ -33,6 +33,7 @@ import io.github.stream29.kodex.app.settings.contract.ProviderHealth
 import io.github.stream29.kodex.app.settings.contract.ProviderProtocol
 import io.github.stream29.kodex.app.settings.contract.maxCapabilities
 import io.github.stream29.kodex.app.settings.contract.ProviderSummary
+import io.github.stream29.kodex.app.settings.contract.SettingsTransferTarget
 import io.github.stream29.kodex.app.settings.contract.GeminiStorageDisclosure
 import io.github.stream29.kodex.app.settings.contract.baseCatalogRows
 import io.github.stream29.kodex.app.settings.contract.canRefreshCatalog
@@ -57,6 +58,9 @@ import io.github.stream29.kodex.cli.modelcatalog.ModelCatalogStatusContent
 import io.github.stream29.kodex.cli.usagereset.UsageResetContent
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
+import io.github.stream29.kodex.openai.CompactionBudget
+import io.github.stream29.kodex.openai.CompactionConstraint
+import io.github.stream29.kodex.openai.CompactionRequestSource
 import io.github.stream29.kodex.openai.EffectiveModelProjection
 import io.github.stream29.kodex.openai.MaxEffectiveContextWindowPercent
 import io.github.stream29.kodex.openai.MinEffectiveContextWindowPercent
@@ -73,6 +77,7 @@ public actual fun ProvidersSettingsPage(
     viewModel: ProvidersSettingsViewModel,
     renderer: SettingsRenderer,
     loginAvailable: Boolean,
+    transferAction: ResourceScopeTransferAction?,
 ) {
     val state by viewModel.state.collectAsState()
     if (state.closed) return
@@ -100,12 +105,13 @@ public actual fun ProvidersSettingsPage(
                         renderer = renderer,
                         loginAvailable = loginAvailable,
                         viewModel = viewModel,
+                        transferAction = transferAction,
                     )
                 }
             }
             is ProvidersRoute.AcpClientDetail -> {
                 val client = state.acpClients.firstOrNull { it.id == route.clientId }
-                if (client != null) AcpClientDetailContent(client, state, renderer, viewModel)
+                if (client != null) AcpClientDetailContent(client, state, renderer, viewModel, transferAction)
                 else ProvidersOverviewContent(state, renderer, loginAvailable, viewModel)
             }
         }
@@ -246,16 +252,9 @@ private fun AcpClientDetailContent(
     state: ProvidersSettingsState,
     renderer: SettingsRenderer,
     viewModel: ProvidersSettingsViewModel,
+    transferAction: ResourceScopeTransferAction?,
 ) {
     UiColumn {
-        renderer.Action(
-            label = "← ACP clients",
-            onClick = viewModel::navigateToOverview,
-            enabled = true,
-            autoFocus = false,
-            role = UiActionRole.Normal,
-        )
-        UiText(client.name, UiTextRole.Title)
         if (client.readOnly || !state.canWrite) {
             UiText(client.environmentName.ifBlank { client.environmentId })
             UiText(if (client.online) "Online" else "Offline", UiTextRole.Supporting)
@@ -306,6 +305,13 @@ private fun AcpClientDetailContent(
         }
         renderer.Section("Danger zone") {
             UiActions {
+                transferAction?.labelFor(client.owner)?.let { transferLabel ->
+                    UiAction(
+                        transferLabel,
+                        role = UiActionRole.Secondary,
+                        onClick = { transferAction.request(client.name, SettingsTransferTarget.AcpClient(client.id), client.owner) },
+                    )
+                }
                 UiAction(
                     "Delete ACP client",
                     role = UiActionRole.Destructive,
@@ -323,6 +329,7 @@ private fun ProviderDetailContent(
     renderer: SettingsRenderer,
     loginAvailable: Boolean,
     viewModel: ProvidersSettingsViewModel,
+    transferAction: ResourceScopeTransferAction?,
 ) {
     val provider = entry.provider
     val gemini = provider.protocol == ProviderProtocol.GeminiInteractions
@@ -333,15 +340,6 @@ private fun ProviderDetailContent(
     val imageEnabled = ProviderCapability.Image in provider.capabilities
 
     UiColumn {
-        // Top-left standalone back navigation row above the L2 title.
-        renderer.Action(
-            label = "← Providers",
-            onClick = viewModel::navigateToOverview,
-            enabled = true,
-            autoFocus = false,
-            role = UiActionRole.Normal,
-        )
-        UiText(provider.label, UiTextRole.Title)
         if (provider.readOnly || !state.canWrite) {
             renderer.Section("Connection (Read-only)") {
                 UiText(provider.protocol.displayLabel())
@@ -642,11 +640,11 @@ private fun ProviderDetailContent(
                 }
 
                 // Effective models preview
-                val showingAll = state.showAllEffectiveModels || (changedProjections.size == projections.size && projections.isNotEmpty())
-                val visibleProjections = if (showingAll) projections else changedProjections
+                val canFilter = changedProjections.isNotEmpty() && changedProjections.size < projections.size
+                val visibleProjections = if (canFilter && !state.showAllEffectiveModels) changedProjections else projections
 
                 renderer.SectionHeader("Effective models (${projections.size})") {
-                    if (projections.isNotEmpty() && changedProjections.size < projections.size) {
+                    if (canFilter) {
                         renderer.Action(
                             label = if (state.showAllEffectiveModels) "Show overridden only" else "Show all ${projections.size}",
                             onClick = { viewModel.setShowAllEffectiveModels(!state.showAllEffectiveModels) },
@@ -665,15 +663,10 @@ private fun ProviderDetailContent(
                         },
                         UiTextRole.Supporting,
                     )
-                } else if (visibleProjections.isEmpty()) {
-                    UiText(
-                        "No models changed by override rules. Choose Show all ${projections.size} to inspect every model.",
-                        UiTextRole.Supporting,
-                    )
                 } else {
                     for (item in visibleProjections) {
                         key(item.projection.effective.slug.value) {
-                            EffectiveModelRow(item)
+                            EffectiveModelRow(item, provider)
                         }
                     }
                 }
@@ -687,6 +680,15 @@ private fun ProviderDetailContent(
                 UiTextRole.Supporting,
             )
             UiActions {
+                transferAction?.labelFor(provider.owner)?.let { transferLabel ->
+                    renderer.Action(
+                        label = transferLabel,
+                        onClick = { transferAction.request(provider.label, SettingsTransferTarget.Provider(provider.id), provider.owner) },
+                        enabled = !state.detailUpdating,
+                        autoFocus = false,
+                        role = UiActionRole.Secondary,
+                    )
+                }
                 renderer.Action(
                     label = "Delete provider",
                     onClick = { viewModel.requestDeleteProvider(provider.id) },
@@ -705,7 +707,7 @@ private data class EffectiveModelEntry(
 )
 
 @Composable
-private fun EffectiveModelRow(item: EffectiveModelEntry) {
+private fun EffectiveModelRow(item: EffectiveModelEntry, provider: ProviderSummary) {
     val projection = item.projection
     val sourceTag = when (item.source) {
         ModelCatalogRowSource.Remote -> "remote"
@@ -713,7 +715,7 @@ private fun EffectiveModelRow(item: EffectiveModelEntry) {
     }
     UiColumn {
         UiText("${projection.effective.settingsModelLabel()} [$sourceTag]")
-        UiText(projection.metricsSummary(), UiTextRole.Supporting)
+        UiProse(projection.metricsSummary(provider), UiTextRole.Supporting)
         for (warning in projection.warnings) {
             UiText(warning.displayText(), UiTextRole.Error)
         }
@@ -868,21 +870,11 @@ private fun SettingsRenderer.CompactionChoice(
 @Composable
 private fun ProviderDialogActions(
     saving: Boolean,
-    generationConflict: Boolean,
     label: String,
     busyLabel: String,
-    onReload: () -> Unit,
     onCancel: () -> Unit,
     onSave: () -> Unit,
 ) {
-    if (!saving && generationConflict) {
-        UiAction(
-            label = "Reload",
-            onClick = onReload,
-            enabled = !saving,
-            role = UiActionRole.Secondary,
-        )
-    }
     UiAction("Cancel", onClick = onCancel, enabled = !saving)
     UiAction(
         label = if (saving) busyLabel else label,
@@ -948,6 +940,8 @@ private fun AddApiKeyModal(
                 label = "API key",
                 value = draft.apiKey,
                 autoFocus = false,
+                readOnly = false,
+                isReadOnly = { false },
                 onChange = { value ->
                     viewModel.updateAddApiKeyDraft(dialog.token) { it.copy(apiKey = value) }
                 },
@@ -1011,7 +1005,7 @@ private fun EditConnectionModal(
     frame(title, dismiss) {
         UiColumn {
             renderer.TextField(
-                token = "edit-conn-label-${dialog.token}-${dialog.expectedGeneration}",
+                token = "edit-conn-label-${dialog.token}",
                 label = "Label",
                 value = draft.label,
                 autoFocus = true,
@@ -1025,7 +1019,7 @@ private fun EditConnectionModal(
                         viewModel.updateConnectionDraft(dialog.token) { it.copy(geminiStore = store) }
                     }
                 } else renderer.TextField(
-                    token = "edit-conn-baseurl-${dialog.token}-${dialog.expectedGeneration}",
+                    token = "edit-conn-baseurl-${dialog.token}",
                     label = "Base URL",
                     value = draft.baseUrl,
                     autoFocus = false,
@@ -1034,10 +1028,12 @@ private fun EditConnectionModal(
                     },
                 )
                 renderer.PasswordField(
-                    token = "edit-conn-apikey-${dialog.token}-${dialog.expectedGeneration}",
+                    token = "edit-conn-apikey-${dialog.token}",
                     label = "API key (leave blank to keep current)",
                     value = draft.apiKey,
                     autoFocus = false,
+                    readOnly = false,
+                    isReadOnly = { false },
                     onChange = { value ->
                         viewModel.updateConnectionDraft(dialog.token) { it.copy(apiKey = value) }
                     },
@@ -1047,10 +1043,8 @@ private fun EditConnectionModal(
             UiActions {
                 ProviderDialogActions(
                     saving = dialog.saving,
-                    generationConflict = dialog.generationConflict,
                     label = "Save",
                     busyLabel = "Saving…",
-                    onReload = { viewModel.reloadDialog(dialog.token) },
                     onCancel = dismiss,
                     onSave = { viewModel.saveConnectionDraft(dialog.token) },
                 )
@@ -1071,7 +1065,7 @@ private fun EditImageModelModal(
     frame("Edit image model", dismiss) {
         UiColumn {
             renderer.TextField(
-                token = "edit-image-model-${dialog.token}-${dialog.expectedGeneration}",
+                token = "edit-image-model-${dialog.token}",
                 label = "Image model (leave blank for default)",
                 value = dialog.imageModel,
                 autoFocus = true,
@@ -1081,10 +1075,8 @@ private fun EditImageModelModal(
             UiActions {
                 ProviderDialogActions(
                     saving = dialog.saving,
-                    generationConflict = dialog.generationConflict,
                     label = "Save",
                     busyLabel = "Saving…",
-                    onReload = { viewModel.reloadDialog(dialog.token) },
                     onCancel = dismiss,
                     onSave = { viewModel.saveImageModel(dialog.token) },
                 )
@@ -1113,7 +1105,7 @@ private fun AddExtraModelModal(
     frame("Add extra model ID", dismiss) {
         UiColumn {
             renderer.TextField(
-                token = "add-extra-model-${dialog.token}-${dialog.expectedGeneration}",
+                token = "add-extra-model-${dialog.token}",
                 label = "Model ID",
                 value = dialog.modelId,
                 autoFocus = true,
@@ -1124,10 +1116,8 @@ private fun AddExtraModelModal(
             UiActions {
                 ProviderDialogActions(
                     saving = dialog.saving,
-                    generationConflict = dialog.generationConflict,
                     label = "Add",
                     busyLabel = "Adding…",
-                    onReload = { viewModel.reloadDialog(dialog.token) },
                     onCancel = dismiss,
                     onSave = { viewModel.saveAddExtraModel(dialog.token) },
                 )
@@ -1225,10 +1215,8 @@ private fun EditRuleModal(
                 trailing = {
                     ProviderDialogActions(
                         saving = dialog.saving,
-                        generationConflict = dialog.generationConflict,
                         label = "Save",
                         busyLabel = "Saving…",
-                        onReload = { viewModel.reloadDialog(dialog.token) },
                         onCancel = dismiss,
                         onSave = { viewModel.saveRuleDraft(dialog.token) },
                     )
@@ -1239,7 +1227,7 @@ private fun EditRuleModal(
         UiColumn {
             for (field in ruleFields) {
                 renderer.TextField(
-                    token = "${field.key}-${dialog.token}-${dialog.expectedGeneration}",
+                    token = "${field.key}-${dialog.token}",
                     label = field.label,
                     value = field.value,
                     autoFocus = field.autoFocus,
@@ -1310,19 +1298,22 @@ private fun RuleLivePreviewSection(
         val base = row.model
         val sourceSuffix = if (row.source == ModelCatalogRowSource.Configured) " [user-configured]" else ""
         key(base.slug.value) {
+            val before = projectEffectiveModel(baseModel = base, rules = baseRules).metricsSummary(entry.provider)
             if (previewRules == null) {
-                UiText("${base.settingsModelLabel()}$sourceSuffix", UiTextRole.Supporting)
+                UiText("${base.settingsModelLabel()}$sourceSuffix")
+                UiProse("Current: $before", UiTextRole.Supporting)
             } else {
-                val before = projectEffectiveModel(
-                    baseModel = base,
-                    rules = baseRules,
-                )
                 val after = projectEffectiveModel(
                     baseModel = base,
                     rules = previewRules,
                 )
                 val removed = if (matchesModelPattern(trimmedPattern, base.slug.value)) "" else " (no longer matched)"
-                UiText("${base.settingsModelLabel()}$sourceSuffix$removed: ${formatProjectionDiff(before, after)}")
+                UiText("${base.settingsModelLabel()}$sourceSuffix$removed")
+                val proposed = after.metricsSummary(entry.provider)
+                UiProse(
+                    if (before == proposed) "No change: $proposed" else "Before: $before\nAfter: $proposed",
+                    UiTextRole.Supporting,
+                )
                 for (warning in after.warnings) {
                     UiText(warning.displayText(), UiTextRole.Error)
                 }
@@ -1602,35 +1593,52 @@ internal fun extractUrlHost(url: String?): String? {
 private fun ProviderModelOverrideRule.naturalSummary(): String = buildList {
     contextWindow?.let { add("Context ${it.groupedDecimal()}") }
     effectiveContextWindowPercent?.let { add("usable $it%") }
-    autoCompactionTokenLimit?.let { add("auto-compact ${it.groupedDecimal()}") }
+    autoCompactionTokenLimit?.let { add("auto-compaction limit ${it.groupedDecimal()}") }
 }.joinToString("; ")
 
 private fun ModelInfo.settingsModelLabel(): String =
     if (displayName.isBlank() || displayName == slug.value) slug.value else "$displayName (${slug.value})"
 
-private fun EffectiveModelProjection.metricsSummary(): String {
-    val window = contextWindow.formatTokens()
-    val usable = effectiveContextWindow.formatTokens()
-    val percent = if (effectiveContextWindow == null) "configured $effectiveContextWindowPercent%" else "$effectiveContextWindowPercent%"
-    val limit = effective.autoCompactionTokenLimit?.groupedDecimal() ?: "unset"
-    val constraints = buildList {
-        if (compactionThreshold != null) {
-            if (effective.autoCompactionTokenLimit == compactionThreshold) add("model limit")
-            if (contextWindow?.let { it * 9L / 10L } == compactionThreshold) add("90% of context")
-            if (effectiveContextWindow == compactionThreshold) add("usable window")
-        }
+private fun EffectiveModelProjection.metricsSummary(provider: ProviderSummary): String {
+    val percentSource = effectiveContextWindowPercentSource
+    val usable = when {
+        effectiveContextWindow != null ->
+            "${effectiveContextWindow.formatTokens()} ($effectiveContextWindowPercent%, ${percentSource.displayLabel()})"
+        percentSource is ModelFieldSource.Rule ->
+            "unknown ($effectiveContextWindowPercent% configured by ${percentSource.displayLabel()})"
+        else -> "unknown"
     }
-    val bound = if (constraints.isEmpty()) "" else constraints.joinToString(prefix = " (", postfix = ")")
-    return "Context $window (${contextWindowSource.displayLabel()}); " +
-        "usable $usable ($percent, ${effectiveContextWindowPercentSource.displayLabel()}); " +
-        "model limit $limit (${autoCompactionTokenLimitSource.displayLabel()}); " +
-        "auto-compact without session override: ${compactionThreshold.formatTokens()}$bound"
+    return "${defaultCompaction.summary(provider)}\n" +
+        "Context ${contextWindow.formatTokens()} (${contextWindowSource.displayLabel()}); usable $usable"
 }
 
-private fun formatProjectionDiff(before: EffectiveModelProjection, after: EffectiveModelProjection): String {
-    val original = before.metricsSummary()
-    val proposed = after.metricsSummary()
-    return if (original == proposed) "No change: $proposed" else "Before: $original\nAfter: $proposed"
+private fun CompactionBudget.summary(provider: ProviderSummary): String {
+    val label = when {
+        provider.protocol == ProviderProtocol.GeminiInteractions -> "Context budget:"
+        provider.compactionStrategy == ProviderCompactionStrategy.Disabled -> "Auto-compaction disabled. Default threshold:"
+        threshold == null -> return "Auto-compaction threshold unknown"
+        else -> "Auto-compact at"
+    }
+    val value = threshold?.groupedDecimal() ?: return "$label unknown"
+    val bounds = constraints.joinToString {
+        when (it) {
+            CompactionConstraint.RequestedLimit -> source.limitLabel()
+            CompactionConstraint.NinetyPercentOfContext -> "90% of context"
+            CompactionConstraint.EffectiveWindow -> "usable window"
+        }
+    }
+    val result = "$label $value tokens ($bounds)"
+    val requested = requestedLimit ?: return result
+    if (CompactionConstraint.RequestedLimit in constraints) return result
+    return "$result; requested ${requested.groupedDecimal()} tokens (${source.limitLabel()})"
+}
+
+private fun CompactionRequestSource.limitLabel(): String = when (this) {
+    is ModelFieldSource.Rule -> this.displayLabel()
+    CompactionRequestSource.Model -> "model limit"
+    CompactionRequestSource.Session -> "session override"
+    CompactionRequestSource.Window -> "context window"
+    CompactionRequestSource.Unknown -> "unknown"
 }
 
 private fun ModelFieldSource.displayLabel(): String = when (this) {
@@ -1640,7 +1648,7 @@ private fun ModelFieldSource.displayLabel(): String = when (this) {
 
 private fun ModelOverrideWarning.displayText(): String = when (this) {
     ModelOverrideWarning.RaisedAboveCatalog -> "Warning: Raises above catalog context window."
-    ModelOverrideWarning.AutoLimitCappedAtNinetyPercent -> "Warning: Capped at 90% of resolved context window."
+    ModelOverrideWarning.AutoLimitCappedAtNinetyPercent -> "The requested limit exceeds 90% of the context window."
     ModelOverrideWarning.UsableWindowBelowAutoLimit -> "The usable window lowers the auto-compaction threshold."
 }
 

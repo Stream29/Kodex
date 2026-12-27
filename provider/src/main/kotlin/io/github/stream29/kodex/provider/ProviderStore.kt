@@ -53,12 +53,14 @@ public data class StoredProvider(
     public val lastRefreshAt: Instant?,
     public val health: ProviderHealth,
     public val lastError: String?,
-    public val generation: Long,
     public val createdAt: Instant,
     public val updatedAt: Instant,
     public val geminiStore: Boolean? = null,
 ) {
-    override fun toString(): String = "StoredProvider(id=$id, protocol=$protocol, generation=$generation)"
+    override fun toString(): String = "StoredProvider(id=$id, protocol=$protocol)"
+
+    /** Admission compares current values, including credentials, not the history of intervening writes. */
+    public fun matchesForAdmission(other: StoredProvider): Boolean = this == other.copy(updatedAt = updatedAt)
 
     internal fun summary(): ProviderSummary = ProviderSummary(
         owner = owner,
@@ -78,7 +80,6 @@ public data class StoredProvider(
         health = health,
         lastError = lastError,
         lastRefreshAt = lastRefreshAt,
-        generation = generation,
         updatedAt = updatedAt,
         geminiStore = geminiStore,
     )
@@ -167,7 +168,7 @@ internal fun ProviderSummary.forCaller(caller: UserContext): ProviderSummary? {
     val platform = owner == ResourceOwner.Platform
     return copy(
         readOnly = true, baseUrl = null, apiKeyMasked = null, accountId = null, email = null, planType = null,
-        lastError = null, lastRefreshAt = null, generation = 0,
+        lastError = null, lastRefreshAt = null,
         health = if (platform) ProviderHealth.Active else health,
         updatedAt = if (platform) Instant.fromEpochSeconds(0) else updatedAt,
     )
@@ -237,21 +238,20 @@ internal fun maskApiKey(key: String): String {
 public sealed interface ProviderMutationResult {
     public data class Success(public val record: StoredProvider) : ProviderMutationResult
     public data object NotFound : ProviderMutationResult
+    public data object Forbidden : ProviderMutationResult
     public data object LabelConflict : ProviderMutationResult
-    public data object GenerationConflict : ProviderMutationResult
     public data class Invalid(public val message: String) : ProviderMutationResult
 }
 
 /** Short-lived lease claim guarding one single-shot upstream OAuth token refresh. */
 public data class OAuthRefreshClaim(
     public val providerId: String,
-    public val expectedGeneration: Long,
     public val claimToken: String,
     public val credentialFingerprint: String,
     public val previousFailureCount: Int,
 ) {
     override fun toString(): String =
-        "OAuthRefreshClaim(providerId=$providerId, expectedGeneration=$expectedGeneration, previousFailureCount=$previousFailureCount)"
+        "OAuthRefreshClaim(providerId=$providerId, previousFailureCount=$previousFailureCount)"
 }
 
 public sealed interface OAuthRefreshClaimResult {
@@ -293,7 +293,6 @@ public sealed interface OAuthRefreshInspection {
     public data object NotFound : OAuthRefreshInspection
 
     public data class Present(
-        public val record: StoredProvider,
         public val currentFingerprint: String?,
         public val coordinationStatus: OAuthRefreshCoordinationStatus?,
         public val claimMatches: Boolean,
@@ -302,7 +301,7 @@ public sealed interface OAuthRefreshInspection {
 
 /**
  * Persistence contract for `cloud_providers` supporting OAuth and API key
- * providers with capability upper-bound enforcement, atomic `generation` CAS, and unique labels.
+ * providers with capability upper-bound enforcement, row-locked updates, and unique labels.
  */
 public interface ProviderStore {
     /**
@@ -315,8 +314,8 @@ public interface ProviderStore {
     /** Backend cache and refresh sweeps only; client reads must go through ProviderManager. */
     public suspend fun listForMaintenance(): List<StoredProvider>
     public suspend fun labelTaken(caller: UserContext, label: String): Boolean
-    public suspend fun isCurrent(caller: UserContext, owner: ResourceOwner, id: String, generation: Long): Boolean
-    public suspend fun requireWritableProvider(caller: UserContext, owner: ResourceOwner, id: String, generation: Long)
+    public suspend fun isCurrent(caller: UserContext, record: StoredProvider): Boolean
+    public suspend fun requireWritableProvider(caller: UserContext, record: StoredProvider)
 
     public suspend fun createOAuth(
         caller: UserContext,
@@ -371,6 +370,13 @@ public interface ProviderStore {
     ): ProviderMutationResult
 
     public suspend fun delete(caller: UserContext, owner: ResourceOwner, id: String): Boolean
+
+    public suspend fun transferScope(
+        caller: UserContext,
+        id: String,
+        targetScope: ResourceScope,
+        now: Instant,
+    ): ProviderMutationResult
 }
 
 /** Shared post-merge validation for both persistence engines. */

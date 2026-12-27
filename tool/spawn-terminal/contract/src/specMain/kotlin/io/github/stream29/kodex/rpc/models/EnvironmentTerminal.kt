@@ -21,6 +21,43 @@ public val EnvironmentTerminalRetention: Duration = 1.minutes
 public const val EnvironmentTerminalMaxRetainedBytes: Int = 256 * 1024
 
 @Serializable
+public enum class TerminalOutputIssue {
+    @SerialName("unsampled") Unsampled,
+    @SerialName("unavailable") Unavailable,
+    @SerialName("lost") Lost,
+    @SerialName("incomplete") Incomplete,
+}
+
+@Serializable
+public sealed interface TerminalCommandLifecycle {
+    @Serializable
+    @SerialName("running")
+    public data object Running : TerminalCommandLifecycle
+
+    @Serializable
+    @SerialName("exited")
+    public data class Exited(public val exitCode: Int) : TerminalCommandLifecycle
+
+    @Serializable
+    @SerialName("killed")
+    public data object Killed : TerminalCommandLifecycle
+
+    @Serializable
+    @SerialName("disconnected")
+    public data object Disconnected : TerminalCommandLifecycle
+
+    @Serializable
+    @SerialName("unknown")
+    public data object Unknown : TerminalCommandLifecycle
+}
+
+public fun TerminalLifecycle.toCommandLifecycle(): TerminalCommandLifecycle = when (this) {
+    TerminalLifecycle.Running -> TerminalCommandLifecycle.Running
+    is TerminalLifecycle.Exited -> TerminalCommandLifecycle.Exited(exitCode)
+    TerminalLifecycle.Killed -> TerminalCommandLifecycle.Killed
+}
+
+@Serializable
 public sealed interface TerminalLifecycle {
     @Serializable
     @SerialName("running")
@@ -78,6 +115,9 @@ public data class EnvironmentTerminalDetails(
     @EncodeDefault(EncodeDefault.Mode.ALWAYS)
     @SerialName("exited_event_id")
     public val exitedEventId: String = terminalExitedEventId(ref),
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    @SerialName("counts_sampled")
+    public val countsSampled: Boolean = false,
 )
 
 @Serializable
@@ -107,7 +147,7 @@ public data class EnvironmentTerminalOutputResult(
     public val ref: EnvironmentTerminalRef,
     public val environmentId: String,
     public val environmentName: String,
-    public val lifecycle: TerminalLifecycle,
+    public val lifecycle: TerminalCommandLifecycle,
     public val output: String = "",
     public val nextOffset: ULong = 0uL,
     public val totalByteCount: ULong = 0uL,
@@ -118,6 +158,12 @@ public data class EnvironmentTerminalOutputResult(
     @EncodeDefault(EncodeDefault.Mode.ALWAYS)
     @SerialName("exited_event_id")
     public val exitedEventId: String = terminalExitedEventId(ref),
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    @SerialName("output_issue")
+    public val outputIssue: TerminalOutputIssue? = null,
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    @SerialName("counts_sampled")
+    public val countsSampled: Boolean = false,
 )
 
 @Serializable

@@ -1,0 +1,97 @@
+:root {
+    color-scheme: light dark;
+    --admin-bg: #F9F9FF;
+    --admin-surface: #FFFFFF;
+    --admin-text: #191C23;
+    --admin-muted: #44474F;
+    --admin-border: #C4C6D0;
+    --admin-primary: #315DA8;
+    --admin-error: #BA1A1A;
+}
+
+@media (prefers-color-scheme: dark) {
+    :root {
+        --admin-bg: #111318;
+        --admin-surface: #1D2027;
+        --admin-text: #E1E2E9;
+        --admin-muted: #C4C6D0;
+        --admin-border: #44474F;
+        --admin-primary: #AEC6FF;
+        --admin-error: #FFB4AB;
+    }
+}
+
+* {
+    box-sizing: border-box;
+}
+
+html,
+body {
+    margin: 0;
+    padding: 0;
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: var(--admin-bg);
+    color: var(--admin-text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Noto Sans SC", sans-serif;
+}
+
+#kodex-admin-app {
+    width: 100%;
+    height: 100%;
+}
+
+.admin-boot-card {
+    position: fixed;
+    inset: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 24px;
+    background: var(--admin-bg);
+    z-index: 10;
+}
+
+.admin-boot-card[hidden] {
+    display: none;
+}
+
+.admin-boot-inner {
+    width: 100%;
+    max-width: 420px;
+    padding: 28px;
+    border-radius: 12px;
+    background: var(--admin-surface);
+    border: 1px solid var(--admin-border);
+}
+
+.admin-boot-inner h1 {
+    margin: 0 0 8px;
+    font-size: 20px;
+    font-weight: 600;
+}
+
+.admin-boot-inner p {
+    margin: 0;
+    font-size: 14px;
+    line-height: 1.5;
+    color: var(--admin-muted);
+}
+
+.admin-boot-inner p[data-error="true"] {
+    color: var(--admin-error);
+}
+
+.admin-boot-link {
+    display: inline-block;
+    margin-top: 16px;
+    font-size: 14px;
+    font-weight: 500;
+    color: var(--admin-primary);
+    text-decoration: none;
+}
+
+.admin-boot-link:hover {
+    text-decoration: underline;
+}

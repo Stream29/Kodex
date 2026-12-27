@@ -113,6 +113,7 @@ private val server = listOf(CliOperand("SERVER", help = "Exact MCP server name; 
 private val terminalId = listOf(CliOperand("TERMINAL-ID", help = "Terminal ref AGENT:LOCAL, cli:LOCAL, or an existing opaque ref; use -- if it starts with '-'."))
 private val askId = operand("ASK-ID")
 private val providerId = operand("ID")
+private val targetScopeOption = opt("target-scope", "user|tenant", "Target ownership scope (user or tenant).")
 private val shellName = operand("NAME")
 private val legacySession = opt("session", "ID", "Removed; use --agent <root-agent-id> instead.").copy(hidden = true)
 private const val cwdSyntax =
@@ -218,6 +219,13 @@ internal val remoteCliLeaves: List<CliLeaf> = listOf(
         required("--id")
         ParsedStaticArgs.None
     },
+    CliLeaf(AcpClientTransferScope, "Transfer an ACP client profile between private and tenant scopes.", listOf(id, targetScopeOption)) {
+        required("--id", "--target-scope")
+        requireSyntax(CliScope.parse(option("--target-scope"), settingsRead = false) != null) {
+            "--target-scope must be user or tenant."
+        }
+        ParsedStaticArgs.None
+    },
     CliLeaf(
         AgentSpawn,
         "Create a child agent or a new session.",
@@ -290,7 +298,11 @@ internal val remoteCliLeaves: List<CliLeaf> = listOf(
         AgentStatus,
         "Show agent status, configuration, and context budget.",
         listOf(requiredAgent, opt("compact-command", "ID", "Read only this compaction result. Unknown does not mean failed; do not resubmit.")),
-        epilog = "Remaining tokens measure distance to compaction; the percentage uses the current effective window.",
+        epilog = "In context_window, effective_window_tokens is usable capacity. " +
+            "remaining_tokens = max(compaction threshold - used_tokens, 0). " +
+            "remaining_percent = floor(100 * remaining_tokens / effective_window_tokens). " +
+            "Zero does not guarantee compaction. Null means unavailable. Without known capacity, Responses can still " +
+            "report usage and remaining_tokens, but Gemini returns a null context_window. ACP always returns null for context_window.",
     ) {
         required("--agent")
         ParsedStaticArgs.None
@@ -440,6 +452,14 @@ internal val remoteCliLeaves: List<CliLeaf> = listOf(
     CliLeaf(EnvironmentRename, "Rename an active execution environment.",
         operands = listOf(CliOperand("NAME"), CliOperand("NEW-NAME"))),
     CliLeaf(EnvironmentRemove, "Revoke and remove an execution environment.", operands = operand("NAME")),
+    CliLeaf(EnvironmentTransferScope, "Transfer an execution environment between private and tenant scopes.",
+        listOf(targetScopeOption), operand("NAME")) {
+        required("--target-scope")
+        requireSyntax(CliScope.parse(option("--target-scope"), settingsRead = false) != null) {
+            "--target-scope must be user or tenant."
+        }
+        ParsedStaticArgs.None
+    },
     CliLeaf(EventAwait, "Wait for an event or timeout.", listOf(
         opt("event", "ID", "Event ID from command output. Repeat for distinct targets; required for external waits.", repeat = true),
         opt("timeout", "SEC", "Positive whole seconds. Required for managed ACP; optional for external scripts."),
@@ -521,6 +541,14 @@ internal val remoteCliLeaves: List<CliLeaf> = listOf(
     CliLeaf(McpDisable, "Disable an MCP server while retaining its credentials.", operands = server),
     CliLeaf(McpLogout, "Clear MCP OAuth credentials and close the connection.", operands = server),
     CliLeaf(McpLogin, "Authenticate a Streamable HTTP MCP server with OAuth.", operands = server),
+    CliLeaf(McpTransferScope, "Transfer an MCP server between private and tenant scopes.",
+        listOf(targetScopeOption), server) {
+        required("--target-scope")
+        requireSyntax(CliScope.parse(option("--target-scope"), settingsRead = false) != null) {
+            "--target-scope must be user or tenant."
+        }
+        ParsedStaticArgs.None
+    },
     CliLeaf(ProviderList, "List configured providers and tool routing bindings."),
     CliLeaf(ProviderAddCodexApi, "Create a Codex API or relay provider.", listOf(
         opt("label", "LABEL", "Unique Provider label."),
@@ -561,7 +589,6 @@ internal val remoteCliLeaves: List<CliLeaf> = listOf(
         flag("clear-image-model", "Clear custom image model override."),
         flag("clear-extra-models", "Clear all extra catalog model IDs."),
         flag("clear-model-overrides", "Clear all model override rules."),
-        opt("expected-generation", "GEN", "Expected provider generation for CAS (defaults to current generation)."),
         opt("store", "true|false", "Gemini only; omit to keep current. $GeminiStorageDisclosure"),
         flag("clear-custom-models", "Retired: use --clear-extra-models and/or --clear-model-overrides instead.").copy(hidden = true),
     ) + providerSecretOptions + fullProviderModelOptions, providerId,
@@ -573,6 +600,14 @@ internal val remoteCliLeaves: List<CliLeaf> = listOf(
         ParsedStaticArgs.None
     },
     CliLeaf(ProviderDelete, "Delete a stored provider.", operands = providerId),
+    CliLeaf(ProviderTransferScope, "Transfer a provider between private and tenant scopes.",
+        listOf(targetScopeOption), providerId) {
+        required("--target-scope")
+        requireSyntax(CliScope.parse(option("--target-scope"), settingsRead = false) != null) {
+            "--target-scope must be user or tenant."
+        }
+        ParsedStaticArgs.None
+    },
     CliLeaf(
         ProviderTest,
         "Test a provider's model-list connectivity.",
@@ -587,7 +622,9 @@ internal val remoteCliLeaves: List<CliLeaf> = listOf(
         ProviderModelsList,
         "Read the cached model catalog without refreshing.",
         operands = providerId,
-        epilog = "Returns ProviderCatalogEntry. webSearchModel comes only from the original remote list, not proof of access. OAuth uses the first text-compatible row without explicit effort. Search-only providers have empty baseModels but modelCount counts remote rows. LLM baseModels contains remote members before user overrides, including ineligible rows. Missing budgets and reasoning options may come from models.dev or exact built-in data. effectiveExtraModelIds lists active configured extras (absent without a live LLM catalog); extraModelMetadata contains only online fields used for those IDs, not built-ins. Extras never supply search candidates. Supplemental data is unverified; requests may fail or incur billing. Choose by exact slug.",
+        epilog = "Returns ProviderCatalogEntry. webSearchModel comes only from the original remote list, not proof of access. OAuth uses the first text-compatible row without explicit effort. Search-only providers have empty baseModels but modelCount counts remote rows. LLM baseModels contains remote members before user overrides, including ineligible rows. " +
+            "A null auto_compact_token_limit means the model declares no explicit limit. A threshold can still be derived from the context window. " +
+            "Missing budgets and reasoning options may come from models.dev or exact built-in data. effectiveExtraModelIds lists active configured extras (absent without a live LLM catalog); extraModelMetadata contains only online fields used for those IDs, not built-ins. Extras never supply search candidates. Supplemental data is unverified; requests may fail or incur billing. Choose by exact slug.",
     ),
     CliLeaf(
         ProviderModelsRefresh,
@@ -785,7 +822,7 @@ internal val remoteCliLeaves: List<CliLeaf> = listOf(
     val read = leaf.id == SettingsGet
     if (!read && !leaf.id.acceptsWriteScope) return@map leaf
     val scope = if (read) opt("scope", "user|tenant|effective", "Settings layer (default: effective).")
-    else opt("scope", "user|tenant", "Resource owner (default: user). Tenant writes require an Owner.")
+    else opt("scope", "user|tenant", "Resource owner (default: user). Tenant writes require an Owner or Admin.")
     leaf.copy(options = leaf.options + scope) {
         requireSyntax(CliScope.parse(option("--scope"), read) != null) { "Invalid --scope. Choose ${scope.value}." }
         leaf.validate(this)

@@ -2,6 +2,9 @@
 
 package io.github.stream29.kodex.mcp.impl
 
+import io.github.stream29.kodex.mcp.backend.BoundMcpSettings
+import io.github.stream29.kodex.mcp.backend.McpHttpBinding
+import io.github.stream29.kodex.mcp.backend.httpBinding
 import io.github.stream29.kodex.mcp.contract.McpAuthenticationState
 import io.github.stream29.kodex.mcp.contract.McpClient
 import io.github.stream29.kodex.mcp.contract.McpClientFailureReason
@@ -40,8 +43,6 @@ import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -96,10 +97,8 @@ internal class McpServiceImpl(
 
     init {
         val settingsJob = launch(start = CoroutineStart.UNDISPATCHED) {
-            settings
-                .map { snapshot -> snapshot.mcpServers }
-                .distinctUntilChanged()
-                .collect { reconcileSettings() }
+            // StateFlow conflates complete snapshots, including binding-only changes.
+            settings.collect { reconcileSettings() }
         }
         launch(start = CoroutineStart.ATOMIC) {
             try {
@@ -138,20 +137,26 @@ internal class McpServiceImpl(
         transitionMutex.withLock {
             if (closing) return@withLock
             coroutineContext.ensureActive()
-            val allConfigurations = settings.value.mcpServers
+            val snapshot = settings.value
+            val allConfigurations = snapshot.mcpServers
+            val bindings = (snapshot as? BoundMcpSettings)?.httpBindings
+            val configurations = allConfigurations.enabledConfigurations().filter { (name, config) ->
+                bindings == null || config !is McpServerConfiguration.StreamableHttp || name in bindings
+            }
+            val identities = configurations.mapValues { (name, configuration) ->
+                configuration.connectionIdentity(bindings?.get(name))
+            }
             val previousAll = serviceState.allConfigurations
             authentication.update { currentAuth ->
                 allConfigurations.mapValues { (name, configuration) ->
-                    if (configuration.enabled && previousAll[name] == configuration) {
+                    if (name in identities && previousAll[name] == configuration &&
+                        identities[name] == serviceState.identities[name]
+                    ) {
                         currentAuth[name] ?: configuration.persistedAuthenticationState()
                     } else {
                         configuration.persistedAuthenticationState()
                     }
                 }
-            }
-            val configurations = allConfigurations.enabledConfigurations()
-            val identities = configurations.mapValues { (_, configuration) ->
-                configuration.connectionIdentity()
             }
             if (identities == serviceState.identities) {
                 serviceState = serviceState.copy(allConfigurations = allConfigurations)
@@ -167,10 +172,7 @@ internal class McpServiceImpl(
             )
             val retainedOwners = runnableConfigurations.mapNotNull { (name, configuration) ->
                 previousOwners[name]
-                    ?.takeIf { owner ->
-                        owner.configuration.connectionIdentity() ==
-                            configuration.connectionIdentity()
-                    }
+                    ?.takeIf { serviceState.identities[name] == identities[name] }
                     ?.also { owner -> owner.updateConfiguration(configuration) }
                     ?.let { owner -> name to owner }
             }.toMap()
@@ -178,7 +180,7 @@ internal class McpServiceImpl(
             // Cancel unadmitted pending stdio waiters whose identity changed or was removed.
             // Unadmitted attempts never overwrite the last admitted predecessor's retirement.
             val pendingToRemove = pendingStdioStarts.filter { (name, pending) ->
-                runnableConfigurations[name]?.connectionIdentity() != pending.identity
+                identities[name] != pending.identity
             }
             for ((name, pending) in pendingToRemove) {
                 pendingStdioStarts.remove(name)
@@ -197,6 +199,7 @@ internal class McpServiceImpl(
             val nextClients = mutableMapOf<String, McpClient>()
 
             for ((name, configuration) in configurations) {
+                val binding = bindings?.get(name)
                 if (!configuration.hasRunnableAuthentication()) {
                     val old = previousAll[name] as? McpServerConfiguration.StreamableHttp
                     val previous = currentClients[name]?.takeIf {
@@ -205,10 +208,15 @@ internal class McpServiceImpl(
                             description = configuration.description,
                         ) == configuration
                     }
-                    nextClients[name] = if (previous is McpAuthenticationBlockedClient) {
-                        previous
-                    } else {
-                        McpAuthenticationBlockedClient(name, previous?.listTools().orEmpty())
+                    // Only the first logout may carry the directory across an epoch boundary.
+                    val prior = previous?.httpBinding
+                    val logout = if (prior == null) binding == null
+                        else binding != null && prior.name == binding.name && prior.epoch == binding.epoch - 1
+                    nextClients[name] = when {
+                        previous is McpAuthenticationBlockedClient && prior == binding -> previous
+                        previous is McpClientImpl && logout ->
+                            McpAuthenticationBlockedClient(name, binding, previous.listTools())
+                        else -> McpAuthenticationBlockedClient(name, binding, emptyList())
                     }
                     continue
                 }
@@ -220,7 +228,7 @@ internal class McpServiceImpl(
                     continue
                 }
                 if (configuration is McpServerConfiguration.Stdio) {
-                    val identity = configuration.connectionIdentity()
+                    val identity = identities.getValue(name)
                     val existingPending = pendingStdioStarts[name]
                     if (existingPending != null && existingPending.identity == identity) {
                         nextClients[name] = currentClients[name]
@@ -254,7 +262,7 @@ internal class McpServiceImpl(
                     pendingStdioStarts[name] = PendingStdioStart(intentId, identity, waiterJob)
                     toLaunchStdioWaiters += StdioWaiterPlan(waiterJob)
                 } else {
-                    val owner = createOwner(name, configuration, isStdio = false)
+                    val owner = createOwner(name, configuration, isStdio = false, binding = binding)
                     owner.startInitialConnect()
                     nextOwners[name] = owner
                     nextClients[name] = owner.client()
@@ -346,7 +354,7 @@ internal class McpServiceImpl(
             val configuration = settings.value.mcpServers[name]
                 ?.takeIf { it.enabled && it.connectionIdentity() == identity }
                 ?: return@withLock
-            val owner = createOwner(name, configuration, isStdio = true)
+            val owner = createOwner(name, configuration, isStdio = true, binding = null)
             // Register automatic initial connect BEFORE publishing client so manual reconnect coalesces.
             owner.startInitialConnect()
             serviceState = serviceState.copy(owners = serviceState.owners + (name to owner))
@@ -364,6 +372,7 @@ internal class McpServiceImpl(
         name: String,
         configuration: McpServerConfiguration,
         isStdio: Boolean,
+        binding: McpHttpBinding?,
     ): McpClientOwner {
         val authorizationMutex = Mutex()
         val serverHttpClient = if (configuration is McpServerConfiguration.StreamableHttp) {
@@ -383,6 +392,7 @@ internal class McpServiceImpl(
         return McpClientOwner(
             scope = this,
             serverName = name,
+            creationBinding = binding,
             initialConfiguration = configuration,
             isStdio = isStdio,
             openTransport = { attemptState, configurationProvider ->
@@ -390,6 +400,8 @@ internal class McpServiceImpl(
             },
             publishCatalog = ::publishCatalog,
             release = { serverHttpClient?.close() },
+            // Real-time read on this service's own clients flow; never acquire transitionMutex here.
+            isPublished = { self -> (clients.value[name] as? McpClientImpl)?.owner === self },
         )
     }
 
@@ -624,6 +636,7 @@ private class StdioWaiterPlan(
 
 private sealed interface McpConnectionIdentity {
     data class StreamableHttp(
+        val binding: McpHttpBinding?,
         val url: String,
         val headers: Map<String, McpSecret>,
         val oauth: OAuth?,
@@ -648,10 +661,16 @@ private sealed interface McpConnectionIdentity {
     )
 }
 
-private fun McpServerConfiguration.connectionIdentity(): McpConnectionIdentity =
+internal fun sameHttpConnection(
+    before: McpServerConfiguration.StreamableHttp,
+    after: McpServerConfiguration.StreamableHttp,
+): Boolean = before.connectionIdentity() == after.connectionIdentity()
+
+private fun McpServerConfiguration.connectionIdentity(binding: McpHttpBinding? = null): McpConnectionIdentity =
     when (this) {
         is McpServerConfiguration.Stdio -> McpConnectionIdentity.Stdio(environmentId, command)
         is McpServerConfiguration.StreamableHttp -> McpConnectionIdentity.StreamableHttp(
+            binding = binding,
             url = url,
             headers = headers,
             oauth = oauth?.let { configured ->

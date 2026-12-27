@@ -1,6 +1,5 @@
 package io.github.stream29.kodex.cli.app
 
-import io.github.stream29.kodex.cli.settings.SettingsScope
 import io.github.stream29.kodex.app.settings.contract.SessionSettingsViewModel
 
 import io.github.stream29.kodex.frontend.component.widgets.ui.AgentSummaryReader
@@ -56,7 +55,7 @@ public interface ApplicationRootActions {
     public fun openNewSession()
     public fun browseWorkingDirectory(): Unit
     public fun openSharedSettings(): Unit
-    public fun openAccountSettings(scope: SettingsScope): Unit
+    public fun openGlobalSettings(): Unit
     public fun browseAgentWorkingDirectory(target: AgentPageActionTarget): Unit
 }
 

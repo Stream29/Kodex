@@ -15,7 +15,7 @@ public fun JdbcTransaction.allocateTerminalRef(agents: AgentTxLockPort, schema: 
     if (creator == null) {
         val ref = EnvironmentTerminalRef.forCli(nextNonCyclicSequence(schema, "terminal_ref_seq"))
         // A CLI address has no agent from which a future listener could prove its tenant.
-        PostgresEventLedger(this, schema).lockRowForEmission(DynamicEventId.Exited(ref).encode())
+        PostgresEventLedger(this).lockRowForEmission(DynamicEventId.Exited(ref).encode())
         return ref
     }
     return EnvironmentTerminalRef.forAgent(creator.value, agents.allocateTerminalSequence(this, creator))

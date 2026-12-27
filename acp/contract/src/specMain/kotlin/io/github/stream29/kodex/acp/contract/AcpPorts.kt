@@ -12,4 +12,6 @@ public interface AcpTransport : AutoCloseable {
     public val isOpen: Boolean
     public val incomingLines: Flow<String>
     public suspend fun sendLine(jsonRpcLine: String)
+    /** Abort without waiting for a potentially blocked write or a normal drain barrier. */
+    public fun closeUrgently()
 }

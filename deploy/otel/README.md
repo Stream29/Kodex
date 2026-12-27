@@ -188,6 +188,7 @@ All histogram units are seconds; Prometheus exposes classic `_bucket`, `_sum` an
 | `kodex.provider.attempts` (`{attempt}`) | `kodex_provider_attempts_total` | `provider`, `model`, `operation` (`responses` / `compaction`), `outcome` (`success`, `http_error`, `transport_error`, `stream_error`, `cancelled`, `response_error`), `stage` (`send`, `response_headers`, `first_valid_event`, `termination`), optional `http.status_code` and `error.code` |
 | `kodex.model.calls` (`{call}`) | `kodex_model_calls_total` | `operation`, `outcome`; `failure` is the logical-call failure selector |
 | `kodex.turns` (`{turn}`) | `kodex_turns_total` | `outcome`; `failure` is the final-turn failure selector, not a failed attempt |
+| `kodex.web_push.events` (`{event}`) | `kodex_web_push_events_total` | `outcome` only, on `api`, `worker` and `all`, independent of HTTP metrics; see below |
 | `kodex.telemetry.dropped` (`{item}`) | `kodex_telemetry_dropped_total` | `signal` |
 | `kodex.http.server.completions` (`{request}`) | `kodex_http_server_completions_total` | `request_class` (`terminal_report`, `file_transfer`, `probe`, `static`, `business`, `other`); zero-initialized at startup for all six classes, authoritative source for HTTP completion rates |
 | `kodex.agents.running` (`{agent}`) | `kodex_agents_running` | Resource labels only; paired snapshot from `TurnStore.listActiveAgents(null)` via `Meter.batchCallback` (omitted until first successful read) |
@@ -206,6 +207,13 @@ The Collector limits ingress payloads, rejects over-budget work, removes unappro
 Probe metrics share the fixed `endpoint` label (`/healthz`, `/readyz`):
 `kodex_probe_up`, `kodex_probe_http_status_code`, `kodex_probe_ttfb_seconds`, `kodex_probe_last_attempt_timestamp_seconds`.
 A fresh 503 is `kodex_probe_up=0`, with status and TTFB; a fresh network failure has status `0` and no TTFB. A stopped or stale probe has no endpoint samples (also check the scrape metric `up{job="kodex-probe"}`). This probe measures first response byte from the observation node, not user first paint.
+
+### Web Push events
+
+The Collector drops points with a missing, non-string or unknown `outcome` and strips all other point attributes. Group by the resource label `service_role` and `outcome`. Never add endpoint, request, subscription, account or question identifiers.
+
+- Each attempted binding has one result: `ok` (target 2xx, not proof of delivery), `http_404`, `http_410`, `http_4xx` (remaining client errors), `http_5xx`, `other_response` (including malformed status lines), `timeout`, `proxy_error`, `tls_error`, `network_error` or `local_error`. Only target 404/410 may expire the same binding version. CONNECT rejection is a proxy error.
+- `queue_full`, `prepare_error` and `expire_error` are separate stage failures. An expiry write error does not replace the target result. Closed queues, cancelled work and normal eligibility skips are not delivery failures. Event totals are neither unique question counts nor evidence of per-device delivery.
 
 ## Verify queries, exemplar drilldown and alert recovery
 

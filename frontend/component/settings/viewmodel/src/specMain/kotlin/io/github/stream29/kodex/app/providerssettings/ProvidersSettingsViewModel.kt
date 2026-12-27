@@ -33,9 +33,6 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonPrimitive
 import kotlin.time.Instant
 
-/** Standard message displayed when an optimistic CAS update hits a provider generation conflict. */
-public const val ProviderGenerationConflictMessage: String = "Changed elsewhere, reload"
-
 /**
  * Host-owned read sources and backend mutation ports for `Settings > Providers`,
  * unifying OAuth and API key providers, ACP client profiles,
@@ -317,33 +314,28 @@ public sealed interface ProvidersDialog {
     public data class EditConnection(
         public val token: Long,
         public val providerId: String,
-        public val expectedGeneration: Long,
-        public val draft: ConnectionDraft,
+        public val original: ConnectionDraft,
+        public val draft: ConnectionDraft = original,
         public val saving: Boolean = false,
         public val error: String? = null,
-        public val generationConflict: Boolean = false,
     ) : ProvidersDialog
 
     public data class EditImageModel(
         public val token: Long,
         public val providerId: String,
-        public val expectedGeneration: Long,
         public val imageModel: String,
         public val saving: Boolean = false,
         public val error: String? = null,
-        public val generationConflict: Boolean = false,
     ) : ProvidersDialog
 
     public data class EditRule(
         public val token: Long,
         public val providerId: String,
-        public val expectedGeneration: Long,
         public val baseRules: List<ProviderModelOverrideRule>,
         public val ruleIndex: Int?,
         public val draft: RuleDraft,
         public val saving: Boolean = false,
         public val error: String? = null,
-        public val generationConflict: Boolean = false,
     ) : ProvidersDialog {
         init {
             require(ruleIndex == null || ruleIndex in baseRules.indices) {
@@ -355,11 +347,9 @@ public sealed interface ProvidersDialog {
     public data class AddExtraModel(
         public val token: Long,
         public val providerId: String,
-        public val expectedGeneration: Long,
         public val modelId: String = "",
         public val saving: Boolean = false,
         public val error: String? = null,
-        public val generationConflict: Boolean = false,
     ) : ProvidersDialog
 
     public data class DeleteProvider(
@@ -428,7 +418,7 @@ public data class ProvidersSettingsState(
  *
  * Separates primary navigation ([ProvidersRoute]) from modal editing ([ProvidersDialog]) so
  * OAuth re-login retains the current provider detail route, Esc navigates back layer by layer,
- * and every mutation sends optimistic CAS `expectedGeneration` without page-level dirty state.
+ * and edits stay local to their dialogs without page-level dirty state.
  */
 public interface ProvidersSettingsViewModel : AutoCloseable {
     public fun setContext(nav: SettingsNavState, user: UserContext?)
@@ -460,9 +450,6 @@ public interface ProvidersSettingsViewModel : AutoCloseable {
     /** Dismisses only the modal matching [token]. */
     public fun dismissDialog(token: Long): Unit
 
-    /** Reloads the modal matching [token] from the latest provider summary after a CAS conflict. */
-    public fun reloadDialog(token: Long): Unit
-
     /** Clears the inline detail error banner on L2. */
     public fun dismissDetailError(): Unit
 
@@ -490,7 +477,7 @@ public interface ProvidersSettingsViewModel : AutoCloseable {
     /** Updates the active connection edit draft matching [token]. */
     public fun updateConnectionDraft(token: Long, transform: (ConnectionDraft) -> ConnectionDraft): Unit
 
-    /** Validates and atomically submits connection changes with CAS `expectedGeneration`. */
+    /** Submits only connection fields changed since the dialog opened. */
     public fun saveConnectionDraft(token: Long): Unit
 
     /** Opens the Edit Image Model modal for [providerId]. */
@@ -499,16 +486,16 @@ public interface ProvidersSettingsViewModel : AutoCloseable {
     /** Updates the image model text in the modal matching [token]. */
     public fun updateImageModelDraft(token: Long, imageModel: String): Unit
 
-    /** Submits whole-value image model replacement with CAS `expectedGeneration`. */
+    /** Submits whole-value image model replacement. */
     public fun saveImageModel(token: Long): Unit
 
-    /** Toggles one [capability] on [providerId] immediately with CAS `expectedGeneration`. */
+    /** Toggles one [capability] by replacing the full set on [providerId]. */
     public fun toggleProviderCapability(providerId: String, capability: ProviderCapability, enabled: Boolean): Unit
 
-    /** Switches compaction strategy kind on [providerId] immediately with CAS. */
+    /** Switches compaction strategy kind on [providerId] immediately. */
     public fun setProviderCompactionKind(providerId: String, kind: CompactionStrategyKind): Unit
 
-    /** Updates the full compaction strategy on [providerId] immediately with CAS `expectedGeneration`. */
+    /** Updates the full compaction strategy on [providerId] immediately. */
     public fun setProviderCompactionStrategy(providerId: String, strategy: ProviderCompactionStrategy): Unit
 
     /** Runs a `/models` connectivity test for saved configuration of [providerId]. */
@@ -532,10 +519,10 @@ public interface ProvidersSettingsViewModel : AutoCloseable {
     /** Updates the model ID draft in the Add Extra Model modal matching [token]. */
     public fun updateAddExtraModelDraft(token: Long, modelId: String): Unit
 
-    /** Validates and appends the extra model ID with CAS `expectedGeneration`. */
+    /** Validates and appends the extra model ID. */
     public fun saveAddExtraModel(token: Long): Unit
 
-    /** Removes [modelId] from [providerId]'s extra model IDs immediately with CAS `expectedGeneration`. */
+    /** Removes [modelId] from [providerId]'s extra model IDs immediately. */
     public fun removeExtraModelId(providerId: String, modelId: OpenAiModelId): Unit
 
     /** Opens the Add Override Rule modal for [providerId]. */
@@ -547,13 +534,13 @@ public interface ProvidersSettingsViewModel : AutoCloseable {
     /** Updates the active override rule draft matching [token]. */
     public fun updateRuleDraft(token: Long, transform: (RuleDraft) -> RuleDraft): Unit
 
-    /** Validates and saves the full modelOverrides list atomically with CAS `expectedGeneration`. */
+    /** Validates and saves the full modelOverrides list atomically. */
     public fun saveRuleDraft(token: Long): Unit
 
-    /** Moves the rule currently edited in [token] by [delta] (`-1` up, `+1` down) and writes atomically with CAS. */
+    /** Moves the rule currently edited in [token] by [delta] (`-1` up, `+1` down) and saves the list. */
     public fun moveRuleInDialog(token: Long, delta: Int): Unit
 
-    /** Removes the rule currently edited in [token] and writes atomically with CAS `expectedGeneration`. */
+    /** Removes the rule currently edited in [token] and saves the list. */
     public fun removeRuleInDialog(token: Long): Unit
 
     /** Opens delete confirmation for [providerId]. */

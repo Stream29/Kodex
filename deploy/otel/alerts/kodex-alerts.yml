@@ -115,6 +115,89 @@ groups:
 
   # Separated from Collector/drop alerts. Rules run sequentially so window eligibility
   # and current snapshot checks evaluate against fresh same-tick intermediate series.
+  - name: kodex-redis
+    rules:
+      # Only k3s declares this expectation. Both alert engines read the gated records.
+      - record: kodex:redis_memory:ratio
+        expr: |
+          (kodex_redis_used_memory_bytes{job="kodex-probe"} / kodex_redis_maxmemory_bytes{job="kodex-probe"})
+          and on() (kodex:expected_redis_probe == 1)
+      - record: kodex:redis_memory_warning:breach
+        expr: kodex:redis_memory:ratio >= bool 0.6
+      - record: kodex:redis_memory_critical:breach
+        expr: kodex:redis_memory:ratio >= bool 0.8
+      - record: kodex:redis_rejected:increase5m
+        expr: increase(kodex_redis_rejected_connections_total{job="kodex-probe"}[5m]) and on() (kodex:expected_redis_probe == 1)
+      - record: kodex:redis_evicted:increase5m
+        expr: increase(kodex_redis_evicted_keys_total{job="kodex-probe"}[5m]) and on() (kodex:expected_redis_probe == 1)
+      - record: kodex:redis_oom:increase5m
+        expr: increase(kodex_redis_oom_errors_total{job="kodex-probe"}[5m]) and on() (kodex:expected_redis_probe == 1)
+      - record: kodex:redis_commands:rate5m
+        expr: rate(kodex_redis_commands_total{job="kodex-probe"}[5m]) and on() (kodex:expected_redis_probe == 1)
+      - record: kodex:redis_cpu:breach
+        expr: |
+          ((rate(kodex_redis_cpu_user_main_thread_seconds_total{job="kodex-probe"}[5m])
+            + rate(kodex_redis_cpu_sys_main_thread_seconds_total{job="kodex-probe"}[5m])) >= bool 0.8)
+          and on() (kodex:expected_redis_probe == 1)
+      - record: kodex:redis_ping:breach
+        expr: (kodex_redis_ping_seconds{job="kodex-probe"} >= bool 0.05) and on() (kodex:expected_redis_probe == 1)
+      # Filter before union. Keep a single identity as the failure changes cause.
+      - record: kodex:redis_missing:breach
+        expr: |
+          (max(
+            (1 - (up{job="kodex-probe"} == 0))
+            or absent(up{job="kodex-probe"})
+            or (1 - (kodex_redis_up{job="kodex-probe"} == 0))
+            or absent(kodex_redis_up{job="kodex-probe"})
+            or absent(kodex_redis_last_success_timestamp_seconds{job="kodex-probe"})
+            or ((time() - kodex_redis_last_success_timestamp_seconds{job="kodex-probe"}) >= 30)
+            or absent(kodex_redis_used_memory_bytes{job="kodex-probe"})
+            or absent(kodex_redis_maxmemory_bytes{job="kodex-probe"})
+            or absent(kodex_redis_rejected_connections_total{job="kodex-probe"})
+            or absent(kodex_redis_evicted_keys_total{job="kodex-probe"})
+            or absent(kodex_redis_oom_errors_total{job="kodex-probe"})
+            or absent(kodex_redis_commands_total{job="kodex-probe"})
+            or absent(kodex_redis_cpu_user_main_thread_seconds_total{job="kodex-probe"})
+            or absent(kodex_redis_cpu_sys_main_thread_seconds_total{job="kodex-probe"})
+            or absent(kodex_redis_ping_seconds{job="kodex-probe"})
+          ) or vector(0)) and on() (kodex:expected_redis_probe == 1)
+      - alert: KodexRedisMemoryWarning
+        expr: kodex:redis_memory_warning:breach > 0
+        for: 5m
+        labels: {severity: warning}
+        annotations: {summary: "Redis used memory at or above 60% of maxmemory"}
+      - alert: KodexRedisMemoryCritical
+        expr: kodex:redis_memory_critical:breach > 0
+        for: 1m
+        labels: {severity: critical}
+        annotations: {summary: "Redis used memory at or above 80% of maxmemory"}
+      - alert: KodexRedisConnectionsRejected
+        expr: kodex:redis_rejected:increase5m > 0
+        labels: {severity: warning}
+        annotations: {summary: "Redis rejected connections in the last 5m (not OOM write errors)"}
+      - alert: KodexRedisEvictions
+        expr: kodex:redis_evicted:increase5m > 0
+        labels: {severity: critical}
+        annotations: {summary: "Unexpected Redis key evictions in the last 5m"}
+      - alert: KodexRedisOOM
+        expr: kodex:redis_oom:increase5m > 0
+        labels: {severity: critical}
+        annotations: {summary: "Redis returned OOM errors in the last 5m; check rejected writes"}
+      - alert: KodexRedisCPU
+        expr: kodex:redis_cpu:breach > 0
+        for: 2m
+        labels: {severity: warning}
+        annotations: {summary: "Redis main thread consuming at least 0.8 CPU over 5m"}
+      - alert: KodexRedisPing
+        expr: kodex:redis_ping:breach > 0
+        for: 2m
+        labels: {severity: warning}
+        annotations: {summary: "Redis PING round trip at least 50 ms"}
+      - alert: KodexRedisMissing
+        expr: kodex:redis_missing:breach > 0
+        for: 1m
+        labels: {severity: critical}
+        annotations: {summary: "Redis probe failed or metrics missing or stale"}
   - name: kodex-coverage
     # 15s ticks, including the baseline at the left edge: 5 ticks / 21 ticks.
     interval: 15s

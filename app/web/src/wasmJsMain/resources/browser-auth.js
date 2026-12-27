@@ -206,7 +206,7 @@ function sessionIdentity(result) {
     const { user_id: userId, display_name: displayName, tenant_id: tenantId, tenant_name: tenantName, role } = result;
     if (!backendInstanceId || typeof userId !== "string" || !userId || userId.length > 128 || /[\s\p{Cc}]/u.test(userId) ||
         typeof displayName !== "string" || typeof tenantId !== "string" || !tenantId.trim() ||
-        typeof tenantName !== "string" || !tenantName.trim() || !["owner", "member"].includes(role)) {
+        typeof tenantName !== "string" || !tenantName.trim() || !["owner", "admin", "member"].includes(role)) {
         throw new DisplayError("Invalid account identity in the session response.");
     }
     return Object.freeze({ backendInstanceId, userId, displayName, tenantId, tenantName, role });
@@ -216,6 +216,17 @@ function sameIdentity(a, b) {
     return a != null && b != null && a.backendInstanceId === b.backendInstanceId && a.userId === b.userId &&
         a.tenantId === b.tenantId && a.role === b.role;
 }
+
+// Remember the first known owner only to reject a later change, never to grant admission.
+function checkQuestionIdentity(identity) {
+    if (!pendingQuestion) return;
+    if (!identity || (pendingQuestion.identity && !sameIdentity(pendingQuestion.identity, identity))) {
+        pendingQuestion = null;
+    } else {
+        pendingQuestion.identity ??= identity;
+    }
+}
+
 let browserAuthenticated = false;
 let passkeyRegistrationAllowed = false;
 let authAdmitted = false;
@@ -225,6 +236,7 @@ let workspaceActive = false;
 let workspaceHooks = null;
 let expiryCover = null; // Owned through application cleanup, then until a replacement UI commits.
 let kotlinResumeHook = null;
+let kotlinQuestionWindowAction = null;
 let signInWaiter;
 let view;
 let registering = null;
@@ -489,11 +501,34 @@ navigator?.serviceWorker?.addEventListener?.("controllerchange", () => {
     }
 });
 
+function questionWindowAction() {
+    if (signingOut || expiryCover) return "focus-only";
+    const action = kotlinQuestionWindowAction?.();
+    if (action === "focus-only") return action;
+    if (rendererFailure || moduleFailure || shellManifest.corrupted || workspaceUpgradeRequired ||
+        deviceCode || invitationToken !== null || view?.reloadOnly || action === "skip") return "skip";
+    return "deliver";
+}
+
 navigator?.serviceWorker?.addEventListener?.("message", (event) => {
+    if (event.data?.type === "query-question-window" && event.data.scope === base.href &&
+        event.source?.scriptURL === swScriptUrl) {
+        const port = event.ports?.[0];
+        if (!port) return;
+        try {
+            port.postMessage(questionWindowAction());
+        } catch {
+            // The worker may already have selected an earlier window.
+        } finally {
+            port.close();
+        }
+        return;
+    }
     if (event.data?.type === "kodex-question" && event.data.scope === base.href &&
         event.source?.scriptURL === swScriptUrl && !signingOut && !expiryCover) {
         const target = parseQuestionTarget(event.data.token);
         if (target) {
+            target.identity = activeIdentity ?? pendingHandoff?.identity;
             pendingQuestion = target;
             deliverQuestionTarget();
         }
@@ -1238,8 +1273,8 @@ function revokePasskeyAndSlot() {
     delete globalThis.kodexRegisterPasskey;
 }
 
-function revokeSessionUi() {
-    pendingQuestion = null;
+function revokeSessionUi({ keepQuestion = false } = {}) {
+    if (!keepQuestion) pendingQuestion = null;
     if (bannerSaveNotice) hideUpdateBanner();
     revokeWorkspaceFrame();
     revokePasskeyAndSlot();
@@ -1256,6 +1291,7 @@ function takeHandoffSession() {
     if (!slot) return null;
     if (slot.documentId !== documentId || slot.generation !== authGeneration) return null;
     if (isProductionManifest && slot.release !== docRelease) return null;
+    checkQuestionIdentity(slot.identity);
     activeIdentity = slot.identity;
     return {
         authenticated: true,
@@ -1317,6 +1353,7 @@ async function workspaceSession() {
         }
         if (gen === authGeneration && updateCheck?.expired) cancelUpdateCheck();
         if (gen === authGeneration) {
+            checkQuestionIdentity(status.authenticated ? status.identity : null);
             activeIdentity = status.identity ?? null;
         }
         return {
@@ -1339,6 +1376,8 @@ async function workspaceSession() {
             requestUpdateCheck(true);
         } else if (gen === authGeneration && error instanceof TemporarySessionError) {
             requestUpdateCheck();
+        } else if (gen === authGeneration) {
+            pendingQuestion = null;
         }
         return {
             authenticated: false,
@@ -1383,9 +1422,16 @@ function pushAdmitted() {
 
 function deliverQuestionTarget() {
     if (!pendingQuestion || !pushListener || !pushAdmitted()) return;
-    const { root, binding, version } = pendingQuestion;
-    pendingQuestion = null;
-    pushListener.open(root, binding, version, authGeneration);
+    const target = pendingQuestion;
+    const listener = pushListener;
+    const generation = authGeneration;
+    listener.open(target,
+        () => pendingQuestion === target && pushListener === listener && authGeneration === generation,
+        () => {
+            if (pendingQuestion !== target) return false;
+            pendingQuestion = null;
+            return true;
+        });
 }
 
 function watchBrowserPush(open, refresh) {
@@ -1395,14 +1441,22 @@ function watchBrowserPush(open, refresh) {
     return () => { if (pushListener === listener) pushListener = null; };
 }
 
-async function activePushRegistration() {
+async function pushManagerOrCheck() {
     const registration = await ensureSwRegistration();
-    if (!isOwnShellServiceWorker(registration) || !registration.pushManager ||
-        registration.active.state !== "activated") return null;
+    const manager = registration?.pushManager;
+    if (!manager) return "Updating";
     const worker = registration.active;
+    if (!worker) {
+        const candidate = registration.waiting ?? registration.installing;
+        return registration.scope === base.href && candidate?.scriptURL === swScriptUrl && candidate.state !== "redundant"
+            ? "NotReady" : "Updating";
+    }
+    if (!isOwnShellServiceWorker(registration)) return "Updating";
+    if (worker.state === "activating") return "NotReady";
+    if (worker.state !== "activated") return "Updating";
     const reply = await postSwMessageWithReply(worker, { type: "kodex-push-ready" });
     return reply?.type === "kodex-push-ready" && reply.scope === base.href && registration.active === worker
-        ? registration : null;
+        ? manager : "Updating";
 }
 
 function pushMaterial(subscription, publicKey) {
@@ -1414,11 +1468,12 @@ function pushMaterial(subscription, publicKey) {
 
 async function inspectBrowserPush(publicKey, fingerprint) {
     if (!canUseShellSw() || !globalThis.PushManager || !globalThis.Notification?.requestPermission) return "Unsupported";
-    const registration = await activePushRegistration();
-    if (!registration) return "Updating";
+    const manager = await pushManagerOrCheck();
+    if (typeof manager === "string") return manager;
     if (Notification.permission === "denied") return "Denied";
-    const sub = await registration.pushManager.getSubscription();
-    if (!sub || !fingerprint || Notification.permission !== "granted" ||
+    if (!fingerprint) return "Ready";
+    const sub = await manager.getSubscription();
+    if (!sub || Notification.permission !== "granted" ||
         encodeBase64Url(sub.options.applicationServerKey) !== publicKey ||
         (sub.expirationTime != null && sub.expirationTime <= Date.now())) return "Ready";
     const material = pushMaterial(sub, publicKey);
@@ -1435,9 +1490,8 @@ async function subscribeBrowserPush(publicKey) {
     // No await before requestPermission: this is reached only from the settings gesture.
     const permission = Notification.permission === "default" ? await Notification.requestPermission() : Notification.permission;
     if (permission !== "granted" || !current()) throw new Error("Notifications unavailable");
-    const registration = await activePushRegistration();
-    if (!registration || !current()) throw new Error("Worker unavailable");
-    const manager = registration.pushManager;
+    const manager = await pushManagerOrCheck();
+    if (typeof manager === "string" || !current()) throw new Error("Worker unavailable");
     let sub = await manager.getSubscription();
     if (!current()) throw new Error("Workspace changed");
     // Only replace obsolete local material during explicit enable. A late disable must never unsubscribe.
@@ -1843,6 +1897,7 @@ function projectMandatoryUpdateBanner() {
 
 function acceptWorkspaceUpgrade() {
     if (!workspaceActive || expiryCover) return false;
+    pendingQuestion = null;
     const newlyRequired = !workspaceUpgradeRequired;
     workspaceUpgradeRequired = true;
     try {
@@ -2475,6 +2530,7 @@ function recordRendererFailure(generation, rawReason) {
         ? rawReason
         : "renderer-failed";
     rendererFailure = Object.freeze({ generation: normalizedGen, reason });
+    pendingQuestion = null;
     revokeWorkspaceFrame();
     cancelUpdateCheck();
     hideUpdateBanner();
@@ -2854,11 +2910,12 @@ function handleVersionOrReleaseConflict(diagnostic, conflict = true) {
     if (workspaceActive) {
         showUpdateBanner(diagnostic);
     } else {
-        renderGate(null, diagnostic, {
+        const gate = renderGate(null, diagnostic, {
             isError: true,
             retry: () => manualReloadBypassingStaleShell(),
             retryLabel: "Reload page",
         });
+        gate.reloadOnly = true;
     }
     requestUpdateCheck(conflict);
 }
@@ -3080,11 +3137,11 @@ function setGateMessage(gate, text, isError = false) {
     gate.message.textContent = text;
 }
 
-function submitWith(gate, operation) {
+function submitWith(gate, operation, pendingMessage = "") {
     if (gate.busy) return;
     gate.busy = true;
     gate.conditional?.abort();
-    setGateMessage(gate, "");
+    setGateMessage(gate, pendingMessage);
     const buttons = gate.card.querySelectorAll("button");
     buttons.forEach((button) => { button.disabled = true; });
     return (async () => {
@@ -3116,11 +3173,13 @@ async function reviewDevice(gen, identity) {
         if (!target || (!agent && target.role !== "FrontendClient") || (agent && !target.environmentId)) {
             throw new DisplayError("This request is no longer pending or cannot be approved here.");
         }
-        const chooseOwner = agent && identity.role === "owner";
+        const chooseOwner = agent && (identity.role === "owner" || identity.role === "admin");
         const form = gate.card.querySelector("#device-approval");
         gate.card.querySelector("#auth-title").textContent = "Authorize device";
         gate.card.querySelector("#device-target").textContent = [
-            `Code: ${deviceCode}`, `Account: ${identity.userId} · ${identity.tenantName}`,
+            `Code: ${deviceCode}`,
+            `Account: ${identity.userId}`,
+            `Tenant: ${identity.tenantName}`,
             `Device: ${target.label}`, `Role: ${target.role}`,
             agent ? `Environment ID: ${target.environmentId}` : null,
             chooseOwner ? null : "Owner: User (private)",
@@ -3128,6 +3187,7 @@ async function reviewDevice(gen, identity) {
         form.querySelector("#device-owner").hidden = !chooseOwner;
         form.elements.namedItem("scope").value = "user";
         form.hidden = false;
+        setGateMessage(gate, "");
         form.addEventListener("submit", (event) => {
             event.preventDefault();
             if (!current() || !event.submitter) return;
@@ -3147,9 +3207,9 @@ async function reviewDevice(gen, identity) {
                 renderGate(null, approved ? "Device approved. Return to your client." : "Device denied.", {
                     retryLabel: "Open Kodex", retry: () => location.replace(base),
                 });
-            });
+            }, approved ? "Approving device…" : "Denying device…");
         });
-    });
+    }, "Checking device request…");
 }
 
 async function showInvitation(gen, status) {
@@ -3161,7 +3221,7 @@ async function showInvitation(gen, status) {
     }
     const preview = await post("invitations/lookup", { token: invitationToken }, invalid);
     if (gen !== authGeneration) return;
-    if (!preview?.tenantId || !["owner", "member"].includes(preview.role)) throw new DisplayError(invalid());
+    if (!preview?.tenantId || !["owner", "admin", "member"].includes(preview.role)) throw new DisplayError(invalid());
     const details = `Tenant: ${preview.tenantId} · Role: ${preview.role}\nExpires: ${preview.expiresAt}`;
     if (status.authenticated) {
         renderGate(null, `${details}\nSign out of ${status.identity.userId} to create a new account.`, {
@@ -3195,6 +3255,7 @@ async function showInvitation(gen, status) {
 
 async function confirmedLogin(result) {
     if (result?.authenticated !== true) throw new DisplayError("Sign-in response did not confirm authentication.");
+    pendingQuestion = null;
     announceSessionChange();
     const gen = advanceAuthGeneration();
     pendingHandoff = null;
@@ -3209,6 +3270,7 @@ async function confirmedLogin(result) {
         throw error;
     }
     if (gen !== authGeneration) return;
+    checkQuestionIdentity(status.authenticated ? status.identity : null);
     if (status.releaseMismatch || status.releaseState === "proof-failed") {
         handleVersionOrReleaseConflict(status.releaseDiagnostic, status.releaseMismatch || status.protocolMismatch);
         return;
@@ -3220,6 +3282,7 @@ async function confirmedLogin(result) {
         ].filter(Boolean).join("\n"));
     }
     if (!sameIdentity(status.identity, sessionIdentity(result))) {
+        pendingQuestion = null;
         return probe(false, "The signed-in account changed. Check your account before continuing.");
     }
     if (status.protocolMismatch) {
@@ -3278,9 +3341,10 @@ function renderGate(status, message = "", {
     retry = () => probe(true),
     retryLabel = "Check session again",
     continuePending = false,
+    keepQuestion = false,
 } = {}) {
     removeGate();
-    revokeSessionUi();
+    revokeSessionUi({ keepQuestion });
     hideUpdateBanner();
     continueGatePending = continuePending;
     app.hidden = true;
@@ -3335,6 +3399,7 @@ async function probe(useExistingSession, notice, isError = false, retryDelay = 1
     const gen = advanceAuthGeneration();
     pendingHandoff = null;
     cancelSpeculativeFonts();
+    if (view) view.reloadOnly = false;
     view?.cancelSessionRetry?.();
     view?.conditional?.abort();
     if (isProductionManifest && !hasDeviceParam && !deviceCode) {
@@ -3347,6 +3412,7 @@ async function probe(useExistingSession, notice, isError = false, retryDelay = 1
     try {
         const status = await session(true);
         if (gen !== authGeneration) return;
+        checkQuestionIdentity(status.authenticated ? status.identity : null);
         if (status.releaseMismatch || status.releaseState === "proof-failed") {
             handleVersionOrReleaseConflict(status.releaseDiagnostic, status.releaseMismatch || status.protocolMismatch);
             return;
@@ -3366,6 +3432,7 @@ async function probe(useExistingSession, notice, isError = false, retryDelay = 1
                 retry: () => probe(true),
                 retryLabel: "Continue to Kodex",
                 continuePending: true,
+                keepQuestion: true,
             });
         } else {
             cancelSpeculativeFonts();
@@ -3382,6 +3449,7 @@ async function probe(useExistingSession, notice, isError = false, retryDelay = 1
             : withDiagnostic("Could not reach the Kodex backend.", error).message].filter(Boolean).join("\n"), {
             isError: true,
             retry: () => probe(useExistingSession, notice, isError),
+            keepQuestion: error instanceof TemporarySessionError,
         });
         if (error instanceof TemporarySessionError) {
             requestUpdateCheck();
@@ -3421,6 +3489,7 @@ async function logout() {
 }
 
 function invalidateWorkspaceIdentity(diagnostic) {
+    pendingQuestion = null;
     if (signingOut || expiryCover) return;
     const notify = workspaceHooks?.onBfCacheSession;
     if (!notify && !activeIdentity && !pendingHandoff) return;
@@ -3501,6 +3570,7 @@ function recheckActiveWorkspaceAfterBfCache(retryDelay = 1_000) {
                 });
                 return;
             }
+            pendingQuestion = null;
             if (error?.httpStatus === 426) {
                 hideBfCacheVeil();
                 if (!current()) return;
@@ -3601,6 +3671,10 @@ document.addEventListener?.("visibilitychange", () => {
 // Sign-in resumes the loaded app after an intentional session check. Only a separately
 // proven server update can automatically replace this document.
 globalThis.kodexBrowserAuth = {
+    registerQuestionWindowAction: (read) => {
+        kotlinQuestionWindowAction = read;
+        return () => { if (kotlinQuestionWindowAction === read) kotlinQuestionWindowAction = null; };
+    },
     watchBrowserPush,
     inspectBrowserPush,
     subscribeBrowserPush,
@@ -3655,9 +3729,9 @@ globalThis.kodexBrowserAuth = {
         hideUpdateBanner();
         revokePasskeyAndSlot();
     },
-    onSessionRevoked: () => {
+    onSessionRevoked: (interruptedBeforeMount = false) => {
         if (workspaceActive) revokeActiveWorkspace();
-        else revokeSessionUi();
+        else revokeSessionUi({ keepQuestion: interruptedBeforeMount });
     },
     captureWorkspaceExit,
     commitNonWorkspaceUi,
@@ -3744,7 +3818,7 @@ globalThis.kodexBrowserAuth = {
             workspaceUpgradeRequired = false;
             deferredSaveFailure = null;
             signingOut = false;
-            renderGate(null, "Checking Kodex session…", { retry: null });
+            renderGate(null, "Checking Kodex session…", { retry: null, keepQuestion: true });
             if (expiryCover) releaseExpiryCover();
             else hideBfCacheVeil({ admit: false });
             void probe(false, reason || "", Boolean(reason));

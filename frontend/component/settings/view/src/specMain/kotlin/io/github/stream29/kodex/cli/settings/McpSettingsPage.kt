@@ -18,6 +18,7 @@ public interface McpDialogRenderer {
     public fun Editor(
         editor: McpSettingsDialog.Editing,
         environments: List<EnvironmentDescriptor>,
+        isReadOnly: () -> Boolean,
         onDraftChange: ((McpEditorDraft) -> McpEditorDraft) -> Unit,
         onDismiss: () -> Unit,
         onSave: () -> Unit,
@@ -54,6 +55,7 @@ public expect fun McpSettingsPage(
     dialogRenderer: McpDialogRenderer,
     environments: StateFlow<List<EnvironmentDescriptor>>,
     loginAvailable: Boolean = true,
+    transferAction: ResourceScopeTransferAction? = null,
 ): Unit
 
 @Composable
@@ -93,6 +95,7 @@ public expect fun McpEditorContent(
     editor: McpSettingsDialog.Editing,
     renderer: PasswordSettingsRenderer,
     environments: List<EnvironmentDescriptor>,
+    isReadOnly: () -> Boolean,
     onDraftChange: ((McpEditorDraft) -> McpEditorDraft) -> Unit,
     onDismiss: () -> Unit,
     onSave: () -> Unit,

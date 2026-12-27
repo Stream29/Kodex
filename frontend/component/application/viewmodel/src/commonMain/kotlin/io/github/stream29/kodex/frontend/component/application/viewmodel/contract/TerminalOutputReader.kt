@@ -86,12 +86,16 @@ public actual class TerminalOutputReader public actual constructor(private val t
                 val phase = when {
                     failure is ShellSessionNotRegistered ||
                         business?.reportedError?.code == BusinessErrorCode.SHELL_NOT_REGISTERED -> TerminalOutputPhase.Removed
+                    business?.reportedError?.code == BusinessErrorCode.OUTPUT_NOT_RETAINED -> TerminalOutputPhase.OutputLost
                     failure is SessionNotActive || failure is SessionNotFound ||
                         failure is AgentNotActive || failure is AgentNotFound ||
                         business?.reportedError?.code in inactiveCodes -> TerminalOutputPhase.SessionInactive
-                    business?.isRetryableTerminalStream() == true && retries < MaxConsecutiveRetries -> {
-                        delay(100L shl retries++)
-                        continue
+                    business?.isRetryableTerminalStream() == true -> {
+                        if (retries < MaxConsecutiveRetries) {
+                            delay(100L shl retries++)
+                            continue
+                        }
+                        TerminalOutputPhase.Unavailable
                     }
                     else -> TerminalOutputPhase.ReadFailed
                 }

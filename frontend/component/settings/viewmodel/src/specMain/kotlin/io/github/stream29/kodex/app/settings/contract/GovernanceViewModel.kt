@@ -14,6 +14,7 @@ public interface GovernanceDataSource {
     public suspend fun updateTenantName(request: UpdateTenantNameRequest)
     public suspend fun listTenantMembers(): List<TenantMemberInfo>
     public suspend fun updateMemberRole(request: UpdateMemberRoleRequest)
+    public suspend fun transferTenantOwnership(request: TransferTenantOwnershipRequest)
     public suspend fun removeMember(request: RemoveMemberRequest)
     public suspend fun listTenantInvitations(): List<TenantInvitationInfo>
     public suspend fun createTenantInvitation(request: CreateTenantInvitationRequest): IssuedTenantInvitation
@@ -35,11 +36,13 @@ public sealed interface MemberEdit {
     public data class Revoke(public val invitation: TenantInvitationInfo) : MemberEdit
     /** A null role removes the member. */
     public data class Change(public val member: TenantMemberInfo, public val role: TenantRole?) : MemberEdit
+    public data class TransferOwnership(public val member: TenantMemberInfo) : MemberEdit
     /** Ephemeral result, cleared on dismissal or unmount. Never publish in the roster. */
     public class Link(public val issued: IssuedTenantInvitation) : MemberEdit
 }
 
 public sealed interface HookEdit {
+    public data class Toggle(public val hook: UserNotificationHook, public val enabled: Boolean) : HookEdit
     public data class Delete(public val hook: UserNotificationHook) : HookEdit
 }
 

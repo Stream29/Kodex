@@ -29,6 +29,7 @@ public data class McpServerSettingsState(
     public val serverId: String? = null,
     public val owner: ResourceOwner? = null,
     public val readOnly: Boolean = false,
+    public val editGeneration: Long? = null,
 ) {
     init {
         require(serverName.isNotBlank()) { "An MCP Settings server name must not be blank." }

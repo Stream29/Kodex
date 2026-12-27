@@ -5,6 +5,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTerminalAwait
 import io.github.stream29.kodex.agentstorage.contract.*
 import io.github.stream29.kodex.agentstorage.contract.ext.latestActiveContinuationWithIndex
+import io.github.stream29.kodex.agentstorage.contract.ext.matchesSwitchGroup
 import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.openai.OpenAiResponsesProtocol
 import io.github.stream29.kodex.openai.ReasoningEffort
@@ -96,7 +97,7 @@ private suspend fun KodexAgentStorage.confirmChange(
     val reused = cursor != null && invalid == null
     if (reused && (compacted || cursor is Continuation.Acp && pending.isNotEmpty())) return null
     if (command.resume && group.getOrNull(part++) != Resume()) return null
-    if (part != group.size) return null
+    if (!matchesSwitchGroup(before, epoch, cursor, group.subList(0, part), group)) return null
 
     val change = ConfirmedChange(previous, applied, compacted, reused, disable)
     if (admitted != null) return change.takeIf { admitted == applied || it.matches(admitted) }

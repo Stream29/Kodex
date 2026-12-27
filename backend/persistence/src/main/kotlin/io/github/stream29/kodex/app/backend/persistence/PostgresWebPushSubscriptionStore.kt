@@ -6,6 +6,12 @@ import io.github.stream29.kodex.identity.UserContext
 import java.sql.Connection
 import java.sql.PreparedStatement
 import java.sql.ResultSet
+import kotlin.time.Instant
+import org.jetbrains.exposed.v1.core.CustomFunction
+import org.jetbrains.exposed.v1.core.QueryBuilder
+import org.jetbrains.exposed.v1.core.and
+import org.jetbrains.exposed.v1.core.innerJoin
+import org.jetbrains.exposed.v1.jdbc.select
 
 public class PushMaterial(public val endpoint: String, public val p256dh: String, public val authSecret: String)
 
@@ -17,20 +23,18 @@ public class PushSubscription(
     public val material: PushMaterial?,
 )
 
-// Match lookupBrowserSession without touching either last-seen clock.
-private const val Eligible = """
-    SELECT s.session_id_hash, s.user_id, u.tenant_id FROM cloud_browser_sessions s
-    JOIN users u ON u.user_id = s.user_id AND u.deleting_at IS NULL
-    LEFT JOIN cloud_device_tokens t ON t.token_id = s.token_id AND t.user_id = s.user_id
-    WHERE s.revoked_at IS NULL AND s.expires_at > statement_timestamp() AND (
-        (s.auth_method IN ('password', 'passkey') AND s.token_id IS NULL) OR
-        (s.auth_method = 'device_token' AND t.role = 'FrontendClient'
-            AND t.revoked_at IS NULL AND (t.expires_at IS NULL OR t.expires_at > statement_timestamp()))
-    )
-"""
-private const val Subscriptions = """
-    FROM user_web_push_subscriptions p JOIN ($Eligible) e USING (session_id_hash, user_id)
-"""
+// Render only fixed expressions and enum values here. Caller values remain JDBC parameters.
+private val Eligible: String
+    get() = with(AuthSessions) {
+        val now = CustomFunction<Instant>("statement_timestamp", expiresAt.columnType)
+        withToken().innerJoin(AuthUsers, { AuthSessions.userId }, { userId })
+            .select(sessionIdHash, userId, AuthUsers.tenantId)
+            .where { eligibleAt(now, now) and AuthUsers.isActive() }
+            .prepareSQL(QueryBuilder(false))
+    }
+
+private val Subscriptions: String
+    get() = "FROM user_web_push_subscriptions p JOIN ($Eligible) e USING (session_id_hash, user_id)"
 private const val CallerBinding = "p.session_id_hash = ? AND p.scope_url = ? AND p.user_id = ? AND e.tenant_id = ?"
 private const val OwnsRoot = """
     EXISTS (SELECT FROM agents a WHERE a.agent_id = ? AND a.parent_agent_id IS NULL
@@ -57,21 +61,7 @@ public class PostgresWebPushSubscriptionStore(private val database: PostgresData
     public suspend fun current(
         user: UserContext, sessionHash: String, scopeUrl: String, root: Int?,
     ): PushSubscription? = transaction {
-        if (root == null) {
-            prepareStatement(
-                """INSERT INTO user_web_push_subscriptions(session_id_hash, scope_url, user_id)
-                   SELECT session_id_hash, ?, user_id FROM ($Eligible) e
-                   WHERE session_id_hash = ? AND user_id = ? AND tenant_id = ?
-                   ON CONFLICT (session_id_hash, scope_url) DO NOTHING""",
-            ).use {
-                it.setString(1, scopeUrl)
-                it.setString(2, sessionHash)
-                it.setString(3, user.userId.value)
-                it.setString(4, user.tenantId.value)
-                it.executeUpdate()
-            }
-        }
-        prepareStatement(
+        fun readSubscription(): PushSubscription? = prepareStatement(
             "SELECT p.* $Subscriptions WHERE $CallerBinding AND (?::int IS NULL OR $OwnsRoot)",
         ).use {
             it.caller(1, user, sessionHash, scopeUrl)
@@ -79,49 +69,71 @@ public class PostgresWebPushSubscriptionStore(private val database: PostgresData
             it.setObject(6, root)
             it.executeQuery().use { rows -> rows.subscription() }
         }
+
+        val existing = readSubscription()
+        if (existing != null || root != null) return@transaction existing
+
+        prepareStatement(
+            """INSERT INTO user_web_push_subscriptions(session_id_hash, scope_url, user_id)
+               SELECT session_id_hash, ?, user_id FROM ($Eligible) e
+               WHERE session_id_hash = ? AND user_id = ? AND tenant_id = ?
+               ON CONFLICT (session_id_hash, scope_url) DO NOTHING""",
+        ).use {
+            it.setString(1, scopeUrl)
+            it.setString(2, sessionHash)
+            it.setString(3, user.userId.value)
+            it.setString(4, user.tenantId.value)
+            it.executeUpdate()
+        }
+        readSubscription()
     }
 
     public suspend fun change(
         user: UserContext, sessionHash: String, scopeUrl: String, expected: PushBinding, material: PushMaterial?,
     ): PushSubscription? = transaction {
-        // Serialize infrequent endpoint transfers, not reads or network I/O. A stale CAS must not evict anyone.
-        createStatement().use { it.execute("LOCK TABLE user_web_push_subscriptions IN SHARE ROW EXCLUSIVE MODE") }
-        prepareStatement(
-            "SELECT 1 $Subscriptions WHERE p.binding_id = ? AND p.version = ? AND $CallerBinding",
-        ).use {
-            it.setString(1, expected.id)
-            it.setLong(2, expected.version)
-            it.caller(3, user, sessionHash, scopeUrl)
-            if (!it.executeQuery().use(ResultSet::next)) return@transaction null
+        val target = "p.binding_id = ? AND p.version = ? AND $CallerBinding"
+        val updateTarget = """FROM ($Eligible) e WHERE (e.session_id_hash, e.user_id) = (p.session_id_hash, p.user_id)
+                              AND $target"""
+        fun PreparedStatement.bindTarget(start: Int) {
+            setString(start, expected.id)
+            setLong(start + 1, expected.version)
+            caller(start + 2, user, sessionHash, scopeUrl)
         }
-        if (material != null) {
-            prepareStatement(
-                """$ClearBinding WHERE enabled AND endpoint = ? AND binding_id <> ? AND user_id = ?
-                   AND NOT EXISTS (SELECT FROM ($Eligible) e WHERE e.session_id_hash = p.session_id_hash)""",
-            ).use {
-                it.setString(1, material.endpoint)
-                it.setString(2, expected.id)
-                it.setString(3, user.userId.value)
-                it.executeUpdate()
+
+        if (material == null) {
+            return@transaction prepareStatement("$ClearBinding $updateTarget RETURNING p.*").use {
+                it.bindTarget(1)
+                it.executeQuery().use { rows -> rows.subscription() }
             }
         }
+
+        // Only enabling can transfer an endpoint. Check the target under the lock before evicting anyone.
+        createStatement().use { it.execute("LOCK TABLE user_web_push_subscriptions IN SHARE ROW EXCLUSIVE MODE") }
+        prepareStatement("SELECT 1 $Subscriptions WHERE $target").use {
+            it.bindTarget(1)
+            if (!it.executeQuery().use(ResultSet::next)) return@transaction null
+        }
         prepareStatement(
-            """UPDATE user_web_push_subscriptions p SET endpoint = ?, p256dh = ?, auth_secret = ?, enabled = ?,
+            """$ClearBinding WHERE enabled AND endpoint = ? AND binding_id <> ?
+               AND NOT EXISTS (SELECT FROM ($Eligible) e WHERE e.session_id_hash = p.session_id_hash)""",
+        ).use {
+            it.setString(1, material.endpoint)
+            it.setString(2, expected.id)
+            it.executeUpdate()
+        }
+        prepareStatement(
+            """UPDATE user_web_push_subscriptions p SET endpoint = ?, p256dh = ?, auth_secret = ?, enabled = true,
                    version = version + 1, updated_at = statement_timestamp()
-               FROM ($Eligible) e WHERE (e.session_id_hash, e.user_id) = (p.session_id_hash, p.user_id)
-               AND p.binding_id = ? AND p.version = ? AND $CallerBinding
+               $updateTarget
                AND NOT EXISTS (SELECT FROM user_web_push_subscriptions other
                                WHERE other.enabled AND other.endpoint = ? AND other.binding_id <> p.binding_id)
                RETURNING p.*""",
         ).use {
-            it.setString(1, material?.endpoint)
-            it.setString(2, material?.p256dh)
-            it.setString(3, material?.authSecret)
-            it.setBoolean(4, material != null)
-            it.setString(5, expected.id)
-            it.setLong(6, expected.version)
-            it.caller(7, user, sessionHash, scopeUrl)
-            it.setString(11, material?.endpoint)
+            it.setString(1, material.endpoint)
+            it.setString(2, material.p256dh)
+            it.setString(3, material.authSecret)
+            it.bindTarget(4)
+            it.setString(10, material.endpoint)
             it.executeQuery().use { rows -> rows.subscription() }
         }
     }
@@ -144,14 +156,10 @@ public class PostgresWebPushSubscriptionStore(private val database: PostgresData
         }
     }
 
-    public suspend fun expire(root: AgentId, binding: PushBinding): Unit = transaction {
-        prepareStatement(
-            """$ClearBinding FROM ($Eligible) e WHERE (e.session_id_hash, e.user_id) = (p.session_id_hash, p.user_id)
-               AND p.enabled AND p.binding_id = ? AND p.version = ? AND $OwnsRoot""",
-        ).use {
+    public suspend fun expire(binding: PushBinding): Unit = transaction {
+        prepareStatement("$ClearBinding WHERE p.binding_id = ? AND p.version = ? AND p.enabled").use {
             it.setString(1, binding.id)
             it.setLong(2, binding.version)
-            it.setInt(3, root.value)
             it.executeUpdate()
         }
     }

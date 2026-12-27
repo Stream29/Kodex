@@ -29,7 +29,6 @@ import kotlinx.cinterop.toKStringFromUtf16
 import kotlinx.cinterop.value
 import kotlinx.cinterop.wcstr
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CompletableJob
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -56,7 +55,6 @@ import platform.windows.GetLastError
 import platform.windows.ResumeThread
 import kotlin.concurrent.Volatile
 import kotlin.concurrent.atomics.AtomicBoolean
-import kotlin.concurrent.atomics.AtomicReference
 import kotlin.time.Duration.Companion.seconds
 
 internal actual class PlatformShellClient actual constructor(
@@ -147,7 +145,7 @@ private suspend fun RawProcessCommand.startWindowsPtyProcess(
             output = stdout,
             sessionScope = sessionScope,
             sessionJob = sessionJob,
-            requireOutputAck = requireOutputAck,
+            outputBuffer = outputBuffer(sessionScope),
             scriptObservation = scriptObservation,
         )
     } catch (primary: Throwable) {
@@ -224,18 +222,17 @@ private class WindowsPtySession(
     private val output: NativeProcessStream,
     sessionScope: CoroutineScope,
     private val sessionJob: CompletableJob,
-    requireOutputAck: Boolean = false,
+    outputBuffer: MutableStdoutBuffer,
     private val scriptObservation: ShellScriptObservation? = null,
 ) : StartedShellSession {
     override val scope = sessionScope
     override val stdout: StdoutBuffer
-        field = MutableStdoutBuffer(scope, requireOutputAck = requireOutputAck)
-    override val exitCode: Deferred<Int>
-        field = CompletableDeferred()
+        field = outputBuffer
+    private val exit = ShellExit(sessionJob, outputBuffer)
+    override val exitCode: Deferred<Int> = exit.code
     private val explicitClose = AtomicBoolean(false)
     private val abortingPipes = AtomicBoolean(false)
     private val stoppingInput = AtomicBoolean(false)
-    private val primaryFailure = AtomicReference<Throwable?>(null)
     private var consoleClosed = false // Only the lifecycle coroutine calls closeConsole.
     private val stdinWriter = ProcessStdinWriter(
         scope = scope,
@@ -258,6 +255,9 @@ private class WindowsPtySession(
             awaitCancellation()
         } finally {
             if (sessionJob.isCancelled) {
+                @OptIn(kotlinx.coroutines.InternalCoroutinesApi::class)
+                exit.reject(sessionJob.getCancellationException())
+                exit.freezeForClose()
                 abortPipes()
                 guardFailure = runCatching { watch.terminate() }.exceptionOrNull()
             }
@@ -283,7 +283,6 @@ private class WindowsPtySession(
 
     override val cleanupJob = scope.launch(Dispatchers.Default, start = CoroutineStart.ATOMIC) {
         var result: Int? = null
-        var cancellation: CancellationException? = null
         try {
             val code = watch.await()
             scriptObservation?.confirmExited()
@@ -295,27 +294,33 @@ private class WindowsPtySession(
             closeConsole()
             reader.join()
             ensureActive()
-            stdout.signalTerminal()
+            if (stdout is InteractiveStdout) {
+                if (reader.isCancelled && !explicitClose.load()) {
+                    throw ProcessException("Pseudoterminal output reader was cancelled before EOF.")
+                }
+            } else {
+                stdout.signalTerminal()
+            }
             result = code
         } catch (failure: CancellationException) {
-            @OptIn(kotlinx.coroutines.InternalCoroutinesApi::class)
-            cancellation = if (sessionJob.isCancelled) sessionJob.getCancellationException() else failure
+            exit.reject(failure)
         } catch (failure: Throwable) {
             scriptObservation?.recordFailure("windowsPty.lifecycle", failure)
             // The reader may have failed while closeConsole was blocked. Its
             // failure stays primary, but closeConsole will not be tried again.
-            primaryFailure.compareAndExchange(null, failure)?.let { first ->
-                cleanup.record(first)
+            if (!exit.reject(failure)) {
+                cleanup.recordNonCancellation(exit.failure)
                 cleanup.record(failure)
             }
         } finally {
             withContext(NonCancellable) {
-                val primary = primaryFailure.load()
-                cleanup.recordNonCancellation(primary)
+                val initialFailure = exit.failure
+                cleanup.recordNonCancellation(initialFailure)
                 val awaitTermination = if (result == null) {
+                    stdout.freeze(incomplete = true)
                     cleanup.attemptObserved(scriptObservation, "windowsPty.abortPipes") { abortPipes() }
                     val terminated = cleanup.attemptObserved(scriptObservation, "windowsPty.terminate") { watch.terminate() }
-                    val cause = primary ?: cancellation ?: cleanup.failure
+                    val cause = initialFailure ?: cleanup.failure
                         ?: CancellationException("Process session is closed.")
                     cleanup.attemptObserved(scriptObservation, "windowsPty.abortStdin") { stdinWriter.abort(cause) }
                     cleanup.attemptObserved(scriptObservation, "windowsPty.abortStdout") { stdout.abort(cause) }
@@ -352,21 +357,18 @@ private class WindowsPtySession(
                     scriptObservation?.recordFailure("windowsPty.cancellationGuardTerminate", it)
                     cleanup.record(it)
                 }
-                val primaryOrCancellation = primary ?: cancellation
-                releaseFailure = cleanup.failure?.takeUnless { it === primaryOrCancellation }
-                val failure = if (scriptObservation != null && primary == null && cancellation != null) {
-                    cleanup.failure?.let { scriptObservation.recordFailure("windowsPty.release", it) }
-                    cancellation
-                } else {
-                    val outcome = ProcessCleanup(primaryOrCancellation)
-                    cleanup.failure?.let {
-                        scriptObservation?.recordFailure("windowsPty.release", it)
-                        outcome.record(it)
+                val primary = exit.failure
+                releaseFailure = cleanup.failure?.takeUnless { it === primary }
+                val release = cleanup.failure
+                if (release != null) {
+                    exit.reject(release)
+                    scriptObservation?.recordFailure("windowsPty.release", release)
+                    val winner = exit.failure
+                    if (winner !== release && winner !is CancellationException) {
+                        ProcessCleanup(winner).record(release)
                     }
-                    outcome.failure
                 }
-                if (failure != null) exitCode.completeExceptionally(failure)
-                else exitCode.complete(requireNotNull(result))
+                exit.publish(result)
                 sessionJob.complete()
             }
         }
@@ -381,6 +383,7 @@ private class WindowsPtySession(
     }
 
     override fun close() {
+        exit.freezeForClose()
         stdout.releaseOutputBackpressure()
         if (exitCode.isCompleted || !explicitClose.compareAndSet(false, true)) return
         abortPipes()
@@ -407,7 +410,8 @@ private class WindowsPtySession(
     }
 
     private fun fail(failure: Throwable) {
-        if (primaryFailure.compareAndSet(null, failure)) {
+        if (exit.reject(failure)) {
+            stdout.freeze(incomplete = true)
             sessionJob.cancel(CancellationException("Windows pseudoterminal failed."))
         }
     }

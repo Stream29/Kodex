@@ -5,6 +5,7 @@ import io.github.stream29.kodex.app.pathpicker.contract.createRecentDirectoriesR
 import io.github.stream29.kodex.app.pathpicker.createDirectoryPickerViewModel
 import io.github.stream29.kodex.app.sessioncatalog.contract.CatalogReadQuery
 import io.github.stream29.kodex.app.sessioncatalog.contract.CatalogReadResult
+import io.github.stream29.kodex.cli.rpc.RpcCatalogInvalidations
 import io.github.stream29.kodex.cli.rpc.RpcCatalogReads
 import io.github.stream29.kodex.app.settings.contract.OpenAiLoginDependencies
 import io.github.stream29.kodex.app.settings.contract.OpenAiLoginViewModelFactory
@@ -50,7 +51,8 @@ public actual suspend fun FrontendApplicationContext.openFrontendGlobalDomains(
         onClose { opened.close() }
         opened to groupHeadsDeferred.await()
     }
-    val reads = RpcCatalogReads(scope, global, settings.environments, notifications)
+    val invalidations = RpcCatalogInvalidations(scope, global, notifications)
+    val reads = RpcCatalogReads(global, settings.environments, invalidations)
     val accessBackendUrl = backendUrl?.let { url ->
         try {
             validateBackendEndpoint(url).httpBaseUrl
@@ -100,5 +102,7 @@ public actual suspend fun FrontendApplicationContext.openFrontendGlobalDomains(
         catalogChanges = reads.unifiedSessionCatalogNonce(),
         sessionGroups = reads,
         recentDirectories = recentDirectories,
+        catalogInvalidations = invalidations,
+        tabInvalidations = invalidations.observeTabs(),
     )
 }

@@ -16,7 +16,6 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.job
@@ -83,6 +82,7 @@ internal class SystemShellClient(
         tty: Boolean,
         login: Boolean,
         requireOutputAck: Boolean,
+        interactiveOutput: Boolean,
     ): ProcessSession {
         platform.requireOpen()
         if (command.isBlank()) throw ProcessException("Process command must not be blank.")
@@ -94,6 +94,7 @@ internal class SystemShellClient(
             environment,
             tty,
             requireOutputAck,
+            interactiveOutput,
         )
         val windows = shellHostPlatform == ShellHostPlatform.Windows
         val plan = ShellKindAdapter(shell.kind).executionPlan(
@@ -109,7 +110,7 @@ internal class SystemShellClient(
             }
             is ShellExecutionPlan.Script -> {
                 val parentJob = platform.coroutineContext.job
-                val outerJob = SupervisorJob(parentJob)
+                val outerJob = ShellOwner(parentJob)
                 val outerScope = CoroutineScope(platform.coroutineContext + outerJob)
                 val handoff = CompletableDeferred<Unit>()
                 val observation = ShellScriptObservation(handoff)

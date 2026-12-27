@@ -648,7 +648,7 @@ private fun ContextUsageSectionContent(metrics: AgentStatusMetrics?) {
                         Text(
                             percentLabel,
                             style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
-                            color = colors.outline,
+                            color = colors.onSurfaceVariant,
                         )
                     }
                     LinearProgressIndicator(
@@ -666,7 +666,7 @@ private fun ContextUsageSectionContent(metrics: AgentStatusMetrics?) {
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Text("Current context", style = MaterialTheme.typography.labelSmall, color = colors.outline)
+                        Text("Current context", style = MaterialTheme.typography.labelSmall, color = colors.onSurfaceVariant)
                         Text(
                             formatCompactTokenCount(used),
                             style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
@@ -685,7 +685,7 @@ private fun ContextUsageSectionContent(metrics: AgentStatusMetrics?) {
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text(metrics.outputSpeedTitle, style = MaterialTheme.typography.labelSmall, color = colors.outline)
+                Text(metrics.outputSpeedTitle, style = MaterialTheme.typography.labelSmall, color = colors.onSurfaceVariant)
                 Text(
                     label,
                     style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),

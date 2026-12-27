@@ -41,6 +41,7 @@ import kotlin.time.Instant
 val providerOwnershipTest by testSuite {
     val tenant = ResourceOwner.Tenant(TenantId("tenant"))
     val member = UserContext(UserId("member"), tenant.tenantId, TenantRole.Member)
+    val tenantAdmin = UserContext(UserId("tenant-admin"), tenant.tenantId, TenantRole.Admin)
     val admin = UserContext(UserId("admin"), tenant.tenantId, TenantRole.Owner)
     val outsider = UserContext(UserId("outsider"), TenantId("elsewhere"), TenantRole.Owner)
     val personal = ResourceOwner.User(member.userId, member.tenantId)
@@ -49,21 +50,21 @@ val providerOwnershipTest by testSuite {
         id = "p", label = "provider", protocol = ProviderProtocol.ChatGptOAuth,
         capabilities = setOf(ProviderCapability.Llm), compactionStrategy = ProviderCompactionStrategy.RemoteV2,
         baseUrl = "https://private.invalid", apiKeyMasked = "partial", accountId = "account", email = "private@example.invalid",
-        lastRefreshAt = now, health = ProviderHealth.RefreshFailed, lastError = "private diagnostic", generation = 9,
+        lastRefreshAt = now, health = ProviderHealth.RefreshFailed, lastError = "private diagnostic",
         updatedAt = now, owner = tenant,
     )
     val entry = ProviderCatalogEntry(summary, emptyList(), ModelCatalogStatus(ModelCatalogSource.Remote, 0, now))
 
-    test("omitted scope is personal and a tenant owner cannot manage another user's provider") {
+    test("omitted scope is personal and a tenant owner or admin cannot manage another user's provider") {
         assertEquals(personal, member.providerOwner(null))
         assertEquals(personal, member.providerOwner(ResourceScope.User))
         assertEquals(tenant, member.providerOwner(ResourceScope.Tenant))
         assertNull(summary.copy(owner = null).forCaller(member))
-        for (caller in listOf(member, admin, outsider)) {
+        for (caller in listOf(member, tenantAdmin, admin, outsider)) {
             for (owner in listOf(personal, tenant, ResourceOwner.Platform)) {
                 val visible = owner == ResourceOwner.Platform || owner == personal && caller == member ||
                     owner == tenant && caller != outsider
-                val writable = owner == personal && caller == member || owner == tenant && caller == admin
+                val writable = owner == personal && caller == member || owner == tenant && (caller == admin || caller == tenantAdmin)
                 val raw = summary.copy(owner = owner)
                 val projected = raw.forCaller(caller)
                 assertEquals(visible, projected != null)
@@ -83,7 +84,6 @@ val providerOwnershipTest by testSuite {
                         assertNull(projected.email)
                         assertNull(projected.lastError)
                         assertNull(projected.lastRefreshAt)
-                        assertEquals(0L, projected.generation)
                     }
                 }
             }
@@ -118,7 +118,7 @@ val providerOwnershipTest by testSuite {
         assertEquals(ProviderHealth.Active, projected.provider.health)
         assertNull(projected.catalogStatus.lastSucceededAt)
         assertEquals(projected, platform.copy(provider = platform.provider.copy(
-            accountId = "another", health = ProviderHealth.Active, generation = 10, updatedAt = Instant.fromEpochSeconds(99),
+            accountId = "another", health = ProviderHealth.Active, updatedAt = Instant.fromEpochSeconds(99),
         )).forCaller(outsider))
     }
 

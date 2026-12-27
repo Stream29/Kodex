@@ -1,6 +1,8 @@
 package io.github.stream29.kodex.app.cloudbackend
 
 import java.math.BigInteger
+import java.net.Inet4Address
+import java.net.InetSocketAddress
 import java.net.URI
 import java.security.AlgorithmParameters
 import java.security.KeyFactory
@@ -31,10 +33,20 @@ internal fun pushPublicKey(bytes: ByteArray): PublicKey {
     return KeyFactory.getInstance("EC").generatePublic(ECPublicKeySpec(point, pushCurve))
 }
 
+// Parse a literal, never a DNS name. Private unicast is allowed only for the operator's proxy.
+private fun pushProxy(raw: String): InetSocketAddress {
+    val uri = URI(raw)
+    val address = Inet4Address.ofLiteral(requireNotNull(uri.host))
+    require(uri.port in 1..65535 && raw == "http://${address.hostAddress}:${uri.port}")
+    require((address.address[0].toInt() and 255) in 1..223 && !address.isLoopbackAddress && !address.isLinkLocalAddress)
+    return InetSocketAddress(address, uri.port)
+}
+
 internal class CloudWebPushConfig private constructor(
     val publicKey: String,
     private val signingKey: PrivateKey,
     val subject: String,
+    val proxy: InetSocketAddress?,
 ) {
     fun sign(bytes: ByteArray): ByteArray = Signature.getInstance(SignatureAlgorithm).run {
         initSign(signingKey)
@@ -47,9 +59,10 @@ internal class CloudWebPushConfig private constructor(
 
         /** CLI overrides use the same unpadded base64url format as PushSubscription. Never log configuration. */
         fun load(
-            publicKey: String? = System.getenv("KODEX_VAPID_PUBLIC_KEY"),
-            privateKey: String? = System.getenv("KODEX_VAPID_PRIVATE_KEY"),
-            subject: String? = System.getenv("KODEX_VAPID_SUBJECT"),
+            publicKey: String?,
+            privateKey: String?,
+            subject: String?,
+            proxyUrl: String?,
         ): CloudWebPushConfig? {
             if (publicKey.isNullOrBlank() || privateKey.isNullOrBlank() || subject.isNullOrBlank()) return null
             return try {
@@ -60,7 +73,7 @@ internal class CloudWebPushConfig private constructor(
                 val scalar = BigInteger(1, privateKey.pushBytes(32))
                 require(scalar.signum() > 0 && scalar < pushCurve.order)
                 val private = KeyFactory.getInstance("EC").generatePrivate(ECPrivateKeySpec(scalar, pushCurve))
-                val config = CloudWebPushConfig(publicKey, private, subject)
+                val config = CloudWebPushConfig(publicKey, private, subject, proxyUrl?.let(::pushProxy))
                 val challenge = public.encoded
                 val verifier = Signature.getInstance(SignatureAlgorithm)
                 verifier.initVerify(public)

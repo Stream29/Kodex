@@ -99,6 +99,7 @@ public expect fun UiEditor(
  * Single-row value field with renderer-owned cursor and selection.
  * [onChange] synchronously updates the owning draft; async/revisioned editors use [UiEditor].
  * An owner change must remount this field. Optional focus uses [WithUiEditorFocus].
+ * As in [UiEditor], [isReadOnly] guards edits before [readOnly] recomposes.
  * The renderer delivers text changes without CR/LF and preserves active IME composition.
  */
 @Composable
@@ -108,6 +109,8 @@ public expect fun UiTextInput(
     label: String,
     enabled: Boolean = true,
     autoFocus: Boolean = false,
+    readOnly: Boolean = false,
+    isReadOnly: () -> Boolean = { readOnly },
     onSubmit: () -> Unit = {},
 ): Unit
 

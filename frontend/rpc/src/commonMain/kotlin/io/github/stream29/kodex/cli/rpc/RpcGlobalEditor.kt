@@ -13,10 +13,12 @@ import io.github.stream29.kodex.cli.auth.KodexAuthLoginAttempt
 import io.github.stream29.kodex.cli.settings.ToolWindowSide
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentId
+import io.github.stream29.kodex.identity.ResourceOwner
 import io.github.stream29.kodex.identity.ResourceScope
 import io.github.stream29.kodex.openai.ModelCatalogRefreshResult
 import io.github.stream29.kodex.openai.accountusage.CodexRateLimitResetOutcome
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusiness
+import io.github.stream29.kodex.rpc.contract.http.ResourceRef
 import io.github.stream29.kodex.rpc.models.DeleteEnvironmentShellRequest
 import io.github.stream29.kodex.rpc.models.EnvironmentConnectCommand
 import io.github.stream29.kodex.rpc.models.EnvironmentConnectRequest
@@ -39,13 +41,30 @@ public actual class RpcGlobalEditor actual constructor(
 
     private val owner = Job(applicationScope.coroutineContext[Job])
     private val scope: CoroutineScope = CoroutineScope(applicationScope.coroutineContext + owner)
-    private val updates = SettingsUpdateQueue(applicationScope, defaultReportError = global::reportOperationFailure)
+    private val updates = SettingsUpdateQueue(applicationScope, global::reportUnhandledMcpWrite)
     private val effectsChannel = Channel<GlobalSettingsEffect>(Channel.BUFFERED)
     private var closed = false
     actual override val effects: Flow<GlobalSettingsEffect> = effectsChannel.receiveAsFlow()
     actual override val operationFailure: StateFlow<io.github.stream29.kodex.app.settings.contract.SettingsOperationFailure?> =
         global.operationFailure
     actual override fun dismissOperationFailure() { global.dismissOperationFailure() }
+
+    actual override suspend fun transferResourceScope(
+        target: SettingsTransferTarget,
+        targetScope: ResourceScope,
+    ): ResourceOwner {
+        val ref = when (target) {
+            is SettingsTransferTarget.Provider -> ResourceRef.Provider(target.providerId)
+            is SettingsTransferTarget.Environment -> ResourceRef.Environment(target.environmentId)
+            is SettingsTransferTarget.McpServer -> ResourceRef.McpServer(target.serverName)
+            is SettingsTransferTarget.AcpClient -> ResourceRef.AcpClient(target.clientId)
+        }
+        return rpc.transferResourceScope(ref, targetScope).also {
+            if (target is SettingsTransferTarget.AcpClient) {
+                global.refreshAcpClientsAsync(rpc)
+            }
+        }
+    }
     private fun reportOperationFailure(operation: String, failure: Throwable) {
         global.reportOperationFailure(operation, failure, visible = !closed, fallbackToUnhandled = closed)
     }

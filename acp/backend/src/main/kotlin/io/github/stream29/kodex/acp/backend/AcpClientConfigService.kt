@@ -3,12 +3,13 @@ package io.github.stream29.kodex.acp.backend
 import io.github.stream29.kodex.acp.contract.AcpClientConfig
 import io.github.stream29.kodex.acp.contract.AcpConfigOption
 import io.github.stream29.kodex.acp.contract.AcpEnvironmentSummary
-import io.github.stream29.kodex.acp.contract.AcpTransport
 import io.github.stream29.kodex.agentruntime.contract.RecoverableTurnInterruptionException
-import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.env.protocol.AcpLocalProbeOutcome
 import io.github.stream29.kodex.env.protocol.CwdEnvironmentMatch
+import io.github.stream29.kodex.env.protocol.MaxAcpLocalProbeTimeoutMillis
 import io.github.stream29.kodex.env.protocol.matchEnvironment
 import io.github.stream29.kodex.identity.ResourceOwner
+import io.github.stream29.kodex.identity.ResourceScope
 import io.github.stream29.kodex.identity.UserContext
 import io.github.stream29.kodex.identity.canWriteBy
 import io.github.stream29.kodex.identity.isDownwardClosedReference
@@ -52,7 +53,7 @@ internal fun AcpClientConfig.forCaller(caller: UserContext): AcpClientConfig? {
     )
 }
 
-/** Live environment lookup and transport factory. */
+/** Live environment lookup and credential-free probe gateway. */
 public interface AcpEnvironmentBridgeProvider {
     public fun listAcpEnvironments(): List<AcpEnvironmentDescriptor>
     public fun visibleEnvironments(caller: UserContext): List<AcpEnvironmentDescriptor> =
@@ -65,21 +66,15 @@ public interface AcpEnvironmentBridgeProvider {
         }
     public fun resolveEnvironmentById(environmentId: String): AcpEnvironmentDescriptor?
     public fun observeEnvironments(): Flow<List<AcpEnvironmentDescriptor>> = emptyFlow()
-    public suspend fun openTransport(
-        environmentId: String,
-        command: String,
-        args: List<String>,
-        agentId: AgentId? = null,
-    ): Pair<Long, AcpTransport>
 
-    /** An agent-bound launch can supply the exact invocation that owns the new process. */
-    public suspend fun openTransport(
+    /** Runs an independent, short-lived, credential-free probe on the target environment. */
+    public suspend fun probe(
         environmentId: String,
         command: String,
         args: List<String>,
-        agentId: AgentId,
-        invocationId: String,
-    ): Pair<Long, AcpTransport> = openTransport(environmentId, command, args, agentId)
+        cwd: String?,
+        timeoutMs: Long = MaxAcpLocalProbeTimeoutMillis,
+    ): AcpLocalProbeOutcome
 }
 
 public fun AcpEnvironmentBridgeProvider.requireOnlineEnvironment(environmentId: String): AcpEnvironmentDescriptor {
@@ -219,6 +214,19 @@ public class AcpClientConfigService(
         val updated = store.cacheClientConfigOptions(caller, observed, visible)
         if (updated != null) notifyCatalogChanged()
         return updated
+    }
+
+    public suspend fun transferClientConfigScope(
+        caller: UserContext,
+        id: String,
+        targetScope: ResourceScope,
+    ): AcpClientScopeTransferResult {
+        if (!caller.role.canManageTenant) return AcpClientScopeTransferResult.Forbidden
+        val result = store.transferClientConfigScope(caller, id, targetScope)
+        if (result is AcpClientScopeTransferResult.Transferred && result.changed) {
+            notifyCatalogChanged()
+        }
+        return result
     }
 
     private fun AcpClientConfig.withEnvironment(candidate: AcpEnvironmentDescriptor?): AcpClientConfig {

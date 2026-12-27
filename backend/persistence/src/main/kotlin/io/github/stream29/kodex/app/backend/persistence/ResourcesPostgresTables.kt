@@ -1,13 +1,17 @@
 package io.github.stream29.kodex.app.backend.persistence
 
+import io.github.stream29.kodex.backend.http.BusinessErrorCode
+import io.github.stream29.kodex.backend.http.rejectBusiness
 import io.github.stream29.kodex.eventbus.postgres.RawJsonbColumnType
 import io.github.stream29.kodex.eventbus.postgres.instantWithTimeZone
 import io.github.stream29.kodex.identity.ResourceOwner
+import io.github.stream29.kodex.identity.ResourceScope
 import io.github.stream29.kodex.identity.TenantId
 import io.github.stream29.kodex.identity.UserContext
 import io.github.stream29.kodex.identity.UserId
 import io.github.stream29.kodex.identity.canWriteBy
 import io.github.stream29.kodex.identity.isDownwardClosedReference
+import io.github.stream29.kodex.identity.resolveResourceScopeTransfer
 import java.sql.Connection
 import org.jetbrains.exposed.v1.core.Table
 import org.jetbrains.exposed.v1.jdbc.JdbcTransaction
@@ -40,6 +44,7 @@ internal object CloudMcpServersTable : Table("cloud_mcp_servers") {
     val configJson = registerColumn("config_json", RawJsonbColumnType())
     val oauthStateJson = registerColumn("oauth_state_json", RawJsonbColumnType()).nullable()
     val generation = long("generation")
+    val httpEpoch = long("http_epoch").default(0L)
     val createdAt = instantWithTimeZone("created_at")
     val updatedAt = instantWithTimeZone("updated_at")
     override val primaryKey = PrimaryKey(serverId)
@@ -80,8 +85,12 @@ internal fun resourceOwner(kind: String, tenantId: String?, userId: String?): Re
 }
 
 /** Hold membership stable until commit, including across a concurrent role change or removal. */
-internal fun JdbcTransaction.requireResourceWrite(caller: UserContext, owner: ResourceOwner) {
-    require(owner.canWriteBy(caller)) { "Resource is not writable." }
+internal fun JdbcTransaction.requireResourceWrite(
+    caller: UserContext,
+    owner: ResourceOwner,
+    onDenied: () -> Nothing = { throw IllegalArgumentException("Resource is not writable.") },
+) {
+    if (!owner.canWriteBy(caller)) onDenied()
     (connection.connection as Connection).prepareStatement(
         """SELECT tenant_role FROM users WHERE user_id = ? AND tenant_id = ?
            AND deleting_at IS NULL FOR SHARE""",
@@ -89,14 +98,56 @@ internal fun JdbcTransaction.requireResourceWrite(caller: UserContext, owner: Re
         statement.setString(1, caller.userId.value)
         statement.setString(2, caller.tenantId.value)
         statement.executeQuery().use { rows ->
-            require(rows.next() && (owner !is ResourceOwner.Tenant || rows.getString(1) == "owner")) {
-                "Resource is not writable."
+            if (!rows.next() || (owner is ResourceOwner.Tenant && !tenantRole(rows.getString(1)).canManageTenant)) {
+                onDenied()
             }
         }
     }
 }
 
-internal fun JdbcTransaction.requireEnvironmentBinding(owner: ResourceOwner, environmentId: String) {
+/**
+ * Lock the active caller row in `users` (`FOR SHARE`) and return whether the caller still holds
+ * [TenantRole.canManageTenant]. Must run before locking any target resource row.
+ */
+internal fun JdbcTransaction.hasScopeTransferAuthority(caller: UserContext): Boolean {
+    if (!caller.role.canManageTenant) return false
+    return (connection.connection as Connection).prepareStatement(
+        """SELECT tenant_role FROM users WHERE user_id = ? AND tenant_id = ?
+           AND deleting_at IS NULL FOR SHARE""",
+    ).use { statement ->
+        statement.setString(1, caller.userId.value)
+        statement.setString(2, caller.tenantId.value)
+        statement.executeQuery().use { rows ->
+            rows.next() && tenantRole(rows.getString(1)).canManageTenant
+        }
+    }
+}
+
+internal fun JdbcTransaction.requireScopeTransfer(
+    caller: UserContext,
+    onDenied: () -> Nothing = { rejectBusiness(BusinessErrorCode.FORBIDDEN) },
+) {
+    if (!hasScopeTransferAuthority(caller)) onDenied()
+}
+
+internal fun resolveAuthorizedScopeTransfer(
+    caller: UserContext,
+    currentOwner: ResourceOwner,
+    targetScope: ResourceScope,
+    onDenied: () -> Nothing = { rejectBusiness(BusinessErrorCode.FORBIDDEN) },
+): ResourceOwner = resolveResourceScopeTransfer(caller, currentOwner, targetScope) ?: onDenied()
+
+internal fun JdbcTransaction.requireEnvironmentBinding(
+    owner: ResourceOwner,
+    environmentId: String,
+    onUnavailable: (String) -> Nothing = { throw IllegalArgumentException(it) },
+) {
+    if (!isEnvironmentBindingAvailable(owner, environmentId)) {
+        onUnavailable("Environment is not available to this resource.")
+    }
+}
+
+internal fun JdbcTransaction.isEnvironmentBindingAvailable(owner: ResourceOwner, environmentId: String): Boolean =
     (connection.connection as Connection).prepareStatement(
         """SELECT owner_kind, tenant_id, user_id FROM cloud_environments
            WHERE environment_id = ? AND tenant_id = ? AND revoked_at IS NULL FOR SHARE""",
@@ -104,9 +155,8 @@ internal fun JdbcTransaction.requireEnvironmentBinding(owner: ResourceOwner, env
         statement.setString(1, environmentId)
         statement.setString(2, owner.dbTenantId)
         statement.executeQuery().use { rows ->
-            require(rows.next() && owner.isDownwardClosedReference(
+            rows.next() && owner.isDownwardClosedReference(
                 resourceOwner(rows.getString(1), rows.getString(2), rows.getString(3)),
-            )) { "Environment is not available to this resource." }
+            )
         }
     }
-}

@@ -45,6 +45,7 @@ import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.setDe
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.identity.currentUser
 import io.github.stream29.kodex.identity.userContextElement
+import io.github.stream29.kodex.scheduler.postgres.hintCatalogAfterCommit
 import io.github.stream29.kodex.agentstorage.postgres.acquireSessionTreeSharedLock
 import io.github.stream29.kodex.agentstorage.postgres.enqueueAgentTurnWakeup
 import io.github.stream29.kodex.eventbus.postgres.cancelScheduleJobsInOrder
@@ -439,7 +440,10 @@ public class PostgresKodexSessionRepository internal constructor(
                 },
             )
         }
-        if (result?.unarchivedSession == true) publishCatalogChange()
+        if (result?.unarchivedSession == true) {
+            database.offerCatalogHintAfterCommit(CatalogHintKeys.rootLifecycle(agentId, 'r', 'a'))
+            publishCatalogChange()
+        }
         return result
     }
 
@@ -468,6 +472,7 @@ public class PostgresKodexSessionRepository internal constructor(
         settings: KodexAgentSettings,
         initialMessage: StableUserMessage,
     ): Pair<StoredAgent, TimelineHead>? {
+        exec("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
         val caller = currentUser()
         val owner = activeAgentOwner(parentAgentId, lock = true)?.takeIf { it.tenantId == caller.tenantId } ?: return null
         val (parent, parentClock) = lockAgentForChildInsert(parentAgentId) ?: return null
@@ -505,6 +510,7 @@ public class PostgresKodexSessionRepository internal constructor(
             childRevertClock,
             listOf(initialMessage),
         ))
+        hintCatalogAfterCommit(CatalogHintKeys.agentHistory(parentAgentId))
         return agent to TimelineHead(parentClock, index)
     }
 
@@ -618,6 +624,7 @@ public class PostgresKodexSessionRepository internal constructor(
     ): AgentId = projections.withLockOnDispatcher {
         requireOpen()
         val id = database.transaction {
+            exec("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
             val owner = currentUser()
             lockActiveUser(owner)
             createRoot(cwd, providerConfig, name, owner)
@@ -703,11 +710,16 @@ public class PostgresKodexSessionRepository internal constructor(
             val (agentIds, notify) = dbTransaction {
                 // Take a fresh statement snapshot after waiting for the tree lock.
                 exec("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
-                activeAgentOwner(rootAgentId, lock = true) ?: return@dbTransaction null
+                val owner = activeAgentOwner(rootAgentId, lock = true) ?: return@dbTransaction null
                 acquireSessionTreeExclusiveLock(rootAgentId)
                 val agentIds = collectTreeAgentIds(rootAgentId)
                 if (agentIds.isEmpty()) return@dbTransaction null
                 lockTreeDeletionMembers(agentIds)
+                val oldLifecycleCode = AgentsTable.select(AgentsTable.sessionType)
+                    .where { tenantAgent(rootAgentId) }
+                    .singleOrNull()
+                    ?.let { CatalogHintKeys.lifecycleCode(PostgresSessionType.fromWireName(it[AgentsTable.sessionType])) }
+                    ?: 'a'
                 val children = agentIds - rootAgentId
                 if (children.isNotEmpty()) {
                     val running = runBlocking {
@@ -722,6 +734,14 @@ public class PostgresKodexSessionRepository internal constructor(
                 removeEventListeners(agentIds)
                 cancelScheduleJobsInOrder(scheduleIds)
                 val notify = onDeleteInTransaction(this, rootAgentId)
+                hintCatalogAfterCommit(
+                    CatalogHintKeys.deletedRoot(
+                        owner.tenantId, owner.userId, rootAgentId, oldLifecycleCode, scheduleIds.isNotEmpty(),
+                    ),
+                )
+                for (descendant in children) {
+                    hintCatalogAfterCommit(CatalogHintKeys.deletedAgent(owner.tenantId, owner.userId, descendant))
+                }
                 check(AgentsTable.deleteWhere { tenantAgent(rootAgentId) } == 1)
                 agentIds to notify
             } ?: return@withContext false
