@@ -6,7 +6,7 @@ import io.github.stream29.kodex.terminal.TerminalReason
 import io.github.stream29.kodex.terminal.TerminalRejected
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.EventOutcome
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTerminalExitedEvent
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableScriptRunExitedEvent
 import io.github.stream29.kodex.agentstorage.postgres.AgentsTable
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentstorage.postgres.activeAgentOwner
@@ -19,7 +19,7 @@ import io.github.stream29.kodex.agentstorage.postgres.lockSingleAgentInTree
 import io.github.stream29.kodex.eventbus.contract.*
 import io.github.stream29.kodex.eventbus.postgres.*
 import io.github.stream29.kodex.rpc.models.AgentCliHostKey
-import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
+import io.github.stream29.kodex.tool.spawnterminal.ScriptRunRef
 import io.github.stream29.kodex.rpc.models.TerminalCommandLifecycle
 import io.github.stream29.kodex.terminal.*
 import java.sql.Connection
@@ -29,7 +29,7 @@ import org.jetbrains.exposed.v1.jdbc.JdbcTransaction
 import org.jetbrains.exposed.v1.jdbc.select
 
 /** Called after claiming the dispatch ticket and before sending the command to the environment. */
-public suspend fun PostgresDatabase.bindTerminalEvent(ref: EnvironmentTerminalRef, environmentId: String) {
+public suspend fun PostgresDatabase.bindTerminalEvent(ref: ScriptRunRef, environmentId: String) {
     val caller = originalAgentCaller()
     val creator = ref.parseAgentAddressOrNull()?.agentId?.let(::AgentId)
     fun unavailable(): Nothing = throw TerminalRejected.Local(TerminalReason.UNAVAILABLE)
@@ -46,7 +46,7 @@ public suspend fun PostgresDatabase.bindTerminalEvent(ref: EnvironmentTerminalRe
 // A verified exit can recreate a collected reservation. Never reassign an address to another
 // tenant or environment, or attach provenance to a legacy occurrence that lacks it.
 private fun JdbcTransaction.bindExitSource(
-    ref: EnvironmentTerminalRef,
+    ref: ScriptRunRef,
     environmentId: String,
     tenant: TenantId,
     verifiedExit: Boolean,
@@ -113,17 +113,17 @@ public class PostgresTerminalEvents(
         throw exhausted
     }
 
-    override suspend fun awaitExit(ref: EnvironmentTerminalRef, timeoutSeconds: Long): TerminalCommandLifecycle {
+    override suspend fun awaitExit(ref: ScriptRunRef, timeoutSeconds: Long): TerminalCommandLifecycle {
         val result = waits.await(listOf(DynamicEventId.Exited(ref)), timeoutSeconds.seconds)
         if (result is EventOutcome.TimedOut) return TerminalCommandLifecycle.Running
         if (result !is EventOutcome.Occurred) throw TerminalRejected.Local(TerminalReason.UNAVAILABLE)
         val exit = result.decodeBody()
         if (exit == DynamicEventBody.TargetDeleted) throw TerminalRejected.Local(TerminalReason.UNAVAILABLE)
-        check(exit is DynamicEventBody.TerminalExited && exit.terminalId == ref)
+        check(exit is DynamicEventBody.ScriptRunExited && exit.terminalId == ref)
         return when (exit.status) {
-            StableTerminalExitedEvent.Status.Exited -> TerminalCommandLifecycle.Exited(checkNotNull(exit.exitCode))
-            StableTerminalExitedEvent.Status.Killed -> TerminalCommandLifecycle.Killed
-            StableTerminalExitedEvent.Status.Disconnected -> TerminalCommandLifecycle.Disconnected
+            StableScriptRunExitedEvent.Status.Exited -> TerminalCommandLifecycle.Exited(checkNotNull(exit.exitCode))
+            StableScriptRunExitedEvent.Status.Killed -> TerminalCommandLifecycle.Killed
+            StableScriptRunExitedEvent.Status.Disconnected -> TerminalCommandLifecycle.Disconnected
         }
     }
 
@@ -132,7 +132,7 @@ public class PostgresTerminalEvents(
         if (event.ref.parseAgentAddressOrNull()?.agentId != event.ownerAgentId) return true
         val payload = DynamicEventRecordPayload(
             ownerAgentId = creator?.takeIf { event.notifyOnExit },
-            body = DynamicEventBody.TerminalExited(event.ref, event.name, event.command, event.status, event.exitCode),
+            body = DynamicEventBody.ScriptRunExited(event.ref, event.name, event.command, event.status, event.exitCode),
         )
         database.suspendTransaction {
             // Redis has already verified the dispatch ticket. A retired environment or agent

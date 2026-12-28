@@ -70,7 +70,7 @@ val modelCatalogModelsSerializationTest by testSuite {
         val model = response.models.single()
         assertEquals("future", model.serviceTiers.last().id)
         assertEquals(
-            listOf(ServiceTier.Default, ServiceTier.Fast, ServiceTier.Flex),
+            listOf(ServiceTier.Fast, ServiceTier.Flex),
             model.availableServiceTiers(),
         )
     }
@@ -90,24 +90,29 @@ val modelCatalogModelsSerializationTest by testSuite {
             }
             """.trimIndent(),
         )
-        assertEquals(
-            listOf(ServiceTier.Default, ServiceTier.Fast, ServiceTier.Ultrafast),
-            model.availableServiceTiers(),
-        )
+        val advertised = listOf(ServiceTier.Fast, ServiceTier.Ultrafast)
+        assertEquals(advertised, model.availableServiceTiers())
+        for (protocol in OpenAiResponsesProtocol.entries) {
+            val expected = when (protocol) {
+                OpenAiResponsesProtocol.ChatGptOAuth, OpenAiResponsesProtocol.CodexApi -> advertised
+                OpenAiResponsesProtocol.DeepSeekResponses, OpenAiResponsesProtocol.Unknown -> emptyList()
+            }
+            assertEquals(expected, model.availableServiceTiers(protocol, ModelCatalogRowSource.Remote))
+            assertEquals(emptyList(), model.availableServiceTiers(protocol, ModelCatalogRowSource.Configured))
+        }
         assertEquals(4, model.serviceTiers.size)
         assertEquals("future", model.serviceTiers[1].id)
         assertEquals(model, json.decodeFromString<ModelInfo>(json.encodeToString(model)))
     }
 
-    test("model names and unknown tier ids do not enable ultrafast") {
+    test("model names, standard routing and unknown tier ids grant no special routing") {
         val model = ModelInfo(OpenAiModelId("gpt-6-astra"), "GPT-6 Astra")
-        assertEquals(listOf(ServiceTier.Default), model.availableServiceTiers())
-        assertEquals(
-            listOf(ServiceTier.Default),
-            model.copy(
-                serviceTiers = listOf(ModelServiceTier("ultra-fast", "Ultrafast", "Unknown id")),
-            ).availableServiceTiers(),
-        )
+        assertEquals(emptyList(), model.availableServiceTiers())
+        for (id in listOf("default", "ultra-fast", "fast")) {
+            val row = model.copy(serviceTiers = listOf(ModelServiceTier(id, id, id)))
+            assertEquals(emptyList(), row.availableServiceTiers())
+            assertEquals(row, json.decodeFromString<ModelInfo>(json.encodeToString(row)))
+        }
     }
 
     test("round trips custom reasoning metadata as primitive wire values") {
@@ -158,7 +163,7 @@ val modelCatalogModelsSerializationTest by testSuite {
                     OpenAiResponsesProtocol.DeepSeekResponses, OpenAiResponsesProtocol.Unknown -> emptyList()
                 }
                 assertEquals(expected, model.availableReasoningEfforts(protocol), "$protocol: $model")
-                assertEquals(listOf(ServiceTier.Default), model.availableServiceTiers(protocol))
+                assertEquals(emptyList(), model.availableServiceTiers(protocol))
             }
         }
     }

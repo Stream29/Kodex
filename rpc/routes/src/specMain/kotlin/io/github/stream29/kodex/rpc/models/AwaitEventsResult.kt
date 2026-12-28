@@ -1,6 +1,6 @@
 package io.github.stream29.kodex.rpc.models
 
-import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
+import io.github.stream29.kodex.tool.spawnterminal.ScriptRunRef
 
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import kotlinx.serialization.SerialName
@@ -18,8 +18,8 @@ public data class AwaitEventsResult(
 public sealed interface AwaitTriggeredEvent {
     @Serializable
     @SerialName("terminal_exited")
-    public data class TerminalExited(
-        @SerialName("terminal_id") public val terminalId: EnvironmentTerminalRef,
+    public data class ScriptRunExited(
+        @SerialName("terminal_id") public val terminalId: ScriptRunRef,
         public val lifecycle: TerminalLifecycle,
     ) : AwaitTriggeredEvent {
         init {

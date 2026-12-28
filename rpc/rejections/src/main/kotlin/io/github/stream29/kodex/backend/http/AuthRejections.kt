@@ -6,8 +6,11 @@ public fun AuthRejected.toBusinessRejected(): BusinessRejected = BusinessRejecte
     code = when (reason) {
         AuthReason.UNAUTHENTICATED -> BusinessErrorCode.UNAUTHENTICATED
         AuthReason.FORBIDDEN -> BusinessErrorCode.FORBIDDEN
+        AuthReason.INVALID_INPUT -> BusinessErrorCode.INVALID_REQUEST
+        AuthReason.LOGIN_IDENTITY_UNAVAILABLE -> BusinessErrorCode.RESOURCE_NAME_CONFLICT
         AuthReason.LAST_OWNER_PROTECTED -> BusinessErrorCode.LAST_OWNER_PROTECTED
         AuthReason.INVALID_INVITATION -> BusinessErrorCode.INVALID_INVITATION
+        AuthReason.EMAIL_VERIFICATION_DISABLED -> BusinessErrorCode.EMAIL_VERIFICATION_DISABLED
         AuthReason.RATE_LIMITED -> BusinessErrorCode.RATE_LIMITED
         AuthReason.BUSY -> BusinessErrorCode.BUSY
     },

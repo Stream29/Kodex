@@ -68,7 +68,7 @@ without test sources complete cleanly as `NO-SOURCE`. The rule rejects:
   and `com.jakewharton.mosaic.testing.*`).
 - Direct positive `kotlin.test` assertions (`assertEquals`, `assertContains`,
   `assertTrue` with `in`, `==` or `contains`) against selected literal wording
-  from `CompactionPoint.Handoff.render`, `StableTerminalExitedEvent.notice`,
+  from `CompactionPoint.Handoff.render`, `StableScriptRunExitedEvent.notice`,
   no-argument `AgentSummary.statusTokens()` or `BusinessCallException.message`.
   This PSI check looks for explicit imports or same-package names and direct
   constructors or explicitly typed function parameters. It does not trace

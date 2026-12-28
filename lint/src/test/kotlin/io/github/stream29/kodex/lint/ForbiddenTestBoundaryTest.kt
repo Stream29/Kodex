@@ -266,11 +266,11 @@ class ForbiddenTestBoundaryTest {
                 import kotlin.test.assertContains
                 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionPoint
                 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.render
-                import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTerminalExitedEvent
+                import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableScriptRunExitedEvent
                 import io.github.stream29.kodex.app.sessioncatalog.contract.AgentSummary
                 import io.github.stream29.kodex.app.sessioncatalog.contract.statusTokens
                 import io.github.stream29.kodex.backend.http.BusinessCallException
-                fun check(h: CompactionPoint.Handoff, e: StableTerminalExitedEvent, s: AgentSummary, b: BusinessCallException, other: Wire) {
+                fun check(h: CompactionPoint.Handoff, e: StableScriptRunExitedEvent, s: AgentSummary, b: BusinessCallException, other: Wire) {
                     assertTrue("--agent 2/3" in h.render(id, 0))
                     assertTrue(e.notice.contains("was killed"))
                     assertContains(s.statusTokens(), "Running")

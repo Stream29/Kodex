@@ -15,7 +15,7 @@ import kotlinx.coroutines.flow.Flow
 public interface AgentSessionSubscriptions : AgentTurnObservations {
     /**
      * One ordered subscription attempt at the next unapplied offset of a single
-     * `(epoch, turnClock, flowId)`. Head/TurnState reconciliation belongs to the
+     * `(revertClock, turnClock, flowId)`. Head/TurnState reconciliation belongs to the
      * binding, not to each renderer; an unrelated Head append is not a stream reset.
      */
     public fun observeStreamingContent(cursor: StreamingCursor): Flow<StreamingContentFrame>

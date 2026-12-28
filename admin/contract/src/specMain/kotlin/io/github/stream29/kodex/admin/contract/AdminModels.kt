@@ -86,6 +86,7 @@ public data class AdminTenantSummary(
     public val activeMemberCount: Long,
     public val deletingMemberCount: Long,
     public val ownerUserId: UserId? = null,
+    public val ownerUsername: String? = null,
     public val ownerDisplayName: String? = null,
 )
 
@@ -94,6 +95,7 @@ public data class AdminUserSummary(
     public val userId: UserId,
     public val tenantId: TenantId,
     public val tenantName: String,
+    public val username: String,
     public val displayName: String,
     public val role: TenantRole,
     public val status: AdminUserStatus,
@@ -155,12 +157,12 @@ public sealed interface AdminCreateTenantMode {
     @Serializable
     @SerialName("direct_owner")
     public class DirectOwner(
-        public val userId: UserId,
+        public val username: String,
         public val displayName: String,
         public val password: String,
     ) : AdminCreateTenantMode {
         override fun toString(): String =
-            "DirectOwner(userId=$userId, displayName=<redacted>, password=<redacted>)"
+            "DirectOwner(username=<redacted>, displayName=<redacted>, password=<redacted>)"
     }
 
     @Serializable
@@ -172,7 +174,6 @@ public sealed interface AdminCreateTenantMode {
 
 @Serializable
 public data class AdminCreateTenantRequest(
-    public val tenantId: TenantId,
     public val name: String,
     public val mode: AdminCreateTenantMode,
 )

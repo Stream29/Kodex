@@ -18,10 +18,11 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Snapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SubagentHistoryCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingToolDraft
+import io.github.stream29.kodex.agentstorage.contract.ext.latestWindowPartAt
 import io.github.stream29.kodex.tool.requestuserinput.InvalidAskUserException
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
-import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
+import io.github.stream29.kodex.tool.spawnterminal.ScriptRunRef
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlin.time.Clock
@@ -136,7 +137,7 @@ public interface KodexAgentStorage {
 
     public suspend fun latestIndex(): Long = currentHead().headIndex
 
-    public suspend fun cacheNonce(): Long = currentHead().revertClock.value
+    public suspend fun revertClock(): Long = currentHead().revertClock.value
 
     public suspend fun countCommitsIn(
         range: LongRange,
@@ -157,6 +158,21 @@ public interface KodexAgentStorage {
         limit: Int = Int.MAX_VALUE,
         expectedRevertClock: RevertClock? = null,
     ): List<IndexedAgentCommit>
+
+    /**
+     * Matching parts in (afterExclusive, (through.headIndex, throughPartIndex)], in timeline order.
+     * [limit] counts parts from the requested end, not whole groups. Check [TimelineHead.revertClock]
+     * even for empty reads. Apply both bounds and types before fetching payloads; a group read
+     * followed by filtering is not a valid fallback.
+     */
+    public suspend fun readCommitParts(
+        through: TimelineHead,
+        types: Set<CommitType>,
+        afterExclusive: HistoryPosition? = null,
+        throughPartIndex: Int = Int.MAX_VALUE,
+        limit: Int = Int.MAX_VALUE,
+        direction: CommitGroupPageDirection = CommitGroupPageDirection.First,
+    ): List<IndexedAgentCommit> = error("Part-bounded reads are unavailable on this storage.")
 
     public suspend fun readCommitGroupPage(
         range: LongRange,
@@ -397,7 +413,7 @@ public interface KodexAgentStorage {
      * A `TerminalExited(ref)` notice is absorbed iff retained history proves either:
      * 1. A real terminal exit/kill/disconnect for `ref` was already recorded (via a typed
      *    [StableSpawnTerminalResult.Output] with non-Running status or a prior
-     *    [StableTerminalExitedEvent]), OR
+     *    [StableScriptRunExitedEvent]), OR
      * 2. The `spawn_terminal` call for `ref` is already durably closed with `notify_on_exit = false`
      *    (matched via typed [StableSpawnTerminalResult.Output.value.terminalId], or for
      *    [StableSpawnTerminalResult.Failure] matched by exact `(callId, itemId)` identity to an
@@ -408,8 +424,8 @@ public interface KodexAgentStorage {
     public suspend fun findAbsorbedTerminalRefs(
         revertClock: RevertClock,
         upperBound: Long,
-        candidateRefs: Set<EnvironmentTerminalRef>,
-    ): Set<EnvironmentTerminalRef> = findAbsorbedTerminalRefsDefault(revertClock, upperBound, candidateRefs)
+        candidateRefs: Set<ScriptRunRef>,
+    ): Set<ScriptRunRef> = findAbsorbedTerminalRefsDefault(revertClock, upperBound, candidateRefs)
 }
 
 private suspend fun KodexAgentStorage.readHistoryCommitsByRange(
@@ -556,7 +572,7 @@ public interface MutableKodexAgentStorage : KodexAgentStorage {
     ): Long
 
     /**
-     * Atomically settles a parked `AwaitPending` Stop at the exact `(epoch, pendingSnapshotIndex, expectedTurnClock)`
+     * Atomically settles a parked `AwaitPending` Stop at the exact `(expectedRevertClock, pendingSnapshotIndex, expectedTurnClock)`
      * without advancing `turnClock`, excluding open turns, pending `AskUser` entries and completed positions.
      * On a match, [verifyLease] runs under the write lock immediately before appending; failure aborts the write.
      * Any non-duplicate [deferredProgressNotes] are persisted in the same transaction between
@@ -564,7 +580,7 @@ public interface MutableKodexAgentStorage : KodexAgentStorage {
      * Returns the newly appended commit group index on match, or `null` if the target no longer matches.
      */
     public suspend fun settleParkedAwaitStopIfAt(
-        epoch: RevertClock,
+        expectedRevertClock: RevertClock,
         pendingSnapshotIndex: Long,
         expectedTurnClock: TurnClock,
         deferredProgressNotes: List<DeferredProgressNote> = emptyList(),
@@ -641,11 +657,11 @@ public interface MutableKodexAgentStorage : KodexAgentStorage {
 
     /**
      * Creates an [AskUserSource.AcpNative] entry fenced to [acpDispatchFence]. Requires
-     * `source.externalSessionId == acpDispatchFence.externalSessionId` and verifies epoch, open
+     * `source.externalSessionId == acpDispatchFence.externalSessionId` and verifies revert clock, open
      * turn, and active non-compaction ACP cursor `(C, E)` with `waitingForAskIds == emptySet()`
      * under the write lock before source deduplication, form validation, or ID allocation.
      *
-     * @throws AcpNativeAskFenceMismatchException if the epoch/turn remain valid but the active ACP
+     * @throws AcpNativeAskFenceMismatchException if the revert clock/turn remain valid but the active ACP
      *   cursor no longer matches [acpDispatchFence].
      */
     public suspend fun createAskUser(
@@ -659,7 +675,7 @@ public interface MutableKodexAgentStorage : KodexAgentStorage {
 
     /**
      * Narrowly withdraws pending `SteerTurn` `AcpNative` asks present in the latest snapshot but
-     * absent from the snapshot at [fence.cursorCommitIndex], after verifying epoch, open turn, and
+     * absent from the snapshot at [fence.cursorCommitIndex], after verifying revert clock, open turn, and
      * that the active ACP cursor still matches [fence] with `waitingForAskIds == emptySet()`.
      */
     public suspend fun withdrawPendingAcpNativeAsksIfAtCursor(
@@ -690,15 +706,15 @@ public interface MutableKodexAgentStorage : KodexAgentStorage {
 }
 
 /**
- * Result of `createAskUser`: [revertClock] is the authoritative epoch held under the write lock
+ * Result of `createAskUser`: [revertClock] is the authoritative revert clock held under the write lock
  * when this creation or idempotent source lookup executed (not necessarily the original creation
- * epoch if an existing entry survived a revert and was matched by [AskUserSource]).
+ * revert clock if an existing entry survived a revert and was matched by [AskUserSource]).
  */
 public data class AskUserCreation(
     public val entry: AskUserEntry,
     public val created: Boolean,
     public val revertClock: RevertClock,
-    /** Local cleanup capability bound to this newly created synchronous ask and epoch, never a wire field. */
+    /** Local cleanup capability bound to this newly created synchronous ask and revert clock, never a wire field. */
     public val withdrawPending: (suspend (Instant) -> Boolean)? = null,
 )
 
@@ -823,7 +839,7 @@ public suspend fun KodexAgentStorage.getSettingsAt(index: Long): KodexAgentSetti
 
 public suspend fun KodexAgentStorage.getLlmRequestMetaAtOrNull(index: Long): LlmRequestMeta? {
     require(index >= 0) { "Index $index must be non-negative." }
-    return getCommitAtOrBefore(index, setOf(CommitType.LogProviderRequest, CommitType.CompactionPoint))?.commit as? LlmRequestMeta
+    return latestWindowPartAt(TimelineHead(currentHead().revertClock, index), CommitType.LogProviderRequest)?.commit as LlmRequestMeta?
 }
 
 public suspend fun KodexAgentStorage.getPendingToolsAtOrNull(index: Long): List<PendingRecord>? {
@@ -861,5 +877,5 @@ internal expect suspend fun KodexAgentStorage.readHistoryIndexDisplayDefault(
 internal expect suspend fun KodexAgentStorage.findAbsorbedTerminalRefsDefault(
     revertClock: RevertClock,
     upperBound: Long,
-    candidateRefs: Set<EnvironmentTerminalRef>,
-): Set<EnvironmentTerminalRef>
+    candidateRefs: Set<ScriptRunRef>,
+): Set<ScriptRunRef>

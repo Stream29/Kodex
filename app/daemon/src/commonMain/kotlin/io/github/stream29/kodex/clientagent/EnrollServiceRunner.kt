@@ -7,7 +7,7 @@ import io.github.stream29.kodex.utils.processclient.runHandoffLauncher
 import io.github.stream29.kodex.utils.shellclient.ProcessSession
 import io.github.stream29.kodex.utils.shellclient.RawProcessCommand
 import io.github.stream29.kodex.utils.shellclient.ShellClient
-import io.github.stream29.kodex.utils.shellclient.renderedBytes
+import io.github.stream29.kodex.utils.shellclient.renderedText
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
@@ -84,7 +84,7 @@ internal class EnrollServiceStage(
                 val text = if (readStdoutLimit != null) {
                     val slice = started.stdout.read(offset = 0uL, limit = readStdoutLimit)
                     if (slice.omittedByteCount == 0uL && slice.totalByteCount <= readStdoutLimit.toULong()) {
-                        slice.renderedBytes().decodeToString()
+                        slice.renderedText()
                     } else {
                         null
                     }

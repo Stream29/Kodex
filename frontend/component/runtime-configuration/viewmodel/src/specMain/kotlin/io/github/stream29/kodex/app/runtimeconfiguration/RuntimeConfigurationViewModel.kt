@@ -2,6 +2,8 @@ package io.github.stream29.kodex.app.runtimeconfiguration
 
 import io.github.stream29.kodex.acp.contract.AcpClientConfig
 import io.github.stream29.kodex.acp.contract.AcpConfigOption
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.FixedLegacyResponses
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmConfig
 import io.github.stream29.kodex.app.settings.contract.ExecutionUnavailableReason
 import io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry
 import io.github.stream29.kodex.app.settings.contract.ProviderProtocol
@@ -27,45 +29,34 @@ import kotlinx.coroutines.flow.StateFlow
  */
 public expect fun modelPickerBaseLabels(rows: List<ModelInfo>): Map<OpenAiModelId, String>
 
-/**
- * Runtime-editable Responses values, not a complete settings snapshot or a writable settings store.
- *
- * [tier] is the owner's requested configuration, not the provider-reported
- * tier or proof that the current account can use it.
- */
-public data class RuntimeConfiguration(
-    public val model: OpenAiModelId,
-    public val reasoning: ReasoningEffort,
-    public val tier: ServiceTier,
-    public val providerId: String? = null,
-)
+/** Projects one LLM-capable provider catalog snapshot into a menu branch model. */
+public expect fun ProviderCatalogEntry.toRuntimeProviderOption(
+    forTitle: Boolean = false,
+): RuntimeConfigurationProviderOption
 
 /**
  * Polymorphic runtime-editable configuration bound to ONE exact Agent binding or New Session draft.
+ * Each branch wraps a complete [LlmConfig] value; availability, online, snapshot and probe fields
+ * are independent display state.
  */
 public sealed interface RuntimeRunnerConfiguration {
-    /** Built-in OpenAI/Responses runner configuration. */
+    /** Built-in Responses (Codex or DeepSeek) configuration. */
     public data class Responses(
-        public val providerId: String? = null,
-        public val model: OpenAiModelId,
-        public val reasoning: ReasoningEffort,
-        public val tier: ServiceTier,
+        public val config: LlmConfig.Responses,
         public val unavailableReason: ExecutionUnavailableReason.ProviderUnavailable? = null,
     ) : RuntimeRunnerConfiguration
 
+    /** Built-in Gemini configuration. */
     public data class Gemini(
-        public val providerId: String,
-        public val model: OpenAiModelId,
-        public val reasoningEffort: ReasoningEffort? = null,
+        public val config: LlmConfig.Gemini,
         public val unavailableReason: ExecutionUnavailableReason.ProviderUnavailable? = null,
     ) : RuntimeRunnerConfiguration
 
-    /** External ACP client runner configuration with dynamic config options. */
+    /** External ACP client configuration with dynamic config options and independent probe/online state. */
     public data class Acp(
-        public val clientConfigId: String,
+        public val config: LlmConfig.Acp,
         public val clientName: String? = null,
-        public val configOverrides: Map<String, String> = emptyMap(),
-        /** Active or probed options; an empty list falls back to the client's cached options. */
+        /** Active or probed options; an empty list falls back to last-known or client cached options. */
         public val configOptions: List<AcpConfigOption> = emptyList(),
         public val unavailableReason: ExecutionUnavailableReason.AcpClientUnavailable? = null,
         public val probingOptions: Boolean = false,
@@ -75,7 +66,14 @@ public sealed interface RuntimeRunnerConfiguration {
         public val frozenDefaultModel: String? = null,
     ) : RuntimeRunnerConfiguration
 
-    /** Frontend-only state while the owner waits for a valid provider for this environment. */
+    /** Unresolved pre-family Responses history kept readable without guessing Codex vs DeepSeek. */
+    public data class LegacyResponses(
+        public val legacy: FixedLegacyResponses,
+        public val unavailableReason: ExecutionUnavailableReason.ProviderUnavailable =
+            ExecutionUnavailableReason.ProviderUnavailable(legacy.providerId),
+    ) : RuntimeRunnerConfiguration
+
+    /** Frontend-only state while the owner waits for a valid selection for this environment. */
     public data class Unselected(public val environmentId: String) : RuntimeRunnerConfiguration
 }
 
@@ -86,6 +84,17 @@ public sealed interface RuntimeConfigurationResult {
     /** Observed settings, not evidence of command attribution, continuation or a model response. */
     public data class Observed(public val settingsCommitIndex: Long) : RuntimeConfigurationResult
     public data object Applied : RuntimeConfigurationResult
+    /**
+     * Durable `A70 switchResult` outcome that took effect locally only; never proves target
+     * takeover or task completion. When [blocked] is `true`, unfinished work is retained and the
+     * target has not taken over.
+     */
+    public data class LocalApplied(
+        public val settingsCommitIndex: Long? = null,
+        public val unchanged: Boolean = false,
+        public val blocked: Boolean = false,
+        public val notice: String,
+    ) : RuntimeConfigurationResult
     public data class Rejected(
         public val rejection: ReconfigureAgentExecutionResult.Rejected,
         public val message: String,
@@ -102,13 +111,10 @@ public sealed interface RuntimeConfigurationResult {
  * identity/revision safeguards; it must never look up the currently selected owner to redirect a
  * delayed command.
  *
- * Writes transform the owner's latest complete settings, preserving cwd, thread and all unrelated
- * fields. Model configuration is one atomic 4-field update (`providerId`, `model`, `effort`, `tier`),
- * routing live switches through `switchLlm` in the host adapter when
- * needed. ACP configuration selects a client and its overrides together; mode and the
- * single-option ACP command are independent field updates. Each write port accepts an explicit
- * `resume` flag (`true` to apply and continue the bound Agent; owners that cannot continue must
- * reject `resume = true`). Ports do not expose raw RPC or stores.
+ * Every selection commits one complete [LlmConfig] value, preserving cwd, thread and all unrelated
+ * fields. Live switches route through `switchLlm` in the host adapter when needed. When [resume]
+ * is `true`, applies and continues the bound Agent; owners without continuation support must
+ * reject `resume = true`. Ports do not expose raw RPC or stores.
  */
 public interface RuntimeConfigurationDependencies {
     public val runner: StateFlow<RuntimeRunnerConfiguration>
@@ -124,7 +130,7 @@ public interface RuntimeConfigurationDependencies {
         get() = MutableStateFlow(emptyList())
 
     /**
-     * Selects the explicit Responses tuple once from any runner state, without capability correction
+     * Selects one complete [config] once from any runner state, without capability correction
      * or a new running-state lock. When [resume] is `true`, applies and continues the bound Agent;
      * owners without continuation support must reject `resume = true`.
      * @throws UnsupportedOperationException [resume] is `true` on an owner that cannot continue.
@@ -132,50 +138,8 @@ public interface RuntimeConfigurationDependencies {
      * @throws kotlinx.coroutines.CancellationException The caller or target wait was cancelled.
      * @throws Exception The bound owner's update failed; propagate the existing failure unchanged.
      */
-    public suspend fun updateModelConfiguration(
-        providerId: String?,
-        model: OpenAiModelId,
-        effort: ReasoningEffort,
-        tier: ServiceTier,
-        resume: Boolean,
-    ): RuntimeConfigurationResult
-
-    /**
-     * Selects the ACP client and its overrides once, including any workspace staged by the owner.
-     * When [resume] is `true`, applies and continues the bound Agent; owners without continuation
-     * support must reject `resume = true`.
-     */
-    public suspend fun selectAcpConfiguration(
-        clientConfigId: String,
-        configOverrides: Map<String, String>,
-        resume: Boolean,
-    ): RuntimeConfigurationResult = throw UnsupportedOperationException("ACP provider selection is not bound to this owner.")
-
-    /**
-     * Selects the Gemini provider and model once, including any workspace staged by the owner.
-     * When [resume] is `true`, applies and continues the bound Agent; owners without continuation
-     * support must reject `resume = true`.
-     */
-    public suspend fun selectGeminiConfiguration(
-        providerId: String,
-        model: OpenAiModelId,
-        reasoningEffort: ReasoningEffort?,
-        resume: Boolean,
-    ): RuntimeConfigurationResult =
-        throw UnsupportedOperationException("Gemini provider selection is not bound to this owner.")
-
-    /**
-     * Applies one dynamic ACP session config option (`configId -> value`). When [resume] is `true`,
-     * applies and continues the bound Agent; owners without continuation support must reject
-     * `resume = true`.
-     * @throws UnsupportedOperationException [resume] is `true` on an owner that cannot continue.
-     * @throws IllegalStateException The bound owner is stale, closed or unavailable.
-     * @throws kotlinx.coroutines.CancellationException The caller or target wait was cancelled.
-     * @throws Exception The bound owner's update failed; propagate the existing failure unchanged.
-     */
-    public suspend fun applyAcpConfigOption(
-        configId: String,
-        value: String,
+    public suspend fun select(
+        config: LlmConfig,
         resume: Boolean,
     ): RuntimeConfigurationResult
 
@@ -184,8 +148,9 @@ public interface RuntimeConfigurationDependencies {
 }
 
 /**
- * One model's menu capabilities. Responses options have nonempty efforts and tiers; Gemini options
- * may have empty lists when only server default thinking is allowed (including user-configured IDs).
+ * One model's menu capabilities. Responses options have nonempty [efforts] and list only
+ * recognized special [tiers] (empty when only standard routing is supported). Gemini options
+ * may have empty [efforts] when only server default thinking is allowed (including user-configured IDs).
  * Exact advertised efforts and tiers are constrained by the provider protocol and row [source].
  * Missing capabilities do not inherit a saved value. A missing default requires explicit selection.
  * Capability choices never correct the saved configuration, even when it is not among them.
@@ -193,7 +158,7 @@ public interface RuntimeConfigurationDependencies {
  */
 public data class RuntimeConfigurationModelOption(
     public val model: OpenAiModelId,
-    public val efforts: List<ReasoningEffort>,
+    public val efforts: List<ReasoningEffort.Known>,
     public val tiers: List<ServiceTier>,
     public val defaultEffort: ReasoningEffort? = null,
     public val label: String = model.value,
@@ -201,7 +166,7 @@ public data class RuntimeConfigurationModelOption(
 )
 
 /**
- * One LLM-capable provider's menu branch (`Provider -> Model -> Effort -> Tier`).
+ * One LLM-capable provider's menu branch.
  */
 public data class RuntimeConfigurationProviderOption(
     public val providerId: String,
@@ -246,7 +211,7 @@ public interface RuntimeConfigurationViewModel : AutoCloseable {
     /** Polymorphic bottom-bar and config-panel controls projected from [state]; empty when closed. */
     public val controls: StateFlow<List<RuntimeMenuControl>>
 
-    /** Starts a menu selection in the ViewModel owner scope and reports failure through its owner. */
+    /** Starts a menu selection or action in the ViewModel owner scope and reports failure through its owner. */
     public fun submit(selection: RuntimeMenuSelection, resume: Boolean): Unit
 
     /**
@@ -254,28 +219,6 @@ public interface RuntimeConfigurationViewModel : AutoCloseable {
      * After close, returns [RuntimeConfigurationResult.Closed] without invoking the port.
      */
     public suspend fun select(selection: RuntimeMenuSelection): RuntimeConfigurationResult
-
-    /**
-     * Submits the provider/model/effort/tier leaf tuple once; branch navigation does not call this.
-     * A business rejection is returned as data; after close, no port is invoked.
-     * @throws IllegalStateException The bound owner rejects a stale, closed or unavailable target.
-     * @throws kotlinx.coroutines.CancellationException An active call's caller or local wait is cancelled.
-     * @throws Exception The dependency update fails; propagated unchanged without retry/reporting.
-     */
-    public suspend fun updateModelConfiguration(
-        providerId: String?,
-        model: OpenAiModelId,
-        effort: ReasoningEffort,
-        tier: ServiceTier,
-    ): RuntimeConfigurationResult
-
-    /**
-     * Submits one ACP config option change once. After close, returns without invoking the port.
-     * @throws IllegalStateException The bound owner rejects a stale, closed or unavailable target.
-     * @throws kotlinx.coroutines.CancellationException An active call's caller or local wait is cancelled.
-     * @throws Exception The dependency update fails; propagated unchanged without retry/reporting.
-     */
-    public suspend fun updateAcpConfigOption(configId: String, value: String): Unit
 
     /**
      * Idempotently freezes projection, clears [controls], stops local observation and cancels local command waits.

@@ -1,7 +1,7 @@
 package io.github.stream29.kodex.frontend.component.agent.contract
 
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalOutputFrame
-import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
+import io.github.stream29.kodex.tool.spawnterminal.ScriptRunRef
 import io.github.stream29.kodex.rpc.models.TerminalLifecycle
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -11,9 +11,9 @@ import kotlin.time.Instant
 
 /** A terminal borrowed from its owning Agent; observing it does not extend its lifetime. */
 public interface AgentTerminal {
-    public val id: EnvironmentTerminalRef
+    public val id: ScriptRunRef
     public val environmentId: String
-    public val environmentName: String
+    public val environmentName: StateFlow<String>
     public val name: String
     public val command: String
     public val cwd: String
@@ -45,7 +45,7 @@ private val DefaultLoadedTerminalsState: StateFlow<AgentTerminalsLoadState> =
 
 public interface AgentTerminalRegistry {
     /** Running and retained terminal entries for this Agent, keyed by global reference. */
-    public val terminals: StateFlow<Map<EnvironmentTerminalRef, AgentTerminal>>
+    public val terminals: StateFlow<Map<ScriptRunRef, AgentTerminal>>
 
     public val loadState: StateFlow<AgentTerminalsLoadState>
         get() = DefaultLoadedTerminalsState

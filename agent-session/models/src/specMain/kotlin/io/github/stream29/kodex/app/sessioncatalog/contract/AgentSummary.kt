@@ -2,7 +2,9 @@ package io.github.stream29.kodex.app.sessioncatalog.contract
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Recorded
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.RecordedLlmConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
 import io.github.stream29.kodex.app.session.contract.AgentTabRole
 import io.github.stream29.kodex.rpc.models.AgentStateValue
@@ -145,10 +147,13 @@ public fun TabLookup.Found.summary(): AgentSummary = AgentSummary(
     running = running, durablePosition = state.durablePosition, hasPendingAsk = hasPendingAsk,
 )
 
-public fun AgentProviderConfig.runnerKind(): SessionRunnerKind = when (this) {
-    is AgentProviderConfig.Responses -> SessionRunnerKind.Responses
-    is AgentProviderConfig.Gemini -> SessionRunnerKind.Gemini
-    is AgentProviderConfig.Acp -> SessionRunnerKind.Acp
+public fun RecordedLlmConfig.runnerKind(): SessionRunnerKind = when (this) {
+    is Recorded.Current -> when (value) {
+        is LlmConfig.Responses -> SessionRunnerKind.Responses
+        is LlmConfig.Gemini -> SessionRunnerKind.Gemini
+        is LlmConfig.Acp -> SessionRunnerKind.Acp
+    }
+    is Recorded.Legacy -> SessionRunnerKind.Responses
 }
 
 public fun UnifiedSessionEntry.summary(): AgentSummary = AgentSummary(

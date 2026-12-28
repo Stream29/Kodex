@@ -47,9 +47,10 @@ val requestAndHistoryProjectionTest by testSuite(compartment = { TestCompartment
 
     test("RemoteV2 projects only settings instructions and compactable history") {
         val settings = testResponsesSettings().copy(instructions = "configured")
+        val config = (settings.responsesRunner.providerConfig as Recorded.Current).value
         val metadata = settings.toResponsesMetadata(CodexResponsesRequestKind.Turn, "thread").toCodexClientMetadata()
         val history = testUserMessage("history").toResponseHistoryItems()
-        val request = settings.toResponsesApiRequest(history + ResponseItem.CompactionTrigger, metadata, emptyList(), null)
+        val request = settings.toResponsesApiRequest(config, history + ResponseItem.CompactionTrigger, metadata, emptyList(), null)
         assertEquals("configured", request.instructions)
         assertEquals(history + ResponseItem.CompactionTrigger, request.input)
     }
@@ -63,13 +64,22 @@ val requestAndHistoryProjectionTest by testSuite(compartment = { TestCompartment
             result = JsonPrimitive("Plan updated"),
             success = true,
         )
-        val window = listOf(CompactionPoint.Repaired(listOf(progress, fallback)))
+        // Single-boundary legacy Repaired places pre-boundary items in retained history and post-boundary items in active work.
+        val window = listOf(CompactionPoint.Repaired(listOf(progress, CompactionPoint.Summary(""), fallback)))
         val responses = ModelHistoryProjection().project(window)
+        assertEquals(3, responses.size)
         val progressMessage = assertIs<ResponseItem.Message>(responses.first())
         assertEquals(MessageRole.User, progressMessage.role)
         assertTrue(progress.message in assertIs<ContentItem.InputText>(progressMessage.content.single()).text)
         assertEquals("plan", responses.filterIsInstance<ResponseItem.FunctionCall>().single().callId)
         assertEquals("plan", responses.filterIsInstance<ResponseItem.FunctionCallOutput>().single().callId)
+        // Without a boundary, legacy Repaired treats items as current-segment active work, so ProgressNote is omitted.
+        val noBoundary = listOf(CompactionPoint.Repaired(listOf(progress, fallback)))
+        val activeResponses = ModelHistoryProjection().project(noBoundary)
+        assertEquals(2, activeResponses.size)
+        assertTrue(activeResponses.none { it is ResponseItem.Message })
+        assertEquals("plan", activeResponses.filterIsInstance<ResponseItem.FunctionCall>().single().callId)
+        assertEquals("plan", activeResponses.filterIsInstance<ResponseItem.FunctionCallOutput>().single().callId)
         val rows = listOf(IndexedAgentCommit(2L, window.single()))
         val part = projectGeminiHistory(rows, null).first().getValue("content").jsonArray.single().jsonObject
         assertTrue(progress.message in part.getValue("text").jsonPrimitive.content)
@@ -84,7 +94,7 @@ val requestAndHistoryProjectionTest by testSuite(compartment = { TestCompartment
         assertTrue("3101" !in handoff(3105, 7102L, 12103L, 304))
     }
 
-    test("checkpoint drift refreshes retention without replacing the encrypted result") {
+    test("progress after native coverage stays outside the original prefix, in order and with multiplicity") {
         val storage = InMemoryKodexAgentStorage(testResponsesSettings())
         val (_, turn) = storage.beginTurn()
         val stamp = Instant.parse("2026-12-19T00:00:00Z")
@@ -92,22 +102,23 @@ val requestAndHistoryProjectionTest by testSuite(compartment = { TestCompartment
         val before = storage.getFirstCommitsIn(beforeIdx..beforeIdx).single()
         val checkpoint = CompactionPoint.Native(encryptedContent = "opaque", retainedItems = listOf(before.commit as IndexEvent.NoSteer.ProgressNote))
         storage.appendProgressNoteIfAt(turn.revertClock, turn.turnClock, "second", "control:second", stamp)
+        storage.appendProgressNoteIfAt(turn.revertClock, turn.turnClock, "first", "control:third", stamp)
         val end = storage.commitRetainedView(listOf(checkpoint, Resume()), before.commitIndex, turn.revertClock) { batch, head ->
             storage.commitIfAt(turn.revertClock, turn.turnClock, turn.mainTrackIndex, batch, stamp, replayThrough = head)
         }
-        val result = assertIs<CompactionPoint.Native>(storage.modelWindowAt(end, turn.revertClock).first().commit)
-        assertEquals("opaque", result.encryptedContent)
+        val result = assertIs<CompactionPoint.Pruned>(storage.modelWindowAt(end, turn.revertClock).first().commit)
         assertEquals(
-            listOf(IndexEvent.NoSteer.ProgressNote("first"), IndexEvent.NoSteer.ProgressNote("second")),
-            result.retainedItems.filterIsInstance<IndexEvent.NoSteer.ProgressNote>(),
+            listOf(checkpoint, IndexEvent.NoSteer.ProgressNote("second"), IndexEvent.NoSteer.ProgressNote("first")),
+            result.items,
         )
     }
 
     test("request projection routes replay and continuation to the same thread/window and preserves promptCacheKey overrides") {
         val settings = testResponsesSettings().copy(threadId = "stored-thread", windowNumber = 7)
+        val config = (settings.responsesRunner.providerConfig as Recorded.Current).value
         val metadata = settings.toResponsesMetadata(CodexResponsesRequestKind.Turn, "fallback").toCodexClientMetadata()
-        val incremental = settings.toResponsesApiRequest(emptyList(), metadata, emptyList(), previousResponseId = "prior")
-        val replay = settings.toResponsesApiRequest(emptyList(), metadata, emptyList(), previousResponseId = null)
+        val incremental = settings.toResponsesApiRequest(config, emptyList(), metadata, emptyList(), previousResponseId = "prior")
+        val replay = settings.toResponsesApiRequest(config, emptyList(), metadata, emptyList(), previousResponseId = null)
         assertEquals("prior", incremental.previousResponseId)
         assertNull(replay.previousResponseId)
         assertEquals(incremental.copy(previousResponseId = null), replay)
@@ -117,7 +128,9 @@ val requestAndHistoryProjectionTest by testSuite(compartment = { TestCompartment
         for (override in listOf(null, "", " ", "explicit")) {
             val s = testResponsesSettings(
                 runner = AgentRunnerSettings.Responses(
-                    providerConfig = AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("test")),
+                    providerConfig = Recorded.Current(
+                        LlmConfig.Codex(providerId = "test-provider", model = OpenAiModelId("test"), effort = ReasoningEffort.Medium),
+                    ),
                     promptCacheKey = override,
                 ),
             )
@@ -125,7 +138,8 @@ val requestAndHistoryProjectionTest by testSuite(compartment = { TestCompartment
                 for (window in listOf("0", "1")) {
                     for (kind in listOf("turn", "compaction")) {
                         val cm = CodexResponsesClientMetadata(threadId = thread, turnId = "turn-$window", windowId = "$thread:$window", turnMetadata = kind)
-                        val req = s.toResponsesApiRequest(emptyList(), cm, emptyList(), previousResponseId = null)
+                        val sConfig = (s.responsesRunner.providerConfig as Recorded.Current).value
+                        val req = s.toResponsesApiRequest(sConfig, emptyList(), cm, emptyList(), previousResponseId = null)
                         val encoded = OpenAiJsonCodec.encodeToJsonElement(ResponsesApiRequest.serializer(), req).jsonObject
                         assertEquals(override ?: thread, req.promptCacheKey)
                         assertEquals(JsonPrimitive(override ?: thread), encoded["prompt_cache_key"])
@@ -158,7 +172,7 @@ val requestAndHistoryProjectionTest by testSuite(compartment = { TestCompartment
         val decoded = assertIs<StableSpawnTerminal>(historical.commitType.decodePayloadJson(historical.encodePayloadJson()))
         assertEquals(historical, decoded)
         val spawnProjected = ModelHistoryProjection().project(listOf(decoded))
-        assertEquals("spawn_terminal", assertIs<ResponseItem.FunctionCall>(spawnProjected[0]).name)
+        assertEquals("spawn_script", assertIs<ResponseItem.FunctionCall>(spawnProjected[0]).name)
         assertEquals(historical.callId, assertIs<ResponseItem.FunctionCallOutput>(spawnProjected[1]).callId)
     }
 }

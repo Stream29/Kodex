@@ -10,7 +10,7 @@ internal fun renderAcpHistoryReadInstruction(
 ): String {
     require(upperBoundIndex >= 0) { "History upper bound must be non-negative: $upperBoundIndex" }
     return """
-        SQL v3 uses 18 commit_type families and JSONB payloads. This is a new ACP session for an existing Kodex agent. Before continuing, read its persisted
+        SQL v4 uses 18 commit_type families and JSONB payloads. This is a new ACP session for an existing Kodex agent. Before continuing, read its persisted
         timeline through commit_index <= $upperBoundIndex (generation ${expectedRevertClock.value}) to recover prior decisions, completed work, and unresolved tasks:
 
         ```sh

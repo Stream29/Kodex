@@ -13,8 +13,8 @@ import kotlin.test.assertNull
 
 val userContextBindingTest by testSuite {
     test("the first bound caller survives execution identity changes and restores to unbound") {
-        val caller = UserContext(UserId("caller"), TenantId("t"), TenantRole.Member)
-        val owner = caller.copy(userId = UserId("owner"), role = TenantRole.Owner)
+        val caller = UserContext(UserId("00000000-0000-4000-8000-000000000001"), TenantId("00000000-0000-4000-8000-000000000011"), TenantRole.Member)
+        val owner = caller.copy(userId = UserId("00000000-0000-4000-8000-000000000002"), role = TenantRole.Owner)
         assertFailsWith<IllegalStateException> { originalAgentCaller() }
         withContext(userContextElement(caller)) {
             assertEquals(caller, originalAgentCaller())
@@ -33,8 +33,8 @@ val userContextBindingTest by testSuite {
     }
 
     test("interleaved principals restore their enclosing binding after suspension and failure") {
-        val caller = UserContext(UserId("caller"), TenantId("t"), TenantRole.Owner)
-        val agent = caller.copy(userId = UserId("agent"), role = TenantRole.Member)
+        val caller = UserContext(UserId("00000000-0000-4000-8000-000000000001"), TenantId("00000000-0000-4000-8000-000000000011"), TenantRole.Owner)
+        val agent = caller.copy(userId = UserId("00000000-0000-4000-8000-000000000003"), role = TenantRole.Member)
         assertFailsWith<IllegalStateException> { currentUser() }
         coroutineScope {
             val resume = CompletableDeferred<Unit>()

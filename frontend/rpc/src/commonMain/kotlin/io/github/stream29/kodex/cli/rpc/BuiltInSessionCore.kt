@@ -40,7 +40,6 @@ import io.github.stream29.kodex.rpc.models.AgentTurnError
 import io.github.stream29.kodex.rpc.models.StreamingCursor
 import io.github.stream29.kodex.rpc.models.TurnControlAccepted
 import io.github.stream29.kodex.utils.rpcexception.AgentNotFound
-import io.github.stream29.kodex.utils.rpcexception.CacheNonceMismatch
 import io.github.stream29.kodex.utils.rpcexception.SessionNotFound
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -493,7 +492,7 @@ private val DefaultDerivedRefreshWindow: Duration = 120.milliseconds
 private val HeadCalibrationWait = 500.milliseconds
 
 private fun Throwable.isHeadMismatch(): Boolean = when (this) {
-    is RevertClockMismatchException, is CacheNonceMismatch -> true
+    is RevertClockMismatchException -> true
     is BusinessCallException -> businessErrorCode == BusinessErrorCode.REVERT_CLOCK_MISMATCH
     else -> false
 }

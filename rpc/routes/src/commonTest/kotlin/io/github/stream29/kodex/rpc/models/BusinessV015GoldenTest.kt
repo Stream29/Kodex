@@ -1,6 +1,6 @@
 package io.github.stream29.kodex.rpc.models
 
-import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
+import io.github.stream29.kodex.tool.spawnterminal.ScriptRunRef
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwaitRecord
@@ -12,6 +12,7 @@ import io.github.stream29.kodex.agentstorage.contract.TimelineHead
 import io.github.stream29.kodex.agentstorage.contract.TurnClock
 import io.github.stream29.kodex.agentturn.contract.ControlsSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.AwaitTimeoutAnchor
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ResumeReason
 import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
@@ -44,17 +45,34 @@ import kotlin.time.Instant
 class BusinessV015GoldenTest {
     @Test
     fun expectedSubjectPreservesUtf8AndFieldBoundaries() {
-        val tenant = TenantId("a:b")
-        assertEquals("4:YQ==8:8J-MkA==4:YTpi", encodeExpectedSubject("a", UserId("🌐"), tenant))
+        val user = UserId("00000000-0000-4000-8000-000000000001")
+        val otherUser = UserId("00000000-0000-4000-8000-000000000002")
+        val tenant = TenantId("00000000-0000-4000-8000-000000000011")
+        assertEquals(
+            "8:YTrwn4yQ48:MDAwMDAwMDAtMDAwMC00MDAwLTgwMDAtMDAwMDAwMDAwMDAx48:MDAwMDAwMDAtMDAwMC00MDAwLTgwMDAtMDAwMDAwMDAwMDEx",
+            encodeExpectedSubject("a:🌐", user, tenant),
+        )
         assertNotEquals(
-            encodeExpectedSubject("a:b", UserId("c"), tenant),
-            encodeExpectedSubject("a", UserId("b:c"), tenant),
+            encodeExpectedSubject("a:b", user, tenant),
+            encodeExpectedSubject("a", user, tenant),
+        )
+        assertNotEquals(
+            encodeExpectedSubject("a:${user.value}", otherUser, tenant),
+            encodeExpectedSubject("a:${otherUser.value}", user, tenant),
+        )
+        assertNotEquals(
+            encodeExpectedSubject("48:MDAwMDAwMDAtMDAwMC00MDAwLTgwMDAtMDAwMDAwMDAwMDAx", otherUser, tenant),
+            encodeExpectedSubject("a", user, tenant),
+        )
+        assertNotEquals(
+            encodeExpectedSubject("a", user, tenant),
+            encodeExpectedSubject("a", otherUser, tenant),
         )
     }
 
-    private val patch = SharedSettingsPatch(defaultEnvironment = SettingChoice.Unset, gitRoot = SettingChoice.Set(false))
+    private val patch = SharedSettingsPatch(defaultWorkspace = SettingChoice.Unset, gitRoot = SettingChoice.Set(false))
     private val patchWire = """{
-            "newLineKey":{"type":"default"},"defaultEnvironment":{"type":"unset"},
+            "newLineKey":{"type":"default"},"defaultWorkspace":{"type":"unset"},
             "defaultRunner":{"type":"default"},"sessionTitle":{"type":"default"},
             "webSearchProvider":{"type":"default"},"imageProvider":{"type":"default"},
             "environmentAgentsHome":{"type":"default"},"gitRoot":{"type":"set","value":false}
@@ -64,13 +82,42 @@ class BusinessV015GoldenTest {
     fun layerRevisionsAreDecimalStringsAndDirectoryListsCannotCrossLayers() {
         val user = CompareAndSetUserSettingsRequest.serializer()
         val tenant = CompareAndSetTenantSettingsRequest.serializer()
-        val userWire = """{"expectedRevision":"9223372036854775807","patch":$patchWire,"rejectedTenantContextDirs":["/t"],"userCustomContextDirs":["/u"]}"""
-        val tenantWire = """{"expectedRevision":"0","patch":$patchWire,"tenantContextDirs":["/t"]}"""
-        golden(user, CompareAndSetUserSettingsRequest(Long.MAX_VALUE, patch, listOf("/t"), listOf("/u")), userWire)
-        golden(tenant, CompareAndSetTenantSettingsRequest(0, patch, listOf("/t")), tenantWire)
+        val workspace = AgentCwd("env-w", "/work ")
+        val workspacePatch = patch.copy(defaultWorkspace = SettingChoice.Set(workspace))
+        val workspacePatchWire = patchWire.replace(
+            """"defaultWorkspace":{"type":"unset"}""",
+            """"defaultWorkspace":{"type":"set","value":{"environmentId":"env-w","path":"/work "}}""",
+        )
+        val tenantDir = AgentCwd("env-t", "/t")
+        val tenantHome = AgentCwd("env-t", "~/work")
+        val userDir = AgentCwd("env-u", "/u ")
+        val userWire = """{"expectedRevision":"9223372036854775807","patch":$workspacePatchWire,"rejectedTenantContextDirs":[{"environmentId":"env-t","path":"/t"}],"userCustomContextDirs":[{"environmentId":"env-u","path":"/u "}]}"""
+        val tenantWire = """{"expectedRevision":"0","patch":$patchWire,"tenantContextDirs":[{"environmentId":"env-t","path":"/t"},{"environmentId":"env-t","path":"~/work"}]}"""
+        golden(user, CompareAndSetUserSettingsRequest(Long.MAX_VALUE, workspacePatch, listOf(tenantDir), listOf(userDir)), userWire)
+        golden(tenant, CompareAndSetTenantSettingsRequest(0, patch, listOf(tenantDir, tenantHome)), tenantWire)
         assertFailsWith<IllegalArgumentException> { BusinessJson.decode(user, tenantWire) }
         assertFailsWith<IllegalArgumentException> { BusinessJson.decode(tenant, userWire) }
         assertFailsWith<IllegalArgumentException> { BusinessJson.decode(tenant, tenantWire.replace("\"0\"", "0")) }
+        assertFailsWith<IllegalArgumentException> {
+            BusinessJson.decode(tenant, tenantWire.replace("""[{"environmentId":"env-t","path":"/t"},{"environmentId":"env-t","path":"~/work"}]""", """["/t"]"""))
+        }
+        assertFailsWith<IllegalArgumentException> {
+            BusinessJson.decode(tenant, tenantWire.replace("defaultWorkspace", "defaultEnvironment"))
+        }
+        for (invalidPath in listOf("   ", "/a\\u0000b", "relative/dir")) {
+            assertFailsWith<IllegalArgumentException>(invalidPath) {
+                BusinessJson.decode(
+                    user,
+                    """{"expectedRevision":"0","patch":$patchWire,"rejectedTenantContextDirs":[],"userCustomContextDirs":[{"environmentId":"env-u","path":"$invalidPath"}]}""",
+                )
+            }
+            assertFailsWith<IllegalArgumentException>(invalidPath) {
+                BusinessJson.decode(
+                    tenant,
+                    """{"expectedRevision":"0","patch":$patchWire,"tenantContextDirs":[{"environmentId":"env-t","path":"$invalidPath"}]}""",
+                )
+            }
+        }
     }
 
     @Test
@@ -78,15 +125,18 @@ class BusinessV015GoldenTest {
         val serializer = SharedSettingsSnapshot.serializer()
         val snapshot = SharedSettingsSnapshot(
             userPatch = patch, tenantPatch = patch.copy(gitRoot = SettingChoice.Set(true)),
-            tenantContextDirs = listOf("/t"), rejectedTenantContextDirs = listOf("/gone", "/t"),
-            userCustomContextDirs = listOf("/目录", "/\""), userRevision = Long.MAX_VALUE,
+            tenantContextDirs = listOf(AgentCwd("env-a", "/t"), AgentCwd("env-b", "/t")),
+            rejectedTenantContextDirs = listOf(AgentCwd("env-t", "/gone"), AgentCwd("env-a", "/t")),
+            userCustomContextDirs = listOf(AgentCwd("env-u", "/目录"), AgentCwd("env-u", "/\""), AgentCwd("env-u", "/dir ")),
+            userRevision = Long.MAX_VALUE,
             tenantRevision = 9_007_199_254_740_993_001L,
         )
         val tenantWire = patchWire.replace("false", "true")
         val wire = """{
             "userPatch":$patchWire,"tenantPatch":$tenantWire,
-            "tenantContextDirs":["/t"],"rejectedTenantContextDirs":["/gone","/t"],
-            "userCustomContextDirs":["/目录","/\""],
+            "tenantContextDirs":[{"environmentId":"env-a","path":"/t"},{"environmentId":"env-b","path":"/t"}],
+            "rejectedTenantContextDirs":[{"environmentId":"env-t","path":"/gone"},{"environmentId":"env-a","path":"/t"}],
+            "userCustomContextDirs":[{"environmentId":"env-u","path":"/目录"},{"environmentId":"env-u","path":"/\""},{"environmentId":"env-u","path":"/dir "}],
             "userRevision":"9223372036854775807","tenantRevision":"9007199254740993001"
         }"""
         golden(serializer, snapshot, wire)
@@ -121,12 +171,12 @@ class BusinessV015GoldenTest {
         golden(
             ControlsSnapshot.serializer(),
             ControlsSnapshot(4, listOf(TurnControl.Compact("cmd-1", clock, resume = false))),
-            """{"version":"4","commands":[{"type":"compact","commandId":"cmd-1","targetEpoch":"9007199254740993","resume":false,"traceparent":null,"enqueuedAtEpochMs":null}]}""",
+            """{"version":"4","commands":[{"type":"compact","commandId":"cmd-1","targetRevertClock":"9007199254740993","resume":false,"traceparent":null,"enqueuedAtEpochMs":null}]}""",
         )
         golden(TurnControlAccepted.serializer(), TurnControlAccepted("cmd-2"), """{"commandId":"cmd-2"}""")
         golden(
             TurnControlRequests.RevertTo.serializer(), TurnControlRequests.RevertTo("cmd-3", clock, 2, resume = false),
-            """{"commandId":"cmd-3","targetEpoch":"9007199254740993","untilExclusive":"2","resume":false}""",
+            """{"commandId":"cmd-3","targetRevertClock":"9007199254740993","untilExclusive":"2","resume":false}""",
         )
     }
 
@@ -144,17 +194,23 @@ class BusinessV015GoldenTest {
                 ),
             ),
             """{"version":"4","commands":[""" +
-                """{"type":"await_timeout","commandId":"timeout-1","targetEpoch":"7","anchor":{"type":"builtin","revertClock":"7","callId":"await-1"},"traceparent":null,"enqueuedAtEpochMs":"123"},""" +
-                """{"type":"resume","commandId":"resume-1","targetEpoch":"7","interruptedAtIndex":null,"reason":"Handoff","traceparent":null,"enqueuedAtEpochMs":null},""" +
-                """{"type":"progress_note","commandId":"note-1","targetEpoch":"7","message":"tests passed","traceparent":null,"enqueuedAtEpochMs":null}]}""",
+                """{"type":"await_timeout","commandId":"timeout-1","targetRevertClock":"7","anchor":{"type":"builtin","revertClock":"7","callId":"await-1"},"traceparent":null,"enqueuedAtEpochMs":"123"},""" +
+                """{"type":"resume","commandId":"resume-1","targetRevertClock":"7","interruptedAtIndex":null,"reason":"Handoff","traceparent":null,"enqueuedAtEpochMs":null},""" +
+                """{"type":"progress_note","commandId":"note-1","targetRevertClock":"7","message":"tests passed","traceparent":null,"enqueuedAtEpochMs":null}]}""",
         )
+        assertFailsWith<IllegalArgumentException> {
+            BusinessJson.decode(
+                ControlsSnapshot.serializer(),
+                """{"version":"4","commands":[{"type":"auto_compaction_token_limit","commandId":"old","targetRevertClock":"7","limit":"120000"}]}""",
+            )
+        }
     }
 
     @Test
     fun orderedContentUsesOneCursorForAllDeltaKinds() {
         val ser = StreamingContentFrame.serializer()
         val cursor = StreamingCursor(RevertClock(7), TurnClock(6), "flow-1", 9_007_199_254_740_993uL)
-        val cursorJson = """{"epoch":"7","turnClock":"6","flowId":"flow-1","offset":"9007199254740993"}"""
+        val cursorJson = """{"revertClock":"7","turnClock":"6","flowId":"flow-1","offset":"9007199254740993"}"""
         golden(
             ser, StreamingContentFrame.Snapshot(cursor),
             """{"type":"snapshot","cursor":$cursorJson}""",
@@ -203,7 +259,7 @@ class BusinessV015GoldenTest {
         golden(
             ser,
             maxFinished,
-            """{"type":"finished","cursor":{"epoch":"7","turnClock":"6","flowId":"flow-1","offset":"${ULong.MAX_VALUE}"},"commitIndex":"1","sealedThrough":"1"}""",
+            """{"type":"finished","cursor":{"revertClock":"7","turnClock":"6","flowId":"flow-1","offset":"${ULong.MAX_VALUE}"},"commitIndex":"1","sealedThrough":"1"}""",
         )
         assertFailsWith<IllegalArgumentException> { StreamingContentFrame.Finished(cursor, 0L, 1L) }
         assertFailsWith<IllegalArgumentException> { StreamingContentFrame.Finished(cursor, 5L, 4L) }
@@ -232,7 +288,7 @@ class BusinessV015GoldenTest {
                     shell = null,
                     maxOutputTokens = 12_345,
                 ),
-                terminalId = EnvironmentTerminalRef("AAAAAAAAAAAAAAAAAAAAAA"),
+                terminalId = ScriptRunRef("AAAAAAAAAAAAAAAAAAAAAA"),
                 startedAt = startedAt,
                 timeoutAt = timeoutAt,
             ),

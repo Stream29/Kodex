@@ -2,27 +2,33 @@ package io.github.stream29.kodex.provider.llm.acp
 
 import io.github.stream29.kodex.provider.llm.ContinuationObligation
 import io.github.stream29.kodex.provider.llm.ProviderTurn
+import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AssistantMessage
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionAcpState
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionPoint
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionWindowState
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Continuation
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexEvent
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Recorded
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Resume
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ResumeReason
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAcpToolCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableReasoning
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableRetry
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTerminalExitedEvent
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableScriptRunExitedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Work
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.TurnClock
+import io.github.stream29.kodex.agentstorage.contract.ext.ModelWindow
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.ResponseItem
 import kotlin.test.Test
@@ -130,7 +136,7 @@ class AcpRecoveryModelTest {
         //    Recovery, cursors, invalidation (hot->cold), settings, retired tools, notes, logs do NOT.
         val boundaryCommits: List<AgentCommit> = listOf(
             StableUserMessage(listOf(ContentItem.InputText("hi"))),
-            StableTerminalExitedEvent(1, "cmd", "echo 1", 0),
+            StableScriptRunExitedEvent(1, "cmd", "echo 1", 0),
             Work.Event.AwaitTimedOut(eventIds = emptyList()),
             CompactionPoint.Summary("summary"),
             Resume(ResumeReason.UserRequest),
@@ -144,7 +150,7 @@ class AcpRecoveryModelTest {
             Resume(ResumeReason.Recovery),
             Continuation.Acp("c", AgentCwd("e", "/w"), "ext", 5L),
             Continuation.Invalid("external_session_missing", 5L),
-            KodexAgentSettings(cwd = AgentCwd("e", "/w"), runner = AgentRunnerSettings.Acp(AgentProviderConfig.Acp("c"))),
+            KodexAgentSettings(cwd = AgentCwd("e", "/w"), runner = AgentRunnerSettings.Acp(Recorded.Current(LlmConfig.Acp("c", emptyMap())))),
             StableAcpToolCall("t1", "tool", status = "failed"),
             IndexEvent.NoSteer.ProgressNote("note"),
             AssistantMessage.Commentary(listOf(ContentItem.OutputText("partial"))),
@@ -357,5 +363,88 @@ class AcpRecoveryModelTest {
             ),
         )
         assertNull(buildBusinessParts(emptyList(), ProviderTurn()))
+    }
+
+    @Test
+    fun continuationReducerIsAssociativeAcrossCompactionsAndLegacyCheckpointsStayConservative() {
+        val cwd = AgentCwd("env-1", "/repo")
+        val settings = KodexAgentSettings(cwd = cwd, runner = AgentRunnerSettings.Acp(Recorded.Current(LlmConfig.Acp("c", emptyMap()))))
+        val askSet = setOf(AskId(11L))
+        val handover = Continuation.Acp("c", cwd, "ext-1", lastDispatchedCommitIndex = 5L, waitingForAskIds = askSet)
+        val dispatch = Continuation.Acp("c", cwd, "ext-1", lastDispatchedCommitIndex = 5L, waitingForAskIds = emptySet())
+
+        // 1. Handover -> compact #1 -> Recovery -> compact #2 matches uncompacted reduction.
+        val uncompacted = reduceAcpContinuationState(
+            ModelWindow(
+                checkpoint = null,
+                suffix = listOf(
+                    IndexedAgentCommit(6L, handover),
+                    IndexedAgentCommit(7L, Resume(ResumeReason.Recovery)),
+                ),
+            ),
+            settings,
+        )!!
+        assertEquals(CompactionAcpState.Origin.Handover, uncompacted.origin)
+        assertFalse(uncompacted.explicitResumeAfterOrigin)
+        assertEquals(askSet, uncompacted.waitingForAskIds)
+        assertEquals(Resume(ResumeReason.Recovery), uncompacted.unconsumedResume)
+
+        val c1 = CompactionPoint.Summary(
+            summary = "c1",
+            windowState = CompactionWindowState(v = 1, acp = uncompacted.toCompactionAcpState()),
+        )
+        val afterC1 = reduceAcpContinuationState(
+            ModelWindow(
+                checkpoint = IndexedAgentCommit(8L, c1, partIndex = 0),
+                suffix = listOf(
+                    IndexedAgentCommit(8L, settings, partIndex = 1),
+                    IndexedAgentCommit(8L, handover, partIndex = 2),
+                ),
+            ),
+            settings,
+        )!!
+        assertEquals(uncompacted.toCompactionAcpState(), afterC1.toCompactionAcpState())
+
+        val c2 = CompactionPoint.Summary(
+            summary = "c2",
+            windowState = CompactionWindowState(v = 1, acp = afterC1.toCompactionAcpState()),
+        )
+        val afterC2 = reduceAcpContinuationState(
+            ModelWindow(
+                checkpoint = IndexedAgentCommit(9L, c2, partIndex = 0),
+                suffix = listOf(
+                    IndexedAgentCommit(9L, handover, partIndex = 1),
+                    IndexedAgentCommit(10L, Resume(ResumeReason.UserRequest), partIndex = 0),
+                ),
+            ),
+            settings,
+        )!!
+        assertTrue(afterC2.explicitResumeAfterOrigin)
+        assertEquals(Resume(ResumeReason.UserRequest), afterC2.unconsumedResume)
+
+        // 2. Steer after handover flips inputAfterOrigin to true across compaction.
+        val withSteer = reduceAcpContinuationState(
+            ModelWindow(
+                checkpoint = IndexedAgentCommit(9L, c2, partIndex = 0),
+                suffix = listOf(
+                    IndexedAgentCommit(9L, handover, partIndex = 1),
+                    IndexedAgentCommit(10L, StableUserMessage(listOf(ContentItem.InputText("new"))), partIndex = 0),
+                ),
+            ),
+            settings,
+        )!!
+        assertTrue(withSteer.inputAfterOrigin)
+
+        // 3. Legacy checkpoint without window_state.acp never assumes an open copied dispatch terminated.
+        val legacy = CompactionPoint.Summary(summary = "legacy")
+        val legacyState = reduceAcpContinuationState(
+            ModelWindow(
+                checkpoint = IndexedAgentCommit(8L, legacy, partIndex = 0),
+                suffix = listOf(IndexedAgentCommit(8L, dispatch, partIndex = 1)),
+            ),
+            settings,
+        )!!
+        assertEquals(CompactionAcpState.Origin.Unknown, legacyState.origin)
+        assertFalse(legacyState.terminated)
     }
 }

@@ -3,19 +3,28 @@ package io.github.stream29.kodex.agentcontext.prefix.impl
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentcontext.contract.AgentContextSourceSettings
+import io.github.stream29.kodex.agentcontext.contract.MaxContextDocuments
+import io.github.stream29.kodex.agentcontext.contract.MaxEncodedContextDocumentsBytes
 import io.github.stream29.kodex.agentcontext.contract.RemoteContextDocument
+import io.github.stream29.kodex.agentcontext.contract.mergeContextDocuments
 import io.github.stream29.kodex.agentcontext.prefix.agentsmd.contract.AgentsMdInstruction
 import io.github.stream29.kodex.agentcontext.prefix.agentsmd.contract.ProjectInstructionBudget
 import io.github.stream29.kodex.agentcontext.prefix.agentsmd.contract.ProjectInstructionMaxBytes
 import io.github.stream29.kodex.agentcontext.prefix.agentsmd.contract.consumeProjectInstruction
+import io.github.stream29.kodex.agentcontext.prefix.skill.contract.AvailableSkill
+import io.github.stream29.kodex.agentcontext.prefix.skill.contract.SkillScope
+import io.github.stream29.kodex.agentcontext.prefix.skill.contract.SkillSource
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmConfig
+import io.github.stream29.kodex.env.protocol.EnvironmentControlJson
 import io.github.stream29.kodex.openai.OpenAiModelId
+import io.github.stream29.kodex.openai.ReasoningEffort
 import io.github.stream29.kodex.utils.testmodeldsl.propertySuite
 import kotlinx.io.files.Path
+import kotlinx.serialization.builtins.ListSerializer
 import kotlin.random.Random
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -159,7 +168,280 @@ val agentContextPrefixResolverTest by testSuite(compartment = { TestCompartment.
         assertEquals(winners.mapValues { Path(documents[it.value].path) }, resolved.associate { it.name to it.path })
         assertEquals(winners.mapValues { "definition ${it.value}" }, resolved.associate { it.name to it.description })
     }
+
+    test("context source models enforce customRootIndex invariants") {
+        assertFailsWith<IllegalArgumentException> {
+            RemoteContextDocument("/a/AGENTS.md", "user", "agents_md", "x", customRootIndex = -1)
+        }
+        assertFailsWith<IllegalArgumentException> {
+            RemoteContextDocument("/a/AGENTS.md", "project", "agents_md", "x", customRootIndex = 0)
+        }
+        assertFailsWith<IllegalArgumentException> {
+            AgentsMdInstruction(Path("/a/AGENTS.md"), "x", customRootIndex = -1)
+        }
+        assertFailsWith<IllegalArgumentException> {
+            AvailableSkill(
+                name = "s",
+                description = "d",
+                path = Path("/a/skills/s/SKILL.md"),
+                source = SkillSource("env-a", SkillScope.User, Path("/a")),
+                customRootIndex = -1,
+            )
+        }
+        assertFailsWith<IllegalArgumentException> {
+            AvailableSkill(
+                name = "s",
+                description = "d",
+                path = Path("/a/skills/s/SKILL.md"),
+                source = SkillSource("env-a", SkillScope.Repo, Path("/a")),
+                customRootIndex = 0,
+            )
+        }
+    }
+
+    test("mergeContextDocuments orders groups canonically and preserves non-custom order") {
+        val builtInInst1 = RemoteContextDocument("/home/z/AGENTS.md", "user", "agents_md", "u1", "env-h", "host")
+        val builtInInst2 = RemoteContextDocument("/home/a/AGENTS.md", "user", "agents_override_md", "u2", "env-h", "host")
+        val customInst0 = RemoteContextDocument("/z/AGENTS.md", "user", "agents_md", "c0", "env-a", "A", customRootIndex = 0)
+        val customInst1 = RemoteContextDocument("/m/AGENTS.md", "user", "agents_md", "c1", "env-b", "B", customRootIndex = 1)
+        val customInst2 = RemoteContextDocument("/a/AGENTS.md", "user", "agents_md", "c2", "env-a", "A", customRootIndex = 2)
+        val projectInst1 = RemoteContextDocument("/repo/z/AGENTS.md", "project", "agents_md", "p1", "env-h", "host")
+        val projectInst2 = RemoteContextDocument("/repo/a/AGENTS.md", "project", "agents_override_md", "p2", "env-h", "host")
+        val builtInSkill1 = RemoteContextDocument("/home/z/skills/s/SKILL.md", "user", "skill", "bs1", "env-h", "host")
+        val builtInSkill2 = RemoteContextDocument("/home/a/skills/s/SKILL.md", "user", "skill", "bs2", "env-h", "host")
+        val customSkill0 = RemoteContextDocument("/z/skills/s/SKILL.md", "user", "skill", "cs0", "env-a", "A", customRootIndex = 0)
+        val customSkill1a = RemoteContextDocument("/m/skills/a/SKILL.md", "user", "skill", "cs1a", "env-b", "B", customRootIndex = 1)
+        val customSkill1z = RemoteContextDocument("/m/skills/z/SKILL.md", "user", "skill", "cs1z", "env-b", "B", customRootIndex = 1)
+        val customSkill2 = RemoteContextDocument("/a/skills/s/SKILL.md", "user", "skill", "cs2", "env-a", "A", customRootIndex = 2)
+        val projectSkill1 = RemoteContextDocument("/repo/z/skills/s/SKILL.md", "project", "skill", "ps1", "env-h", "host")
+        val projectSkill2 = RemoteContextDocument("/repo/a/skills/s/SKILL.md", "project", "skill", "ps2", "env-h", "host")
+
+        val current = listOf(
+            projectSkill1, builtInSkill1, customSkill2, customSkill1z, projectInst1, customInst2, builtInInst1, customInst0,
+        )
+        val incoming = listOf(
+            projectSkill2, builtInSkill2, customSkill0, customSkill1a, projectInst2, builtInInst2, customInst1,
+        )
+        val expected = listOf(
+            builtInInst1, builtInInst2,
+            customInst0, customInst1, customInst2,
+            projectInst1, projectInst2,
+            builtInSkill1, builtInSkill2,
+            customSkill0, customSkill1a, customSkill1z, customSkill2,
+            projectSkill1, projectSkill2,
+        )
+        assertEquals(expected, mergeContextDocuments(current, incoming))
+    }
+
+    test("mergeContextDocuments enforces file count and encoded byte prefix bounds") {
+        val many = List(MaxContextDocuments + 10) { index ->
+            RemoteContextDocument(
+                path = "/u/$index/skills/s/SKILL.md",
+                scope = "user",
+                kind = "skill",
+                content = "d$index",
+            )
+        }
+        val singleBatchCountTrimmed = mergeContextDocuments(emptyList(), many)
+        assertEquals(MaxContextDocuments, singleBatchCountTrimmed.size)
+        assertEquals(many.take(MaxContextDocuments), singleBatchCountTrimmed)
+
+        val priorityInstruction = RemoteContextDocument("/u/AGENTS.md", "user", "agents_md", "keep")
+        val displacedTail = mergeContextDocuments(many.take(MaxContextDocuments), listOf(priorityInstruction))
+        assertEquals(MaxContextDocuments, displacedTail.size)
+        assertEquals(priorityInstruction, displacedTail.first())
+        assertEquals(many.take(MaxContextDocuments - 1), displacedTail.drop(1))
+
+        val chunk = "a".repeat(240 * 1024)
+        val nineInstructions = List(9) { index ->
+            RemoteContextDocument(
+                path = "/c/$index/AGENTS.md",
+                scope = "user",
+                kind = "agents_md",
+                content = chunk,
+                environmentId = "env-a",
+                environmentName = "alpha",
+                customRootIndex = index,
+            )
+        }
+        val trailingSmallSkill = RemoteContextDocument(
+            path = "/c/99/skills/s/SKILL.md",
+            scope = "user",
+            kind = "skill",
+            content = "x",
+            environmentId = "env-b",
+            environmentName = "beta",
+            customRootIndex = 99,
+        )
+        val firstEight = nineInstructions.take(8)
+        val mergedEight = mergeContextDocuments(emptyList(), nineInstructions + trailingSmallSkill)
+        assertEquals(firstEight, mergedEight)
+        assertTrue(encodedContextListBytes(mergedEight) <= MaxEncodedContextDocumentsBytes)
+
+        val probe = RemoteContextDocument(
+            path = "/c/8/AGENTS.md",
+            scope = "user",
+            kind = "agents_md",
+            content = "",
+            environmentId = "env-a",
+            environmentName = "alpha",
+            customRootIndex = 8,
+        )
+        val emptyProbeBytes = EnvironmentControlJson.encodeToString(RemoteContextDocument.serializer(), probe).encodeToByteArray().size
+        val fillerSize = MaxEncodedContextDocumentsBytes - encodedContextListBytes(firstEight) - 1 - emptyProbeBytes
+        assertTrue(fillerSize > 0)
+        val exactFit = probe.copy(content = "a".repeat(fillerSize))
+        val oneByteOver = probe.copy(content = "a".repeat(fillerSize + 1))
+
+        val exactMerged = mergeContextDocuments(firstEight, listOf(exactFit, trailingSmallSkill))
+        assertEquals(firstEight + exactFit, exactMerged)
+        assertEquals(MaxEncodedContextDocumentsBytes, encodedContextListBytes(exactMerged))
+
+        val overMerged = mergeContextDocuments(firstEight, listOf(oneByteOver, trailingSmallSkill))
+        assertEquals(firstEight, overMerged)
+        assertTrue(encodedContextListBytes(overMerged) <= MaxEncodedContextDocumentsBytes)
+
+        val folded = (listOf(firstEight.take(3), firstEight.drop(3), listOf(oneByteOver, trailingSmallSkill)))
+            .fold(emptyList<RemoteContextDocument>(), ::mergeContextDocuments)
+        assertEquals(overMerged, folded)
+    }
+
+    test("resolver preserves structured origins and picks A:/a over B:/m and A:/z") {
+        val docs = listOf(
+            RemoteContextDocument(
+                path = "/a/skills/shared/SKILL.md",
+                scope = "user",
+                kind = "skill",
+                content = "---\nname: shared\ndescription: from A:/a\n---",
+                environmentId = "env-a",
+                environmentName = "alpha",
+                customRootIndex = 2,
+            ),
+            RemoteContextDocument(
+                path = "/z/skills/shared/SKILL.md",
+                scope = "user",
+                kind = "skill",
+                content = "---\nname: shared\ndescription: from A:/z\n---",
+                environmentId = "env-a",
+                environmentName = "alpha",
+                customRootIndex = 0,
+            ),
+            RemoteContextDocument(
+                path = "/m/skills/shared/SKILL.md",
+                scope = "user",
+                kind = "skill",
+                content = "---\nname: shared\ndescription: from B:/m\n---",
+                environmentId = "env-b",
+                environmentName = null,
+                customRootIndex = 1,
+            ),
+            RemoteContextDocument(
+                path = "/m/z/skills/same-root/SKILL.md",
+                scope = "user",
+                kind = "skill",
+                content = "---\nname: same-root\ndescription: from B:/m/z\n---",
+                environmentId = "env-b",
+                environmentName = null,
+                customRootIndex = 1,
+            ),
+            RemoteContextDocument(
+                path = "/m/a/skills/same-root/SKILL.md",
+                scope = "user",
+                kind = "skill",
+                content = "---\nname: same-root\ndescription: from B:/m/a\n---",
+                environmentId = "env-b",
+                environmentName = null,
+                customRootIndex = 1,
+            ),
+            RemoteContextDocument(
+                path = "/repo/skills/repo-wins/SKILL.md",
+                scope = "project",
+                kind = "skill",
+                content = "---\nname: repo-wins\ndescription: from repo\n---",
+                environmentId = "env-h",
+                environmentName = "host",
+                customRootIndex = null,
+            ),
+            RemoteContextDocument(
+                path = "/a/skills/repo-wins/SKILL.md",
+                scope = "user",
+                kind = "skill",
+                content = "---\nname: repo-wins\ndescription: from A:/a\n---",
+                environmentId = "env-a",
+                environmentName = "alpha",
+                customRootIndex = 2,
+            ),
+            RemoteContextDocument(
+                path = "/m/AGENTS.md",
+                scope = "user",
+                kind = "agents_md",
+                content = "from B",
+                environmentId = "env-b",
+                environmentName = null,
+                customRootIndex = 1,
+            ),
+            RemoteContextDocument(
+                path = "/home/AGENTS.md",
+                scope = "user",
+                kind = "agents_md",
+                content = "from home",
+                environmentId = "env-h",
+                environmentName = "host",
+                customRootIndex = null,
+            ),
+            RemoteContextDocument(
+                path = "/repo/AGENTS.md",
+                scope = "project",
+                kind = "agents_md",
+                content = "from repo",
+                environmentId = "env-h",
+                environmentName = "host",
+                customRootIndex = null,
+            ),
+        )
+        val prefix = resolveDocuments(docs)
+        assertEquals(
+            listOf(
+                AgentsMdInstruction(Path("/home/AGENTS.md"), "from home", "env-h", "host", null),
+                AgentsMdInstruction(Path("/m/AGENTS.md"), "from B", "env-b", null, 1),
+                AgentsMdInstruction(Path("/repo/AGENTS.md"), "from repo", "env-h", "host", null),
+            ),
+            prefix.agentMd,
+        )
+        assertEquals(3, prefix.availableSkills.size)
+        val byName = prefix.availableSkills.associateBy { it.name }
+        val shared = byName.getValue("shared")
+        assertEquals("from A:/a", shared.description)
+        assertEquals(Path("/a/skills/shared/SKILL.md"), shared.path)
+        assertEquals("env-a", shared.source.authorityId)
+        assertEquals("env-a", shared.environmentId)
+        assertEquals("alpha", shared.environmentName)
+        assertEquals(2, shared.customRootIndex)
+
+        val sameRoot = byName.getValue("same-root")
+        assertEquals("from B:/m/z", sameRoot.description)
+        assertEquals(Path("/m/z/skills/same-root/SKILL.md"), sameRoot.path)
+        assertEquals("env-b", sameRoot.source.authorityId)
+        assertEquals("env-b", sameRoot.environmentId)
+        assertNull(sameRoot.environmentName)
+        assertEquals(1, sameRoot.customRootIndex)
+
+        val repoWins = byName.getValue("repo-wins")
+        assertEquals("from repo", repoWins.description)
+        assertEquals(SkillScope.Repo, repoWins.source.scope)
+        assertEquals(Path("/repo/skills/repo-wins/SKILL.md"), repoWins.path)
+        assertEquals("env-h", repoWins.source.authorityId)
+        assertEquals("env-h", repoWins.environmentId)
+        assertEquals("host", repoWins.environmentName)
+        assertNull(repoWins.customRootIndex)
+    }
 }
+
+private fun encodedContextListBytes(documents: List<RemoteContextDocument>): Int =
+    EnvironmentControlJson.encodeToString(
+        ListSerializer(RemoteContextDocument.serializer()),
+        documents,
+    ).encodeToByteArray().size
 
 private const val ProjectBudget = 32 * 1024
 
@@ -273,5 +555,5 @@ private suspend fun resolveDocuments(documents: List<RemoteContextDocument>) =
 
 private fun settings(path: String = ".") = KodexAgentSettings(
     cwd = AgentCwd("test-env", path),
-    runner = AgentRunnerSettings.fresh(AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("model"))),
+    runner = AgentRunnerSettings.fresh(LlmConfig.Codex(providerId = "test-provider", model = OpenAiModelId("model"), effort = ReasoningEffort.Medium)),
 )

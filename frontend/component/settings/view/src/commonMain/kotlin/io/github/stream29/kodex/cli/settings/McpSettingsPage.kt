@@ -4,10 +4,10 @@ import androidx.compose.runtime.*
 import io.github.stream29.kodex.app.mcpsettings.*
 import io.github.stream29.kodex.app.settings.contract.McpServerSettingsState
 import io.github.stream29.kodex.app.settings.contract.McpServerSettingsStatus
-import io.github.stream29.kodex.app.settings.contract.SettingsTransferTarget
 import io.github.stream29.kodex.frontend.component.widgets.ui.*
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.mcp.contract.*
+import io.github.stream29.kodex.rpc.contract.http.ResourceRef
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.StateFlow
 
@@ -313,16 +313,18 @@ private fun McpDetailPageContent(
                     autoFocus = false,
                     role = UiActionRole.Normal,
                 )
-                transferAction?.labelFor(server.owner)?.let { transferLabel ->
-                    renderer.Action(
-                        label = transferLabel,
-                        onClick = {
-                            transferAction.request(server.serverName, SettingsTransferTarget.McpServer(server.serverName), server.owner)
-                        },
-                        enabled = !isPending,
-                        autoFocus = false,
-                        role = UiActionRole.Secondary,
-                    )
+                server.serverId?.takeIf(String::isNotBlank)?.let { serverId ->
+                    transferAction?.labelFor(server.owner)?.let { transferLabel ->
+                        renderer.Action(
+                            label = transferLabel,
+                            onClick = {
+                                transferAction.request(server.serverName, ResourceRef.McpServerById(serverId), server.owner)
+                            },
+                            enabled = !isPending,
+                            autoFocus = false,
+                            role = UiActionRole.Secondary,
+                        )
+                    }
                 }
                 renderer.Action(
                     label = "Delete",

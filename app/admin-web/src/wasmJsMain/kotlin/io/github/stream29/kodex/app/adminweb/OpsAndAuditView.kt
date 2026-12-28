@@ -143,8 +143,16 @@ private fun EnvironmentsSection(
                 Text("包含已吊销", style = MaterialTheme.typography.bodySmall)
             }
             Button(onClick = {
-                appliedTenant = tenantInput.trim().takeIf(String::isNotEmpty)?.let(::TenantId)
-                appliedUser = userInput.trim().takeIf(String::isNotEmpty)?.let(::UserId)
+                val parsedTenant = parseOptionalTenantIdInput(tenantInput).getOrElse {
+                    onFeedback("租户 ID 须为 36 位小写规范 UUID。", true)
+                    return@Button
+                }
+                val parsedUser = parseOptionalUserIdInput(userInput).getOrElse {
+                    onFeedback("用户 ID 须为 36 位小写规范 UUID。", true)
+                    return@Button
+                }
+                appliedTenant = parsedTenant
+                appliedUser = parsedUser
                 offset = 0
                 reloadTick++
             }) { Text("筛选") }
@@ -282,8 +290,16 @@ private fun DeviceTokensSection(
                 Text("包含已吊销", style = MaterialTheme.typography.bodySmall)
             }
             Button(onClick = {
-                appliedTenant = tenantInput.trim().takeIf(String::isNotEmpty)?.let(::TenantId)
-                appliedUser = userInput.trim().takeIf(String::isNotEmpty)?.let(::UserId)
+                val parsedTenant = parseOptionalTenantIdInput(tenantInput).getOrElse {
+                    onFeedback("租户 ID 须为 36 位小写规范 UUID。", true)
+                    return@Button
+                }
+                val parsedUser = parseOptionalUserIdInput(userInput).getOrElse {
+                    onFeedback("用户 ID 须为 36 位小写规范 UUID。", true)
+                    return@Button
+                }
+                appliedTenant = parsedTenant
+                appliedUser = parsedUser
                 appliedEnv = envInput.trim().takeIf(String::isNotEmpty)?.let(::EnvironmentId)
                 offset = 0
                 reloadTick++
@@ -409,8 +425,16 @@ private fun BrowserSessionsSection(
                 Text("包含已吊销", style = MaterialTheme.typography.bodySmall)
             }
             Button(onClick = {
-                appliedTenant = tenantInput.trim().takeIf(String::isNotEmpty)?.let(::TenantId)
-                appliedUser = userInput.trim().takeIf(String::isNotEmpty)?.let(::UserId)
+                val parsedTenant = parseOptionalTenantIdInput(tenantInput).getOrElse {
+                    onFeedback("租户 ID 须为 36 位小写规范 UUID。", true)
+                    return@Button
+                }
+                val parsedUser = parseOptionalUserIdInput(userInput).getOrElse {
+                    onFeedback("用户 ID 须为 36 位小写规范 UUID。", true)
+                    return@Button
+                }
+                appliedTenant = parsedTenant
+                appliedUser = parsedUser
                 offset = 0
                 reloadTick++
             }) { Text("筛选") }

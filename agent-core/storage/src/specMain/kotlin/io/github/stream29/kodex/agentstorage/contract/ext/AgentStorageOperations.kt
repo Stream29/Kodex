@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.agentstorage.contract.ext
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionPoint
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Continuation
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
@@ -9,6 +10,7 @@ import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
 import io.github.stream29.kodex.agentstorage.contract.MutableKodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
+import io.github.stream29.kodex.agentstorage.contract.TimelineHead
 import kotlin.time.Instant
 
 /** Assigns fresh thread, turn, and initial window identities for an initialized or forked history. */
@@ -36,12 +38,12 @@ public expect suspend fun KodexAgentStorage.latestActiveContinuationWithIndex(
 
 /**
  * Checks the complete switch group against [submitted] and any automatic ACP ask unbinding.
- * [cursor] and the latest ask snapshot are taken through [before] in [epoch], excluding the
+ * [cursor] and the latest ask snapshot are taken through [before] in [expectedRevertClock], excluding the
  * group under review. [submitted] is the switch batch without a storage-generated snapshot.
  */
 public expect suspend fun KodexAgentStorage.matchesSwitchGroup(
     before: Long,
-    epoch: RevertClock,
+    expectedRevertClock: RevertClock,
     cursor: Continuation?,
     submitted: List<AgentCommit>,
     actual: List<AgentCommit>,
@@ -52,6 +54,24 @@ public expect suspend fun KodexAgentStorage.modelWindowAt(
     expectedRevertClock: RevertClock,
     after: IndexedContinuation<Continuation>? = null,
 ): List<IndexedAgentCommit>
+
+/** The last top-level checkpoint (if present) and the ordered, strictly later parts of selected types. */
+public data class ModelWindow(
+    public val checkpoint: IndexedAgentCommit?,
+    public val suffix: List<IndexedAgentCommit>,
+)
+
+/** Select [types] for all consumers together; the checkpoint is independent of this filter. */
+public expect suspend fun KodexAgentStorage.modelWindowAt(
+    through: TimelineHead,
+    types: Set<CommitType>,
+    throughPartIndex: Int = Int.MAX_VALUE,
+): ModelWindow
+
+internal expect suspend fun KodexAgentStorage.latestWindowPartAt(
+    through: TimelineHead,
+    type: CommitType,
+): IndexedAgentCommit?
 
 public expect suspend fun MutableKodexAgentStorage.appendCompaction(
     expected: MainTrackFrontier,

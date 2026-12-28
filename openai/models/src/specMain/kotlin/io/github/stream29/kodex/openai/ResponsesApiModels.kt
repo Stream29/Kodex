@@ -1,8 +1,13 @@
 package io.github.stream29.kodex.openai
 
 import kotlinx.serialization.EncodeDefault
+import kotlinx.serialization.KSerializer
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.SerializationException
+import kotlinx.serialization.descriptors.SerialDescriptor
+import kotlinx.serialization.encoding.Decoder
+import kotlinx.serialization.encoding.Encoder
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 
@@ -19,8 +24,7 @@ import kotlinx.serialization.json.JsonObject
  * response chain; `null` means no previous response is referenced.
  * @property reasoning Reasoning controls. The default value is omitted from
  * the wire.
- * @property serviceTier Requested service tier. [ServiceTier.Default] is
- * omitted from the wire; [ServiceTier.Ultrafast] is encoded as `ultrafast`.
+ * @property serviceTier Requested special routing. `null` omits `service_tier`.
  * Transport routing headers are derived by the client, not stored in this DTO.
  * @property promptCacheKey Nullable because prompt cache affinity is optional;
  * `null` means no cache key is sent.
@@ -47,7 +51,7 @@ public data class ResponsesApiRequest(
     public val include: Set<ResponseInclude> = emptySet(),
     @SerialName("service_tier")
     @EncodeDefault(EncodeDefault.Mode.NEVER)
-    public val serviceTier: ServiceTier = ServiceTier.Default,
+    public val serviceTier: ServiceTier? = null,
     @SerialName("prompt_cache_key")
     public val promptCacheKey: String? = null,
     @EncodeDefault(EncodeDefault.Mode.NEVER)
@@ -542,6 +546,7 @@ public sealed interface ReasoningEffort {
     public val wireName: String
 
     /** Built-in effort values understood by this client. */
+    @Serializable(with = KnownReasoningEffortSerializer::class)
     public sealed interface Known : ReasoningEffort
 
     public data object None : Known {
@@ -584,6 +589,19 @@ public sealed interface ReasoningEffort {
     public data class Custom(
         override val wireName: String,
     ) : ReasoningEffort
+}
+
+/** Configurations use the catalog's string encoding but cannot select unknown efforts. */
+public object KnownReasoningEffortSerializer : KSerializer<ReasoningEffort.Known> {
+    override val descriptor: SerialDescriptor = ReasoningEffortSerializer.descriptor
+
+    override fun serialize(encoder: Encoder, value: ReasoningEffort.Known) {
+        ReasoningEffortSerializer.serialize(encoder, value)
+    }
+
+    override fun deserialize(decoder: Decoder): ReasoningEffort.Known =
+        ReasoningEffortSerializer.deserialize(decoder) as? ReasoningEffort.Known
+            ?: throw SerializationException("Unknown reasoning effort")
 }
 
 private const val OpenAiPersistentWireEffort: String = "disabled"

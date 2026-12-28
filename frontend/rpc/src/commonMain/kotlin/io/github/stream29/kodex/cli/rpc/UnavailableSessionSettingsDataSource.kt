@@ -2,7 +2,6 @@
 
 package io.github.stream29.kodex.cli.rpc
 
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.app.settings.contract.SessionSettingsDataSource
 import io.github.stream29.kodex.app.settings.contract.SessionSettingsDataState
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -13,7 +12,6 @@ public actual object UnavailableSessionSettingsDataSource : SessionSettingsDataS
     actual override val state: StateFlow<SessionSettingsDataState> =
         MutableStateFlow<SessionSettingsDataState>(SessionSettingsDataState.Unavailable).asStateFlow()
 
-    actual override suspend fun tryUpdateSettings(expectedRevision: Long, settings: KodexAgentSettings): Boolean = false
     actual override suspend fun tryRenameSession(expectedRevision: Long, sessionName: String): Boolean = false
     actual override fun close(): Unit = Unit
 }

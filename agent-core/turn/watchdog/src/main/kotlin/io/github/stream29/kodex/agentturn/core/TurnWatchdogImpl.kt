@@ -108,7 +108,7 @@ private class TurnWatchdogImpl(
 
     private fun TurnAgentSnapshot.recoveryResume(): TurnControl.Resume = TurnControl.Resume(
         commandId = Uuid.generateV7().toString(),
-        targetEpoch = frontier.revertClock,
+        targetRevertClock = frontier.revertClock,
         interruptedAtIndex = frontier.mainTrackIndex,
         reason = ResumeReason.Recovery,
     )

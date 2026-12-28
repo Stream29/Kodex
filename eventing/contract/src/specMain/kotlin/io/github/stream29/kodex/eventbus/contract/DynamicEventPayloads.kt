@@ -8,13 +8,13 @@ import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.TurnClock
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
-import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
+import io.github.stream29.kodex.tool.spawnterminal.ScriptRunRef
+import io.github.stream29.kodex.tool.spawnterminal.publicScriptEventId
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.JsonPrimitive
 import kotlin.time.Instant
 
 public val DynamicEventJson: Json = Json {
@@ -69,7 +69,7 @@ public sealed interface DynamicEventBody {
     /** Non-owner and stopped-turn delivery. Only the body belongs in listener history. */
     public fun toObservedSteerable(eventId: String): Work.Event.DynamicEventObserved {
         val detail = when (val event = this) {
-            is DynamicEventBody.TerminalExited -> "Terminal ${event.name} ${event.status.name.lowercase()}" +
+            is DynamicEventBody.ScriptRunExited -> "Script Run ${event.name} ${event.status.name.lowercase()}" +
                 (event.exitCode?.let { " with code $it" } ?: "")
             is DynamicEventBody.AskAnswered -> "Ask ${event.agentId}:${event.askId} answered: " +
                 DynamicEventJson.encodeToString(RequestUserInputResponse.serializer(), event.response)
@@ -80,7 +80,7 @@ public sealed interface DynamicEventBody {
         }
         return Work.Event.DynamicEventObserved(
             eventId = eventId,
-            notice = "[$eventId] $detail",
+            notice = "[${publicScriptEventId(eventId)}] $detail",
             payload = publicPayloadElement(),
         )
     }
@@ -88,7 +88,7 @@ public sealed interface DynamicEventBody {
     /** The caller checks the frozen owner before projecting a main-track commit. */
     public fun toOwnerSteerableOrNull(): AgentCommit.Steerable? {
         return when (val b = this) {
-            is DynamicEventBody.TerminalExited -> StableTerminalExitedEvent(
+            is DynamicEventBody.ScriptRunExited -> StableScriptRunExitedEvent(
                 terminalId = b.terminalId,
                 name = b.name,
                 command = b.command,
@@ -114,11 +114,11 @@ public sealed interface DynamicEventBody {
 
     @Serializable
     @SerialName("terminal_exited")
-    public data class TerminalExited(
-        @SerialName("terminal_id") public val terminalId: EnvironmentTerminalRef,
+    public data class ScriptRunExited(
+        @SerialName("terminal_id") public val terminalId: ScriptRunRef,
         public val name: String,
         public val command: String,
-        public val status: StableTerminalExitedEvent.Status,
+        public val status: StableScriptRunExitedEvent.Status,
         @SerialName("exit_code") public val exitCode: Int? = null,
     ) : DynamicEventBody
 
@@ -126,7 +126,7 @@ public sealed interface DynamicEventBody {
     @SerialName("ask_answered")
     public data class AskAnswered(
         @SerialName("agent_id") public val agentId: AgentId,
-        @SerialName("epoch") public val resolvedRevertClock: RevertClock,
+        @SerialName("resolved_revert_clock") public val resolvedRevertClock: RevertClock,
         @SerialName("ask_id") public val askId: AskId,
         public val questions: RequestUserInputArgs,
         public val response: RequestUserInputResponse,
@@ -171,14 +171,6 @@ public fun PendingEvent.toOccurredOrNull(): EventOutcome.Occurred? =
 public fun EventOutcome.Occurred.publicPayloadElement(): JsonElement {
     val value = DynamicEventJson.parseToJsonElement(payloadJson)
     return (value as? JsonObject)?.get("body") ?: value
-}
-
-/** Only wait results use the new key. Recovery and observation history retain the frozen wire name. */
-public fun EventOutcome.Occurred.awaitPayloadElement(): JsonElement {
-    val body = publicPayloadElement()
-    if (body !is JsonObject || body["type"] != JsonPrimitive("ask_answered")) return body
-    val clock = body["epoch"] ?: return body
-    return JsonObject(body - "epoch" + ("resolved_revert_clock" to clock))
 }
 
 public fun EventOutcome.Occurred.decodeBody(): DynamicEventBody =

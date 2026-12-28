@@ -5,7 +5,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.TurnClock
 import io.github.stream29.kodex.tool.spawnterminal.terminalExitedEventId
-import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
+import io.github.stream29.kodex.tool.spawnterminal.ScriptRunRef
 
 public actual fun DynamicEventId.encode(): String = when (this) {
     is DynamicEventId.Exited -> terminalExitedEventId(ref)
@@ -24,11 +24,12 @@ public actual fun parseDynamicEventIdOrNull(text: String): DynamicEventId? {
     if (text.isEmpty()) return null
     val parts = text.split(':')
     return when (parts.firstOrNull()) {
-        "terminal" -> {
+        "terminal", "script" -> {
             if (parts.size !in 3..4 || parts.last() != "exited") return null
-            val rawRef = text.removePrefix("terminal:").removeSuffix(":exited")
-            if (!EnvironmentTerminalRef.isValid(rawRef)) return null
-            DynamicEventId.Exited(EnvironmentTerminalRef(rawRef))
+            val prefixLength = parts[0].length + 1
+            val rawRef = text.substring(prefixLength, text.length - ":exited".length)
+            if (!ScriptRunRef.isValid(rawRef)) return null
+            DynamicEventId.Exited(ScriptRunRef(rawRef))
         }
         "agent" -> when (parts.size) {
             3 -> if (parts[2] == "completed") {

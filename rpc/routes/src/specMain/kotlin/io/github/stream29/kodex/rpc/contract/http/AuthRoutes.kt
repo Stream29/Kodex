@@ -31,8 +31,9 @@ public interface AuthBusiness {
     public suspend fun decideDeviceAuth(request: DecideDeviceAuthRequest): Boolean
     public suspend fun redeemEnvironment(request: EnvironmentEnrollmentRedeemRequest): EnvironmentEnrollmentRedeemResponse
     public suspend fun lookupTenantInvitation(request: LookupTenantInvitationRequest): TenantInvitationPreview
-    /** Creates the user once. Login remains a separate operation. */
-    public suspend fun acceptTenantInvitation(request: AcceptTenantInvitationRequest)
+    public suspend fun sendInvitationEmailCode(request: InviteEmailCodeRequest): EmailCodeResult
+    /** Creates the user and starts a browser session in one transaction, or returns Rejected without details. */
+    public suspend fun acceptTenantInvitation(request: AcceptTenantInvitationRequest): InvitationAcceptance
 }
 
 public object AuthRoutes {
@@ -78,9 +79,14 @@ public object AuthRoutes {
     public val lookupTenantInvitation: BusinessHttpRoute<Unit, LookupTenantInvitationRequest, TenantInvitationPreview> =
         auth("AU14", AuthBusiness::lookupTenantInvitation, "/auth/invitations/lookup", INVALID_INVITATION)
             .post(LookupTenantInvitationRequest.serializer(), TenantInvitationPreview.serializer(), Q)
-    public val acceptTenantInvitation: BusinessHttpRoute<Unit, AcceptTenantInvitationRequest, Unit> =
-        auth("AU15", AuthBusiness::acceptTenantInvitation, "/auth/invitations/accept", INVALID_INVITATION, BUSY)
-            .command(noUrl, AcceptTenantInvitationRequest.serializer(), W)
+    public val sendInvitationEmailCode: BusinessHttpRoute<Unit, InviteEmailCodeRequest, EmailCodeResult> =
+        auth("AU17", AuthBusiness::sendInvitationEmailCode, "/auth/invitations/email-code",
+            INVALID_INVITATION, EMAIL_VERIFICATION_DISABLED, BUSY)
+            .post(InviteEmailCodeRequest.serializer(), EmailCodeResult.serializer(), W)
+    public val acceptTenantInvitation: BusinessHttpRoute<Unit, AcceptTenantInvitationRequest, InvitationAcceptance> =
+        auth("AU15", AuthBusiness::acceptTenantInvitation, "/auth/invitations/accept",
+            INVALID_INVITATION, EMAIL_VERIFICATION_DISABLED, RESOURCE_NAME_CONFLICT, BUSY)
+            .post(AcceptTenantInvitationRequest.serializer(), InvitationAcceptance.serializer(), W)
 
     public val pendingDeviceAuth: BusinessHttpRoute<Unit, PendingDeviceAuthRequest, DeviceTokenTarget?> =
         auth("AU16", AuthBusiness::pendingDeviceAuth, "/auth/device/pending")
@@ -92,7 +98,8 @@ public object AuthRoutes {
     )
     public val all: List<BusinessHttpRoute<*, *, *>> = authenticated + listOf(
         session, loginPassword, loginToken, loginCliPassword, logout, passkeyLoginOptions, verifyPasskeyLogin,
-        startDeviceAuth, pollDeviceAuth, redeemEnvironment, lookupTenantInvitation, acceptTenantInvitation,
+        startDeviceAuth, pollDeviceAuth, redeemEnvironment, lookupTenantInvitation, sendInvitationEmailCode,
+        acceptTenantInvitation,
     )
 }
 

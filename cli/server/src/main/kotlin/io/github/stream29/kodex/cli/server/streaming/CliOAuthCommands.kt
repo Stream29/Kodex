@@ -18,6 +18,8 @@ import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 
 /** Authoritative backend MCP OAuth callback URI resolution for CLI OAuth commands. */
 public sealed interface CliMcpOAuthRedirectUri {
@@ -80,13 +82,13 @@ public fun CliHandlers.registerCliOAuthCommands(backend: CliOAuthBackend): Unit 
             resumeTarget = target,
             committedStdout = {
                 when (target) {
-                    is CliOAuthResumeTarget.ProviderLogin -> cliJson(
+                    is CliOAuthResumeTarget.ProviderLogin -> cliOperationSuccess(
                         CliProviderLoginOutput.serializer(), CliProviderLoginOutput("committed", target.reloginProviderId),
                     )
-                    is CliOAuthResumeTarget.McpLogin -> cliJson(
+                    is CliOAuthResumeTarget.McpLogin -> cliOperationSuccess(
                         CliMcpLoginOutput.serializer(), CliMcpLoginOutput(target.serverName, "committed"),
                     )
-                    is CliOAuthResumeTarget.McpAdd -> cliJson(
+                    is CliOAuthResumeTarget.McpAdd -> cliOperationSuccess(
                         CliMcpAddOutput.serializer(),
                         CliMcpAddOutput(target.serverName, "streamable_http", enabled = true, oauthEnabled = true),
                     )
@@ -139,20 +141,26 @@ public fun CliHandlers.registerCliOAuthCommands(backend: CliOAuthBackend): Unit 
             if (!disabled) {
                 when (val resolved = backend.resolveMcpOAuthRedirectUri()) {
                     CliMcpOAuthRedirectUri.NotReady ->
-                        return@add CliResult.Text(
-                            "MCP OAuth callback URL is not ready yet; wait for the backend to finish starting or pass --disabled to save without signing in.\n",
-                            exitCode = 1,
+                        return@add cliOperationFailure(
+                            code = "unavailable",
+                            message = "MCP OAuth callback URL is not ready yet; wait for the backend to finish starting or pass --disabled to save without signing in.",
+                            phase = "validate_redirect_uri",
+                            outcome = CliOperationOutcome.Rejected,
                         )
                     is CliMcpOAuthRedirectUri.Invalid ->
-                        return@add CliResult.Text(
-                            "${resolved.reason} Pass --disabled to save without signing in.\n",
-                            exitCode = 1,
+                        return@add cliOperationFailure(
+                            code = "invalid_oauth_target",
+                            message = "${resolved.reason} Pass --disabled to save without signing in.",
+                            phase = "validate_redirect_uri",
+                            outcome = CliOperationOutcome.Rejected,
                         )
                     is CliMcpOAuthRedirectUri.Ready -> if (explicitRedirectUri != resolved.uri) {
-                        return@add CliResult.Text(
-                            "Explicit --redirect-uri '$explicitRedirectUri' does not match the backend MCP OAuth callback URL '${resolved.uri}'. " +
-                                "Omit --redirect-uri, pass '${resolved.uri}', or pass --disabled to save without signing in.\n",
-                            exitCode = 1,
+                        return@add cliOperationFailure(
+                            code = "invalid_oauth_target",
+                            message = "Explicit --redirect-uri '$explicitRedirectUri' does not match the backend MCP OAuth callback URL '${resolved.uri}'. " +
+                                "Omit --redirect-uri, pass '${resolved.uri}', or pass --disabled to save without signing in.",
+                            phase = "validate_redirect_uri",
+                            outcome = CliOperationOutcome.Rejected,
                         )
                     }
                 }
@@ -162,9 +170,19 @@ public fun CliHandlers.registerCliOAuthCommands(backend: CliOAuthBackend): Unit 
             when (val resolved = backend.resolveMcpOAuthRedirectUri()) {
                 is CliMcpOAuthRedirectUri.Ready -> resolved.uri
                 CliMcpOAuthRedirectUri.NotReady ->
-                    return@add CliResult.Text("MCP OAuth callback URL is not ready yet.\n", exitCode = 1)
+                    return@add cliOperationFailure(
+                        code = "unavailable",
+                        message = "MCP OAuth callback URL is not ready yet.",
+                        phase = "validate_redirect_uri",
+                        outcome = CliOperationOutcome.Rejected,
+                    )
                 is CliMcpOAuthRedirectUri.Invalid ->
-                    return@add CliResult.Text("${resolved.reason}\n", exitCode = 1)
+                    return@add cliOperationFailure(
+                        code = "invalid_oauth_target",
+                        message = resolved.reason,
+                        phase = "validate_redirect_uri",
+                        outcome = CliOperationOutcome.Rejected,
+                    )
             }
         }
 
@@ -185,7 +203,7 @@ public fun CliHandlers.registerCliOAuthCommands(backend: CliOAuthBackend): Unit 
         val name = submitNewMcpServer(draft, scope, backend::saveMcpServer)
 
         if (disabled) {
-            return@add cliJson(
+            return@add cliOperationSuccess(
                 CliMcpAddOutput.serializer(),
                 CliMcpAddOutput(
                     name = name,
@@ -211,8 +229,33 @@ private fun streamOAuthAttempt(
     resumeTarget: CliOAuthResumeTarget,
     committedStdout: () -> String,
 ): CliResult.Stream = CliResult.Stream(
-    flow {
-        fun failure(message: String) = CliStreamFrame.TerminalResult("", "$message\n", 1)
+    frames = flow {
+        val mcpAddDetails = (resumeTarget as? CliOAuthResumeTarget.McpAdd)?.let {
+            listOf(
+                CliOperationErrorDetail(
+                    type = "mcp_oauth",
+                    data = buildJsonObject {
+                        put("name", it.serverName)
+                        put("saved", true)
+                    },
+                ),
+            )
+        }
+        fun failure(
+            code: String,
+            message: String,
+            phase: String,
+            outcome: CliOperationOutcome,
+        ): CliStreamFrame.TerminalResult {
+            val receipt = cliOperationFailure(
+                code = code,
+                message = message,
+                phase = phase,
+                outcome = outcome,
+                details = mcpAddDetails,
+            )
+            return CliStreamFrame.TerminalResult(receipt.body, "", receipt.exitCode, CliResultKind.Operation)
+        }
 
         val savedMcpAddHint = if (existingRef == null && resumeTarget is CliOAuthResumeTarget.McpAdd) {
             " MCP server ${formatCliArg(resumeTarget.serverName)} has already been saved; inspect and sign in instead of repeating 'kodex mcp add':\n" +
@@ -227,10 +270,33 @@ private fun streamOAuthAttempt(
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (rejected: BusinessRejected) {
-            emit(failure(formatOAuthStartRejection(rejected.code, target, rejected.message) + savedMcpAddHint))
+            val outcome = if (mcpAddDetails != null) {
+                if (rejected.effect == BusinessEffect.NotApplied || rejected.effect == BusinessEffect.Partial) {
+                    CliOperationOutcome.Failed
+                } else {
+                    CliOperationOutcome.Unknown
+                }
+            } else {
+                rejected.effect.toCliOperationOutcome()
+            }
+            emit(
+                failure(
+                    code = rejected.code.cliOperationErrorCode(),
+                    message = formatOAuthStartRejection(rejected.code, target, rejected.message) + savedMcpAddHint,
+                    phase = "oauth_start",
+                    outcome = outcome,
+                ),
+            )
             return@flow
         } catch (_: Exception) {
-            emit(failure("Unable to prepare $subjectLabel.$savedMcpAddHint"))
+            emit(
+                failure(
+                    code = "internal",
+                    message = "Unable to prepare $subjectLabel.$savedMcpAddHint",
+                    phase = "oauth_start",
+                    outcome = CliOperationOutcome.Unknown,
+                ),
+            )
             return@flow
         }
         val ref = existingRef ?: checkNotNull(started).ref
@@ -251,24 +317,44 @@ private fun streamOAuthAttempt(
             throw cancelled
         } catch (rejected: BusinessRejected) {
             if (shouldReleaseOnFailure(rejected.code)) releasePendingSafely(backend, ref)
-            emit(failure("$subjectLabel outcome could not be confirmed (${rejected.code.name}); $unconfirmedHint"))
+            val outcome = if (rejected.effect == BusinessEffect.Partial) CliOperationOutcome.Failed else CliOperationOutcome.Unknown
+            emit(
+                failure(
+                    code = rejected.code.cliOperationErrorCode(),
+                    message = "$subjectLabel outcome could not be confirmed (${rejected.code.name}); $unconfirmedHint",
+                    phase = "oauth_observe",
+                    outcome = outcome,
+                ),
+            )
             return@flow
         } catch (_: Exception) {
             releasePendingSafely(backend, ref)
-            emit(failure("$subjectLabel failed; $unconfirmedHint"))
+            emit(
+                failure(
+                    code = "internal",
+                    message = "$subjectLabel failed; $unconfirmedHint",
+                    phase = "oauth_observe",
+                    outcome = CliOperationOutcome.Unknown,
+                ),
+            )
             return@flow
         }
         emit(
             when (terminal) {
-                OAuthAttemptState.Committed -> CliStreamFrame.TerminalResult(committedStdout(), "", 0)
-                OAuthAttemptState.Cancelled -> failure("$subjectLabel was cancelled.")
-                OAuthAttemptState.Expired -> failure("$subjectLabel expired before completion.")
-                is OAuthAttemptState.Failed -> failure("$subjectLabel failed (${terminal.reason}).")
-                OAuthAttemptState.OutcomeUnknown ->
-                    failure("$subjectLabel outcome could not be confirmed; $unconfirmedHint")
+                OAuthAttemptState.Committed -> CliStreamFrame.TerminalResult(committedStdout(), "", 0, CliResultKind.Operation)
+                OAuthAttemptState.Cancelled -> failure("oauth_cancelled", "$subjectLabel was cancelled.", "oauth", CliOperationOutcome.Failed)
+                OAuthAttemptState.Expired -> failure("oauth_expired", "$subjectLabel expired before completion.", "oauth", CliOperationOutcome.Failed)
+                is OAuthAttemptState.Failed -> failure("oauth_failed", "$subjectLabel failed (${terminal.reason}).", "oauth", CliOperationOutcome.Failed)
+                OAuthAttemptState.OutcomeUnknown -> failure(
+                    "oauth_outcome_unknown",
+                    "$subjectLabel outcome could not be confirmed; $unconfirmedHint",
+                    "oauth",
+                    CliOperationOutcome.Unknown,
+                )
             },
         )
     },
+    resultKind = CliResultKind.Operation,
 )
 
 private suspend fun releasePendingSafely(backend: CliOAuthBackend, ref: AttemptRef) {

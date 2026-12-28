@@ -9,13 +9,18 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentSessionType
 import io.github.stream29.kodex.app.settings.contract.GeminiStorageDisclosure
 import io.github.stream29.kodex.cli.usage.contract.CliCommandId.*
 import io.github.stream29.kodex.cli.usage.contract.CliScope
+import io.github.stream29.kodex.openai.KnownReasoningEffortSerializer
+import io.github.stream29.kodex.openai.ReasoningEffort
 import io.github.stream29.kodex.openai.SearchCommands
+import io.github.stream29.kodex.openai.ServiceTier
 import io.github.stream29.kodex.rpc.models.MaxImageGifFrameCount
 import io.github.stream29.kodex.rpc.models.MaxImageGifFrameDurationMs
 import io.github.stream29.kodex.rpc.models.MaxImageReferenceImages
 import io.github.stream29.kodex.rpc.models.MinImageGifFrameCount
 import io.github.stream29.kodex.rpc.models.MinImageGifFrameDurationMs
 import kotlinx.serialization.descriptors.elementNames
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonPrimitive
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
 
@@ -24,11 +29,11 @@ private val timeoutSeconds = Regex("^[1-9][0-9]*$")
 private const val eventAwaitHelp =
     "Use `kodex event await` to wait for any listed event or `--timeout` to arrive. " +
         "Managed ACP always requires `--timeout`; pass `--event` for known targets—a child's `completion_event_id`, " +
-        "a terminal's `exited_event_id`, a question's `resolved_event_id`, or a cross-session event. " +
+        "a script run's `exited_event_id`, a question's `resolved_event_id`, or a cross-session event. " +
         "Explicit `--event` targets do not block other events; omit `--event` only for a pure timed wait. " +
         "A hit or timeout returns JSON on stdout (exit 0) and continues this prompt; other events trigger " +
         "session/cancel and arrive next prompt.\n\n" +
-        "External scripts and terminals require at least one `--event` and may omit `--timeout` to wait indefinitely. " +
+        "External scripts and script runs require at least one `--event` and may omit `--timeout` to wait indefinitely. " +
         "Inspect the JSON result even on exit 0 (`retired` is external-only and means the target can no longer occur). " +
         "After a disconnect, rerun with the same `--event` IDs. Do not poll, use `sleep`, or create a `kodex schedule` " +
         "to wait; schedules deliver messages directly and cannot be awaited."
@@ -44,13 +49,13 @@ private val askAnswerHelp = """
     Only the user can answer a root Agent's question; only a subagent's direct parent can answer its question.
     Use the full ASK-ID (AGENT:LOCAL) and one JSON object via --json or --file [ENV:]PATH (not both). The required answers object uses question IDs (questions[].id, not ASK-ID) as keys. Each value has a required answers array of non-blank strings (bare CLI free text allowed), optional nullable user_note, and optional skipped boolean (default false). For a skip, set skipped=true, answers=[], and omit or null user_note (even "" is rejected); otherwise at least one of answers or user_note must be non-empty, with no NUL (\u0000). --file reads a regular UTF-8 file; a user answering a root can use an online environment and absolute path (or ~/path), and a parent answering a child can use a path relative to its host cwd.
 
-    The first valid answer wins if the question is pending at write time, even after a revert. Programs may pass the original receipt or list/get entry's revert_clock to --expected-revert-clock (never fetch a replacement clock). Success returns the actual resolved_revert_clock; revert_clock_mismatch writes nothing. On conflict or an unknown outcome, inspect kodex ask get AGENT:LOCAL; never retry automatically or drop the condition. Stop if missing, answered, or uncertain; if pending, reconfirm intent because a revert can restore an old answer.
+    The first valid answer wins if the question is pending under the write lock, even after a revert. Each command binds independently without a clock flag; success returns the actual resolved_revert_clock. On an unknown outcome, inspect kodex ask get AGENT:LOCAL; never retry automatically. Stop if missing, answered, or uncertain; if pending, reconfirm intent because a revert can restore an old answer.
 """.trimIndent()
 
-private const val terminalReadHelp =
+private const val scriptReadHelp =
     "Without --follow, reads once non-destructively and prints only UTF-8 text. Whitespace, newlines, " +
         "an unterminated final line and control characters are preserved; an empty slice prints nothing. " +
-        "Pipeline example: kodex terminal read ID | tail -n 100.\n\n" +
+        "Pipeline example: kodex script read ID | tail -n 100.\n\n" +
         "--offset and --limit address raw source bytes (not characters); the omission marker does not " +
         "count toward --limit. A short --limit or an --offset inside a multi-byte UTF-8 character can " +
         "return fewer characters or nothing; re-read from the same requested offset with a wider limit " +
@@ -60,10 +65,10 @@ private const val terminalReadHelp =
         "\"\\n... N bytes omitted ...\\n\" is inserted in place, even when head or tail is empty. The same " +
         "marker can occur as literal output.\n\n" +
         "One-shot text has no offset, cursor, next byte position, status, total size or structured gap; " +
-        "do not derive a byte cursor or a read receipt from it. terminal details gives a total at a " +
+        "do not derive a byte cursor or a read receipt from it. script details gives a total at a " +
         "separate time. With --follow (-f; incompatible with --limit, accepts --offset), stdout is JSON " +
         "lines with status, text and byte positions; progress may advance with empty text. Follow waits " +
-        "and ends only when the terminal is non-running and rendered output reaches totalByteCount, not " +
+        "and ends only when the script run is non-running and rendered output reaches totalByteCount, not " +
         "at the first terminal-status line; disconnects resume from the last checkpoint for a bounded " +
         "window, otherwise the outcome is unknown. Exit 0 means the read or follow operation succeeded, " +
         "not the target's exit code or that a downstream pipe consumed the output."
@@ -81,10 +86,9 @@ internal val cliGroupHelp: Map<List<String>, String> = mapOf(
     listOf("provider") to "Manage LLM and tool providers.",
     listOf("provider", "models") to "Manage provider model catalogs.",
     listOf("schedule") to "Manage persisted schedules.",
+    listOf("script") to "Manage interpreters, custom scripts, and script runs.",
     listOf("session") to "List and manage independent sessions.",
     listOf("settings") to "Read or replace backend settings.",
-    listOf("shell") to "Manage per-environment shells.",
-    listOf("terminal") to "Manage environment terminals.",
     listOf("tool") to "Discover CLI and MCP tool commands.",
 )
 
@@ -110,7 +114,7 @@ private val agentOrCaller = agent.copy(description = "Target Agent ID. Defaults 
 private val env = opt("env", "ENV_NAME", "Target environment name.", "e")
 private val id = opt("id", "ID", "ACP client profile ID.")
 private val server = listOf(CliOperand("SERVER", help = "Exact MCP server name; place options before -- if it starts with '-'."))
-private val terminalId = listOf(CliOperand("TERMINAL-ID", help = "Terminal ref AGENT:LOCAL, cli:LOCAL, or an existing opaque ref; use -- if it starts with '-'."))
+private val runId = listOf(CliOperand("RUN-ID", help = "Script run ref AGENT:LOCAL, cli:LOCAL, or an existing opaque ref; use -- if it starts with '-'."))
 private val askId = operand("ASK-ID")
 private val providerId = operand("ID")
 private val targetScopeOption = opt("target-scope", "user|tenant", "Target ownership scope (user or tenant).")
@@ -119,21 +123,34 @@ private val legacySession = opt("session", "ID", "Removed; use --agent <root-age
 private const val cwdSyntax =
     "Use <env_name>:<path> or a path (not both); disambiguate drive letters with :env:C:/repo or :path:C:/repo."
 private val cwd = opt("cwd", "WORKSPACE", "$cwdSyntax Uses the inherited/default environment when no env is named.")
-private val provider = opt("provider", "ID", "Select a Responses or Gemini Interactions provider.")
+private val provider = opt("provider", "ID", "Select a Codex, DeepSeek Responses, or Gemini Interactions provider.")
+private val llmKind = opt(
+    "llm-kind",
+    "codex|deepseek|gemini",
+    "Explicit LlmConfig branch for delegated agent config set when the provider ID is not visible in the caller's catalog (must match the provider protocol).",
+)
 private val acpClient = opt("acp-client", "ID", "Select an ACP client profile ID.")
-private val acpConfig = opt("acp-config", "KEY=VALUE", "Override an ACP config option (repeatable).", repeat = true)
-private val unsetAcpConfig = opt("unset-acp-config", "KEY", "Remove an ACP config override (repeatable).", repeat = true)
+private val acpConfig = opt(
+    "acp-config",
+    "KEY=VALUE",
+    "Complete ACP config override set (repeatable; duplicate keys rejected; omit all for an empty map).",
+    repeat = true,
+)
 private val model = opt(
     "model",
     "MODEL",
-    "Exact eligible model slug from provider models list ID (remote baseModels filtered by API/text capability and reasoning options, or effectiveExtraModelIds). Configured extra IDs are unverified and may fail or incur billing. Gemini requires a remote Hydrogen candidate when no model is explicit or inherited.",
+    "Exact eligible model slug from provider models list ID (remote baseModels filtered by API/text capability and reasoning options, or effectiveExtraModelIds). Configured extra IDs are unverified and may fail or incur billing.",
 )
 private val effort = opt(
     "reasoning-effort",
     "EFFORT",
-    "Reasoning effort. Use the provider's current catalog. Configured extra IDs: ChatGPT OAuth/Codex API allow medium plus supplemental levels; DeepSeek requires an explicit known level (no none/auto); Gemini allows server default or a supplemental level. Gemini omission inherits only for the same provider and model.",
+    "Known reasoning effort (none, minimal, low, medium, high, xhigh, max, or auto). Required for Codex and DeepSeek; optional for Gemini (omit for server default). Rejects 'default'.",
 )
-private val tier = opt("service-tier", "TIER", "Set the service tier (Responses only).")
+private val tier = opt(
+    "service-tier",
+    "TIER",
+    "Special Codex service tier: priority, flex, or ultrafast. Omit for standard routing; rejects 'default'. Not supported by DeepSeek or Gemini.",
+)
 private val providerOptions = listOf(provider, model, effort, tier)
 private val spawn = listOf(cwd, provider, acpClient, acpConfig, model, effort, tier)
 private val scheduleTrigger = listOf(
@@ -150,8 +167,8 @@ private val scheduleText = listOf(
 private val shellEnv = opt("env", "ENV_NAME", "Target environment (defaults to current Agent or sole online environment).", "e")
 private val shellUpsert = listOf(
     shellEnv,
-    opt("base", "DIRECT_SHELL", "Auto-detected direct shell that executes the script."),
-    opt("script", "SCRIPT", "Script to execute with the original command in KODEX_CMD."),
+    opt("base", "BUILT_IN_INTERPRETER", "Auto-detected built-in interpreter that executes the script."),
+    opt("script", "SCRIPT", "Script to execute with the original script text in KODEX_CMD."),
     file.copy(description = "Read the script from a Daemon file ([<env>:]<path>)."),
     opt("description", "TEXT", "Optional human-readable description."),
 )
@@ -220,11 +237,8 @@ internal val remoteCliLeaves: List<CliLeaf> = listOf(
         ParsedStaticArgs.None
     },
     CliLeaf(AcpClientTransferScope, "Transfer an ACP client profile between private and tenant scopes.", listOf(id, targetScopeOption)) {
-        required("--id", "--target-scope")
-        requireSyntax(CliScope.parse(option("--target-scope"), settingsRead = false) != null) {
-            "--target-scope must be user or tenant."
-        }
-        ParsedStaticArgs.None
+        required("--id")
+        parseTargetScope()
     },
     CliLeaf(
         AgentSpawn,
@@ -234,7 +248,8 @@ internal val remoteCliLeaves: List<CliLeaf> = listOf(
             opt("name", "NAME", "Required for a child; optional for a root Session."), message, file,
         ) + spawn,
         epilog = "With a calling Agent invocation (and no --root), creates a child: --name and exactly one of --message or --file are required (task text must not be blank). " +
-            "With --root or no calling Agent invocation, creates a root Session: --name and initial input (--message or --file, mutually exclusive; empty string rejected when provided) are optional.",
+            "With --root or no calling Agent invocation, creates a root Session: --name and initial input (--message or --file, mutually exclusive; empty string rejected when provided) are optional. " +
+            "Omit all model and ACP options to inherit the complete configuration from the source Agent or effective default; otherwise supply a complete group (Codex/DeepSeek: --provider, --model, --reasoning-effort, optional Codex --service-tier priority|flex|ultrafast; Gemini: --provider, --model, optional --reasoning-effort; ACP: --acp-client with the full --acp-config set). Mixing, partial groups, duplicate --acp-config keys, and 'default' placeholders are rejected.",
     ) {
         val acpOverrides = validateSpawnOptions()
         exclusive("--message", "--file")
@@ -268,7 +283,6 @@ internal val remoteCliLeaves: List<CliLeaf> = listOf(
         opt("to", "INDEX", "Inclusive last index (default current head)."),
         opt("first", "N", "Select the earliest 1..200 matching groups."),
         opt("last", "N", "Select the latest 1..200 matching groups."),
-        opt("expected-epoch", "EPOCH", "Require the revert_clock from agent status."),
     ), epilog = "Returns whole commit groups ascending; defaults to the last 20.") {
         required("--agent")
         exclusive("--first", "--last")
@@ -280,15 +294,11 @@ internal val remoteCliLeaves: List<CliLeaf> = listOf(
             end.toLongOrNull()?.takeIf { it >= from }
                 ?: throw UsageError("--to must be an index at or after --from.")
         }
-        val expectedEpoch = option("--expected-epoch")?.let { raw ->
-            raw.toLongOrNull()?.takeIf { it >= 0L }
-                ?: throw UsageError("--expected-epoch must be a non-negative integer.")
-        }
         val types = typeFilter()?.mapTo(mutableSetOf()) { type ->
             CommitType.entries.firstOrNull { it.wireName == type }
                 ?: throw UsageError("Invalid commit type '$type'.")
         } ?: CommitType.entries.toSet()
-        ParsedStaticArgs.AgentRead(types, from, to, first, last, expectedEpoch)
+        ParsedStaticArgs.AgentRead(types, from, to, first, last)
     },
     CliLeaf(AgentRename, "Rename a root Agent or subagent.", listOf(requiredAgent, opt("name", "TEXT", "New Agent name."))) {
         required("--agent", "--name")
@@ -298,7 +308,8 @@ internal val remoteCliLeaves: List<CliLeaf> = listOf(
         AgentStatus,
         "Show agent status, configuration, and context budget.",
         listOf(requiredAgent, opt("compact-command", "ID", "Read only this compaction result. Unknown does not mean failed; do not resubmit.")),
-        epilog = "In context_window, effective_window_tokens is usable capacity. " +
+        epilog = "Reports runner_kind and a single tagged llm_config object (current or legacy). " +
+            "In context_window, effective_window_tokens is usable capacity. " +
             "remaining_tokens = max(compaction threshold - used_tokens, 0). " +
             "remaining_percent = floor(100 * remaining_tokens / effective_window_tokens). " +
             "Zero does not guarantee compaction. Null means unavailable. Without known capacity, Responses can still " +
@@ -309,24 +320,50 @@ internal val remoteCliLeaves: List<CliLeaf> = listOf(
     },
     CliLeaf(
         AgentConfigGet,
-        "Show the agent's workspace and runner configuration.",
-        listOf(agentOrCaller),
-        epilog = "A null Gemini reasoning_effort uses the server default.",
-    ),
+        "Show the agent's workspace and runner configuration, or read one switch command's local decision.",
+        listOf(
+            agentOrCaller,
+            opt(
+                "command-id",
+                "ID",
+                "Read only this execution configuration command's local decision at the current revert_clock. Do not resubmit automatically on Unknown or Rejected.",
+            ),
+        ),
+        epilog = "Without --command-id, returns runner_kind and a single tagged llm_config object (current or legacy), plus read-only ACP runtime state when applicable. " +
+            "A null Gemini thinkingLevel uses the server default; a null Codex tier uses standard routing. " +
+            "With --command-id, queries only that command's local decision at the Agent's current revert_clock (no clock flag is accepted) and returns agent_id, command_id, revert_clock, status (Applied|Unchanged|Rejected|Unknown), compacted, and blocked. " +
+            "Applied and Unchanged include settings_index and recorded configuration fields when present; Rejected includes rejection_code when present. " +
+            "Rejected and Unknown never return the latest configuration, never resubmit automatically, and do not expose internal evidence.",
+    ) {
+        option("--command-id")?.let { raw ->
+            requireSyntax(raw.isNotBlank() && '\u0000' !in raw) {
+                "--command-id must not be blank or contain NUL."
+            }
+        }
+        ParsedStaticArgs.None
+    },
     CliLeaf(
         AgentConfigSet,
         "Validate and queue an execution configuration change.",
         listOf(agentOrCaller) +
-            spawn.filterNot { it.name == cwd.name || it.name == effort.name } + resumeChoice +
-            effort.copy(description = "Responses: supported level for the target model (incompatible retained effort/tier is rejected). Gemini: use a listed level or default to clear. With --provider (even the same ID), omission selects the server default. Without --provider, omission keeps the current level even on a model change.") +
-            cwd.copy(description = "$cwdSyntax A name fixes the environment now; a path uses the target Agent's workspace when the change runs.") +
-            unsetAcpConfig,
-        epilog = "Requires --cwd or a runner option, plus --resume true|false. Accepted means queued, not applied; check agent config get. Responses targets are validated against the provider's latest catalog (API/text support, reasoning levels, and service tiers). Gemini --provider selects a complete target; otherwise only supplied fields change (incompatible retained levels are rejected; set a supported level or default). Changes preempt active work and restart ACP when workspace or runner changes; --resume true continues, while --resume false on an unchanged configuration does not interrupt ongoing work.",
+            spawn.filterNot { it.name == cwd.name } +
+            listOf(
+                llmKind,
+                resumeChoice,
+                cwd.copy(description = "$cwdSyntax A name fixes the environment now; a path uses the target Agent's workspace when the change runs."),
+            ),
+        epilog = "Requires --cwd or a complete model/ACP configuration group, plus --resume true|false. --cwd alone keeps the current configuration. " +
+            "Built-in groups require --provider and --model; Codex and DeepSeek also require --reasoning-effort (only Codex allows --service-tier priority|flex|ultrafast; omit for standard routing); Gemini allows omitting --reasoning-effort for server default. " +
+            "ACP requires --acp-client and the complete --acp-config set (may be empty; duplicate keys rejected; --unset-acp-config is removed). 'default' placeholders, partial groups, and mixing built-in with ACP options are rejected. " +
+            "For delegated edits when the provider ID is not visible in the caller's catalog, pass --llm-kind codex|deepseek|gemini; protocol is never guessed and the target owner independently revalidates at the safepoint. " +
+            "Accepted means queued, not applied; check agent config get --command-id COMMAND_ID for that command's local decision (agent config get without --command-id shows the current configuration). Changes preempt active work and restart ACP when workspace or runner changes; --resume true continues, while --resume false on an unchanged configuration does not interrupt ongoing work.",
     ) {
         val resume = requireResume()
-        val hasRunner = validateRunnerOptions()
-        requireSyntax(flag(cwd.name) || hasRunner) { "Provide at least one execution configuration change." }
-        ParsedStaticArgs.Resume(resume)
+        val acpOverrides = validateConfigSetOptions()
+        requireSyntax(flag(cwd.name) || hasModelOrAcpOptions(allowLlmKind = true)) {
+            "Provide --cwd or a complete model/ACP configuration."
+        }
+        ParsedStaticArgs.ConfigSet(resume, acpOverrides)
     },
     CliLeaf(AgentCommit, "Record a progress note.", listOf(
         agent.copy(description = "Operators must specify a target. Agents may target only themselves (default)."),
@@ -376,18 +413,15 @@ internal val remoteCliLeaves: List<CliLeaf> = listOf(
         required("--agent")
         ParsedStaticArgs.Resume(requireResume())
     },
-    CliLeaf(AgentRevert, "Enqueue a history truncation at the observed epoch.", listOf(
+    CliLeaf(AgentRevert, "Enqueue a history truncation at the current revert_clock.", listOf(
         requiredAgent, resumeChoice,
         opt("until-exclusive", "INDEX", "First commit index to exclude (must be >= 2)."),
-        opt("expected-epoch", "EPOCH", "Use revert_clock from agent status."),
     )) {
-        required("--agent", "--until-exclusive", "--expected-epoch")
+        required("--agent", "--until-exclusive")
         val resume = requireResume()
         val untilExclusive = option("--until-exclusive")?.toLongOrNull()?.takeIf { it > 1L }
             ?: throw UsageError("--until-exclusive must be >= 2 to preserve initialization at commit index 1.")
-        val expectedEpoch = option("--expected-epoch")?.toLongOrNull()?.takeIf { it >= 0L }
-            ?: throw UsageError("--expected-epoch must be a non-negative integer.")
-        ParsedStaticArgs.AgentRevert(resume, untilExclusive, expectedEpoch)
+        ParsedStaticArgs.AgentRevert(resume, untilExclusive)
     },
     CliLeaf(AgentSql, "Execute bounded read-only SQL or describe the public query model.", listOf(
         opt("query", "SQL", "Execute one inline UTF-8 SQL statement (maximum 64 KiB)."),
@@ -423,7 +457,6 @@ internal val remoteCliLeaves: List<CliLeaf> = listOf(
         AskAnswer,
         "Answer a question as the user or direct parent.",
         listOf(
-            opt("expected-revert-clock", "CLOCK", "Optional program check: require the original question entry's revert_clock."),
             json,
             file,
         ),
@@ -431,12 +464,8 @@ internal val remoteCliLeaves: List<CliLeaf> = listOf(
         epilog = askAnswerHelp,
     ) {
         val address = validateAskId(positionals.single())
-        val expectedRevertClock = option("--expected-revert-clock")?.let { raw ->
-            raw.toLongOrNull()?.takeIf { it >= 0L }
-                ?: throw UsageError("--expected-revert-clock must be a non-negative 64-bit signed integer.")
-        }
         either("--json", "--file")
-        ParsedStaticArgs.Ask(address, expectedRevertClock)
+        ParsedStaticArgs.Ask(address)
     },
     CliLeaf(AskWait, "Wait for an existing question's answer.", operands = askId,
         epilog = "Returns only the answer, or ASK_UNAVAILABLE if missing or withdrawn. " +
@@ -454,11 +483,7 @@ internal val remoteCliLeaves: List<CliLeaf> = listOf(
     CliLeaf(EnvironmentRemove, "Revoke and remove an execution environment.", operands = operand("NAME")),
     CliLeaf(EnvironmentTransferScope, "Transfer an execution environment between private and tenant scopes.",
         listOf(targetScopeOption), operand("NAME")) {
-        required("--target-scope")
-        requireSyntax(CliScope.parse(option("--target-scope"), settingsRead = false) != null) {
-            "--target-scope must be user or tenant."
-        }
-        ParsedStaticArgs.None
+        parseTargetScope()
     },
     CliLeaf(EventAwait, "Wait for an event or timeout.", listOf(
         opt("event", "ID", "Event ID from command output. Repeat for distinct targets; required for external waits.", repeat = true),
@@ -543,11 +568,7 @@ internal val remoteCliLeaves: List<CliLeaf> = listOf(
     CliLeaf(McpLogin, "Authenticate a Streamable HTTP MCP server with OAuth.", operands = server),
     CliLeaf(McpTransferScope, "Transfer an MCP server between private and tenant scopes.",
         listOf(targetScopeOption), server) {
-        required("--target-scope")
-        requireSyntax(CliScope.parse(option("--target-scope"), settingsRead = false) != null) {
-            "--target-scope must be user or tenant."
-        }
-        ParsedStaticArgs.None
+        parseTargetScope()
     },
     CliLeaf(ProviderList, "List configured providers and tool routing bindings."),
     CliLeaf(ProviderAddCodexApi, "Create a Codex API or relay provider.", listOf(
@@ -602,11 +623,7 @@ internal val remoteCliLeaves: List<CliLeaf> = listOf(
     CliLeaf(ProviderDelete, "Delete a stored provider.", operands = providerId),
     CliLeaf(ProviderTransferScope, "Transfer a provider between private and tenant scopes.",
         listOf(targetScopeOption), providerId) {
-        required("--target-scope")
-        requireSyntax(CliScope.parse(option("--target-scope"), settingsRead = false) != null) {
-            "--target-scope must be user or tenant."
-        }
-        ParsedStaticArgs.None
+        parseTargetScope()
     },
     CliLeaf(
         ProviderTest,
@@ -699,7 +716,8 @@ internal val remoteCliLeaves: List<CliLeaf> = listOf(
         SessionSpawn,
         "Create an independent session, optionally with a first message.",
         spawn + listOf(opt("name", "NAME", "Optional Session title."), message, file),
-        epilog = "Creates an independent root Session. --name and initial input (--message or --file, mutually exclusive; empty string rejected when provided) are optional.",
+        epilog = "Creates an independent root Session. --name and initial input (--message or --file, mutually exclusive; empty string rejected when provided) are optional. " +
+            "Omit all model and ACP options to inherit the complete configuration from the source Agent or effective default; otherwise supply a complete group (Codex/DeepSeek: --provider, --model, --reasoning-effort, optional Codex --service-tier priority|flex|ultrafast; Gemini: --provider, --model, optional --reasoning-effort; ACP: --acp-client with the full --acp-config set). Mixing, partial groups, duplicate --acp-config keys, and 'default' placeholders are rejected.",
     ) {
         val acpOverrides = validateSpawnOptions()
         exclusive("--message", "--file")
@@ -728,24 +746,40 @@ internal val remoteCliLeaves: List<CliLeaf> = listOf(
         required("--agent")
         ParsedStaticArgs.None
     },
-    CliLeaf(SettingsGet, "Print effective settings or an editable layer with its revision."),
-    CliLeaf(SettingsSet, "Replace one layer using the expectedRevision from settings get --scope user or tenant.", listOf(
-        opt("json", "JSON", "Complete layer JSON with expectedRevision, patch and context directories."),
-        file.copy(description = "Read the layer JSON from a Daemon file ([<env>:]<path>)."),
-    )) {
+    CliLeaf(
+        SettingsGet,
+        "Print read-only effective settings or an editable layer with environment names and position refs.",
+        epilog = "Effective output is read-only. Editable layers (--scope user or tenant) emit expectedRevision and attach ref {revision, field[, index]} to each existing directory entry (list fields include 0-based index; defaultWorkspace omits index). " +
+            "Directories use separate env_name and path fields (never internal IDs). env_name is null when the environment is unavailable, tombstoned, or unnamed; effective entries may include cwd_unusable_reason. " +
+            "Raw paths (including trailing spaces and explicit '~') are preserved verbatim.",
+    ),
+    CliLeaf(
+        SettingsSet,
+        "Replace one layer using expectedRevision and position refs from settings get --scope user or tenant.",
+        listOf(
+            opt("json", "JSON", "Complete layer JSON with expectedRevision, patch, and that layer's directory lists."),
+            file.copy(description = "Read the layer JSON from a Daemon file ([<env>:]<path>)."),
+        ),
+        epilog = "Pass --scope user (default) or --scope tenant; effective is read-only. Do not mix fields from another layer or borrow refs across layers or fields. " +
+            "Each directory entry accepts: (1) {\"ref\": ...} alone to keep the baseline entry losslessly (including renamed, ambiguous, revoked, or unavailable targets), " +
+            "(2) {\"ref\": ..., \"env_name\": ..., \"path\": ...} to keep it only if both display fields still match the current baseline projection (re-read or remove ref to replace), or " +
+            "(3) {\"env_name\": ..., \"path\": ...} without ref to add or explicitly replace using a unique active environment name and an absolute or '~' path (blank, NUL, and relative paths are rejected). " +
+            "List entries may be deleted or reordered by moving their refs. Stale expectedRevision or ref.revision is rejected with exit 1. " +
+            "Missing patch keys mean 'default'; directory lists are required.",
+    ) {
         either("--json", "--file")
         ParsedStaticArgs.None
     },
-    CliLeaf(ShellList, "List auto-detected and registered shells for an execution environment.", listOf(shellEnv)),
-    CliLeaf(ShellRefresh, "Re-probe built-in shells on a live execution environment and update its catalog.", listOf(shellEnv)),
-    CliLeaf(ShellAdd, "Register a derived shell with --base and either --script or --file.", shellUpsert, shellName) {
+    CliLeaf(ScriptList, "List built-in interpreters and custom scripts for an execution environment.", listOf(shellEnv)),
+    CliLeaf(ScriptRefresh, "Re-probe built-in interpreters on a live execution environment and update its catalog.", listOf(shellEnv)),
+    CliLeaf(ScriptAdd, "Register a custom script with --base and either --script or --file.", shellUpsert, shellName) {
         required("--base")
         either("--script", "--file")
         nonBlank("--base")
         nonBlank("--script")
         ParsedStaticArgs.None
     },
-    CliLeaf(ShellUpdate, "Update a derived shell, preserving omitted fields.", shellUpsert, shellName) {
+    CliLeaf(ScriptUpdate, "Update a custom script, preserving omitted fields.", shellUpsert, shellName) {
         exclusive("--script", "--file")
         requireSyntax(flag("--base") || flag("--script") || flag("--file") || flag("--description")) {
             "Specify --base, --script, --file or --description."
@@ -754,20 +788,20 @@ internal val remoteCliLeaves: List<CliLeaf> = listOf(
         nonBlank("--script")
         ParsedStaticArgs.None
     },
-    CliLeaf(ShellRemove, "Remove a derived shell from an execution environment.", listOf(shellEnv), shellName),
-    CliLeaf(TerminalSpawn, "Execute a shell command on an environment and track its terminal.", listOf(
+    CliLeaf(ScriptRemove, "Remove a custom script from an execution environment.", listOf(shellEnv), shellName),
+    CliLeaf(ScriptSpawn, "Execute a script on an environment and track its run.", listOf(
         env, opt("cwd", "DIR", "Working directory on the target environment (defaults to '~')."),
         opt("timeout", "SECONDS", "Seconds to wait for initial output (default 10; 0 returns immediately)."),
         opt("max-output-tokens", "TOKENS", "Optional output token cap for initial response."),
-        opt("shell", "SHELL", "Shell name from the target environment's shell catalog (see 'kodex shell list')."),
-        file.copy(description = "Read the shell command from a Daemon file ([<env>:]<path>; mutually exclusive with COMMAND)."),
+        opt("interpreter", "NAME", "Built-in interpreter or custom script name from the target environment's catalog (see 'kodex script list')."),
+        file.copy(description = "Read the script from a Daemon file ([<env>:]<path>; mutually exclusive with SCRIPT)."),
         flag("no-tty", "Disable PTY allocation and run with piped stdio."),
-        flag("no-login", "Disable login shell initialization."),
-        flag("no-notify", "Do not notify the owning agent when the terminal exits."),
+        flag("no-login", "Disable login interpreter initialization."),
+        flag("no-notify", "Do not notify the owning agent when the script run exits."),
         opt("ttl", "SECONDS", "Optional maximum runtime lease before automatic termination."),
-    ), listOf(CliOperand("COMMAND", optional = true, help = "Shell command to run (mutually exclusive with --file).")),
-        epilog = "Specify either COMMAND or --file.") {
-        requireSyntax(positionals.isNotEmpty() != flag("--file")) { "Specify either COMMAND or --file." }
+    ), listOf(CliOperand("SCRIPT", optional = true, help = "Script text to run (mutually exclusive with --file).")),
+        epilog = "Specify either SCRIPT or --file.") {
+        requireSyntax(positionals.isNotEmpty() != flag("--file")) { "Specify either SCRIPT or --file." }
         val timeoutSeconds = option("--timeout")?.let { raw ->
             raw.toLongOrNull()?.takeIf { it >= 0L } ?: throw UsageError("--timeout must be non-negative.")
         } ?: 10L
@@ -779,37 +813,37 @@ internal val remoteCliLeaves: List<CliLeaf> = listOf(
         }
         ParsedStaticArgs.TerminalSpawn(timeoutSeconds, maxOutputTokens, ttlSeconds)
     },
-    CliLeaf(TerminalList, "List active and recent terminals.", listOf(env)),
-    CliLeaf(TerminalDetails, "Show one terminal's metadata and lifecycle state.", operands = terminalId),
+    CliLeaf(ScriptRuns, "List active and recent script runs.", listOf(env)),
+    CliLeaf(ScriptDetails, "Show one script run's metadata and lifecycle state.", operands = runId),
     CliLeaf(
-        TerminalRead,
+        ScriptRead,
         "Non-destructively print buffered output as UTF-8 text once, or stream JSON lines with --follow.",
         listOf(
             opt("offset", "BYTES", "Zero-based raw source byte offset (default 0); may land inside a UTF-8 character."),
             opt("limit", "BYTES", "Maximum source bytes to return (default all); the omission marker does not count."),
             flag(
                 "follow",
-                "Stream status, text and byte positions as JSON lines until the terminal is non-running and output is drained.",
+                "Stream status, text and byte positions as JSON lines until the script run is non-running and output is drained.",
                 "f",
             ),
         ),
-        terminalId,
-        epilog = terminalReadHelp,
+        runId,
+        epilog = scriptReadHelp,
     ) {
         exclusive("--limit", "--follow")
         ParsedStaticArgs.None
     },
-    CliLeaf(TerminalWrite, "Write text or file contents to a terminal.", listOf(
+    CliLeaf(ScriptWrite, "Write text or file contents to a script run.", listOf(
         file.copy(description = "Read UTF-8 text to write from a Daemon file ([<env>:]<path>; mutually exclusive with CHARS)."),
         flag("eof", "Close process stdin after writing."),
-    ), terminalId + CliOperand("CHARS", optional = true, help = "Text to write (mutually exclusive with --file)."),
+    ), runId + CliOperand("CHARS", optional = true, help = "Text to write (mutually exclusive with --file)."),
         epilog = "Provide CHARS or --file (mutually exclusive), optionally with --eof; or pass --eof alone.") {
         val chars = positionals.size == 2
         requireSyntax(!(chars && flag("--file"))) { "Cannot combine positional CHARS with --file." }
         requireSyntax(chars || flag("--file") || flag("--eof")) { "Provide CHARS, --file, or --eof." }
         ParsedStaticArgs.None
     },
-    CliLeaf(TerminalKill, "Request termination of a background environment terminal.", operands = terminalId),
+    CliLeaf(ScriptKill, "Request termination of a background script run.", operands = runId),
     CliLeaf(
         ToolList,
         "Print '<command>\\t<summary>' lines for built-in CLI tools and MCP servers.",
@@ -897,12 +931,29 @@ private fun CliArguments.validateAgentName(): String? =
         normalizeSingleLineAgentName(text) ?: throw UsageError("Name must be non-blank single-line text.")
     }
 
-private fun CliArguments.validateRunnerOptions(): Boolean {
-    val hasProvider = providerOptions.any { flag(it.name) }
-    val hasAcp = flag(acpClient.name) || flag(acpConfig.name) || flag(unsetAcpConfig.name)
-    requireSyntax(!(hasProvider && hasAcp)) { "Provider and model options cannot be used with ACP options." }
-    return hasProvider || hasAcp
+internal enum class CliLlmKind(val wireName: String) {
+    Codex("codex"),
+    DeepSeek("deepseek"),
+    Gemini("gemini"),
 }
+
+internal fun parseCliLlmKind(raw: String): CliLlmKind? =
+    CliLlmKind.entries.firstOrNull { it.wireName == raw }
+
+internal fun parseKnownReasoningEffort(raw: String): ReasoningEffort.Known? = try {
+    Json.decodeFromJsonElement(KnownReasoningEffortSerializer, JsonPrimitive(raw))
+} catch (_: IllegalArgumentException) {
+    null
+}
+
+internal fun parseCliServiceTier(raw: String): ServiceTier? =
+    ServiceTier.entries.firstOrNull { it.requestValue == raw }
+
+private fun CliArguments.hasModelOrAcpOptions(allowLlmKind: Boolean): Boolean =
+    providerOptions.any { flag(it.name) } ||
+        (allowLlmKind && flag(llmKind.name)) ||
+        flag(acpClient.name) ||
+        flag(acpConfig.name)
 
 internal fun parseKeyValuePair(raw: String): Pair<String, String>? {
     val separator = raw.indexOf('=')
@@ -910,15 +961,88 @@ internal fun parseKeyValuePair(raw: String): Pair<String, String>? {
     return raw.substring(0, separator) to raw.substring(separator + 1)
 }
 
+private fun CliArguments.parseUniqueAcpConfigPairs(): List<Pair<String, String>> {
+    val seen = mutableSetOf<String>()
+    return values(acpConfig.name).map { value ->
+        val pair = parseKeyValuePair(value)
+            ?: throw UsageError("--acp-config requires KEY=VALUE with a non-blank key.")
+        requireSyntax(seen.add(pair.first)) { "Duplicate --acp-config key '${pair.first}'." }
+        pair
+    }
+}
+
+private fun CliArguments.validateRunnerGroup(allowLlmKind: Boolean): List<Pair<String, String>> {
+    val hasProvider = providerOptions.any { flag(it.name) }
+    val hasLlmKind = allowLlmKind && flag(llmKind.name)
+    val hasAcp = flag(acpClient.name) || flag(acpConfig.name)
+    requireSyntax(!((hasProvider || hasLlmKind) && hasAcp)) {
+        "Provider and model options cannot be used with ACP options."
+    }
+    return when {
+        hasAcp -> {
+            requireSyntax(flag(acpClient.name)) { "--acp-client is required when specifying --acp-config." }
+            nonBlank(acpClient.name)
+            parseUniqueAcpConfigPairs()
+        }
+        hasProvider || hasLlmKind -> {
+            requireSyntax(flag(provider.name)) { "--provider is required when specifying model options." }
+            requireSyntax(flag(model.name)) { "--model is required when specifying --provider." }
+            providerOptions.forEach { nonBlank(it.name) }
+            option(effort.name)?.let { raw ->
+                requireSyntax(parseKnownReasoningEffort(raw) != null) {
+                    if (raw == "default") "--reasoning-effort default is not allowed; omit it only for Gemini server default."
+                    else "Invalid --reasoning-effort '$raw'; expected one of none, minimal, low, medium, high, xhigh, max, auto."
+                }
+            }
+            option(tier.name)?.let { raw ->
+                requireSyntax(parseCliServiceTier(raw) != null) {
+                    if (raw == "default") "--service-tier default is not allowed; omit --service-tier for standard routing."
+                    else "Invalid --service-tier '$raw'; expected priority, flex, or ultrafast."
+                }
+            }
+            if (hasLlmKind) {
+                val rawKind = option(llmKind.name)!!
+                val kind = parseCliLlmKind(rawKind)
+                    ?: throw UsageError("Invalid --llm-kind '$rawKind'; expected codex, deepseek, or gemini.")
+                when (kind) {
+                    CliLlmKind.Codex -> requireSyntax(flag(effort.name)) {
+                        "--reasoning-effort is required for --llm-kind codex."
+                    }
+                    CliLlmKind.DeepSeek -> {
+                        requireSyntax(flag(effort.name)) {
+                            "--reasoning-effort is required for --llm-kind deepseek."
+                        }
+                        requireSyntax(!flag(tier.name)) {
+                            "--service-tier is not supported for --llm-kind deepseek."
+                        }
+                    }
+                    CliLlmKind.Gemini -> requireSyntax(!flag(tier.name)) {
+                        "--service-tier is not supported for --llm-kind gemini."
+                    }
+                }
+            }
+            emptyList()
+        }
+        else -> emptyList()
+    }
+}
+
 private fun CliArguments.validateSpawnOptions(): List<Pair<String, String>> {
     validateAgentName()
-    validateRunnerOptions()
     nonBlank(cwd.name)
-    providerOptions.forEach { nonBlank(it.name) }
-    nonBlank(acpClient.name)
-    return values(acpConfig.name).map { value ->
-        parseKeyValuePair(value) ?: throw UsageError("--acp-config requires KEY=VALUE.")
-    }
+    return validateRunnerGroup(allowLlmKind = false)
+}
+
+private fun CliArguments.validateConfigSetOptions(): List<Pair<String, String>> {
+    nonBlank(cwd.name)
+    return validateRunnerGroup(allowLlmKind = true)
+}
+
+private fun CliArguments.parseTargetScope(): ParsedStaticArgs.TargetScope {
+    required(targetScopeOption.name)
+    val owner = CliScope.parse(option(targetScopeOption.name), settingsRead = false)?.owner
+        ?: throw UsageError("${targetScopeOption.name} must be user or tenant.")
+    return ParsedStaticArgs.TargetScope(owner)
 }
 
 private fun validateAskId(raw: String): CliAskAddress =

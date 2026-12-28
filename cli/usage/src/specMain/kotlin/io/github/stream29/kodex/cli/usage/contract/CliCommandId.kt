@@ -4,10 +4,24 @@ import io.github.stream29.kodex.identity.ResourceScope
 
 private const val messageInput = "--message TEXT | --file PATH"
 private const val jsonInput = "--json JSON | --file PATH"
-private const val sessionStart = "[--name NAME] [$messageInput]"
+private const val codex = "--provider CODEX_ID --model MODEL --reasoning-effort EFFORT [--service-tier priority|flex|ultrafast]"
+private const val deepSeek = "--provider DEEPSEEK_ID --model MODEL --reasoning-effort EFFORT"
+private const val gemini = "--provider GEMINI_ID --model MODEL [--reasoning-effort LEVEL]"
+private const val acp = "--acp-client ID [--acp-config KEY=VALUE]..."
+private const val sessionStart = "[--name NAME] [$messageInput] [--cwd ENV:DIR] [$codex | $deepSeek | $gemini | $acp]"
+private const val configTarget =
+    "$codex [--llm-kind codex] | $deepSeek [--llm-kind deepseek] | $gemini [--llm-kind gemini] | $acp"
 private const val triggerChoice = "--delay-seconds SECONDS | --at INSTANT | --cron EXPR"
 
 public enum class CliNamespace { Launcher, Local, RemoteStatic, DynamicMcp }
+
+/** Deliverable category for a remote static CLI command. Only [Operation] wraps stdout in an envelope. */
+public enum class CliCommandOutputMode {
+    Operation,
+    Content,
+    NativeResult,
+    Stream,
+}
 
 /** A null result is invalid input. Only an effective settings read has no resource owner. */
 public enum class CliScope(public val owner: ResourceScope?) {
@@ -38,11 +52,11 @@ public enum class CliCommandId(
     AcpClientTransferScope("acp client transfer-scope", "--id ID --target-scope user|tenant"),
     AgentSpawn("agent spawn", "[--root] $sessionStart"),
     AgentList("agent list", "[--parent ID] [--types TYPE[,TYPE...]]... [--offset N] [--limit N]"),
-    AgentRead("agent read", "--agent ID [--types TYPE,...] [--from INDEX] [--to INDEX] [--first N | --last N] [--expected-epoch EPOCH]"),
+    AgentRead("agent read", "--agent ID [--types TYPE,...] [--from INDEX] [--to INDEX] [--first N | --last N]"),
     AgentRename("agent rename", "--agent ID --name TEXT"),
     AgentStatus("agent status", "--agent ID [--compact-command ID]"),
-    AgentConfigGet("agent config get", "[--agent ID]"),
-    AgentConfigSet("agent config set", "[--agent ID] --resume true|false [--cwd ENV:DIR] [--model MODEL | --acp-client ID]"),
+    AgentConfigGet("agent config get", "[--agent ID] [--command-id ID]"),
+    AgentConfigSet("agent config set", "[--agent ID] --resume true|false (--cwd ENV:DIR | [--cwd ENV:DIR] ($configTarget))"),
     AgentCommit("agent commit", "[--agent ID] --message TEXT"),
     AgentSubmit("agent submit", "--agent ID ($messageInput)"),
     AgentResume("agent resume", "--agent ID"),
@@ -50,12 +64,12 @@ public enum class CliCommandId(
     AgentThrow("agent throw", "($messageInput)"),
     AgentFork("agent fork", "--agent ID"),
     AgentCompact("agent compact", "--agent ID --resume true|false"),
-    AgentRevert("agent revert", "--agent ID --until-exclusive INDEX --expected-epoch EPOCH --resume true|false"),
+    AgentRevert("agent revert", "--agent ID --until-exclusive INDEX --resume true|false"),
     AgentSql("agent sql", "(--query SQL | --file PATH | --schema)"),
     AskCreate("ask create", "[--agent ID] ($jsonInput) [--wait]"),
     AskList("ask list", "[--agent ID]"),
     AskGet("ask get", "ASK-ID"),
-    AskAnswer("ask answer", "CHILD:LOCAL ($jsonInput) [--expected-revert-clock CLOCK]"),
+    AskAnswer("ask answer", "CHILD:LOCAL ($jsonInput)"),
     AskWait("ask wait", "ASK-ID"),
     EnvironmentList("environment list"),
     EnvironmentConnect("environment connect", "[--name NAME] [--foreground]"),
@@ -93,6 +107,17 @@ public enum class CliCommandId(
     ScheduleList("schedule list", "[--agent ID | --all]"),
     ScheduleUpdate("schedule update", "SCHEDULE-ID [--description TEXT] [$messageInput] [--enabled true|false] [$triggerChoice]"),
     ScheduleDelete("schedule delete", "SCHEDULE-ID"),
+    ScriptList("script list", "[--env ENV_NAME]"),
+    ScriptRefresh("script refresh", "[--env ENV_NAME]"),
+    ScriptAdd("script add", "NAME [--env ENV_NAME] --base BUILT_IN_INTERPRETER (--script SCRIPT | --file PATH) [--description TEXT]"),
+    ScriptUpdate("script update", "NAME [--env ENV_NAME] [--base BUILT_IN_INTERPRETER] [--script SCRIPT | --file PATH] [--description TEXT]"),
+    ScriptRemove("script remove", "NAME [--env ENV_NAME]"),
+    ScriptSpawn("script spawn", "[--env ENV_NAME] [--cwd DIR] [--interpreter NAME] [--timeout SECONDS] (SCRIPT | --file PATH)"),
+    ScriptRuns("script runs", "[--env ENV_NAME]"),
+    ScriptDetails("script details", "RUN-ID"),
+    ScriptRead("script read", "RUN-ID [--offset BYTES] [--limit BYTES | --follow]"),
+    ScriptWrite("script write", "RUN-ID [CHARS | --file PATH] [--eof]"),
+    ScriptKill("script kill", "RUN-ID"),
     Search("search", "[--agent ID] (--query QUERY [--domain DOMAIN]... [--recency DAYS] | $jsonInput)"),
     SessionList("session list", "[--include-archived]"),
     SessionSpawn("session spawn", sessionStart),
@@ -102,17 +127,6 @@ public enum class CliCommandId(
     SessionDelete("session delete", "--agent ID"),
     SettingsGet("settings get", "[--scope user|tenant|effective]"),
     SettingsSet("settings set", "($jsonInput)"),
-    ShellList("shell list", "[--env ENV_NAME]"),
-    ShellRefresh("shell refresh", "[--env ENV_NAME]"),
-    ShellAdd("shell add", "NAME [--env ENV_NAME] --base DIRECT_SHELL (--script SCRIPT | --file PATH) [--description TEXT]"),
-    ShellUpdate("shell update", "NAME [--env ENV_NAME] [--base DIRECT_SHELL] [--script SCRIPT | --file PATH] [--description TEXT]"),
-    ShellRemove("shell remove", "NAME [--env ENV_NAME]"),
-    TerminalSpawn("terminal spawn", "[--env ENV_NAME] [--cwd DIR] [--shell SHELL] [--timeout SECONDS] (COMMAND | --file PATH)"),
-    TerminalList("terminal list", "[--env ENV_NAME]"),
-    TerminalDetails("terminal details", "TERMINAL-ID"),
-    TerminalRead("terminal read", "TERMINAL-ID [--offset BYTES] [--limit BYTES | --follow]"),
-    TerminalWrite("terminal write", "TERMINAL-ID [CHARS | --file PATH] [--eof]"),
-    TerminalKill("terminal kill", "TERMINAL-ID"),
     ToolList("tool list"),
     ;
 
@@ -123,8 +137,37 @@ public enum class CliCommandId(
         McpAdd, McpRemove, McpReconnect, McpEnable, McpDisable, McpLogout, McpLogin,
         ProviderAddCodexApi, ProviderAddDeepSeekResponses, ProviderAddGeminiInteractions,
         ProviderUpdate, ProviderDelete, ProviderTest, ProviderRouting, ProviderModelsRefresh, ProviderLogin,
-        SettingsSet, ShellRefresh, ShellAdd, ShellUpdate, ShellRemove -> true
+        SettingsSet, ScriptRefresh, ScriptAdd, ScriptUpdate, ScriptRemove -> true
         else -> false
+    }
+    public val defaultOutputMode: CliCommandOutputMode
+        get() = when (this) {
+            AcpEnvs, AcpClientList, AcpClientAdd, AcpClientProbe, AcpClientUsage, AcpClientDelete, AcpClientTransferScope,
+            AgentSpawn, AgentList, AgentRead, AgentRename, AgentStatus, AgentConfigGet, AgentConfigSet,
+            AgentCommit, AgentSubmit, AgentResume, AgentStop, AgentThrow, AgentFork, AgentCompact, AgentRevert, AgentSql,
+            AskCreate, AskList, AskGet, AskAnswer,
+            EnvironmentList, EnvironmentConnect, EnvironmentRename, EnvironmentRemove, EnvironmentTransferScope,
+            HookList, HookAdd, HookRemove,
+            McpList, McpStatus, McpAdd, McpRemove, McpReconnect, McpEnable, McpDisable, McpLogout, McpLogin, McpTransferScope,
+            ProviderList, ProviderAddCodexApi, ProviderAddDeepSeekResponses, ProviderAddGeminiInteractions,
+            ProviderUpdate, ProviderDelete, ProviderTest, ProviderRouting, ProviderModelsList, ProviderModelsRefresh,
+            ProviderLogin, ProviderTransferScope,
+            ScheduleCreate, ScheduleList, ScheduleUpdate, ScheduleDelete,
+            SessionList, SessionSpawn, SessionRename, SessionArchive, SessionUnarchive, SessionDelete,
+            SettingsGet, SettingsSet,
+            ScriptList, ScriptRefresh, ScriptAdd, ScriptUpdate, ScriptRemove,
+            ScriptSpawn, ScriptRuns, ScriptDetails, ScriptWrite, ScriptKill,
+            -> CliCommandOutputMode.Operation
+
+            Image, Search, ToolList, ScriptRead -> CliCommandOutputMode.Content
+
+            AskWait, EventAwait -> CliCommandOutputMode.NativeResult
+        }
+
+    public fun outputMode(wait: Boolean = false, follow: Boolean = false): CliCommandOutputMode = when (this) {
+        AskCreate -> if (wait) CliCommandOutputMode.NativeResult else CliCommandOutputMode.Operation
+        ScriptRead -> if (follow) CliCommandOutputMode.Stream else CliCommandOutputMode.Content
+        else -> defaultOutputMode
     }
     private val baseCommandLine = "kodex $command $synopsis".trimEnd()
     public val commandLine: String get() = baseCommandLine +
@@ -136,6 +179,20 @@ public val cliTopLevelNamespaces: Map<String, CliNamespace> = buildCliTopLevelNa
     localCommands = LocalCliCommandId.entries,
     remoteCommands = CliCommandId.entries,
 )
+
+/** Retired top-level CLI names kept reserved so MCP servers cannot claim them or intercept legacy invocations. */
+public val retiredCliTopLevelNames: Set<String> = setOf("shell", "terminal")
+
+/** Active and retired top-level CLI names reserved against dynamic MCP mounting. */
+public val cliReservedTopLevelNames: Set<String> = buildSet {
+    addAll(cliTopLevelNamespaces.keys)
+    for (retired in retiredCliTopLevelNames) {
+        check(retired !in cliTopLevelNamespaces) {
+            "Retired CLI top-level name '$retired' must not also be active."
+        }
+        add(retired)
+    }
+}
 
 private fun buildCliTopLevelNamespaces(
     localCommands: List<LocalCliCommandId>,

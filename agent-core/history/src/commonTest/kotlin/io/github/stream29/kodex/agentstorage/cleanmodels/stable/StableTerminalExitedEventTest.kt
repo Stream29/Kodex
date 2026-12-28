@@ -10,7 +10,7 @@ import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.MessageRole
 import io.github.stream29.kodex.openai.ResponseItem
 import io.github.stream29.kodex.openai.jsoncodec.OpenAiJsonCodec
-import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
+import io.github.stream29.kodex.tool.spawnterminal.ScriptRunRef
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonObject
 import kotlin.test.assertEquals
@@ -19,7 +19,7 @@ import kotlin.test.assertIs
 import kotlin.test.assertNull
 import kotlin.time.Instant
 
-private val terminalId = EnvironmentTerminalRef("AAAAAAAAAAAAAAAAAAAAAA")
+private val terminalId = ScriptRunRef("AAAAAAAAAAAAAAAAAAAAAA")
 private val terminalType = CommitType.WorkEvent
 
 val stableTerminalExitedEventTest by testSuite {
@@ -78,11 +78,11 @@ val stableTerminalExitedEventTest by testSuite {
     }
 
     test("terminal exit and disconnect preserve status and replay as user messages") {
-        val exited = StableTerminalExitedEvent(
+        val exited = StableScriptRunExitedEvent(
             terminalId = terminalId, sessionId = 37, name = "Run fixture", command = "fixture", exitCode = 7,
         )
         val disconnected = exited.copy(
-            sessionId = null, status = StableTerminalExitedEvent.Status.Disconnected, exitCode = null,
+            sessionId = null, status = StableScriptRunExitedEvent.Status.Disconnected, exitCode = null,
         )
         for ((event, wireStatus) in listOf(exited to "exited", disconnected to "disconnected")) {
             val source = event.encodePayloadJson()
@@ -99,9 +99,9 @@ val stableTerminalExitedEventTest by testSuite {
     test("legacy payloads without terminal_id or status decode as exited with their integer session ID") {
         val source =
             """{"type":"Work.Event.TerminalExited","session_id":37,"name":"Run fixture","command":"fixture","exit_code":7}"""
-        val event = assertIs<StableTerminalExitedEvent>(terminalType.decodePayloadJson(source))
-        assertEquals(StableTerminalExitedEvent(37, "Run fixture", "fixture", 7), event)
-        assertEquals(StableTerminalExitedEvent.Status.Exited, event.status)
+        val event = assertIs<StableScriptRunExitedEvent>(terminalType.decodePayloadJson(source))
+        assertEquals(StableScriptRunExitedEvent(37, "Run fixture", "fixture", 7), event)
+        assertEquals(StableScriptRunExitedEvent.Status.Exited, event.status)
         assertNull(event.terminalId)
         assertResponsesNotice(event)
     }
@@ -113,12 +113,12 @@ val stableTerminalExitedEventTest by testSuite {
             )
         }
         assertFailsWith<IllegalArgumentException> {
-            StableTerminalExitedEvent(terminalId = terminalId, name = "Run\nfixture", command = "fixture")
+            StableScriptRunExitedEvent(terminalId = terminalId, name = "Run\nfixture", command = "fixture")
         }
     }
 }
 
-private fun assertResponsesNotice(event: StableTerminalExitedEvent) {
+private fun assertResponsesNotice(event: StableScriptRunExitedEvent) {
     val message = assertIs<ResponseItem.Message>((event as AgentCommit).toResponseHistoryItems().single())
     assertEquals(MessageRole.User, message.role)
     assertIs<ContentItem.InputText>(message.content.single())

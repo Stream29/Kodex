@@ -6,12 +6,12 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentAs
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTerminal
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTerminalAwait
-import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
+import io.github.stream29.kodex.tool.spawnterminal.ScriptRunRef
 import kotlin.time.Instant
 
 public data class BoundPendingSpawnTerminal(
     public val updatedPending: PendingSpawnTerminal,
-    public val terminalId: EnvironmentTerminalRef,
+    public val terminalId: ScriptRunRef,
     public val dispatchTicket: String,
     public val commitIndex: Long?,
 )
@@ -25,7 +25,7 @@ public data class BuiltinAwaitBatchSettlementResult(
     public val commitIndex: Long,
     /** Keyed by the pending call ID. */
     public val resolvedOutcomes: Map<String, EventOutcome>,
-    public val absorbedTerminalRefs: Set<EnvironmentTerminalRef>,
+    public val absorbedTerminalRefs: Set<ScriptRunRef>,
 )
 
 public interface DynamicEventAgentStorage : MutableKodexAgentStorage {
@@ -37,8 +37,8 @@ public interface DynamicEventAgentStorage : MutableKodexAgentStorage {
 
     /** Retained terminal exit facts only; does not consume events or change listeners. */
     public suspend fun readTerminalExits(
-        refs: Set<EnvironmentTerminalRef>,
-    ): Map<EnvironmentTerminalRef, EventOutcome.Occurred>
+        refs: Set<ScriptRunRef>,
+    ): Map<ScriptRunRef, EventOutcome.Occurred>
 
     public suspend fun isPendingSubagentAsk(event: StableSubagentAskEvent): Boolean
 

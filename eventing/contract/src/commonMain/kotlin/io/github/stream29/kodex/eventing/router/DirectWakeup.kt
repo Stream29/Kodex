@@ -26,7 +26,7 @@ private fun PendingEvent.directWakeups(recipients: List<AgentId>, createdAt: Ins
         val owner = if (agent == stored.ownerAgentId) stored.toOwnerSteerableOrNull() else null
         val steer = TurnControl.Steer(
             commandId = id,
-            targetEpoch = (stored.body as? DynamicEventBody.AskAnswered)?.resolvedRevertClock
+            targetRevertClock = (stored.body as? DynamicEventBody.AskAnswered)?.resolvedRevertClock
                 ?.takeIf { agent == stored.ownerAgentId },
             events = listOf(owner ?: observed),
             sourceEventId = id,

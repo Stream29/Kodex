@@ -2,10 +2,14 @@ package io.github.stream29.kodex.cli.usage
 
 import io.github.stream29.kodex.cli.usage.contract.CliCommandId
 import io.github.stream29.kodex.cli.usage.contract.CliScope
+import io.github.stream29.kodex.cli.usage.contract.cliReservedTopLevelNames
+import io.github.stream29.kodex.cli.usage.contract.cliTopLevelNamespaces
+import io.github.stream29.kodex.cli.usage.contract.retiredCliTopLevelNames
 import io.github.stream29.kodex.identity.ResourceScope
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNull
+import kotlin.test.assertTrue
 
 class CliScopeModelTest {
     @Test
@@ -35,11 +39,20 @@ class CliScopeModelTest {
                 "delete", "test", "routing", "refresh", "login",
             ),
             "settings" to setOf("set"),
-            "shell" to setOf("refresh", "add", "update", "remove"),
+            "script" to setOf("refresh", "add", "update", "remove"),
         )
         for (command in CliCommandId.entries) {
             val path = command.path
             assertEquals(path.last() in groups[path.first()].orEmpty(), command.acceptsWriteScope, command.name)
         }
+    }
+
+    @Test
+    fun retiredTopLevelNamesStayDisjointFromActiveAndIncludedInReservedSet() {
+        assertEquals(setOf("shell", "terminal"), retiredCliTopLevelNames)
+        assertTrue("script" in cliTopLevelNamespaces)
+        assertTrue(retiredCliTopLevelNames.none { it in cliTopLevelNamespaces })
+        assertTrue(cliReservedTopLevelNames.all(String::isNotBlank))
+        assertEquals(cliTopLevelNamespaces.keys + retiredCliTopLevelNames, cliReservedTopLevelNames)
     }
 }

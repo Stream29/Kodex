@@ -12,7 +12,7 @@ public actual fun httpStatelessSessionBusiness(client: BusinessHttpClient): Stat
         override suspend fun forkAgent(agentId: AgentId): Nothing =
             throw UnsupportedOperationException("Forking an agent is available through POST /api/cli.")
         override suspend fun forkAgentHistory(agentId: AgentId, boundary: B.HistoryBoundary) =
-            global.forkAgentHistory(agentId, boundary.untilExclusive, boundary.expectedCacheNonce)
+            global.forkAgentHistory(agentId, boundary.untilExclusive, boundary.expectedRevertClock)
         override suspend fun archiveSession(rootAgentId: AgentId) = global.archiveSession(rootAgentId)
         override suspend fun unarchiveSession(rootAgentId: AgentId) = global.unarchiveSession(rootAgentId)
         override fun observeSessionCatalog() = global.unifiedSessionCatalogNonce()

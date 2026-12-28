@@ -18,10 +18,7 @@ public value class OpenAiModelId(public val value: String) {
 }
 
 /**
- * OpenAI service tier selection.
- *
- * [Default] is the request/config sentinel for explicit standard routing. It is
- * not a catalog service tier id.
+ * Special OpenAI routing choices. Standard routing omits the request field.
  *
  * A selection records requested routing, not account entitlement or the tier
  * actually reported by the provider. [Ultrafast] is an explicit opt-in to
@@ -32,9 +29,6 @@ public value class OpenAiModelId(public val value: String) {
  */
 @Serializable
 public enum class ServiceTier(public val requestValue: String) {
-    @SerialName("default")
-    Default("default"),
-
     @SerialName("priority")
     Fast("priority"),
 

@@ -2,6 +2,7 @@ package io.github.stream29.kodex.cli.server.core
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
+import io.github.stream29.kodex.backend.http.CliResultKind
 import io.github.stream29.kodex.backend.http.rejectBusiness
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentOperationResult.FileReadOutcome
@@ -29,8 +30,27 @@ public interface CliMediaFiles {
     public suspend fun save(target: CliMediaTarget, homeRelativePath: String, bytes: ByteArray): String
 }
 
-internal class CliMediaFailure(message: String, val status: HttpStatusCode, val exitCode: Int = 1) : RuntimeException(message) {
-    fun toResult(): CliResult.Text = CliResult.Text("${message}\n", exitCode = exitCode, status = status)
+internal class CliMediaFailure(
+    message: String,
+    val status: HttpStatusCode,
+    val exitCode: Int = 1,
+    val code: String? = null,
+) : RuntimeException(message) {
+    fun errorCode(): String = code ?: when (status) {
+        HttpStatusCode.NotFound -> "not_found"
+        HttpStatusCode.ServiceUnavailable -> "unavailable"
+        HttpStatusCode.Conflict -> "conflict"
+        HttpStatusCode.BadGateway -> "file_access_failed"
+        HttpStatusCode.BadRequest -> "invalid_request"
+        else -> "internal"
+    }
+
+    fun toResult(): CliResult.Text = CliResult.Text(
+        body = "${message}\n",
+        exitCode = exitCode,
+        status = if (exitCode == 2) HttpStatusCode.OK else status,
+        resultKind = CliResultKind.Raw,
+    )
 }
 
 internal suspend fun CliContext.verifyMediaCaller() {
@@ -54,16 +74,24 @@ public class CliMediaGateway(
         if (env != null) return explicitTarget(env)
         if (agentId != null) {
             val cwd = backend.readAgentCwd(agentId)
-                ?: throw CliMediaFailure("Agent ${agentId.value} was not found.", HttpStatusCode.NotFound)
+                ?: throw CliMediaFailure("Agent ${agentId.value} was not found.", HttpStatusCode.NotFound, code = "agent_not_found")
             val id = EnvironmentId(cwd.environmentId)
             if (onlineEnvironments().none { it.environmentId == id }) {
-                throw CliMediaFailure("The bound environment for Agent ${agentId.value} is offline; specify --env.", HttpStatusCode.ServiceUnavailable)
+                throw CliMediaFailure(
+                    "The bound environment for Agent ${agentId.value} is offline; specify --env.",
+                    HttpStatusCode.ServiceUnavailable,
+                    code = "environment_offline",
+                )
             }
             return CliMediaTarget(id, cwd.path)
         }
         val online = onlineEnvironments()
         return when (online.size) {
-            0 -> throw CliMediaFailure("No online execution environment is available for media files.", HttpStatusCode.ServiceUnavailable)
+            0 -> throw CliMediaFailure(
+                "No online execution environment is available for media files.",
+                HttpStatusCode.ServiceUnavailable,
+                code = "environment_offline",
+            )
             1 -> CliMediaTarget(online.single().environmentId)
             else -> cliUsage("Multiple execution environments are online; specify --env <env_name>.")
         }
@@ -130,13 +158,13 @@ public class CliMediaGateway(
 
     private suspend fun explicitTarget(selector: String): CliMediaTarget {
         if (selector.isBlank()) cliUsage("An environment selector must not be blank.")
-        val environment = try {
-            resolveEnvironmentByName(backend.getEnvironments(), selector)
-        } catch (failure: CliOperationRejected) {
-            cliUsage(failure.diagnostic)
-        }
+        val environment = resolveEnvironmentByName(backend.getEnvironments(), selector)
         if (environment.status != EnvironmentStatus.Online) {
-            throw CliMediaFailure("Execution environment '$selector' is offline. Reconnect its daemon or select an online environment.", HttpStatusCode.ServiceUnavailable)
+            throw CliMediaFailure(
+                "Execution environment '$selector' is offline. Reconnect its daemon or select an online environment.",
+                HttpStatusCode.ServiceUnavailable,
+                code = "environment_offline",
+            )
         }
         return CliMediaTarget(environment.environmentId)
     }
@@ -150,7 +178,7 @@ public class CliMediaGateway(
 public class DaemonCliMediaFiles(private val hub: EnvironmentChannel) : CliMediaFiles {
     override suspend fun requireVisible(target: CliMediaTarget) {
         hub.inventory.bindEnvironment(originalAgentCaller(), target.environmentId)
-            ?: throw CliMediaFailure("Execution environment not found.", HttpStatusCode.NotFound)
+            ?: throw CliMediaFailure("Execution environment not found.", HttpStatusCode.NotFound, code = "unknown_environment")
     }
 
     override suspend fun read(target: CliMediaTarget, path: String, maxBytes: Long): ByteArray? {
@@ -167,7 +195,11 @@ public class DaemonCliMediaFiles(private val hub: EnvironmentChannel) : CliMedia
     override suspend fun save(target: CliMediaTarget, homeRelativePath: String, bytes: ByteArray): String {
         requireVisible(target)
         val kodexHome = hub.kodexHome(target.environmentId)
-            ?: throw CliMediaFailure("The selected execution environment went offline.", HttpStatusCode.ServiceUnavailable)
+            ?: throw CliMediaFailure(
+                "The selected execution environment went offline.",
+                HttpStatusCode.ServiceUnavailable,
+                code = "environment_offline",
+            )
         val path = "${kodexHome.trimEnd('/', '\\')}/$homeRelativePath"
         return when (val result = EnvironmentFileSystem(hub, target.environmentId)
             .writeFile(path, bytes, FileWriteCondition.CreateNew, createParents = true).requireMediaValue()) {
@@ -189,7 +221,11 @@ public class DaemonCliMediaFiles(private val hub: EnvironmentChannel) : CliMedia
                 )
             }
             if ((state as? RemoteCallState.FailedNotDispatched)?.reason == NotDispatchedReason.EnvironmentOffline) {
-                throw CliMediaFailure("Execution environment '${environmentId.value}' is offline.", HttpStatusCode.ServiceUnavailable)
+                throw CliMediaFailure(
+                    "Execution environment '${environmentId.value}' is offline.",
+                    HttpStatusCode.ServiceUnavailable,
+                    code = "environment_offline",
+                )
             }
             throw CliMediaFailure(agentFacingMessage, HttpStatusCode.BadGateway)
         }

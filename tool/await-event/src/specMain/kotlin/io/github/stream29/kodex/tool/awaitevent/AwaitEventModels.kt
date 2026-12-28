@@ -1,7 +1,7 @@
 package io.github.stream29.kodex.tool.awaitevent
 
 import io.github.stream29.kodex.tool.intentname.isValidIntentName
-import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
+import io.github.stream29.kodex.tool.spawnterminal.ScriptRunRef
 import kotlinx.serialization.EncodeDefault
 import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.KSerializer
@@ -63,8 +63,8 @@ public data class AwaitEventArguments(
     /** Source-compatible name for historical renderers; new callers use [message]. */
     public val name: String get() = message
 
-    public val terminalIds: Set<EnvironmentTerminalRef>
-        get() = events.filterIsInstance<AwaitEventInput.TerminalExited>().mapNotNullTo(linkedSetOf()) { it.terminalId }
+    public val terminalIds: Set<ScriptRunRef>
+        get() = events.filterIsInstance<AwaitEventInput.ScriptRunExited>().mapNotNullTo(linkedSetOf()) { it.terminalId }
 
     public val timeoutDelay: Duration?
         get() = timeoutSeconds?.seconds ?: events.filterIsInstance<AwaitEventInput.Timeout>()
@@ -91,8 +91,8 @@ public sealed interface AwaitEventInput {
 
     @Serializable
     @SerialName("terminal_exited")
-    public data class TerminalExited(
-        @SerialName("terminal_id") public val terminalId: EnvironmentTerminalRef? = null,
+    public data class ScriptRunExited(
+        @SerialName("terminal_id") public val terminalId: ScriptRunRef? = null,
         @SerialName("session_id") public val sessionId: Int? = null,
     ) : AwaitEventInput {
         init {
@@ -215,12 +215,13 @@ public data class AwaitEventOutput(
 public sealed interface AwaitEventTrigger {
     @Serializable
     @SerialName("terminal_exited")
-    public data class TerminalExited(
-        @SerialName("terminal_id") public val terminalId: EnvironmentTerminalRef,
+    public data class ScriptRunExited(
+        @SerialName("terminal_id") public val terminalId: ScriptRunRef,
         public val status: Status,
         @SerialName("exit_code") public val exitCode: Int?,
     ) : AwaitEventTrigger {
         @Serializable
+        @SerialName("io.github.stream29.kodex.tool.awaitevent.AwaitEventTrigger.TerminalExited.Status")
         public enum class Status {
             @SerialName("exited") Exited,
             @SerialName("disconnected") Disconnected,

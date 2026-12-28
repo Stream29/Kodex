@@ -10,7 +10,6 @@ import io.github.stream29.kodex.openai.ReasoningItemContent
 import io.github.stream29.kodex.openai.ResponseItem
 import io.github.stream29.kodex.openai.ResponsesApiRequest
 import io.github.stream29.kodex.openai.ResponsesApiTool
-import io.github.stream29.kodex.openai.ServiceTier
 import io.github.stream29.kodex.openai.TextControls
 import io.github.stream29.kodex.openai.ToolChoice
 import io.github.stream29.kodex.openai.ToolSpec
@@ -48,7 +47,7 @@ internal fun ResponsesApiRequest.encodeResponsesBody(protocol: OpenAiResponsesPr
     }
     require(!store && previousResponseId == null) { "DeepSeek requires stateless full requests." }
     require(include.isEmpty()) { "DeepSeek does not support response expansions." }
-    require(serviceTier == ServiceTier.Default) { "DeepSeek does not support service tiers." }
+    require(serviceTier == null) { "DeepSeek does not support service tiers." }
     require(text.verbosity == OpenAiVerbosity.Medium) { "DeepSeek does not support text verbosity." }
     require(toolChoice == ToolChoice.Auto || tools.isNotEmpty() && toolChoice == ToolChoice.None) {
         "Unsupported DeepSeek tool choice."

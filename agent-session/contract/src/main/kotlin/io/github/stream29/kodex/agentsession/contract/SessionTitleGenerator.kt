@@ -1,30 +1,30 @@
 package io.github.stream29.kodex.agentsession.contract
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmConfig
 import io.github.stream29.kodex.openai.ModelCatalogRowSource
-import io.github.stream29.kodex.openai.OpenAiModelId
-import io.github.stream29.kodex.openai.ReasoningEffort
 
-/** Process-local title provider target captured at submit preparation for pre-send revalidation. */
-public class PreparedSessionTitleTarget(
-    public val providerId: String,
-    public val model: OpenAiModelId,
-    public val reasoningEffort: ReasoningEffort,
+/**
+ * Process-local title provider target captured at submit preparation for pre-send revalidation.
+ *
+ * Subclasses in outer wiring layers may hold the once-resolved execution handle privately without
+ * exposing credentials in this contract or [toString].
+ */
+public open class PreparedSessionTitleTarget(
+    public val config: LlmConfig.Structured,
     public val catalogIdentity: Any,
     public val rowSource: ModelCatalogRowSource,
 ) {
     override fun toString(): String =
-        "PreparedSessionTitleTarget(providerId=$providerId, model=${model.value}, reasoningEffort=$reasoningEffort, rowSource=$rowSource)"
+        "PreparedSessionTitleTarget(config=$config, rowSource=$rowSource)"
 }
 
 /**
- * Cross-domain port for generating a session title from accepted user text.
+ * Cross-domain port for generating a session title from accepted user text using a prepared target.
  */
 public fun interface SessionTitleGenerator {
     public suspend fun generateTitle(
         userText: String,
-        model: OpenAiModelId,
-        reasoningEffort: ReasoningEffort,
-        expectedTarget: PreparedSessionTitleTarget?,
+        target: PreparedSessionTitleTarget,
     ): SessionTitleGenerationResult
 }
 

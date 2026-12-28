@@ -5,12 +5,10 @@ package io.github.stream29.kodex.cli.app
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.app.schedules.SchedulesCatalogPort
 import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.SubagentReads
-import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.frontend.component.agent.contract.AgentTimelineControlRejected
 import io.github.stream29.kodex.frontend.component.agent.contract.AgentViewModel
 import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.*
 import io.github.stream29.kodex.frontend.component.sessioncatalog.viewmodel.contract.*
-import io.github.stream29.kodex.app.pathpicker.contract.DirectoryPickerViewModel
 import io.github.stream29.kodex.app.session.contract.AgentTabRole
 import io.github.stream29.kodex.app.sessioncatalog.contract.role
 import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.NewSessionViewModelArguments
@@ -28,9 +26,11 @@ import io.github.stream29.kodex.rpc.client.http.httpAgentBusiness
 import io.github.stream29.kodex.rpc.client.http.httpAuthBusiness
 import io.github.stream29.kodex.cli.settings.SettingsNavState
 import io.github.stream29.kodex.frontend.component.session.contract.AgentTabViewModel
+import io.github.stream29.kodex.identity.UserContext
 import io.github.stream29.kodex.rpc.client.http.httpGlobalBusiness
 import io.github.stream29.kodex.rpc.client.http.withFailureObserver
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusiness
+import io.github.stream29.kodex.rpc.models.AccessPasswordChangeResult
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.flow.*
@@ -70,6 +70,7 @@ public actual fun httpFrontendServices(
     onlineWakeups: kotlinx.coroutines.flow.Flow<Unit>,
     environmentFiles: ((GlobalBusiness, (BusinessCallException) -> Unit) -> EnvironmentFilesPort)?,
     validateSession: (io.github.stream29.kodex.rpc.models.AuthSession) -> Unit,
+    runPasswordChange: (suspend (UserContext, suspend () -> AccessPasswordChangeResult) -> AccessPasswordChangeResult)?,
 ): FrontendApplicationServices =
     FrontendApplicationServices { context ->
         context.onlineWakeups = onlineWakeups
@@ -85,15 +86,37 @@ public actual fun httpFrontendServices(
         validateSession(session)
         check(session.authenticated) { "Sign in to open this workspace." }
         val identity = MutableStateFlow(SettingsIdentity(
-            checkNotNull(session.userId), checkNotNull(session.displayName), checkNotNull(session.tenantId),
-            checkNotNull(session.tenantName), checkNotNull(session.role),
+            userId = checkNotNull(session.userId),
+            username = checkNotNull(session.username),
+            email = session.email,
+            displayName = checkNotNull(session.displayName),
+            tenantId = checkNotNull(session.tenantId),
+            tenantName = checkNotNull(session.tenantName),
+            role = checkNotNull(session.role),
         ))
         val global = httpGlobalBusiness(observedClient, session)
         val agent = httpAgentBusiness(observedClient)
         val liveErrors = resilientRpcFlow("Turn errors", global::turnErrors, context.rpcReconnectNotifications())
             .buffer(16, BufferOverflow.DROP_OLDEST)
             .shareIn(frontendScope, SharingStarted.Eagerly, replay = 0)
-        val domains = context.openFrontendGlobalDomains(global) { target, scope, resourceScope ->
+        val passwordChangeRunner: (suspend (suspend () -> AccessPasswordChangeResult) -> AccessPasswordChangeResult)? =
+            runPasswordChange?.let { execute ->
+                { call ->
+                    val current = identity.value
+                    execute(UserContext(current.userId, current.tenantId, current.role), call)
+                }
+            }
+        val domains = context.openFrontendGlobalDomains(
+            global = global,
+            onAccountEmailStatus = { caller, status ->
+                identity.update { current ->
+                    if (UserContext(current.userId, current.tenantId, current.role) == caller) {
+                        current.copy(email = status.email)
+                    } else current
+                }
+            },
+            runPasswordChange = passwordChangeRunner,
+        ) { target, scope, resourceScope ->
             startHttpOAuth(global, target, scope, resourceScope)
         }
         val views = openHttpSessionViews(
@@ -110,6 +133,7 @@ public actual fun httpFrontendServices(
             catalogChanges = domains.catalogChanges,
             tabInvalidations = domains.tabInvalidations,
             tabReadiness = domains.catalogInvalidations?.let { it::currentReadiness },
+            toastHost = context.toastHost,
         )
         context.onClose { views.close() }
         val acpClientsPort = object : ObservableNewSessionAcpClientsPort {
@@ -132,7 +156,6 @@ public actual fun httpFrontendServices(
                 rpc = global,
                 settings = domains.settings,
                 frontendScope = frontendScope,
-                directoryPicker = domains.directoryPicker,
                 editSettings = domains.editSettings,
                 editAccess = domains.editAccess,
                 reportUnhandledError = context.reportUnhandledError,
@@ -172,7 +195,6 @@ private fun frontendSettingsFactory(
     rpc: GlobalBusiness,
     settings: RpcGlobalSettings,
     frontendScope: CoroutineScope,
-    directoryPicker: (path: String, environmentId: String) -> DirectoryPickerViewModel,
     editSettings: () -> GlobalSettingsViewModel,
     editAccess: () -> AccessSettingsViewModel,
     reportUnhandledError: (Throwable) -> Unit,
@@ -194,37 +216,15 @@ private fun frontendSettingsFactory(
                     RpcSessionSettingsSource(target, target.current(), frontendScope, isCurrent)
                 else -> RpcSessionSettingsSource(agent as RpcAgentViewModel, frontendScope, isCurrent)
             }
-            val targetEnvId = agent.environmentId.value.trim().takeIf(String::isNotEmpty)
-                ?: root().summaries.value[tab.agentId]?.environmentId?.trim()?.takeIf(String::isNotEmpty)
-                ?: resolveAncestorEnvironmentId(root(), agent)
             return createSessionSettingsViewModel(
                 SessionSettingsDependencies(
                     source = source,
-                    providerCatalogs = settings.providerCatalogs,
-                    acpClients = settings.acpClients,
-                    environments = settings.environments,
-                    createDirectoryPicker = { envId, path -> directoryPicker(path, envId.ifBlank { targetEnvId }) },
                     reportUnhandledError = { error, _ -> reportUnhandledError(error) },
                 ),
                 frontendScope,
             )
         }
     }
-}
-
-private fun resolveAncestorEnvironmentId(root: ApplicationViewModel, agent: AgentViewModel?): String {
-    val nav = root.navigation.value
-    val table = root.summaries.value
-    val id = nav.tabs.firstOrNull { agent != null && it.agent.value === agent }?.agentId ?: return ""
-    fun parent(id: AgentId) = table[id]?.parentAgentId?.value ?: nav.returnLinks[id]
-    var ancestor = parent(id)
-    val visited = mutableSetOf<AgentId>()
-    var found: String? = null
-    while (ancestor != null && visited.add(ancestor) && found == null) {
-        found = table[ancestor]?.environmentId?.trim()?.takeIf(String::isNotEmpty)
-        ancestor = parent(ancestor)
-    }
-    return found.orEmpty()
 }
 
 private suspend fun <R> assembleFrontendApplication(
@@ -239,7 +239,7 @@ private suspend fun <R> assembleFrontendApplication(
 ): R = coroutineScope {
     val owner = SupervisorJob(coroutineContext[Job])
     val cleanupActions = mutableListOf<suspend () -> Unit>()
-    var application: ApplicationViewModel? = null
+    val application = MutableStateFlow<ApplicationViewModel?>(null)
     var failure: Throwable? = null
     val authenticationExpired = MutableStateFlow<String?>(null)
     val upgradeQuiesced = MutableStateFlow(false)
@@ -294,8 +294,10 @@ private suspend fun <R> assembleFrontendApplication(
             },
             onSubscriptionRecovered = {},
             registerCleanup = { cleanupActions.add(it) },
+            application = application.asStateFlow(),
         ).apply {
             this.upgradeQuiesced = upgradeQuiesced.asStateFlow()
+            this.toastHost = toasts
         }
         val binding = services.open(context)
         lateinit var root: ApplicationViewModel
@@ -313,7 +315,7 @@ private suspend fun <R> assembleFrontendApplication(
             recentDirectories = binding.recentDirectories,
             initialWorkspaceSeed = initialWorkspaceSeed,
         )
-        application = root
+        application.value = root
         supervisedScope.launch(start = CoroutineStart.UNDISPATCHED) {
             try {
                 unhandledErrors.collect { message ->
@@ -356,16 +358,17 @@ private suspend fun <R> assembleFrontendApplication(
         throw error
     } finally {
         withContext(NonCancellable) {
+            val currentRoot = application.getAndUpdate { null }
             val original = failure
             suspend fun cleanup(action: suspend () -> Unit) {
                 try { action() } catch (error: Throwable) {
                     if (failure == null) failure = error else failure.addSuppressed(error)
                 }
             }
-            cleanup { application?.close() }
+            cleanup { currentRoot?.close() }
             cleanupActions.asReversed().forEach { cleanup(it) }
             cleanup { owner.cancelAndJoin() }
-            cleanup { application?.shutdown() }
+            cleanup { currentRoot?.shutdown() }
             if (original == null) failure?.let { throw it }
         }
     }

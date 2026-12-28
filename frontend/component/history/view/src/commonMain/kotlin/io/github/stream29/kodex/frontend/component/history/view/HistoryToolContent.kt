@@ -6,6 +6,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSpawnTermi
 import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalArguments
 import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalDefaultMaxOutputTokens
 import io.github.stream29.kodex.tool.spawnterminal.TerminalExecutionStatus
+import io.github.stream29.kodex.tool.spawnterminal.publicScriptEventId
 import kotlin.time.Duration
 
 @Composable
@@ -24,7 +25,7 @@ public actual fun HistorySpawnTerminalContent(event: StableSpawnTerminal, render
     }
     renderer.Tool(summary, null, status, event.callId, HistoryTextStyle.Normal, summary) { details ->
         details.RecordedMetadata(firstLine, HistoryTextStyle.Normal)
-        details.RecordedMetadata("cmd:", HistoryTextStyle.Normal)
+        details.RecordedMetadata("script:", HistoryTextStyle.Normal)
         details.Text(event.arguments.cmd, HistoryTextStyle.Normal)
         when (outcome) {
             is StableSpawnTerminalResult.Failure ->
@@ -32,13 +33,16 @@ public actual fun HistorySpawnTerminalContent(event: StableSpawnTerminal, render
             is StableSpawnTerminalResult.Output -> {
                 val output = outcome.value
                 val metadata = buildList {
-                    output.terminalId?.let { add("terminal_id=${it.value}") }
-                    output.shell?.takeIf(String::isNotEmpty)?.let { add("shell=$it") }
+                    output.terminalId?.let { add("run_id=${it.value}") }
+                    output.shell?.takeIf(String::isNotEmpty)?.let { add("interpreter=$it") }
                     output.status?.takeUnless { it == TerminalExecutionStatus.Exited && output.exitCode != null }
                         ?.let { add("status=${it.name.lowercase()}") }
                     output.outputIssue?.let { add("output_issue=${it.name.lowercase()}") }
                     if (output.timedOut) add("timed_out=true")
                     output.exitCode?.let { add("exit_code=$it") }
+                    output.exitedEventId?.takeIf(String::isNotBlank)?.let {
+                        add("exited_event_id=${publicScriptEventId(it)}")
+                    }
                     add("wall_time=${output.wallTimeSeconds}s")
                     add("original_token_count=${output.originalTokenCount}")
                 }.joinToString("; ")
@@ -50,7 +54,7 @@ public actual fun HistorySpawnTerminalContent(event: StableSpawnTerminal, render
 }
 
 public actual fun SpawnTerminalArguments.expandedCommandContext(): String = compactToolLine(
-    "spawn_terminal", "cwd" to workdir?.takeIf(String::isNotEmpty), "shell" to shell?.takeIf(String::isNotEmpty),
+    "spawn_script", "cwd" to workdir?.takeIf(String::isNotEmpty), "interpreter" to shell?.takeIf(String::isNotEmpty),
     "timeout" to "$timeout seconds",
     "notify_on_exit" to notifyOnExit.takeUnless { it },
     "max_output_tokens" to maxOutputTokens.takeUnless { it == SpawnTerminalDefaultMaxOutputTokens },

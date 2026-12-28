@@ -34,7 +34,7 @@ public data class AcpNativeAskDispatchFence(
     }
 }
 
-/** Recognizable rejection when an ACP dispatch cursor is no longer current while epoch/turn stay valid. */
+/** Recognizable rejection when an ACP dispatch cursor is no longer current while revert clock/turn stay valid. */
 public class AcpNativeAskFenceMismatchException(
     message: String,
 ) : IllegalStateException(message)

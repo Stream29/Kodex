@@ -14,7 +14,7 @@ import kotlin.time.Duration.Companion.minutes
 /** Zero-based delta position in one flow. It is neither a byte offset nor an SSE event ID. */
 @Serializable
 public data class StreamingCursor(
-    public val epoch: RevertClock,
+    public val revertClock: RevertClock,
     public val turnClock: TurnClock,
     public val flowId: String,
     public val offset: ULong,

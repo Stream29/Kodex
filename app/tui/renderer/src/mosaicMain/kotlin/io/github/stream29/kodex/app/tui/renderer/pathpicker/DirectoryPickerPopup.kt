@@ -21,20 +21,27 @@ import io.github.stream29.kodex.frontend.component.widgets.components.*
 import io.github.stream29.kodex.app.tui.renderer.sessioncatalog.visiblePathText
 import io.github.stream29.kodex.env.protocol.UnknownEnvironmentLabel
 
-internal class MosaicDirectoryPickerRenderer(private val box: BoxScope) : DirectoryPickerRenderer {
+internal class MosaicDirectoryPickerRenderer(
+    private val box: BoxScope,
+    private val baseOverlayCount: Int = 0,
+) : DirectoryPickerRenderer {
     @Composable
     override fun Dialog(
         presentation: DirectoryPickerPresentation, onDismiss: () -> Unit, onEscape: () -> Unit, onConfirm: () -> Unit,
         onNavigateUp: () -> Unit, onFilter: (String) -> Unit, onFilterLetter: (String) -> Unit, onBackspace: () -> Boolean,
     ) {
-        with(box) { DirectoryDialog(presentation, onDismiss, onEscape, onConfirm, onFilterLetter, onBackspace) }
+        with(box) {
+            DirectoryDialog(
+                presentation, onDismiss, onEscape, onConfirm, onFilterLetter, onBackspace, baseOverlayCount,
+            )
+        }
     }
 }
 
 @Composable
 private fun BoxScope.DirectoryDialog(
     presentation: DirectoryPickerPresentation, onDismiss: () -> Unit, onEscape: () -> Unit, onConfirm: () -> Unit,
-    onFilterLetter: (String) -> Unit, onBackspace: () -> Boolean,
+    onFilterLetter: (String) -> Unit, onBackspace: () -> Boolean, baseOverlayCount: Int,
 ) {
     val terminal = LocalTerminalState.current
     val list = rememberLazyListState()
@@ -70,7 +77,8 @@ private fun BoxScope.DirectoryDialog(
     val firstFocus = remember(placement, query, target?.key, index) { FocusRequester() }
     var mounted by remember(firstFocus) { mutableStateOf(false) }
     val menuOpen = environmentDropdown?.expanded == true
-    fun covered() = environmentDropdown?.expanded == true || (host?.activeInteractiveOverlays ?: 1) > 1
+    val expectedOverlays = baseOverlayCount + 1
+    fun covered() = environmentDropdown?.expanded == true || (host?.activeInteractiveOverlays ?: expectedOverlays) > expectedOverlays
     val edit = placement.edit
     LaunchedEffect(placement, edit, query, index, firstFocus, width, listRows, menuOpen) {
         if (menuOpen) placement.cancel()

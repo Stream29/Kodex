@@ -28,20 +28,23 @@ internal fun CloudBusinessRoutes.registerEnvironmentDomains(
     shells: ShellCatalogService,
 ) {
     suspend fun <T> CloudBusinessCall.environmentWrite(
-        id: EnvironmentId, scope: ResourceScope?, write: suspend () -> T,
+        id: EnvironmentId, scope: ResourceScope?, write: suspend (ResourceOwner) -> T,
     ): T = globalOutcome {
         admission.run {
-            inventory.requireEnvironment(identity.user, id, identity.user.requireWriteOwner(scope))
-            write()
+            val owner = identity.user.requireWriteOwner(scope)
+            inventory.requireEnvironment(identity.user, id, owner)
+            write(owner)
         }
     }
 
     stream(G.getEnvironmentsFlow) { _, _ -> admission.read { inventory.observe(identity.user) } }
     unary(G.revokeEnvironment) { _, b ->
-        environmentWrite(b.environmentId, b.scope) { inventory.revoke(identity.user, b.environmentId) }
+        environmentWrite(b.environmentId, b.scope) { owner -> inventory.revoke(identity.user, owner, b.environmentId) }
     }
     unary(G.renameEnvironment) { _, b ->
-        environmentWrite(b.environmentId, b.scope) { inventory.renameChecked(identity.user, b.environmentId, b.displayName) }
+        environmentWrite(b.environmentId, b.scope) { owner ->
+            inventory.renameChecked(identity.user, owner, b.environmentId, b.displayName)
+        }
     }
     unary(G.listEnvironmentShells) { p, _ ->
         admission.read {
@@ -49,10 +52,12 @@ internal fun CloudBusinessRoutes.registerEnvironmentDomains(
             shells.list(p.environmentId)
         }
     }
-    unary(G.upsertEnvironmentShell) { _, b -> environmentWrite(b.environmentId, b.scope) { shells.upsert(b) } }
-    unary(G.deleteEnvironmentShell) { _, b -> environmentWrite(b.environmentId, b.scope) { shells.removeDerived(b) } }
+    unary(G.upsertEnvironmentShell) { _, b -> environmentWrite(b.environmentId, b.scope) { owner -> shells.upsert(owner, b) } }
+    unary(G.deleteEnvironmentShell) { _, b ->
+        environmentWrite(b.environmentId, b.scope) { owner -> shells.removeDerived(owner, b) }
+    }
     unary(G.refreshEnvironmentShells) { p, b ->
-        environmentWrite(p.environmentId, b.scope) { daemon { shells.refresh(p.environmentId) } }
+        environmentWrite(p.environmentId, b.scope) { owner -> daemon { shells.refresh(p.environmentId, owner) } }
     }
 
     unary(G.validateEnvironmentDirectory) { p, query ->

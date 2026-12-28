@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.cli.server.core
 
 import com.github.ajalt.clikt.core.PrintHelpMessage
+import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.contract.AgentAccessReviewer
 import io.github.stream29.kodex.agentstorage.contract.AskUserUnavailable
@@ -39,6 +40,8 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonObject
 
+private val cliEngineLogger = KotlinLogging.logger {}
+
 public class CliContext(
     public val identity: CallerIdentity.Cli,
     public val request: CliInvocation,
@@ -46,6 +49,7 @@ public class CliContext(
     invocationHeader: String? = null,
     internal val describe: (Throwable) -> String = { it.javaClass.simpleName },
     internal val forLog: (Throwable) -> Throwable = { IllegalStateException(describe(it)) },
+    public val classifyFailure: ((Throwable) -> BusinessRejected?)? = null,
 ) {
     public val host: AgentCliHostKey? = when (identity) {
         is CallerIdentity.AgentCli -> identity.host
@@ -77,11 +81,20 @@ internal fun CliContext.optionalAgentTarget(args: CliArguments): AgentId? = args
 internal fun CliArguments.requiredAgentId(): AgentId = checkNotNull(target) { "Missing validated Agent ID." }
 
 public sealed interface CliResult {
-    public data class Text(public val body: String, public val exitCode: Int = 0, public val status: HttpStatusCode = HttpStatusCode.OK) : CliResult
+    public val resultKind: CliResultKind
+
+    public data class Text(
+        public val body: String,
+        public val exitCode: Int = 0,
+        public val status: HttpStatusCode = HttpStatusCode.OK,
+        override val resultKind: CliResultKind = CliResultKind.Raw,
+    ) : CliResult
+
     public data class Stream(
         public val frames: Flow<CliStreamFrame>,
         public val onDisconnect: suspend () -> Unit = {},
         public val cancelOnDrain: Boolean = false,
+        override val resultKind: CliResultKind = CliResultKind.Raw,
     ) : CliResult
 }
 
@@ -188,7 +201,7 @@ public class CliHandlers(private val reviewer: AgentAccessReviewer) {
         return slot
     }
 
-    internal val followTerminal = variant(CliCommandId.TerminalRead, "--follow", CliCommandId.TerminalRead.access())
+    internal val followTerminal = variant(CliCommandId.ScriptRead, "--follow", CliCommandId.ScriptRead.access())
     internal val createAskAndWait = variant(CliCommandId.AskCreate, "--wait", CliCommandId.AskCreate.access())
     internal val addMcpWithOAuth = variant(CliCommandId.McpAdd, "--oauth", nonAgentAccess)
     internal val allSchedules = variant(CliCommandId.ScheduleList, "--all", CliAccess(AgentAction.Personal, CliTarget.Collection))
@@ -264,30 +277,96 @@ public class CliEngine internal constructor(
         }
     }.mapValues { (_, binding) -> "${binding.action ?: "NonAgent"}:${binding.target}" }
 
-    public suspend fun execute(context: CliContext): CliResult = try {
-        context.withVerifiedCaller {
-            when (val invocation = context.request) {
-                is CliInvocation.Command -> executeCommand(context, invocation)
-                is CliInvocation.Resume -> handlers.resume(context, invocation.cursor)
+    public suspend fun execute(context: CliContext): CliResult {
+        var operationPhase: String? = null
+        return try {
+            context.withVerifiedCaller {
+                when (val invocation = context.request) {
+                    is CliInvocation.Command -> executeCommand(context, invocation) { phase ->
+                        operationPhase = phase
+                    }
+                    is CliInvocation.Resume -> {
+                        if (invocation.cursor is CliResumeCursor.OAuthAttempt) {
+                            operationPhase = "oauth_resume"
+                        }
+                        handlers.resume(context, invocation.cursor)
+                    }
+                }
+            }
+        } catch (failure: CancellationException) {
+            throw failure
+        } catch (failure: CliUsageException) {
+            CliResult.Text("${failure.message}\n", exitCode = 2, resultKind = CliResultKind.Raw)
+        } catch (failure: CliMediaFailure) {
+            val phase = operationPhase
+            if (phase == null || failure.exitCode == 2) {
+                failure.toResult()
+            } else {
+                cliOperationFailure(
+                    code = failure.errorCode(),
+                    message = failure.message ?: failure.errorCode(),
+                    phase = phase,
+                    outcome = CliOperationOutcome.Rejected,
+                    status = failure.status,
+                )
+            }
+        } catch (failure: CliOperationRejected) {
+            val phase = operationPhase
+            if (phase != null) {
+                cliOperationFailure(failure.code, failure.diagnostic, phase, CliOperationOutcome.Rejected)
+            } else {
+                CliResult.Text("${failure.diagnostic}\n", exitCode = 1, resultKind = CliResultKind.Raw)
+            }
+        } catch (failure: BusinessRejected) {
+            val phase = operationPhase
+            if (phase != null) {
+                cliOperationBusinessFailure(failure, phase = phase, describe = context.describe)
+            } else {
+                cliBusinessFailure(failure, describe = context.describe)
+            }
+        } catch (failure: Exception) {
+            val phase = operationPhase
+            val rejection = failure.normalizeRejection() as? BusinessRejected
+                ?: failure.cliDomainBusinessErrorCodeOrNull()?.let {
+                    BusinessRejected(it, BusinessEffect.NotApplied, message = failure.message, cause = failure)
+                }
+            if (rejection != null) {
+                if (phase != null) {
+                    cliOperationBusinessFailure(rejection, phase = phase, describe = context.describe)
+                } else {
+                    cliBusinessFailure(rejection, describe = context.describe)
+                }
+            } else if (phase != null) {
+                val classified = context.classifyFailure?.invoke(failure)
+                if (classified != null) {
+                    cliOperationBusinessFailure(
+                        classified,
+                        phase = phase,
+                        describe = context.describe,
+                        outcome = classified.effect?.toCliOperationOutcome() ?: CliOperationOutcome.Unknown,
+                    )
+                } else {
+                    cliEngineLogger.error(context.forLog(failure)) {
+                        "Unhandled CLI operation failure (phase=$phase)."
+                    }
+                    cliOperationBusinessFailure(
+                        code = BusinessErrorCode.INTERNAL,
+                        phase = phase,
+                        message = "Operation failed with an unconfirmed outcome.",
+                        outcome = CliOperationOutcome.Unknown,
+                    )
+                }
+            } else {
+                throw failure
             }
         }
-    } catch (failure: CancellationException) {
-        throw failure
-    } catch (failure: CliUsageException) {
-        CliResult.Text("${failure.message}\n", exitCode = 2)
-    } catch (failure: CliMediaFailure) {
-        failure.toResult()
-    } catch (failure: BusinessRejected) {
-        cliBusinessFailure(failure, describe = context.describe)
-    } catch (failure: Exception) {
-        val rejection = failure.normalizeRejection() as? BusinessRejected
-            ?: failure.cliDomainBusinessErrorCodeOrNull()?.let {
-                BusinessRejected(it, BusinessEffect.NotApplied, message = failure.message, cause = failure)
-            } ?: throw failure
-        cliBusinessFailure(rejection, describe = context.describe)
     }
 
-    private suspend fun executeCommand(context: CliContext, invocation: CliInvocation.Command): CliResult {
+    private suspend fun executeCommand(
+        context: CliContext,
+        invocation: CliInvocation.Command,
+        onOperationPhase: (String) -> Unit,
+    ): CliResult {
         val args = invocation.args
         val top = args.firstOrNull()
         val candidate = top?.takeIf { dynamic != null && isDynamicCandidate(it) }
@@ -315,7 +394,16 @@ public class CliEngine internal constructor(
                 gateway.readText(context.host?.environmentId, invocation.cwd, path, maxBytes)
             }
             return when (val command = parsed.command) {
-                is CliCommand.Static -> handlers.execute(context, command.id, arguments)
+                is CliCommand.Static -> {
+                    val mode = command.id.outputMode(
+                        wait = parsed.arguments.flag("--wait"),
+                        follow = parsed.arguments.flag("--follow"),
+                    )
+                    if (mode.toCliResultKind() == CliResultKind.Operation) {
+                        onOperationPhase(command.id.defaultFailurePhase())
+                    }
+                    handlers.execute(context, command.id, arguments)
+                }
                 is CliCommand.DynamicMcp -> checkNotNull(dynamic).execute(context, command, arguments)
             }
         }
@@ -346,6 +434,8 @@ public class CliEngine internal constructor(
 }
 
 internal fun String.withFinalNewline(): String = if (endsWith('\n')) this else "$this\n"
+
+private fun CliCommandId.defaultFailurePhase(): String = path.joinToString("_")
 
 public fun cliBusinessFailure(code: BusinessErrorCode): CliResult.Text = CliResult.Text(
     body = "${code.name}\n",

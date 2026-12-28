@@ -3,23 +3,59 @@ package io.github.stream29.kodex.app.runtimeconfiguration
 import io.github.stream29.kodex.acp.contract.AcpConfigChoice
 import io.github.stream29.kodex.acp.contract.AcpConfigOption
 
+internal data class AcpChoiceDisplayInput(
+    val value: String,
+    val name: String,
+    val description: String? = null,
+)
+
+internal data class AcpChoiceDisplayOutput(
+    val value: String,
+    val name: String,
+    val description: String? = null,
+)
+
 public actual fun AcpConfigOption.displayChoices(
     extraValues: List<String>,
     fixedMenuLabels: List<String>,
     fixedButtonLabels: List<String>,
     menuText: (String) -> String,
     buttonText: ((String) -> String)?,
-): List<AcpConfigChoice> {
-    if (!isAcpModelOption()) {
-        return options.map { choice -> choice.copy(name = choice.name.ifBlank { choice.value }) }
+): List<AcpConfigChoice> = projectAcpDisplayChoices(
+    isModel = isAcpModelOption(),
+    options = options.map { AcpChoiceDisplayInput(it.value, it.name, it.description) },
+    extraValues = extraValues,
+    fixedMenuLabels = fixedMenuLabels,
+    fixedButtonLabels = fixedButtonLabels,
+    menuText = menuText,
+    buttonText = buttonText,
+).map { AcpConfigChoice(value = it.value, name = it.name, description = it.description) }
+
+internal fun projectAcpDisplayChoices(
+    isModel: Boolean,
+    options: List<AcpChoiceDisplayInput>,
+    extraValues: List<String> = emptyList(),
+    fixedMenuLabels: List<String> = emptyList(),
+    fixedButtonLabels: List<String> = emptyList(),
+    menuText: (String) -> String = { it },
+    buttonText: ((String) -> String)? = null,
+): List<AcpChoiceDisplayOutput> {
+    if (!isModel) {
+        return options.map { choice ->
+            AcpChoiceDisplayOutput(
+                value = choice.value,
+                name = choice.name.ifBlank { choice.value },
+                description = choice.description,
+            )
+        }
     }
-    val rowsByValue = LinkedHashMap<String, MutableList<AcpConfigChoice>>()
+    val rowsByValue = LinkedHashMap<String, MutableList<AcpChoiceDisplayInput>>()
     for (choice in options) {
         rowsByValue.getOrPut(choice.value) { mutableListOf() }.add(choice)
     }
     for (value in extraValues) {
         if (value !in rowsByValue) {
-            rowsByValue[value] = mutableListOf(AcpConfigChoice(value = value, name = ""))
+            rowsByValue[value] = mutableListOf(AcpChoiceDisplayInput(value = value, name = ""))
         }
     }
     if (rowsByValue.isEmpty()) return emptyList()
@@ -45,7 +81,7 @@ public actual fun AcpConfigOption.displayChoices(
         identityText = ::foldAcpLineBreaks,
     )
     return rowsByValue.keys.map { value ->
-        AcpConfigChoice(
+        AcpChoiceDisplayOutput(
             value = value,
             name = labels.getValue(value),
             description = descriptions[value],
@@ -59,7 +95,7 @@ private fun resolveDisplayName(name: String, value: String): String {
     return "\"${foldAcpLineBreaks(value)}\""
 }
 
-private fun mergeDescription(rows: List<AcpConfigChoice>, primaryName: String): String? {
+private fun mergeDescription(rows: List<AcpChoiceDisplayInput>, primaryName: String): String? {
     val lines = mutableListOf<String>()
     val seenNames = mutableSetOf(primaryName)
     for ((index, row) in rows.withIndex()) {

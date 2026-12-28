@@ -4,7 +4,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.identity.UserContext
 import io.github.stream29.kodex.identity.UserId
 import io.github.stream29.kodex.rpc.models.AgentCliHostKey
-import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
+import io.github.stream29.kodex.tool.spawnterminal.ScriptRunRef
 import java.util.UUID
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.hours
@@ -129,7 +129,7 @@ public class AgentCliCredentialRegistry(
     public suspend fun revokeByAgent(agentId: AgentId, invocationId: String? = null): Set<String> =
         revoke(if (invocationId == null) "agent:${agentId.value}" else "inv:${agentId.value}:$invocationId")
 
-    public suspend fun revokeByTerminal(terminalId: EnvironmentTerminalRef): Set<String> =
+    public suspend fun revokeByTerminal(terminalId: ScriptRunRef): Set<String> =
         revoke("term:${terminalId.value}")
 
     public suspend fun revokeAgentTerminalsUpTo(agentId: AgentId, maxSequence: Long): Set<String> =

@@ -2,7 +2,7 @@ package io.github.stream29.kodex.app.sessioncatalog.contract
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.RecordedLlmConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
 import kotlinx.serialization.Serializable
 import kotlin.time.Instant
@@ -16,7 +16,7 @@ import kotlin.time.Instant
  *
  * @property rootAgentId Persisted root Agent ID uniquely addressing this Session.
  * @property cwd Current working location of the root Agent.
- * @property providerConfig Current provider configuration of the root Agent, without runtime state.
+ * @property providerConfig Recorded provider configuration of the root Agent, without runtime state.
  * @property name Optional non-blank title; null renders as `Session <rootAgentId>`.
  * @property lifecycle Mutually exclusive Session container lifecycle (`Active | Scheduled | Archived`).
  * @property hasError Whether the root Agent's current durable execution frontier is `Error`.
@@ -26,7 +26,7 @@ import kotlin.time.Instant
 public data class SessionCatalogEntry(
     public val rootAgentId: AgentId,
     public val cwd: AgentCwd,
-    public val providerConfig: AgentProviderConfig,
+    public val providerConfig: RecordedLlmConfig,
     public val name: String? = null,
     /**
      * Exact timestamp of the initial 1-based commit group (`commitIndex = 1L`, `partIndex = 0`);

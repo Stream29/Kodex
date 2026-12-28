@@ -3,7 +3,7 @@ package io.github.stream29.kodex.terminal
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalDetails
-import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
+import io.github.stream29.kodex.tool.spawnterminal.ScriptRunRef
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalSummary
 import io.github.stream29.kodex.rpc.models.TerminalLifecycle
 import kotlin.test.assertEquals
@@ -32,7 +32,7 @@ val terminalRecordDetailsTest by testSuite {
         val records = listOf(
             TerminalRecord(
                 summary = EnvironmentTerminalSummary(
-                    ref = EnvironmentTerminalRef.forAgent(agentId = 42, sequence = 7L),
+                    ref = ScriptRunRef.forAgent(agentId = 42, sequence = 7L),
                     environmentId = "env-mac",
                     environmentName = "MacBook",
                     agentId = AgentId(42),
@@ -51,7 +51,7 @@ val terminalRecordDetailsTest by testSuite {
             ),
             TerminalRecord(
                 summary = EnvironmentTerminalSummary(
-                    ref = EnvironmentTerminalRef.forCli(sequence = 3L),
+                    ref = ScriptRunRef.forCli(sequence = 3L),
                     environmentId = "env-linux",
                     environmentName = "Linux",
                     command = "false",
@@ -66,7 +66,7 @@ val terminalRecordDetailsTest by testSuite {
             ),
             TerminalRecord(
                 summary = EnvironmentTerminalSummary(
-                    ref = EnvironmentTerminalRef.fromSequence(9L),
+                    ref = ScriptRunRef.fromSequence(9L),
                     environmentId = "env-ci",
                     environmentName = "CI",
                     agentId = AgentId(99),
@@ -91,7 +91,7 @@ val terminalRecordDetailsTest by testSuite {
     }
 
     test("explicit non-default exitedEventId on summary is preserved verbatim") {
-        val ref = EnvironmentTerminalRef.forAgent(agentId = 7, sequence = 11L)
+        val ref = ScriptRunRef.forAgent(agentId = 7, sequence = 11L)
         val explicitExitedEventId = "custom:terminal:${ref.value}:exited"
         val record = TerminalRecord(
             summary = EnvironmentTerminalSummary(

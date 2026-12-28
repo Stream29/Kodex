@@ -5,10 +5,10 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.HistoryPosition
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Snapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSpawnTerminal
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSpawnTerminalResult
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTerminalExitedEvent
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableScriptRunExitedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTerminalAwait
 import io.github.stream29.kodex.openai.ResponseItemId
-import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
+import io.github.stream29.kodex.tool.spawnterminal.ScriptRunRef
 import io.github.stream29.kodex.tool.spawnterminal.TerminalExecutionStatus
 
 private const val TerminalDedupPageSize = 64
@@ -21,14 +21,14 @@ private val TerminalEvidenceTypes: Set<CommitType> = setOf(
 internal actual suspend fun KodexAgentStorage.findAbsorbedTerminalRefsDefault(
     revertClock: RevertClock,
     upperBound: Long,
-    candidateRefs: Set<EnvironmentTerminalRef>,
-): Set<EnvironmentTerminalRef> {
+    candidateRefs: Set<ScriptRunRef>,
+): Set<ScriptRunRef> {
     if (upperBound < 0 || candidateRefs.isEmpty()) return emptySet()
     if (upperBound == 0L) {
         getLastCommitsIn(LongRange.EMPTY, emptySet(), 0, revertClock)
         return emptySet()
     }
-    val absorbed = HashSet<EnvironmentTerminalRef>()
+    val absorbed = HashSet<ScriptRunRef>()
     val remaining = candidateRefs.toMutableSet()
     val latestFailPositions = HashMap<Pair<String, ResponseItemId?>, HistoryPosition>()
 
@@ -38,7 +38,7 @@ internal actual suspend fun KodexAgentStorage.findAbsorbedTerminalRefsDefault(
         if (page.isEmpty()) break
         for (indexed in page.asReversed()) {
             when (val commit = indexed.commit) {
-                is StableTerminalExitedEvent -> {
+                is StableScriptRunExitedEvent -> {
                     val ref = commit.terminalId
                     if (ref != null && remaining.remove(ref)) {
                         absorbed += ref

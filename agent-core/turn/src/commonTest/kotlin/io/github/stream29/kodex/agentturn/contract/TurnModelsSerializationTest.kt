@@ -5,18 +5,28 @@ import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Recorded
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAgentMessage
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTerminalExitedEvent
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableScriptRunExitedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.TurnClock
 import io.github.stream29.kodex.openai.AgentMessageInputContent
 import io.github.stream29.kodex.openai.ContentItem
+import io.github.stream29.kodex.openai.OpenAiModelId
+import io.github.stream29.kodex.openai.OpenAiVerbosity
+import io.github.stream29.kodex.openai.ReasoningContext
 import io.github.stream29.kodex.openai.ReasoningEffort
+import io.github.stream29.kodex.openai.ReasoningSummary
+import io.github.stream29.kodex.openai.ResponseInclude
 import io.github.stream29.kodex.openai.ServiceTier
+import io.github.stream29.kodex.openai.TextControls
+import io.github.stream29.kodex.openai.ToolChoice
 import kotlinx.serialization.SerializationException
-import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonObject
@@ -28,15 +38,81 @@ import kotlin.test.assertNotEquals
 import kotlin.test.assertTrue
 
 val turnModelsSerializationTest by testSuite {
-    test("queued sparse Responses choices retain omission and raw effort identity") {
-        val patch = ExecutionConfigurationIntent.RunnerPatch.ResponsesPatch(
-            providerId = "gateway", reasoningEffort = ReasoningEffort.Custom("ultra"),
+    test("reconfigure target round-trips all LlmConfig branches and distinguishes full target identity") {
+        val codexStandard = LlmConfig.Codex("p-codex", OpenAiModelId("gpt-5"), ReasoningEffort.High, tier = null)
+        val codexFast = codexStandard.copy(tier = ServiceTier.Fast)
+        val deepSeek = LlmConfig.DeepSeek("p-ds", OpenAiModelId("deepseek-chat"), ReasoningEffort.Max)
+        val geminiDefault = LlmConfig.Gemini("p-gem", OpenAiModelId("gemini-2.5-pro"), thinkingLevel = null)
+        val geminiLow = geminiDefault.copy(thinkingLevel = ReasoningEffort.Low)
+        val acp = LlmConfig.Acp("acp-1", linkedMapOf("b" to "2", "a" to "1"))
+        val acpReordered = LlmConfig.Acp("acp-1", linkedMapOf("a" to "1", "b" to "2"))
+        val cwd = AgentCwd("env-1", "/repo")
+
+        val targets = listOf(
+            ExecutionConfigurationIntent.Target(config = codexStandard),
+            ExecutionConfigurationIntent.Target(config = codexFast),
+            ExecutionConfigurationIntent.Target(config = deepSeek),
+            ExecutionConfigurationIntent.Target(config = geminiDefault),
+            ExecutionConfigurationIntent.Target(config = geminiLow),
+            ExecutionConfigurationIntent.Target(config = acp),
+            ExecutionConfigurationIntent.Target(cwd = cwd, config = codexStandard),
         )
-        val command = TurnControl.ReconfigureExecution("select", RevertClock(2), patch, resume = false)
-        val wire = TurnControlJson.encodeToString(TurnControl.serializer(), command)
-        assertEquals(command, TurnControlJson.decodeFromString(TurnControl.serializer(), wire))
-        assertNotEquals(command.canonicalIdentity(), command.copy(intent = patch.copy(serviceTier = ServiceTier.Default)).canonicalIdentity())
-        assertNotEquals(command.canonicalIdentity(), command.copy(intent = patch.copy(reasoningEffort = ReasoningEffort.Max)).canonicalIdentity())
+        for (target in targets) {
+            val command = TurnControl.ReconfigureExecution("select", RevertClock(2), target, resume = false)
+            val wire = TurnControlJson.encodeToString(TurnControl.serializer(), command)
+            val decoded = TurnControlJson.decodeFromString(TurnControl.serializer(), wire)
+            assertEquals(command, decoded)
+            val intentFields = TurnControlJson.parseToJsonElement(wire).jsonObject.getValue("intent").jsonObject
+            assertEquals(JsonPrimitive("target"), intentFields["type"])
+            val configFields = intentFields.getValue("config").jsonObject
+            when (val config = target.config) {
+                is LlmConfig.Codex -> {
+                    assertEquals(JsonPrimitive("codex"), configFields["type"])
+                    assertEquals(config.tier?.let { JsonPrimitive(it.requestValue) }, configFields["tier"])
+                }
+                is LlmConfig.DeepSeek -> {
+                    assertEquals(JsonPrimitive("deepseek"), configFields["type"])
+                    assertFalse("tier" in configFields)
+                }
+                is LlmConfig.Gemini -> {
+                    assertEquals(JsonPrimitive("gemini_interactions"), configFields["type"])
+                    assertEquals(config.thinkingLevel?.let { JsonPrimitive(it.wireName) }, configFields["thinkingLevel"])
+                }
+                is LlmConfig.Acp -> assertEquals(JsonPrimitive("acp"), configFields["type"])
+            }
+        }
+        assertEquals(null, ExecutionConfigurationIntent.Target(config = codexStandard).workspaceOrNull())
+        assertEquals(
+            ExecutionWorkspace("/repo", "env-1"),
+            ExecutionConfigurationIntent.Target(cwd = cwd, config = codexStandard).workspaceOrNull(),
+        )
+
+        val base = TurnControl.ReconfigureExecution("select", RevertClock(2), ExecutionConfigurationIntent.Target(config = codexStandard), resume = false)
+        val acpCmd = base.copy(intent = ExecutionConfigurationIntent.Target(config = acp))
+        assertEquals(acpCmd.canonicalIdentity(), base.copy(intent = ExecutionConfigurationIntent.Target(config = acpReordered)).canonicalIdentity())
+        assertEquals(acpCmd.canonicalIdentity(), acpCmd.withQueueObservation("trace", 1L).canonicalIdentity())
+        assertEquals(
+            base.copy(intent = ExecutionConfigurationIntent.Target(cwd = cwd, config = codexStandard)).canonicalIdentity(),
+            base.copy(intent = ExecutionConfigurationIntent.Target(cwd = ExecutionWorkspace("/repo", "env-1"), config = codexStandard)).canonicalIdentity(),
+        )
+        assertNotEquals(base.canonicalIdentity(), base.copy(intent = ExecutionConfigurationIntent.Target(config = codexFast)).canonicalIdentity())
+        assertNotEquals(base.canonicalIdentity(), base.copy(intent = ExecutionConfigurationIntent.Target(config = codexStandard.copy(tier = ServiceTier.Flex))).canonicalIdentity())
+        assertNotEquals(base.canonicalIdentity(), base.copy(intent = ExecutionConfigurationIntent.Target(config = codexStandard.copy(tier = ServiceTier.Ultrafast))).canonicalIdentity())
+        assertNotEquals(base.canonicalIdentity(), base.copy(intent = ExecutionConfigurationIntent.Target(config = codexStandard.copy(effort = ReasoningEffort.Max))).canonicalIdentity())
+        assertNotEquals(
+            base.canonicalIdentity(),
+            base.copy(intent = ExecutionConfigurationIntent.Target(config = LlmConfig.DeepSeek("p-codex", OpenAiModelId("gpt-5"), ReasoningEffort.High))).canonicalIdentity(),
+        )
+        assertNotEquals(
+            base.copy(intent = ExecutionConfigurationIntent.Target(config = geminiDefault)).canonicalIdentity(),
+            base.copy(intent = ExecutionConfigurationIntent.Target(config = geminiLow)).canonicalIdentity(),
+        )
+        assertNotEquals(acpCmd.canonicalIdentity(), base.copy(intent = ExecutionConfigurationIntent.Target(config = LlmConfig.Acp("acp-1", emptyMap()))).canonicalIdentity())
+        assertNotEquals(acpCmd.canonicalIdentity(), base.copy(intent = ExecutionConfigurationIntent.Target(config = LlmConfig.Acp("acp-1", mapOf("a" to "2", "b" to "2")))).canonicalIdentity())
+        assertNotEquals(base.canonicalIdentity(), base.copy(intent = ExecutionConfigurationIntent.Target(cwd = ExecutionWorkspace("/repo"), config = codexStandard)).canonicalIdentity())
+        assertNotEquals(base.canonicalIdentity(), base.copy(intent = ExecutionConfigurationIntent.Target(cwd = cwd, config = codexStandard)).canonicalIdentity())
+        assertNotEquals(base.canonicalIdentity(), base.copy(targetRevertClock = RevertClock(3)).canonicalIdentity())
+        assertNotEquals(base.canonicalIdentity(), base.copy(resume = true).canonicalIdentity())
     }
 
     test("TurnState JSON round-trip") {
@@ -53,30 +129,30 @@ val turnModelsSerializationTest by testSuite {
 
     test("TurnWorkBoundary is excluded from TurnState wire format and enforces CAS constraints") {
         val lease = TurnLeaseId("boundary-turn")
-        val bigEpoch = RevertClock(9_007_199_254_740_993L)
+        val bigRevertClock = RevertClock(9_007_199_254_740_993L)
         val bigIndex = 9_007_199_254_740_995L
         val bigTail = 9_007_199_254_740_994L
         assertFailsWith<IllegalArgumentException> {
-            TurnState.Active(lease, workBoundary = TurnWorkBoundary(bigEpoch, bigIndex))
+            TurnState.Active(lease, workBoundary = TurnWorkBoundary(bigRevertClock, bigIndex))
         }
-        assertFailsWith<IllegalArgumentException> { TurnWorkBoundary(bigEpoch, -1L) }
-        assertFailsWith<IllegalArgumentException> { TurnWorkBoundary(bigEpoch, 0L, -1L) }
+        assertFailsWith<IllegalArgumentException> { TurnWorkBoundary(bigRevertClock, -1L) }
+        assertFailsWith<IllegalArgumentException> { TurnWorkBoundary(bigRevertClock, 0L, -1L) }
 
         val unbound = TurnState.Active(lease)
         val boundClock = TurnState.Active(lease, turnClock = TurnClock(7L))
-        val bounded = boundClock.copy(workBoundary = TurnWorkBoundary(bigEpoch, bigIndex, bigTail))
+        val bounded = boundClock.copy(workBoundary = TurnWorkBoundary(bigRevertClock, bigIndex, bigTail))
         val encoded = TurnControlJson.encodeToString(TurnState.serializer(), bounded)
         assertFalse("workBoundary" in TurnControlJson.parseToJsonElement(encoded).jsonObject)
         assertEquals(boundClock, TurnControlJson.decodeFromString(TurnState.serializer(), encoded))
 
         assertTrue(canTransitionTurnState(unbound, boundClock))
         assertTrue(canTransitionTurnState(boundClock, bounded))
-        assertTrue(canTransitionTurnState(bounded, bounded.copy(workBoundary = TurnWorkBoundary(bigEpoch, bigIndex, 3L))))
-        assertTrue(canTransitionTurnState(bounded, bounded.copy(workBoundary = TurnWorkBoundary(bigEpoch, bigIndex, null))))
+        assertTrue(canTransitionTurnState(bounded, bounded.copy(workBoundary = TurnWorkBoundary(bigRevertClock, bigIndex, 3L))))
+        assertTrue(canTransitionTurnState(bounded, bounded.copy(workBoundary = TurnWorkBoundary(bigRevertClock, bigIndex, null))))
         assertTrue(canTransitionTurnState(bounded, bounded.copy(phase = TurnPhase.ExecuteTool)))
         assertFalse(canTransitionTurnState(bounded, boundClock))
-        assertFalse(canTransitionTurnState(bounded, bounded.copy(workBoundary = TurnWorkBoundary(RevertClock(bigEpoch.value + 1L), bigIndex))))
-        assertFalse(canTransitionTurnState(bounded, bounded.copy(workBoundary = TurnWorkBoundary(bigEpoch, bigIndex + 1L))))
+        assertFalse(canTransitionTurnState(bounded, bounded.copy(workBoundary = TurnWorkBoundary(RevertClock(bigRevertClock.value + 1L), bigIndex))))
+        assertFalse(canTransitionTurnState(bounded, bounded.copy(workBoundary = TurnWorkBoundary(bigRevertClock, bigIndex + 1L))))
         assertFalse(canTransitionTurnState(bounded, bounded.copy(leaseId = TurnLeaseId("other"))))
         assertFalse(canTransitionTurnState(bounded, bounded.copy(turnClock = TurnClock(8L))))
         assertFalse(canTransitionTurnState(bounded, bounded.copy(phase = TurnPhase.Cancelling())))
@@ -84,7 +160,7 @@ val turnModelsSerializationTest by testSuite {
         val stopping = unbound.copy(phase = TurnPhase.Cancelling())
         val proposed = stopping.copy(turnClock = TurnClock(bigTail))
         val failed = TurnPhase.Cancelling(TurnStopReason.Failed("failure"))
-        val drain = MainTrackFrontier(bigEpoch, TurnClock(6L), bigIndex)
+        val drain = MainTrackFrontier(bigRevertClock, TurnClock(6L), bigIndex)
         assertTrue(canTransitionTurnState(stopping, proposed))
         assertFalse(canTransitionTurnState(unbound, proposed))
         assertFalse(canTransitionTurnState(stopping, boundClock))
@@ -99,14 +175,14 @@ val turnModelsSerializationTest by testSuite {
         assertFalse(canTransitionTurnState(stopping, stopping.copy(turnClock = TurnClock(0L))))
     }
 
-    test("TurnControl polymorphic serialization round-trip including AgentCommit.Steerable and 64-bit targetEpoch") {
+    test("TurnControl polymorphic serialization round-trip including AgentCommit.Steerable and 64-bit targetRevertClock") {
         val userMsg = StableUserMessage(content = listOf(ContentItem.InputText("hello steer")))
         val agentMsg = StableAgentMessage(
             author = "agent-1",
             recipient = "agent-2",
             content = listOf(AgentMessageInputContent.InputText("ping")),
         )
-        val terminalEvt = StableTerminalExitedEvent(
+        val terminalEvt = StableScriptRunExitedEvent(
             sessionId = 7,
             name = "build",
             command = "gradle test",
@@ -117,14 +193,14 @@ val turnModelsSerializationTest by testSuite {
             TurnControl.Revert("revert", RevertClock(0), Int.MAX_VALUE + 9L, resume = false),
             TurnControl.Steer(
                 commandId = "cmd-steer",
-                targetEpoch = RevertClock(9_007_199_254_740_993L),
+                targetRevertClock = RevertClock(9_007_199_254_740_993L),
                 events = listOf<AgentCommit.Steerable>(userMsg, agentMsg, terminalEvt),
             ),
-            TurnControl.Resume(commandId = "cmd-resume", targetEpoch = null),
-            TurnControl.Resume(commandId = "cmd-resume-ep", targetEpoch = RevertClock(4L)),
+            TurnControl.Resume(commandId = "cmd-resume", targetRevertClock = null),
+            TurnControl.Resume(commandId = "cmd-resume-ep", targetRevertClock = RevertClock(4L)),
             TurnControl.ProgressNote(
                 commandId = "cmd-progress",
-                targetEpoch = RevertClock(9_007_199_254_740_993L),
+                targetRevertClock = RevertClock(9_007_199_254_740_993L),
                 message = "Step 1 complete",
             ),
         )
@@ -134,17 +210,17 @@ val turnModelsSerializationTest by testSuite {
             val decoded = TurnControlJson.decodeFromString(TurnControl.serializer(), encoded)
             assertEquals(control, decoded)
             val fields = TurnControlJson.parseToJsonElement(encoded).jsonObject
-            assertEquals(control.targetEpoch?.let { JsonPrimitive(it.value) }, fields["targetEpoch"])
+            assertEquals(control.targetRevertClock?.let { JsonPrimitive(it.value) }, fields["targetRevertClock"])
         }
     }
 
     test("traceparent queue compatibility, identity, and wakeups") {
-        val legacy = "{\"type\":\"resume\",\"commandId\":\"legacy\",\"targetEpoch\":2}"
+        val legacy = "{\"type\":\"resume\",\"commandId\":\"legacy\",\"targetRevertClock\":2}"
         val legacyDecoded = TurnControlJson.decodeFromString(TurnControl.serializer(), legacy)
         assertEquals(null, legacyDecoded.traceparent)
 
         val parent = "00-0123456789abcdef0123456789abcdef-0123456789abcdef-01"
-        val command = TurnControl.Resume("new", targetEpoch = RevertClock(2L), traceparent = parent, enqueuedAtEpochMs = 123L)
+        val command = TurnControl.Resume("new", targetRevertClock = RevertClock(2L), traceparent = parent, enqueuedAtEpochMs = 123L)
         val encoded = TurnControlJson.encodeToString(TurnControl.serializer(), command)
         assertEquals(command, TurnControlJson.decodeFromString(TurnControl.serializer(), encoded))
         assertEquals(JsonPrimitive(parent), TurnControlJson.parseToJsonElement(encoded).jsonObject["traceparent"])
@@ -155,7 +231,7 @@ val turnModelsSerializationTest by testSuite {
 
         val note = TurnControl.ProgressNote(
             commandId = "pn-1",
-            targetEpoch = RevertClock(5L),
+            targetRevertClock = RevertClock(5L),
             message = "built",
             traceparent = parent,
             enqueuedAtEpochMs = 456L,
@@ -172,16 +248,16 @@ val turnModelsSerializationTest by testSuite {
             note.withQueueObservation("another", 1L).canonicalIdentity(),
         )
         assertNotEquals(note.canonicalIdentity(), note.copy(message = "different").canonicalIdentity())
-        assertNotEquals(note.canonicalIdentity(), note.copy(targetEpoch = RevertClock(6L)).canonicalIdentity())
+        assertNotEquals(note.canonicalIdentity(), note.copy(targetRevertClock = RevertClock(6L)).canonicalIdentity())
     }
 
-    test("timeout controls require a matching anchor and accept the initial epoch") {
+    test("timeout controls require a matching anchor and accept the initial revert clock") {
         for (anchor in listOf(AwaitTimeoutAnchor.Builtin(0, "call"), AwaitTimeoutAnchor.Acp(0, 3, 4))) {
             val control = TurnControl.AwaitTimeout("timeout", RevertClock(0), anchor)
             val encoded = TurnControlJson.encodeToString(TurnControl.serializer(), control)
             assertEquals(control, TurnControlJson.decodeFromString(TurnControl.serializer(), encoded))
             assertEquals(control.canonicalIdentity(), control.withQueueObservation("trace", 1L).canonicalIdentity())
-            assertFailsWith<IllegalArgumentException> { control.copy(targetEpoch = RevertClock(1)) }
+            assertFailsWith<IllegalArgumentException> { control.copy(targetRevertClock = RevertClock(1)) }
         }
     }
 
@@ -198,40 +274,99 @@ val turnModelsSerializationTest by testSuite {
         assertEquals(patch, TurnControlJson.decodeFromString(serializer, encoded))
     }
 
-    test("AutoCompactionTokenLimit round-trips set and clear and rejects non-positive values") {
+    test("ResponsesPreferences round-trips non-model preferences, applies changes, and preserves clear semantics") {
         val serializer = ExecutionConfigurationIntent.serializer()
-        for (limit in listOf(120_000L, null)) {
-            val intent = ExecutionConfigurationIntent.AutoCompactionTokenLimit(limit)
-            val encoded = TurnControlJson.encodeToString(serializer, intent)
-            val fields = TurnControlJson.parseToJsonElement(encoded).jsonObject
-            assertEquals(JsonPrimitive("auto_compaction_token_limit"), fields["type"])
-            assertEquals(intent, TurnControlJson.decodeFromString(serializer, encoded))
-        }
-        assertFailsWith<IllegalArgumentException> { ExecutionConfigurationIntent.AutoCompactionTokenLimit(0L) }
-        assertFailsWith<IllegalArgumentException> { ExecutionConfigurationIntent.AutoCompactionTokenLimit(-1L) }
-    }
-
-    test("AcpOptions round-trips set and unset overrides in one patch") {
-        val patch = ExecutionConfigurationIntent.RunnerPatch.AcpOptions(
-            mapOf("model" to "new-model", "old-override" to null),
+        val full = ExecutionConfigurationIntent.ResponsesPreferences(
+            reasoningSummary = ReasoningSummary.Detailed,
+            reasoningContext = ReasoningContext.AllTurns,
+            toolChoice = ToolChoice.Required,
+            parallelToolCalls = true,
+            include = setOf(ResponseInclude.ReasoningEncryptedContent),
+            text = TextControls(verbosity = OpenAiVerbosity.High),
+            promptCacheKey = PromptCacheKeyChange.Set("cache-a"),
         )
-        val serializer = ExecutionConfigurationIntent.serializer()
-        val encoded = TurnControlJson.encodeToString(serializer, patch)
-        val fields = TurnControlJson.parseToJsonElement(encoded).jsonObject
-        assertEquals(JsonPrimitive("acp_options"), fields["type"])
+        val encodedFull = TurnControlJson.encodeToString(serializer, full)
+        val fullFields = TurnControlJson.parseToJsonElement(encodedFull).jsonObject
+        assertEquals(JsonPrimitive("responses_preferences"), fullFields["type"])
         assertEquals(
-            JsonObject(mapOf("model" to JsonPrimitive("new-model"), "old-override" to JsonNull)),
-            fields.getValue("overrides").jsonObject,
+            JsonObject(mapOf("type" to JsonPrimitive("set"), "value" to JsonPrimitive("cache-a"))),
+            fullFields.getValue("promptCacheKey").jsonObject,
         )
-        assertEquals(patch, TurnControlJson.decodeFromString(serializer, encoded))
+        assertEquals(full, TurnControlJson.decodeFromString(serializer, encodedFull))
+        assertEquals(null, full.workspaceOrNull())
+
+        val clearCache = ExecutionConfigurationIntent.ResponsesPreferences(promptCacheKey = PromptCacheKeyChange.Clear)
+        val encodedClear = TurnControlJson.encodeToString(serializer, clearCache)
+        assertEquals(
+            JsonObject(mapOf("type" to JsonPrimitive("clear"))),
+            TurnControlJson.parseToJsonElement(encodedClear).jsonObject.getValue("promptCacheKey").jsonObject,
+        )
+        assertEquals(clearCache, TurnControlJson.decodeFromString(serializer, encodedClear))
+
+        val clearInclude = ExecutionConfigurationIntent.ResponsesPreferences(include = emptySet())
+        val encodedClearInclude = TurnControlJson.encodeToString(serializer, clearInclude)
+        assertEquals(JsonArray(emptyList()), TurnControlJson.parseToJsonElement(encodedClearInclude).jsonObject["include"])
+        assertEquals(clearInclude, TurnControlJson.decodeFromString(serializer, encodedClearInclude))
+
+        val current = AgentRunnerSettings.Responses(
+            providerConfig = Recorded.Current(
+                LlmConfig.Codex("p-codex", OpenAiModelId("gpt-5"), ReasoningEffort.High, tier = ServiceTier.Fast),
+            ),
+            reasoningSummary = ReasoningSummary.Concise,
+            reasoningContext = ReasoningContext.CurrentTurn,
+            toolChoice = ToolChoice.None,
+            parallelToolCalls = false,
+            include = setOf(ResponseInclude.ReasoningEncryptedContent),
+            text = TextControls(verbosity = OpenAiVerbosity.Low),
+            promptCacheKey = "cache-old",
+            installationId = "install-1",
+            sessionId = "session-1",
+        )
+        val empty = ExecutionConfigurationIntent.ResponsesPreferences()
+        assertEquals(current, empty.applyTo(current))
+        assertEquals(
+            current.copy(
+                reasoningSummary = ReasoningSummary.Detailed,
+                reasoningContext = ReasoningContext.AllTurns,
+                toolChoice = ToolChoice.Required,
+                parallelToolCalls = true,
+                include = setOf(ResponseInclude.ReasoningEncryptedContent),
+                text = TextControls(verbosity = OpenAiVerbosity.High),
+                promptCacheKey = "cache-a",
+            ),
+            full.applyTo(current),
+        )
+        assertEquals(current.copy(promptCacheKey = null), clearCache.applyTo(current))
+        assertEquals(current.copy(include = emptySet()), clearInclude.applyTo(current))
+        assertEquals(setOf(ResponseInclude.ReasoningEncryptedContent), full.applyTo(current.copy(include = emptySet())).include)
+
+        val emptyCmd = TurnControl.ReconfigureExecution("prefs", RevertClock(2), empty, resume = false)
+        assertNotEquals(emptyCmd.canonicalIdentity(), emptyCmd.copy(intent = clearCache).canonicalIdentity())
+        assertNotEquals(emptyCmd.canonicalIdentity(), emptyCmd.copy(intent = clearInclude).canonicalIdentity())
+        assertNotEquals(
+            emptyCmd.copy(intent = clearCache).canonicalIdentity(),
+            emptyCmd.copy(intent = ExecutionConfigurationIntent.ResponsesPreferences(promptCacheKey = PromptCacheKeyChange.Set("cache-a"))).canonicalIdentity(),
+        )
     }
 
-    test("The former environment-only patch is no longer accepted") {
-        assertFailsWith<SerializationException> {
-            TurnControlJson.decodeFromString(
-                ExecutionConfigurationIntent.serializer(),
-                """{"type":"environment","value":"env-2"}""",
-            )
+    test("Retired execution configuration tags and legacy payloads are rejected") {
+        val rejectedPayloads = listOf(
+            """{"type":"environment","value":"env-2"}""",
+            """{"type":"auto_compaction_token_limit","limit":120000}""",
+            """{"type":"auto_compaction_token_limit","limit":null}""",
+            """{"type":"patch_responses","providerId":"gateway","model":"gpt-5"}""",
+            """{"type":"patch_gemini","model":"gemini-2.5-pro"}""",
+            """{"type":"acp_options","overrides":{"model":"new-model","old-override":null}}""",
+            """{"type":"target","runner":{"type":"responses","model":"gpt-5"}}""",
+            """{"type":"target","config":{"type":"responses","providerId":"p","model":"m","effort":"high"}}""",
+            """{"type":"target","config":{"type":"codex","providerId":"p","model":"m","effort":"high","tier":"default"}}""",
+            """{"type":"target","config":{"type":"codex","providerId":"p","model":"m","effort":"ultra"}}""",
+            """{"type":"target","config":{"type":"acp","clientConfigId":"acp-1","overrides":{"a":null}}}""",
+        )
+        for (payload in rejectedPayloads) {
+            assertFailsWith<SerializationException> {
+                TurnControlJson.decodeFromString(ExecutionConfigurationIntent.serializer(), payload)
+            }
         }
     }
 

@@ -6,6 +6,7 @@ import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalArguments
 import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalOutput
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.JsonObject
 
 /** Stable clean projection of a completed `spawn_terminal` call. */
 @Serializable
@@ -23,9 +24,8 @@ public data class StableSpawnTerminal(
             stableFunctionCall(
                 callId = callId,
                 itemId = itemId,
-                name = "spawn_terminal",
-                serializer = SpawnTerminalArguments.serializer(),
-                arguments = arguments,
+                name = SpawnScriptToolName,
+                arguments = projectSpawnTerminalArgumentsJson(arguments),
             ),
             result.toFunctionOutput(callId),
         )
@@ -54,10 +54,9 @@ private fun StableSpawnTerminalResult.toFunctionOutput(
 ): ResponseItem.FunctionCallOutput =
     when (this) {
         is StableSpawnTerminalResult.Output ->
-            stableJsonOutput(
+            stableTextOutput(
                 callId = callId,
-                serializer = SpawnTerminalOutput.serializer(),
-                result = value,
+                text = StableToolJson.encodeToString(JsonObject.serializer(), projectSpawnTerminalOutputJson(value)),
                 success = true,
             )
 

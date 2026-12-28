@@ -44,6 +44,9 @@ import androidx.compose.ui.window.DialogProperties
 import io.github.stream29.kodex.frontend.component.settings.view.sessionrename.SessionRenameContent
 import io.github.stream29.kodex.app.sessionrename.contract.SessionRenameViewModel
 import io.github.stream29.kodex.app.web.renderer.ui.*
+import io.github.stream29.kodex.app.workingdirectory.contract.WorkingDirectoryViewModel
+import io.github.stream29.kodex.frontend.component.pathpicker.view.pathpicker.DirectoryPickerRenderer
+import io.github.stream29.kodex.frontend.component.pathpicker.view.workingdirectory.WorkingDirectoryContent
 import io.github.stream29.kodex.frontend.component.widgets.ui.*
 import io.github.stream29.kodex.app.ui.compose.EditorDialog as ComposeDialog
 import io.github.stream29.kodex.frontend.component.settings.view.sessionrename.SessionRenamePresentation
@@ -60,20 +63,23 @@ internal typealias ComposeSettingsModalHost =
     ) -> Unit
 
 @Composable
-internal fun rememberComposeSettingsRootRenderer(): SettingsRootRenderer {
+internal fun rememberComposeSettingsRootRenderer(
+    directory: DirectoryPickerRenderer,
+): SettingsRootRenderer {
     val fields = SettingsPageFields(
         preferences = rememberComposeSettingsRenderer(),
         providers = rememberComposeSettingsRenderer(),
     )
     val access = rememberComposeAccessSettingsRenderer()
-    return remember(fields, access) {
-        ComposeSettingsRoot(fields, access)
+    return remember(fields, access, directory) {
+        ComposeSettingsRoot(fields, access, directory)
     }
 }
 
 private class ComposeSettingsRoot(
     override val fields: SettingsPageFields,
     override val access: AccessSettingsRenderer,
+    private val directory: DirectoryPickerRenderer,
 ) : SettingsRootRenderer {
     override val chrome: SettingsChrome = ComposeSettingsChrome
     private var openModals by mutableIntStateOf(0)
@@ -302,6 +308,19 @@ private class ComposeSettingsRoot(
         content: @Composable () -> Unit,
     ) {
         modalHost(title, onDismiss, "Settings modal content", footer, content)
+    }
+
+    @Composable
+    override fun DirectoryPicker(
+        viewModel: WorkingDirectoryViewModel,
+        onDismissRequest: () -> Unit,
+        onSelected: () -> Unit,
+    ) {
+        DisposableEffect(Unit) {
+            openModals += 1
+            onDispose { openModals -= 1 }
+        }
+        WorkingDirectoryContent(viewModel, directory, onDismissRequest, onSelected)
     }
 }
 

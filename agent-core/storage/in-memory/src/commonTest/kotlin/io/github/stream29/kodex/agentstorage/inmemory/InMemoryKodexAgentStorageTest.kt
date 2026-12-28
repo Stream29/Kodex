@@ -16,7 +16,7 @@ import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputAnswer
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputQuestion
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
-import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
+import io.github.stream29.kodex.tool.spawnterminal.ScriptRunRef
 import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalArguments
 import kotlin.test.*
 import kotlin.time.Clock
@@ -25,7 +25,9 @@ import kotlin.time.Instant
 private fun settings(model: String = "initial-model"): KodexAgentSettings =
     KodexAgentSettings(
         cwd = AgentCwd("test-env", "."),
-        runner = AgentRunnerSettings.Responses(AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId(model))),
+        runner = AgentRunnerSettings.fresh(
+            LlmConfig.Codex(providerId = "test-provider", model = OpenAiModelId(model), effort = ReasoningEffort.Medium),
+        ),
     )
 
 private fun storage(): InMemoryKodexAgentStorage = InMemoryKodexAgentStorage(settings())
@@ -36,7 +38,7 @@ val inMemoryKodexAgentStorageTest by testSuite {
     test("initialized settings are the only part of group one") {
         val db = storage()
         assertEquals(1L, db.latestIndexFlow.value)
-        assertEquals(0L, db.cacheNonce.value)
+        assertEquals(0L, db.revertClockFlow.value)
         assertEquals(CommitType.SnapshotLlmSettings, db.getCommitExact(1).single().commit.commitType)
         val (_, f) = db.beginTurn()
         val updated = settings("new")
@@ -44,6 +46,89 @@ val inMemoryKodexAgentStorageTest by testSuite {
         assertEquals(updated.runner.providerConfig, db.getExecutionBinding().second)
         db.revertTo(f.revertClock, f.turnClock, 1, resume = false)
         assertEquals(settings().runner.providerConfig, db.getExecutionBinding().second)
+    }
+
+    test("fresh initialization binds Current while legacy replay preserves Recorded.Legacy across append, revert, and patch") {
+        val cwd = AgentCwd("fixture-env", "/synthetic/work")
+        val codex = LlmConfig.Codex(
+            providerId = "fixture-provider",
+            model = OpenAiModelId("fixture-model"),
+            effort = ReasoningEffort.High,
+            tier = ServiceTier.Fast,
+        )
+        val freshDb = InMemoryKodexAgentStorage.empty(agentId = null, cwd = cwd, providerConfig = codex)
+        assertEquals(cwd to Recorded.Current(codex), freshDb.getExecutionBinding())
+
+        val legacyFlex = FixedLegacyResponses(
+            providerId = "deleted-provider",
+            model = OpenAiModelId("fixture-model"),
+            effort = ReasoningEffort.Medium,
+            tier = ServiceTier.Flex,
+        )
+        val legacySettings = KodexAgentSettings(
+            cwd = cwd,
+            runner = AgentRunnerSettings.Responses(Recorded.Legacy(legacyFlex)),
+        )
+        val legacyDb = InMemoryKodexAgentStorage(legacySettings)
+        assertEquals(cwd to Recorded.Legacy(legacyFlex), legacyDb.getExecutionBinding())
+
+        val (_, fPatch) = legacyDb.beginTurn()
+        assertFailsWith<IllegalArgumentException> {
+            legacyDb.patchSettingsIfAt(
+                expectedRevertClock = fPatch.revertClock,
+                expectedTurnClock = fPatch.turnClock,
+                trailingCommits = emptyList(),
+                timestamp = timestamp(1),
+                expectedLeaseId = null,
+            ) { current ->
+                current.copy(
+                    runner = AgentRunnerSettings.fresh(
+                        LlmConfig.Codex(
+                            providerId = legacyFlex.providerId,
+                            model = legacyFlex.model,
+                            effort = ReasoningEffort.Medium,
+                            tier = ServiceTier.Flex,
+                        ),
+                    ),
+                )
+            }
+        }
+        assertEquals(cwd to Recorded.Legacy(legacyFlex), legacyDb.getExecutionBinding())
+
+        val deepseek = LlmConfig.DeepSeek(
+            providerId = "deepseek-provider",
+            model = OpenAiModelId("deepseek-model"),
+            effort = ReasoningEffort.Low,
+        )
+        legacyDb.commitIfAt(
+            fPatch.revertClock,
+            fPatch.turnClock,
+            1,
+            listOf(KodexAgentSettings(cwd = cwd, runner = AgentRunnerSettings.fresh(deepseek))),
+            timestamp(2),
+        )
+        assertEquals(cwd to Recorded.Current(deepseek), legacyDb.getExecutionBinding())
+        legacyDb.revertTo(fPatch.revertClock, fPatch.turnClock, 1, resume = false)
+        assertEquals(cwd to Recorded.Legacy(legacyFlex), legacyDb.getExecutionBinding())
+
+        val legacyCustom = FixedLegacyResponses(
+            providerId = "deleted-provider",
+            model = OpenAiModelId("fixture-model"),
+            effort = ReasoningEffort.Custom("future-effort"),
+            tier = null,
+        )
+        val importedDb = InMemoryKodexAgentStorage.importCommits(
+            agentId = null,
+            commits = listOf(
+                IndexedAgentCommit(
+                    commitIndex = 1L,
+                    commit = KodexAgentSettings(cwd = cwd, runner = AgentRunnerSettings.Responses(Recorded.Legacy(legacyCustom))),
+                    createdAt = timestamp(0),
+                    partIndex = 0,
+                ),
+            ),
+        )
+        assertEquals(cwd to Recorded.Legacy(legacyCustom), importedDb.getExecutionBinding())
     }
 
     test("sparse imports preserve Long and part positions and reject overflow") {
@@ -441,7 +526,7 @@ val inMemoryKodexAgentStorageTest by testSuite {
             arguments = AwaitEventArguments("wait", 30, eventIds = listOf("agent:9:stopped:1")),
             timeoutAt = timestamp(40),
         )
-        val termRef = EnvironmentTerminalRef.forAgent(1, 1L)
+        val termRef = ScriptRunRef.forAgent(1, 1L)
         val termAwait = PendingSpawnTerminalAwait(
             callId = "term-stop-1",
             arguments = SpawnTerminalArguments(cmd = "sleep 30", name = "slow", timeout = 30),
@@ -467,7 +552,7 @@ val inMemoryKodexAgentStorageTest by testSuite {
         })
         assertEquals(pendingIdx, db.latestIndex())
 
-        // Mismatched epoch, pendingSnapshotIndex, expectedTurnClock, or non-positive index all return null.
+        // Mismatched expectedRevertClock, pendingSnapshotIndex, expectedTurnClock, or non-positive index all return null.
         assertNull(db.settleParkedAwaitStopIfAt(RevertClock(f.revertClock.value + 1), pendingIdx, f.turnClock))
         assertNull(db.settleParkedAwaitStopIfAt(f.revertClock, pendingIdx - 1, f.turnClock))
         assertNull(db.settleParkedAwaitStopIfAt(f.revertClock, 0L, f.turnClock))
@@ -491,7 +576,7 @@ val inMemoryKodexAgentStorageTest by testSuite {
         val acpCwd = AgentCwd("test-env", ".")
         val acpSettings = KodexAgentSettings(
             cwd = acpCwd,
-            runner = AgentRunnerSettings.Acp(AgentProviderConfig.Acp(clientConfigId = "test-acp-client")),
+            runner = AgentRunnerSettings.fresh(LlmConfig.Acp(clientConfigId = "test-acp-client", overrides = emptyMap())),
         )
         val acpSource = AskUserSource.AcpNative("ext-session-1", "acp-call-1")
         val acpCursor = Continuation.Acp(

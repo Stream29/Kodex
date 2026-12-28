@@ -75,7 +75,7 @@ public sealed interface AgentCommit {
             is Completed.Failure -> CommitType.CompletedFailure
             is Resume -> CommitType.Resume
             is CompletedTool -> CommitType.WorkCompletedTool
-            is StableTerminalExitedEvent, is Work.Event -> CommitType.WorkEvent
+            is StableScriptRunExitedEvent, is Work.Event -> CommitType.WorkEvent
             is StableReasoning -> CommitType.WorkReasoning
             is UnknownWork -> CommitType.WorkUnknown
             is KodexAgentSettings -> CommitType.SnapshotLlmSettings

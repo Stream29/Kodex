@@ -71,10 +71,11 @@ internal fun CloudBusinessRoutes.registerAgentDomains(
     registerStatelessAgentSubscriptions(agent)
 
     agentUnary(S.submit) { p, b -> withVerifiedCaller { agent.submit(p.agentId, b) } }
-    agentUnary(S.submitAskUserAnswer) { p, b -> withVerifiedCaller { asks.submitAskUserAnswer(p.agentId, p.askId, b.expectedEpoch, b.response) } }
+    agentUnary(S.submitAskUserAnswer) { p, b -> withVerifiedCaller { asks.submitAskUserAnswer(p.agentId, p.askId, b.expectedRevertClock, b.response) } }
     agentUnary(S.resume) { p, b -> agent.resume(p.agentId, b) }
     agentUnary(S.compact) { p, b -> agent.compact(p.agentId, b) }
     agentUnary(S.switchLlm) { p, b -> agent.switchLlm(p.agentId, b) }
+    agentUnary(S.switchResult) { p, b -> agent.switchResult(p.agentId, b) }
     agentUnary(S.revertTo) { p, b -> agent.revertTo(p.agentId, b) }
     agentUnary(S.stop) { p, b -> agent.stop(p.agentId, b) }
 
@@ -130,9 +131,7 @@ internal fun Throwable.toAgentBusinessFailure(allowed: Set<BusinessErrorCode>, c
         } else {
             return this
         }
-        is RevertClockMismatchException -> (
-            if (CACHE_NONCE_MISMATCH in allowed) CACHE_NONCE_MISMATCH else REVERT_CLOCK_MISMATCH
-        ) to BusinessEffect.NotApplied
+        is RevertClockMismatchException -> REVERT_CLOCK_MISMATCH to BusinessEffect.NotApplied
         is InvalidHistoryBoundaryException -> INVALID_HISTORY_BOUNDARY to BusinessEffect.NotApplied
         is AgentRunFailureReported -> AGENT_RUN_FAILURE_REPORTED to BusinessEffect.Accepted
         else -> return normalizeRejection()

@@ -9,6 +9,7 @@ import io.github.stream29.kodex.acp.contract.AcpUsageEligibility
 import io.github.stream29.kodex.acp.contract.canRefresh
 import io.github.stream29.kodex.acp.contract.classifyAcpUsageEligibility
 import io.github.stream29.kodex.acp.contract.snapshotOrNull
+import io.github.stream29.kodex.acp.contract.toReadOnlyCandidateView
 import io.github.stream29.kodex.app.settings.contract.ProviderCapability
 import io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry
 import io.github.stream29.kodex.app.settings.contract.ProviderCompactionStrategy
@@ -66,6 +67,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlin.time.Clock
 import kotlin.time.Duration
@@ -98,6 +100,7 @@ private class DefaultProvidersSettingsViewModel(
     private val observedProviderUsage = MutableStateFlow<SettingsAccountUsageState>(SettingsAccountUsageState.Unavailable)
     private var acpRefreshJob: Job? = null
     private var acpCatalogEpoch: Long = 0L
+    private var pendingAcpMembershipRefresh: (() -> Unit)? = null
     private var acpUsageObservationJob: Job? = null
     private var acpUsageObservationToken: Long? = null
     private var acpUsageObservedTarget: AcpUsageObservedTarget? = null
@@ -242,6 +245,7 @@ private class DefaultProvidersSettingsViewModel(
         acpRefreshJob?.cancel()
         acpRefreshJob = null
         acpCatalogEpoch++
+        pendingAcpMembershipRefresh = null
         mutableState.value = mutableState.value.copy(
             dialog = ProvidersDialog.Hidden,
             detailUpdating = false,
@@ -370,12 +374,18 @@ private class DefaultProvidersSettingsViewModel(
         acpUsageObservationJob = null
     }
 
-    override fun navigateToOverview() {
+    override fun navigateToOverview(): Unit = navigateToOverview(restoreFocus = true)
+
+    private fun navigateToOverview(restoreFocus: Boolean) {
         if (!active) return
-        val originId = (mutableState.value.route as? ProvidersRoute.ProviderDetail)?.providerId
-            ?.takeIf { visibleProvider(it) != null }
-        val acpOriginId = (mutableState.value.route as? ProvidersRoute.AcpClientDetail)?.clientId
-            ?.takeIf { id -> mutableState.value.acpClients.any { it.id == id } }
+        val originId = if (restoreFocus) {
+            (mutableState.value.route as? ProvidersRoute.ProviderDetail)?.providerId
+                ?.takeIf { visibleProvider(it) != null }
+        } else null
+        val acpOriginId = if (restoreFocus) {
+            (mutableState.value.route as? ProvidersRoute.AcpClientDetail)?.clientId
+                ?.takeIf { id -> mutableState.value.acpClients.any { it.id == id } }
+        } else null
         stopUsageObservation()
         stopAcpUsageObservation()
         val refreshStates = mutableState.value.catalogRefreshStates
@@ -1218,35 +1228,150 @@ private class DefaultProvidersSettingsViewModel(
 
     // --- ACP Clients (Unified Single-Dialog Workflow) ---
 
-    override fun refreshAcpClients() {
-        if (!active || context.tab != ResourcesTab.Acp || context.owner == null) return
+    private fun beginAcpClientsRefresh(): Long? {
+        if (!active || context.tab != ResourcesTab.Acp || context.owner == null) return null
         acpRefreshJob?.cancel()
+        acpRefreshJob = null
         val refreshEpoch = ++acpCatalogEpoch
+        pendingAcpMembershipRefresh = null
         mutableState.value = mutableState.value.copy(acpClientsLoading = true, acpClientsError = null)
-        acpRefreshJob = scope.launch {
-            try {
-                val clients = dataSource.listAcpClientConfigs().filter { context.owns(it.owner) }.map { client ->
-                    if (acpScope != null && !client.readOnly) client else client.copy(
-                        readOnly = true, command = "", args = emptyList(), defaults = emptyMap(), cachedConfigOptions = emptyList(),
-                    )
+        return refreshEpoch
+    }
+
+    private fun projectVisibleAcpClients(raw: List<AcpClientConfig>): List<AcpClientConfig> =
+        raw.filter { context.owns(it.owner) }.map { client ->
+            if (acpScope != null && !client.readOnly) client else client.toReadOnlyCandidateView()
+        }
+
+    private fun settleAcpClientsRefresh(
+        refreshEpoch: Long,
+        result: Result<List<AcpClientConfig>>,
+    ): Boolean {
+        if (!active || refreshEpoch != acpCatalogEpoch) return false
+        val followUp = pendingAcpMembershipRefresh
+        pendingAcpMembershipRefresh = null
+        result.fold(
+            onSuccess = { raw ->
+                val clients = projectVisibleAcpClients(raw)
+                val syncedClients = syncClientOnlineFlags(clients, mutableState.value.environments)
+                val currentDialog = mutableState.value.dialog
+                val targetDialogClientId = when (currentDialog) {
+                    is ProvidersDialog.EditAcpClient -> if (!currentDialog.saving) currentDialog.draft.clientId else null
+                    is ProvidersDialog.DeleteAcpClient -> if (!currentDialog.deleting) currentDialog.client.id else null
+                    else -> null
                 }
-                ensureActive()
-                if (!active || refreshEpoch != acpCatalogEpoch) return@launch
+                val dialogInvalid = targetDialogClientId != null &&
+                    syncedClients.none { it.id == targetDialogClientId && !it.readOnly }
                 mutableState.value = mutableState.value.copy(
-                    acpClients = syncClientOnlineFlags(clients, mutableState.value.environments),
+                    acpClients = syncedClients,
                     acpClientsLoading = false,
                     acpClientsError = null,
+                    dialog = if (dialogInvalid) ProvidersDialog.Hidden else currentDialog,
                 )
                 reconcileAcpDetail()
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (failure: Throwable) {
-                if (active && refreshEpoch == acpCatalogEpoch) {
-                    mutableState.value = mutableState.value.copy(
+            },
+            onFailure = { failure ->
+                mutableState.value = if (failure is CancellationException) {
+                    mutableState.value.copy(acpClientsLoading = false)
+                } else {
+                    mutableState.value.copy(
                         acpClientsLoading = false,
                         acpClientsError = failure.diagnosticMessage("Could not load ACP clients."),
                     )
                 }
+            },
+        )
+        followUp?.invoke()
+        return true
+    }
+
+    private fun reconcileAcpMembership(raw: List<AcpClientConfig>) {
+        val current = mutableState.value
+        val existingById = current.acpClients.associateBy { it.id }
+        val merged = projectVisibleAcpClients(raw)
+            .map { incoming -> existingById[incoming.id] ?: incoming }
+            .sortedWith(AcpClientListOrder)
+        val validIds = merged.mapTo(HashSet(merged.size)) { it.id }
+        val nextDialog = when (val dialog = current.dialog) {
+            is ProvidersDialog.EditAcpClient -> {
+                val clientId = dialog.draft.clientId
+                if (clientId != null && clientId !in validIds) ProvidersDialog.Hidden else dialog
+            }
+            is ProvidersDialog.DeleteAcpClient -> {
+                if (dialog.client.id !in validIds) ProvidersDialog.Hidden else dialog
+            }
+            else -> dialog
+        }
+        mutableState.value = current.copy(
+            acpClients = syncClientOnlineFlags(merged, current.environments),
+            acpClientsError = null,
+            returnFocusAcpClientId = current.returnFocusAcpClientId?.takeIf { it in validIds },
+            dialog = nextDialog,
+        )
+        reconcileAcpDetail()
+    }
+
+    override fun captureAcpMembershipRefresh(
+        requestRefresh: () -> Unit,
+    ): ((List<AcpClientConfig>?) -> Unit)? {
+        if (!active || context.tab != ResourcesTab.Acp || context.owner == null) return null
+        val capturedEpoch = acpCatalogEpoch
+        var consumed = false
+        return { fetched ->
+            if (!consumed) {
+                consumed = true
+                if (active && context.tab == ResourcesTab.Acp && context.owner != null && capturedEpoch == acpCatalogEpoch) {
+                    if (mutableState.value.acpClientsLoading) {
+                        pendingAcpMembershipRefresh = requestRefresh
+                    } else if (fetched == null) {
+                        requestRefresh()
+                    } else {
+                        reconcileAcpMembership(fetched)
+                    }
+                }
+            }
+        }
+    }
+
+    override fun beginAcpTransferRefresh(
+        clientId: String,
+        transferredOwner: ResourceOwner,
+    ): ((Result<List<AcpClientConfig>>) -> Boolean)? {
+        val refreshEpoch = beginAcpClientsRefresh() ?: return null
+        val route = mutableState.value.route
+        if (route is ProvidersRoute.AcpClientDetail && route.clientId == clientId && !context.owns(transferredOwner)) {
+            navigateToOverview(restoreFocus = false)
+        }
+        var consumed = false
+        return { result ->
+            if (consumed) {
+                false
+            } else {
+                consumed = true
+                val valid = settleAcpClientsRefresh(refreshEpoch, result)
+                val failure = result.exceptionOrNull()
+                if (valid && failure != null && failure !is CancellationException) {
+                    dataSource.reportFailure(failure)
+                }
+                valid
+            }
+        }
+    }
+
+    override fun refreshAcpClients() {
+        val refreshEpoch = beginAcpClientsRefresh() ?: return
+        acpRefreshJob = scope.launch {
+            try {
+                val clients = dataSource.listAcpClientConfigs()
+                ensureActive()
+                settleAcpClientsRefresh(refreshEpoch, Result.success(clients))
+            } catch (cancelled: CancellationException) {
+                if (currentCoroutineContext().isActive && active) {
+                    settleAcpClientsRefresh(refreshEpoch, Result.failure(cancelled))
+                }
+                throw cancelled
+            } catch (failure: Throwable) {
+                settleAcpClientsRefresh(refreshEpoch, Result.failure(failure))
                 dataSource.reportFailure(failure)
             }
         }
@@ -1294,15 +1419,13 @@ private class DefaultProvidersSettingsViewModel(
 
     override fun updateAcpClientDraft(token: Long, transform: (AcpClientEditorDraft) -> AcpClientEditorDraft) {
         val current = admissibleDialog<ProvidersDialog.EditAcpClient>(token) ?: return
+        if (current.probing) return
         val updated = transform(current.draft)
-        val guarded = if (!current.draft.isNew) {
-            updated.copy(
-                clientId = current.draft.clientId,
-                environmentId = current.draft.environmentId,
-            )
-        } else {
-            updated
-        }
+        val guarded = updated.copy(
+            clientId = current.draft.clientId,
+            environmentId = if (!current.draft.isNew) current.draft.environmentId else updated.environmentId,
+            cachedConfigOptions = current.draft.cachedConfigOptions,
+        )
         mutableState.value = mutableState.value.copy(
             dialog = current.copy(draft = guarded, error = null),
         )
@@ -1339,10 +1462,7 @@ private class DefaultProvidersSettingsViewModel(
                 return
             }
         }
-        val defaults = draft.defaults
-            .mapKeys { it.key.trim() }
-            .mapValues { it.value.trim() }
-            .filter { (k, v) -> k.isNotEmpty() && v.isNotEmpty() }
+        val defaults = draft.defaults.toMap()
 
         mutableState.value = mutableState.value.copy(
             dialog = current.copy(saving = true, error = null),
@@ -1361,11 +1481,19 @@ private class DefaultProvidersSettingsViewModel(
                 ensureActive()
                 check(context.owns(saved.owner)) { "ACP client ownership changed." }
                 if (!active) return@launch
+                val isEdit = !draft.clientId.isNullOrBlank()
+                val savedOwner = saved.owner
+                if (isEdit && (savedOwner == null || mutableState.value.acpClients.none { it.id == saved.id && it.owner == savedOwner })) {
+                    closeDialogIfCurrent(token)
+                    return@launch
+                }
+                val projectedSaved = if (acpScope != null && !saved.readOnly) saved else saved.toReadOnlyCandidateView()
                 acpRefreshJob?.cancel()
                 acpRefreshJob = null
                 acpCatalogEpoch++
+                pendingAcpMembershipRefresh = null
                 val synced = syncClientOnlineFlags(
-                    upsertClientInList(mutableState.value.acpClients, saved),
+                    upsertClientInList(mutableState.value.acpClients, projectedSaved),
                     mutableState.value.environments,
                 )
                 val nextDialog = if (currentDialogToken() == token) ProvidersDialog.Hidden else mutableState.value.dialog
@@ -1426,7 +1554,9 @@ private class DefaultProvidersSettingsViewModel(
                 val nextClients = if (sameOperationTarget) {
                     syncClientOnlineFlags(
                         stateNow.acpClients.map { existing ->
-                            if (existing.id == clientId && existing.acpLaunchIdentity() == expectedLaunchKey) {
+                            if (existing.id == clientId && !existing.readOnly && !updated.readOnly &&
+                                existing.acpLaunchIdentity() == expectedLaunchKey
+                            ) {
                                 existing.copy(cachedConfigOptions = updated.cachedConfigOptions)
                             } else existing
                         },
@@ -1438,6 +1568,7 @@ private class DefaultProvidersSettingsViewModel(
                 val dlg = stateNow.dialog
                 val nextDialog = if (dlg is ProvidersDialog.EditAcpClient && dlg.token == dialogToken) {
                     val mergeIntoDraft = sameOperationTarget &&
+                        !updated.readOnly &&
                         dlg.draft.clientId == clientId &&
                         !dlg.draft.hasUnsavedLaunchChanges(currentEntry)
                     dlg.copy(
@@ -1510,6 +1641,7 @@ private class DefaultProvidersSettingsViewModel(
                 acpRefreshJob?.cancel()
                 acpRefreshJob = null
                 acpCatalogEpoch++
+                pendingAcpMembershipRefresh = null
                 val remaining = mutableState.value.acpClients.filterNot { it.id == current.client.id }
                 val nextDialog = if (currentDialogToken() == token) ProvidersDialog.Hidden else mutableState.value.dialog
                 mutableState.value = mutableState.value.copy(
@@ -1539,6 +1671,7 @@ private class DefaultProvidersSettingsViewModel(
         stopUsageObservation()
         stopAcpUsageObservation()
         acpRefreshJob?.cancel()
+        pendingAcpMembershipRefresh = null
         connectionTestTrackers.clear()
         catalogRefreshTrackers.values.forEach { it.cooldownJob?.cancel() }
         catalogRefreshTrackers.clear()
@@ -1562,6 +1695,19 @@ private class DefaultProvidersSettingsViewModel(
         val client = current.acpClients.firstOrNull { it.id == detail.clientId }
         if (client == null) {
             navigateToOverview()
+            return
+        }
+        if (writableAcpScope(client.id) == null) {
+            if (acpUsageObservationToken != null || current.acpClientUsage != null ||
+                current.acpClientProbing || current.acpClientProbeError != null
+            ) {
+                stopAcpUsageObservation()
+                mutableState.value = current.copy(
+                    acpClientUsage = null,
+                    acpClientProbing = false,
+                    acpClientProbeError = null,
+                )
+            }
             return
         }
         val token = acpUsageObservationToken ?: return
@@ -1997,17 +2143,21 @@ private fun syncClientOnlineFlags(
     clients: List<AcpClientConfig>,
     environments: List<EnvironmentDescriptor>,
 ): List<AcpClientConfig> {
-    if (environments.isEmpty()) return clients
     val byId = environments.associateBy { it.environmentId.value }
     return clients.map { client ->
         val env = byId[client.environmentId]
-        if (env == null) client
-        else client.copy(
-            online = env.status == EnvironmentStatus.Online,
-            environmentName = env.displayName.ifBlank { client.environmentName.ifBlank { client.environmentId } },
+        client.copy(
+            online = env?.status == EnvironmentStatus.Online,
+            environmentName = if (env == null) {
+                client.environmentName
+            } else {
+                env.displayName.ifBlank { client.environmentName.ifBlank { client.environmentId } }
+            },
         )
     }
 }
+
+private val AcpClientListOrder = compareBy<AcpClientConfig> { it.name }.thenBy { it.id }
 
 private fun upsertClientInList(
     clients: List<AcpClientConfig>,

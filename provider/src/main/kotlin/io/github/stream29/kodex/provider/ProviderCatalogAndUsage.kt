@@ -49,9 +49,12 @@ public class ProviderCatalogAndUsage internal constructor(
         manager.providerCatalogs.value.mapNotNull { it.forCaller(caller) }
     }
 
-    public suspend fun refreshModelCatalog(providerId: String): ModelCatalogRefreshResult {
+    public suspend fun refreshModelCatalog(
+        providerId: String,
+        expectedOwner: ResourceOwner,
+    ): ModelCatalogRefreshResult {
         val (record, store) = manager.writes.withLock {
-            requireProviderLocked(providerId) to manager.catalogManager.storeOrNull(providerId)
+            requireProviderLocked(providerId, expectedOwner) to manager.catalogManager.storeOrNull(providerId)
         }
         record.owner.requireProviderWriter(caller)
         manager.repository.requireWritableProvider(caller, record)
@@ -79,16 +82,18 @@ public class ProviderCatalogAndUsage internal constructor(
 
     // --- Per-Provider Account Usage ---
 
-    internal fun requireProviderLocked(providerId: String): StoredProvider =
-        manager.loadedRecords[providerId]?.takeIf { it.owner.isVisibleTo(caller) }
+    internal fun requireProviderLocked(providerId: String, expected: ResourceOwner?): StoredProvider =
+        manager.loadedRecords[providerId]
+            ?.takeIf { it.owner.isVisibleTo(caller) && (expected == null || it.owner == expected) }
             ?: throw providerRejection(ProviderRejectionReason.CREDENTIAL_NOT_FOUND, "Provider '$providerId' does not exist.")
 
     /** @param read Projects one snapshot; usage is `null` for non-OAuth providers or when unavailable. */
     private suspend fun <T> readUsageBinding(
         providerId: String,
+        expectedOwner: ResourceOwner?,
         read: (StoredProvider, ProviderManager.ManagedUsage?) -> T,
     ): T = manager.writes.withLock {
-        val record = requireProviderLocked(providerId)
+        val record = requireProviderLocked(providerId, expectedOwner)
         val usage = if (record.protocol == ProviderProtocol.ChatGptOAuth && record.owner.canReadUsage(caller)) {
             manager.usageStores[providerId]
         } else null
@@ -97,20 +102,27 @@ public class ProviderCatalogAndUsage internal constructor(
 
     /** Platform providers have no public usage binding. */
     public suspend fun getProviderAccountUsage(providerId: String): SettingsAccountUsageState =
-        readUsageBinding(providerId) { record, usage ->
+        readUsageBinding(providerId, expectedOwner = null) { record, usage ->
             usage?.store?.state?.value?.toSettingsUsageState(record.owner.canWriteBy(caller))
                 ?: SettingsAccountUsageState.Unavailable
         }
 
-    public suspend fun refreshAccountUsage(providerId: String): SettingsAccountUsageState {
+    public suspend fun refreshAccountUsage(
+        providerId: String,
+        expectedOwner: ResourceOwner,
+    ): SettingsAccountUsageState {
+        expectedOwner.requireProviderWriter(caller)
         // Null on first lookup; follow at most one replacement after a concurrent re-login.
         var previousStore: CodexAccountUsageStore? = null
         repeat(2) {
-            val (store, writable) = readUsageBinding(providerId) { record, usage ->
+            val (store, writable) = readUsageBinding(providerId, expectedOwner) { record, usage ->
                 usage?.store to record.owner.canWriteBy(caller)
             }
             if (store == null) return SettingsAccountUsageState.Unavailable
             if (store === previousStore) return SettingsAccountUsageState.Unavailable
+            if (!manager.repository.isWritableChatGptOAuthProvider(caller, expectedOwner, providerId)) {
+                throw providerRejection(ProviderRejectionReason.CREDENTIAL_NOT_FOUND, "Provider '$providerId' does not exist.")
+            }
             when (val result = store.refresh()) {
                 is CodexAccountUsageState.Available -> return result.toSettingsUsageState(writable)
                 is CodexAccountUsageState.Failed -> return result.toSettingsUsageState(writable)
@@ -122,8 +134,9 @@ public class ProviderCatalogAndUsage internal constructor(
 
     private suspend fun <T> readResetBinding(
         providerId: String,
+        expectedOwner: ResourceOwner,
         read: (StoredProvider, ProviderManager.ManagedUsage) -> T,
-    ): T = readUsageBinding(providerId) { record, usage ->
+    ): T = readUsageBinding(providerId, expectedOwner) { record, usage ->
         record.owner.requireProviderWriter(caller)
         if (record.protocol != ProviderProtocol.ChatGptOAuth) {
             throw providerRejection(
@@ -140,13 +153,17 @@ public class ProviderCatalogAndUsage internal constructor(
         read(record, usage)
     }
 
-    public suspend fun consumeUsageReset(providerId: String, creditId: String): CodexRateLimitResetOutcome {
+    public suspend fun consumeUsageReset(
+        providerId: String,
+        expectedOwner: ResourceOwner,
+        creditId: String,
+    ): CodexRateLimitResetOutcome {
         if (creditId.isBlank()) {
             throw providerRejection(ProviderRejectionReason.INVALID_REQUEST, "A specific reset credit is required.")
         }
-        val (admitted, target) = readResetBinding(providerId) { _, usage -> usage to usage.targetFlow.value }
+        val (admitted, target) = readResetBinding(providerId, expectedOwner) { _, usage -> usage to usage.targetFlow.value }
         return manager.usageResetMutex.withLock {
-            val (record, store) = readResetBinding(providerId) { record, current ->
+            val (record, store) = readResetBinding(providerId, expectedOwner) { record, current ->
                 if (current !== admitted || !current.targetFlow.value.sameCodexUsageAccount(target)) {
                     throw providerRejection(
                         ProviderRejectionReason.USAGE_RESET_NOT_AVAILABLE,
@@ -160,7 +177,7 @@ public class ProviderCatalogAndUsage internal constructor(
                 store.consumeReset(creditId)
             } catch (failure: CodexUsageResetNotAvailableException) {
                 // The store may have closed while waiting for a refresh. Classify deletion, never retry.
-                manager.writes.withLock { requireProviderLocked(providerId) }
+                manager.writes.withLock { requireProviderLocked(providerId, expected = null) }
                 throw providerRejection(
                     ProviderRejectionReason.USAGE_RESET_NOT_AVAILABLE,
                     failure.message ?: "Refresh Codex account usage before using a reset.",

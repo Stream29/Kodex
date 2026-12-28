@@ -12,8 +12,8 @@ import kotlin.test.assertTrue
 
 val adminRulesModelTest by testSuite {
     test("admin role change truth table enforces deleting fence, owner replacement, and no-owner confirmation") {
-        val alice = UserId("alice")
-        val bob = UserId("bob")
+        val alice = UserId("00000000-0000-4000-8000-000000000001")
+        val bob = UserId("00000000-0000-4000-8000-000000000002")
         val roles = listOf(Owner, Admin, Member)
         for (targetRole in roles) for (deleting in listOf(false, true))
             for (activeOwner in listOf(null, alice, bob))
@@ -39,8 +39,8 @@ val adminRulesModelTest by testSuite {
     }
 
     test("admin user deletion allows Last-Owner override only with explicit confirmation") {
-        val alice = UserId("alice")
-        val bob = UserId("bob")
+        val alice = UserId("00000000-0000-4000-8000-000000000001")
+        val bob = UserId("00000000-0000-4000-8000-000000000002")
         for (role in listOf(Owner, Admin, Member)) for (deleting in listOf(false, true))
             for (owner in listOf(null, alice, bob)) for (confirm in listOf(false, true)) {
                 val expected = when {

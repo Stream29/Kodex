@@ -4,7 +4,8 @@ import io.github.stream29.kodex.frontend.component.session.contract.AgentTabView
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmConfig
+import io.github.stream29.kodex.app.settings.contract.ExecutionUnavailableReason
 import io.github.stream29.kodex.frontend.component.agent.contract.ExecutionSettingsEditor
 import io.github.stream29.kodex.frontend.component.composer.viewmodel.contract.ComposerViewModel
 import io.github.stream29.kodex.frontend.component.agent.contract.defaultAgentEnvironmentIdState
@@ -18,18 +19,65 @@ import kotlinx.coroutines.flow.StateFlow
 private val emptyNewSessionLocalOverridesState: StateFlow<NewSessionLocalOverrides?> = MutableStateFlow(null)
 private val idleNewSessionSubmission: StateFlow<Boolean> = MutableStateFlow(false)
 
+/** Persisted local provider override for the New Session draft; `null` continues following shared defaults. */
+public sealed interface DraftProviderOverride {
+    /** Explicitly chosen complete [LlmConfig], even when equal to the current shared default. */
+    public data class Selected(public val configuration: LlmConfig) : DraftProviderOverride
+    /**
+     * Explicit local placeholder for a missing, unresolvable, or environment-invalidated override.
+     * Keeps the workspace location and prevents silently falling back to shared defaults.
+     */
+    public data object PendingReselection : DraftProviderOverride
+}
+
+/** Explicit client-local workspace override mode; `null` continues following shared defaults. */
+public sealed interface DraftLocationOverride {
+    /**
+     * User edited only the directory path without explicitly choosing an environment.
+     * Keeps [cwd] independent of default path updates (even when equal to the current default)
+     * without borrowing [cwd.path] onto a different environment.
+     */
+    public data class PathOnly(public val cwd: AgentCwd) : DraftLocationOverride {
+        init {
+            require('\u0000' !in cwd.environmentId && '\u0000' !in cwd.path) {
+                "cwd must not contain NUL."
+            }
+        }
+    }
+
+    /**
+     * User explicitly selected or confirmed [environmentId] (optionally with an explicit [path]).
+     * Keeps the workspace independent of defaults even when equal to the current default;
+     * a `null` [path] stays on [environmentId]'s own home/default directory without borrowing
+     * another environment's path.
+     */
+    public data class Environment(
+        public val environmentId: String,
+        public val path: String? = null,
+    ) : DraftLocationOverride {
+        init {
+            require(environmentId.isNotBlank() && '\u0000' !in environmentId) {
+                "environmentId must be non-blank and must not contain NUL."
+            }
+            require(path == null || (path.isNotBlank() && '\u0000' !in path)) {
+                "path must be non-blank and must not contain NUL when present."
+            }
+        }
+    }
+}
+
 /**
  * Explicit client-local override delta for the New Session draft.
  *
  * Only explicit user overrides are represented here; `null` fields continue inheriting live cloud
- * `BackendSettings.newSession` defaults. Pending first-submission state is never included.
+ * shared defaults. Pending first-submission state is never included.
  */
 public data class NewSessionLocalOverrides(
-    public val explicitLocation: AgentCwd? = null,
-    public val providerOverride: AgentProviderSelection? = null,
+    public val locationOverride: DraftLocationOverride? = null,
+    public val providerOverride: DraftProviderOverride? = null,
 ) {
     public val isEmpty: Boolean
-        get() = explicitLocation == null && providerOverride == null
+        get() = locationOverride == null && providerOverride == null
 }
 
 /** Editable creation inputs, not a committed Agent settings snapshot. */
@@ -37,13 +85,37 @@ public data class NewSessionDraftSettings(
     public val cwd: AgentCwd?,
     public val providerSelection: DraftProviderSelection,
 ) {
-    public val providerConfig: AgentProviderSelection?
-        get() = (providerSelection as? DraftProviderSelection.Selected)?.configuration
+    public val providerConfig: LlmConfig?
+        get() = when (val selection = providerSelection) {
+            is DraftProviderSelection.Following -> selection.configuration
+            is DraftProviderSelection.Selected -> selection.configuration
+            is DraftProviderSelection.Unavailable, DraftProviderSelection.Unselected -> null
+        }
 }
 
-/** Frontend only; only a selected provider can be used to create a Session. */
+/** Frontend-only detail explaining why a draft provider selection cannot be used. */
+public sealed interface DraftProviderConflict {
+    /** Selected ACP client belongs to [clientEnvironmentId], which differs from [workspaceEnvironmentId]. */
+    public data class AcpEnvironmentMismatch(
+        public val clientConfigId: String,
+        public val clientName: String?,
+        public val clientEnvironmentId: String,
+        public val workspaceEnvironmentId: String,
+    ) : DraftProviderConflict
+}
+
+/** Frontend only; distinguishes following defaults from explicit selection, unset, and unavailable states. */
 public sealed interface DraftProviderSelection {
-    public data class Selected(public val configuration: AgentProviderSelection) : DraftProviderSelection
+    /** Resolved shared default followed because no local provider override is set. */
+    public data class Following(public val configuration: LlmConfig) : DraftProviderSelection
+    /** Explicitly selected whole value (distinct from [Following] even when [configuration] is equal). */
+    public data class Selected(public val configuration: LlmConfig) : DraftProviderSelection
+    /** Local override or shared default exists but is missing, unresolvable, or incompatible with this workspace. */
+    public data class Unavailable(
+        public val reason: ExecutionUnavailableReason? = null,
+        public val conflict: DraftProviderConflict? = null,
+    ) : DraftProviderSelection
+    /** No local provider override and no configured shared default. */
     public data object Unselected : DraftProviderSelection
 }
 
@@ -103,7 +175,7 @@ public interface NewSessionViewModel : ExecutionSettingsEditor, AutoCloseable {
     /**
      * Applies host-local restored overrides without freezing unspecified fields against cloud
      * defaults. When [onlyIfUntouched] is `true`, ignores late restoration after the user has
-     * explicitly edited the workspace location, provider override, or Responses settings.
+     * explicitly edited the workspace location or provider override.
      */
     public fun restoreLocalOverrides(
         overrides: NewSessionLocalOverrides,

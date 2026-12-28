@@ -116,6 +116,42 @@ html, body, #kodex-app {
     font-size: .875rem;
     font-weight: 500;
 }
+.auth-card small {
+    font-size: .78rem;
+    font-weight: 400;
+    color: light-dark(#44474E, #C4C6D0);
+}
+#invite-email-verification {
+    display: grid;
+    gap: .55rem;
+}
+.inline-action-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: .65rem;
+}
+.field-hint {
+    margin: 0;
+    font-size: .8125rem;
+    line-height: 1.4;
+    color: light-dark(#44474E, #C4C6D0);
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+}
+.field-hint[role="alert"] {
+    padding: .45rem .65rem;
+    border-radius: 6px;
+    background: light-dark(#FFDAD6, #410002);
+    color: light-dark(#410002, #FFDAD6);
+}
+.auth-card input[aria-invalid="true"] {
+    border-color: light-dark(#BA1A1A, #FFB4AB);
+}
+#invite-registration button:disabled {
+    opacity: .6;
+    cursor: not-allowed;
+}
 .auth-card p:empty { display: none; }
 #auth-message, #boot-fallback-message, #bfcache-veil-message, #renderer-recovery-detail, #renderer-recovery-status {
     margin: 0 0 .85rem;

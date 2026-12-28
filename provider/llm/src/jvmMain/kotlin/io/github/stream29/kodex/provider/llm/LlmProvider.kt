@@ -13,6 +13,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSetti
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
+import io.github.stream29.kodex.agentturn.contract.SwitchDecision
 import io.github.stream29.kodex.identity.UserContext
 import io.github.stream29.kodex.openai.CompactionPhase
 import io.github.stream29.kodex.openai.CompactionReason
@@ -67,7 +68,6 @@ private class BackendLlmProvider(
     override fun openTurn(
         agentId: AgentId,
         specs: List<ToolSpec>,
-        readAcpHistoryBound: (suspend (AgentId, MainTrackFrontier) -> Long)?,
         writes: RequestWrites,
         control: RequestControl,
         remote: RemoteToolWrites,
@@ -84,7 +84,6 @@ private class BackendLlmProvider(
                 callClient = acpCalls,
                 activeOwner = activeOwner,
                 injectKodexSystemPrompt = injectKodexSystemPrompt,
-                readHistoryBound = readAcpHistoryBound,
             )
         }
 
@@ -130,10 +129,11 @@ private class BackendLlmProvider(
             resume: Boolean,
             commandId: String,
             revalidateTarget: (suspend () -> Unit)?,
+            decision: SwitchDecision,
         ): SwitchLlmResult {
             val result = protocol(target).reconfigure(
                 ModelRequest(writes, control, remote), frontier, source, target, prefixSource,
-                frozenPending, settled, resume, commandId, revalidateTarget,
+                frozenPending, settled, resume, commandId, revalidateTarget, decision = decision,
             )
             if (result is SwitchLlmResult.Applied && result.commitIndex > frontier.mainTrackIndex) reset()
             return result

@@ -102,7 +102,7 @@ public enum class ScheduleTargetStatus {
     Archived,
 }
 
-/** Locked root session identity and revert epoch used for atomic delete and fire delivery. */
+/** Locked root session identity and revert clock used for atomic delete and fire delivery. */
 public data class LockedScheduleRoot(
     public val agentId: AgentId,
     public val rootAgentId: AgentId,

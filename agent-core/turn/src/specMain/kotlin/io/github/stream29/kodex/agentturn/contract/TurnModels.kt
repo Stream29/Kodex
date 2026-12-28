@@ -63,7 +63,7 @@ public sealed interface TurnStopReason {
 public sealed interface TurnControl {
     public val commandId: String
 
-    public val targetEpoch: RevertClock?
+    public val targetRevertClock: RevertClock?
 
     public val traceparent: String? get() = null
     public val enqueuedAtEpochMs: Long? get() = null
@@ -72,7 +72,7 @@ public sealed interface TurnControl {
     @SerialName("steer")
     public data class Steer(
         override val commandId: String,
-        override val targetEpoch: RevertClock? = null,
+        override val targetRevertClock: RevertClock? = null,
         public val events: List<AgentCommit.Steerable>,
         override val traceparent: String? = null,
         override val enqueuedAtEpochMs: Long? = null,
@@ -91,7 +91,7 @@ public sealed interface TurnControl {
     @SerialName("resume")
     public data class Resume(
         override val commandId: String,
-        override val targetEpoch: RevertClock? = null,
+        override val targetRevertClock: RevertClock? = null,
         public val interruptedAtIndex: Long? = null,
         public val reason: ResumeReason = if (interruptedAtIndex != null) {
             ResumeReason.Recovery
@@ -106,19 +106,19 @@ public sealed interface TurnControl {
     @SerialName("await_timeout")
     public data class AwaitTimeout(
         override val commandId: String,
-        override val targetEpoch: RevertClock,
+        override val targetRevertClock: RevertClock,
         public val anchor: AwaitTimeoutAnchor,
         override val traceparent: String? = null,
         override val enqueuedAtEpochMs: Long? = null,
     ) : TurnControl {
-        init { require(targetEpoch.value == anchor.revertClock) }
+        init { require(targetRevertClock.value == anchor.revertClock) }
     }
 
     @Serializable
     @SerialName("reconfigure_execution")
     public data class ReconfigureExecution(
         override val commandId: String,
-        override val targetEpoch: RevertClock?,
+        override val targetRevertClock: RevertClock?,
         public val intent: ExecutionConfigurationIntent,
         public val resume: Boolean,
         override val traceparent: String? = null,
@@ -129,7 +129,7 @@ public sealed interface TurnControl {
     @SerialName("compact")
     public data class Compact(
         override val commandId: String,
-        override val targetEpoch: RevertClock?,
+        override val targetRevertClock: RevertClock?,
         public val resume: Boolean,
         override val traceparent: String? = null,
         override val enqueuedAtEpochMs: Long? = null,
@@ -139,7 +139,7 @@ public sealed interface TurnControl {
     @SerialName("revert")
     public data class Revert(
         override val commandId: String,
-        override val targetEpoch: RevertClock,
+        override val targetRevertClock: RevertClock,
         public val untilExclusive: Long,
         public val resume: Boolean,
         override val traceparent: String? = null,
@@ -150,7 +150,7 @@ public sealed interface TurnControl {
     @SerialName("progress_note")
     public data class ProgressNote(
         override val commandId: String,
-        override val targetEpoch: RevertClock,
+        override val targetRevertClock: RevertClock,
         public val message: String,
         override val traceparent: String? = null,
         override val enqueuedAtEpochMs: Long? = null,

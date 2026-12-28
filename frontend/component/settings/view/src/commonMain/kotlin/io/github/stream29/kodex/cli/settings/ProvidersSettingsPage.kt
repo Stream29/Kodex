@@ -10,6 +10,7 @@ import androidx.compose.runtime.remember
 import io.github.stream29.kodex.acp.contract.AcpAccountUsageState
 import io.github.stream29.kodex.acp.contract.AcpAccountUsageUnavailableReason
 import io.github.stream29.kodex.acp.contract.AcpClientConfig
+import io.github.stream29.kodex.acp.contract.isAgyCommand
 import io.github.stream29.kodex.app.accountusage.AccountUsageState
 import io.github.stream29.kodex.app.providerssettings.CompactionStrategyKind
 import io.github.stream29.kodex.app.providerssettings.ProviderConnectionTestState
@@ -23,9 +24,7 @@ import io.github.stream29.kodex.app.providerssettings.parseRuleDraft
 import io.github.stream29.kodex.app.providerssettings.compactionKinds
 import io.github.stream29.kodex.app.settings.contract.displayLabel
 import io.github.stream29.kodex.app.providerssettings.formatAcpClientArgs
-import io.github.stream29.kodex.app.runtimeconfiguration.displayChoices
-import io.github.stream29.kodex.app.runtimeconfiguration.displayValue
-import io.github.stream29.kodex.app.runtimeconfiguration.isAcpModelOption
+import io.github.stream29.kodex.app.runtimeconfiguration.projectAcpClientDefaults
 import io.github.stream29.kodex.app.settings.contract.ProviderCapability
 import io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry
 import io.github.stream29.kodex.app.settings.contract.ProviderCompactionStrategy
@@ -33,13 +32,13 @@ import io.github.stream29.kodex.app.settings.contract.ProviderHealth
 import io.github.stream29.kodex.app.settings.contract.ProviderProtocol
 import io.github.stream29.kodex.app.settings.contract.maxCapabilities
 import io.github.stream29.kodex.app.settings.contract.ProviderSummary
-import io.github.stream29.kodex.app.settings.contract.SettingsTransferTarget
 import io.github.stream29.kodex.app.settings.contract.GeminiStorageDisclosure
 import io.github.stream29.kodex.app.settings.contract.baseCatalogRows
 import io.github.stream29.kodex.app.settings.contract.canRefreshCatalog
 import io.github.stream29.kodex.app.settings.contract.isLlmCatalogConnected
 import io.github.stream29.kodex.app.settings.contract.remoteModels
 import io.github.stream29.kodex.app.settings.contract.webSearchUnavailableReason
+import io.github.stream29.kodex.rpc.contract.http.ResourceRef
 import io.github.stream29.kodex.frontend.component.widgets.ui.SettingsRenderer
 import io.github.stream29.kodex.frontend.component.widgets.ui.UiAction
 import io.github.stream29.kodex.frontend.component.widgets.ui.UiActionRole
@@ -231,7 +230,7 @@ private fun AcpClientsOverview(
                     val envLabel = client.environmentName.ifBlank { client.environmentId }
                     renderer.Entry(
                         label = client.name,
-                        supportingText = if (client.readOnly) envLabel else "$envLabel: ${client.command}",
+                        supportingText = if (client.readOnly || !state.canWrite) envLabel else "$envLabel: ${client.command}",
                         trailingText = if (client.online) "Online" else "Offline",
                         trailingTone = if (client.online) UiBadgeTone.Positive else UiBadgeTone.Error,
                         enabled = true,
@@ -290,17 +289,31 @@ private fun AcpClientDetailContent(
                 }
             }
         renderer.Section("Default options") {
-            if (client.cachedConfigOptions.isEmpty() && client.defaults.isEmpty()) {
-                UiText("No options cached. Probe options to discover what this client supports.", UiTextRole.Supporting)
+            val isAgy = isAgyCommand(client.command)
+            val projection = remember(client.cachedConfigOptions, client.defaults, isAgy) {
+                projectAcpClientDefaults(
+                    options = client.cachedConfigOptions,
+                    defaults = client.defaults,
+                    isAgy = isAgy,
+                )
             }
-            client.cachedConfigOptions.forEach { option ->
-                val displayOption = option.copy(options = option.displayChoices())
-                val value = displayOption.displayValue(client.defaults[option.id] ?: option.currentValue)
-                UiProse("${option.name}: $value")
+            if (projection.dimensions.isEmpty() && projection.unknownDefaults.isEmpty()) {
+                val hint = if (client.cachedConfigOptions.isEmpty()) {
+                    "No options cached. Probe options to discover what this client supports."
+                } else {
+                    "No selectable options cached for this client."
+                }
+                UiText(hint, UiTextRole.Supporting)
             }
-            val cachedIds = client.cachedConfigOptions.mapTo(mutableSetOf()) { it.id }
-            client.defaults.forEach { (id, value) ->
-                if (id !in cachedIds) UiProse("$id: $value")
+            projection.dimensions.forEach { dimension ->
+                val selected = dimension.choices.firstOrNull { it.selected }
+                val valueText = selected?.label ?: "Follow client"
+                val suffix = if (dimension.outOfTable) " (not in cached options)" else ""
+                UiProse("${dimension.fieldLabel}: $valueText$suffix")
+            }
+            projection.unknownDefaults.forEach { unknown ->
+                val detail = if (unknown.disabledForAgy) "disabled for agy" else "not in cached options"
+                UiProse("${unknown.label} ($detail)")
             }
         }
         renderer.Section("Danger zone") {
@@ -309,7 +322,7 @@ private fun AcpClientDetailContent(
                     UiAction(
                         transferLabel,
                         role = UiActionRole.Secondary,
-                        onClick = { transferAction.request(client.name, SettingsTransferTarget.AcpClient(client.id), client.owner) },
+                        onClick = { transferAction.request(client.name, ResourceRef.AcpClient(client.id), client.owner) },
                     )
                 }
                 UiAction(
@@ -552,9 +565,9 @@ private fun ProviderDetailContent(
                                     ProviderProtocol.GeminiInteractions ->
                                         "Active user-configured model (unverified): server default or a listed thinking level. Requests may fail or incur charges."
                                     ProviderProtocol.DeepSeekResponses ->
-                                        "Active user-configured model (unverified): Default tier only; explicit reasoning effort required; requests may fail or incur charges."
+                                        "Active user-configured model (unverified): standard routing only; explicit reasoning effort required; requests may fail or incur charges."
                                     else ->
-                                        "Active user-configured model (unverified): Medium or a listed effort, Default tier only. Requests may fail or incur charges."
+                                        "Active user-configured model (unverified): Medium or a listed effort, standard routing only. Requests may fail or incur charges."
                                 }
                                 gemini ->
                                     "Suppressed: listed in Google's model catalog without candidate eligibility or occupied as a resource name."
@@ -683,7 +696,7 @@ private fun ProviderDetailContent(
                 transferAction?.labelFor(provider.owner)?.let { transferLabel ->
                     renderer.Action(
                         label = transferLabel,
-                        onClick = { transferAction.request(provider.label, SettingsTransferTarget.Provider(provider.id), provider.owner) },
+                        onClick = { transferAction.request(provider.label, ResourceRef.Provider(provider.id), provider.owner) },
                         enabled = !state.detailUpdating,
                         autoFocus = false,
                         role = UiActionRole.Secondary,
@@ -1459,66 +1472,87 @@ private fun EditAcpClientModal(
                 dialog.probeError?.let { UiProse(it, UiTextRole.Error) }
             }
 
-            UiText("Default config options", UiTextRole.Title)
-            val cachedIds = visibleCachedOptions.map { it.id }.toSet()
-            for (option in visibleCachedOptions) {
-                key(option.id) {
-                    val savedValue = draft.defaults[option.id]
-                    val modelOption = option.isAcpModelOption()
-                    val outOfTableValue = savedValue?.takeIf { value -> option.options.none { it.value == value } }
-                    val choiceButtonText: ((String) -> String)? =
-                        if (modelOption) renderer::choiceTriggerText else null
-                    val projectedChoices = option.displayChoices(
-                        extraValues = if (modelOption) listOfNotNull(outOfTableValue) else emptyList(),
-                        fixedMenuLabels = if (modelOption) listOf("Agent default") else emptyList(),
-                        fixedButtonLabels = if (modelOption) listOf("Agent default") else emptyList(),
-                        buttonText = choiceButtonText,
+            val isAgy = isAgyCommand(draft.command)
+            val defaultsProjection = remember(visibleCachedOptions, draft.defaults, isAgy, launchChanged, renderer) {
+                projectAcpClientDefaults(
+                    options = visibleCachedOptions,
+                    defaults = draft.defaults,
+                    isAgy = isAgy,
+                    launchChanged = launchChanged,
+                    choiceButtonText = renderer::choiceTriggerText,
+                )
+            }
+            renderer.SectionHeader("Default config options") {
+                if (draft.defaults.size > 1) {
+                    renderer.Action(
+                        label = "Clear all",
+                        onClick = {
+                            viewModel.updateAcpClientDraft(dialog.token) { cur ->
+                                cur.copy(defaults = emptyMap())
+                            }
+                        },
+                        enabled = editable,
+                        autoFocus = false,
+                        role = UiActionRole.Destructive,
                     )
-                    val choiceOptions = buildList {
-                        add(UiChoiceOption("", "Agent default"))
-                        projectedChoices.forEach { choice ->
-                            add(UiChoiceOption("value:${choice.value}", choice.name))
-                        }
-                        if (!modelOption && outOfTableValue != null) {
-                            add(UiChoiceOption("value:$outOfTableValue", option.displayValue(outOfTableValue)))
-                        }
+                }
+            }
+            if (defaultsProjection.dimensions.isEmpty() && defaultsProjection.unknownDefaults.isEmpty()) {
+                val hint = when {
+                    draft.isNew -> "Create the client with empty defaults, then probe options to configure defaults."
+                    launchChanged -> "Save command and argument changes, then probe options to configure defaults."
+                    visibleCachedOptions.isEmpty() -> "No options cached. Probe options to discover selectable defaults."
+                    else -> "No selectable options cached for this client."
+                }
+                UiText(hint, UiTextRole.Supporting)
+            }
+            for (dimension in defaultsProjection.dimensions) {
+                key(dimension.optionId) {
+                    val selectedChoice = dimension.choices.firstOrNull { it.selected }
+                    val supportingText = if (dimension.outOfTable) {
+                        "Saved default is not listed by the client. Select Follow client or a listed choice to replace it."
+                    } else {
+                        selectedChoice?.description
                     }
                     renderer.Choice(
-                        fieldKey = "$ProvidersAcpDefaultChoicePrefix${option.id}",
-                        label = option.name.ifBlank { option.id },
-                        options = choiceOptions,
-                        selectedKey = savedValue?.let { "value:$it" }.orEmpty(),
+                        fieldKey = "$ProvidersAcpDefaultChoicePrefix${dimension.optionId}",
+                        label = dimension.fieldLabel,
+                        options = dimension.choices.map { UiChoiceOption(it.key, it.label) },
+                        selectedKey = dimension.selectedKey,
                         onSelect = { picked ->
-                            val nextVal = picked.takeIf(String::isNotEmpty)?.removePrefix("value:")
+                            val chosen = dimension.choices.firstOrNull { it.key == picked } ?: return@Choice
+                            val nextValue = chosen.value
                             viewModel.updateAcpClientDraft(dialog.token) { cur ->
                                 cur.copy(
-                                    defaults = if (nextVal == null) cur.defaults - option.id
-                                    else cur.defaults + (option.id to nextVal),
+                                    defaults = if (nextValue == null) cur.defaults - dimension.optionId
+                                    else cur.defaults + (dimension.optionId to nextValue),
                                 )
                             }
                         },
                         enabled = editable,
-                        supportingText = null,
+                        supportingText = supportingText,
                     )
                 }
             }
-            val manualIds = if (cachedIds.isEmpty()) setOf("model", "thought_level", "mode") else emptySet()
-            for (id in (manualIds + draft.defaults.keys) - cachedIds) {
-                key(id) {
-                    renderer.TextField(
-                        token = "acp-default-$id-${dialog.token}",
-                        label = id,
-                        value = draft.defaults[id].orEmpty(),
-                        autoFocus = false,
-                        onChange = { value ->
-                            viewModel.updateAcpClientDraft(dialog.token) { cur ->
-                                cur.copy(
-                                    defaults = if (value.isEmpty()) cur.defaults - id
-                                    else cur.defaults + (id to value),
-                                )
-                            }
-                        },
-                    )
+            for (unknown in defaultsProjection.unknownDefaults) {
+                key("unknown:${unknown.optionId}") {
+                    renderer.Item(
+                        label = unknown.label,
+                        supportingText = unknown.reason,
+                        enabled = editable,
+                    ) {
+                        renderer.Action(
+                            label = "Remove",
+                            onClick = {
+                                viewModel.updateAcpClientDraft(dialog.token) { cur ->
+                                    cur.copy(defaults = cur.defaults - unknown.optionId)
+                                }
+                            },
+                            enabled = editable,
+                            autoFocus = false,
+                            role = UiActionRole.Destructive,
+                        )
+                    }
                 }
             }
 
@@ -1608,7 +1642,7 @@ private fun EffectiveModelProjection.metricsSummary(provider: ProviderSummary): 
             "unknown ($effectiveContextWindowPercent% configured by ${percentSource.displayLabel()})"
         else -> "unknown"
     }
-    return "${defaultCompaction.summary(provider)}\n" +
+    return "${compaction.summary(provider)}\n" +
         "Context ${contextWindow.formatTokens()} (${contextWindowSource.displayLabel()}); usable $usable"
 }
 
@@ -1636,7 +1670,6 @@ private fun CompactionBudget.summary(provider: ProviderSummary): String {
 private fun CompactionRequestSource.limitLabel(): String = when (this) {
     is ModelFieldSource.Rule -> this.displayLabel()
     CompactionRequestSource.Model -> "model limit"
-    CompactionRequestSource.Session -> "session override"
     CompactionRequestSource.Window -> "context window"
     CompactionRequestSource.Unknown -> "unknown"
 }

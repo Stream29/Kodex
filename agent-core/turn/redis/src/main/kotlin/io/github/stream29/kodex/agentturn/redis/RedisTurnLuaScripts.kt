@@ -442,8 +442,8 @@ internal val LUA_WAKE_WATCHDOG = turnScript("""
       for _, raw in ipairs(redis.call('LRANGE', controls, 0, -1)) do
         local command = tryDecodeRoutingControl(raw)
         if command then
-          local sameEpoch = command.targetEpoch == recovery.targetEpoch
-          if command.type == 'resume' and (not command.targetEpoch or sameEpoch) then
+          local sameRevertClock = command.targetRevertClock == recovery.targetRevertClock
+          if command.type == 'resume' and (not command.targetRevertClock or sameRevertClock) then
             covered = true
             break
           end

@@ -2,7 +2,7 @@
 
 package io.github.stream29.kodex.rpc.models
 
-import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
+import io.github.stream29.kodex.tool.spawnterminal.ScriptRunRef
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.tool.spawnterminal.terminalExitedEventId
@@ -76,7 +76,7 @@ public sealed interface TerminalLifecycle {
 @Serializable
 @OptIn(ExperimentalSerializationApi::class)
 public data class EnvironmentTerminalSummary(
-    public val ref: EnvironmentTerminalRef,
+    public val ref: ScriptRunRef,
     public val environmentId: String,
     public val environmentName: String,
     public val agentId: AgentId? = null,
@@ -97,7 +97,7 @@ public data class EnvironmentTerminalSummary(
 @Serializable
 @OptIn(ExperimentalSerializationApi::class)
 public data class EnvironmentTerminalDetails(
-    public val ref: EnvironmentTerminalRef,
+    public val ref: ScriptRunRef,
     public val environmentId: String,
     public val environmentName: String,
     public val agentId: AgentId? = null,
@@ -144,7 +144,7 @@ public data class EnvironmentTerminalWriteRequest(
 @Serializable
 @OptIn(ExperimentalSerializationApi::class)
 public data class EnvironmentTerminalOutputResult(
-    public val ref: EnvironmentTerminalRef,
+    public val ref: ScriptRunRef,
     public val environmentId: String,
     public val environmentName: String,
     public val lifecycle: TerminalCommandLifecycle,
@@ -168,7 +168,7 @@ public data class EnvironmentTerminalOutputResult(
 
 @Serializable
 public data class EnvironmentTerminalOutputFrame(
-    public val ref: EnvironmentTerminalRef,
+    public val ref: ScriptRunRef,
     public val lifecycle: TerminalLifecycle,
     public val slice: StdoutSlice,
 )

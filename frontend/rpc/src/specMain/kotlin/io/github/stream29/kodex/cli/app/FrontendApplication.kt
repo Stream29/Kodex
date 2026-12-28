@@ -8,6 +8,7 @@ import io.github.stream29.kodex.frontend.component.application.viewmodel.contrac
 import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.SidebarLocalSeed
 import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.SidebarSettingsViewModel
 import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.EnvironmentFilesPort
+import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.FrontendToastHost
 import io.github.stream29.kodex.app.pathpicker.contract.DirectoryPickerViewModel
 import io.github.stream29.kodex.app.pathpicker.contract.RecentDirectoriesRegistry
 import io.github.stream29.kodex.app.schedules.SchedulesCatalogPort
@@ -16,8 +17,10 @@ import io.github.stream29.kodex.frontend.component.session.contract.AgentTabRegi
 import io.github.stream29.kodex.app.settings.contract.OpenAiLoginViewModelFactory
 import io.github.stream29.kodex.app.settings.contract.SettingsViewModelFactory
 import io.github.stream29.kodex.cli.settings.NewLineKey
+import io.github.stream29.kodex.identity.UserContext
 import io.github.stream29.kodex.rpc.client.http.BusinessHttpClient
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusiness
+import io.github.stream29.kodex.rpc.models.AccessPasswordChangeResult
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -41,6 +44,7 @@ public expect fun httpFrontendServices(
     onlineWakeups: Flow<Unit>,
     environmentFiles: ((GlobalBusiness, (BusinessCallException) -> Unit) -> EnvironmentFilesPort)? = null,
     validateSession: (io.github.stream29.kodex.rpc.models.AuthSession) -> Unit = {},
+    runPasswordChange: (suspend (UserContext, suspend () -> AccessPasswordChangeResult) -> AccessPasswordChangeResult)? = null,
 ): FrontendApplicationServices
 
 /** Returns whether a frontend startup read failed temporarily, rather than being rejected. */
@@ -74,9 +78,11 @@ public class FrontendApplicationContext internal constructor(
     public val onSubscriptionFailure: (String, Throwable) -> Unit,
     public val onSubscriptionRecovered: () -> Unit,
     private val registerCleanup: (suspend () -> Unit) -> Unit,
+    internal val application: StateFlow<ApplicationViewModel?> = MutableStateFlow(null),
 ) {
     internal var onlineWakeups: Flow<Unit> = emptyFlow()
     internal var upgradeQuiesced: StateFlow<Boolean> = MutableStateFlow(false)
+    internal var toastHost: FrontendToastHost? = null
     /** Register each acquired domain binding during assembly, including before a later open fails. */
     public fun onClose(action: suspend () -> Unit): Unit = registerCleanup(action)
 }

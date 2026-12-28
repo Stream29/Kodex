@@ -1,37 +1,42 @@
 package io.github.stream29.kodex.cli.rpc
 
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
+import io.github.stream29.kodex.acp.contract.AcpClientConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Recorded
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.frontend.component.composer.viewmodel.contract.ComposerLifecycle
 import io.github.stream29.kodex.frontend.component.composer.viewmodel.contract.ComposerOwnerId
 import io.github.stream29.kodex.frontend.component.composer.viewmodel.contract.ComposerViewModel
 import io.github.stream29.kodex.app.runtimeconfiguration.hasOnlineAcpClient
+import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.DraftLocationOverride
+import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.DraftProviderConflict
+import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.DraftProviderOverride
 import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.DraftProviderSelection
 import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.NewSessionDraftSettings
 import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.NewSessionLocalOverrides
+import io.github.stream29.kodex.app.settings.contract.ExecutionUnavailableReason
 import io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry
-import io.github.stream29.kodex.app.settings.contract.chooseGemini
-import io.github.stream29.kodex.app.settings.contract.chooseResponses
+import io.github.stream29.kodex.app.settings.contract.accepts
 import io.github.stream29.kodex.app.settings.contract.llmProviderFor
 import io.github.stream29.kodex.app.settings.contract.responsesProviderFor
 import io.github.stream29.kodex.frontend.component.composer.viewmodel.agent.createComposerDraft
 import io.github.stream29.kodex.frontend.component.application.viewmodel.newsession.NewSessionDraftPort
-import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.rpc.models.DirectoryQuery
 import io.github.stream29.kodex.rpc.models.DirectoryValidationResult
-import io.github.stream29.kodex.rpc.models.EffectiveSharedSettings
+import io.github.stream29.kodex.rpc.models.RecordedRunnerSetting
 import io.github.stream29.kodex.rpc.models.SessionSpawnRequest
 import io.github.stream29.kodex.rpc.models.SessionSpawnResult
-import io.github.stream29.kodex.rpc.models.SharedRunnerDefault
+import io.github.stream29.kodex.rpc.models.SettingChoice
+import io.github.stream29.kodex.rpc.models.SharedSettingsSnapshot
 import io.github.stream29.kodex.rpc.models.TurnControlRequests
 import io.github.stream29.kodex.rpc.models.effective
+import io.github.stream29.kodex.rpc.models.resolve
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -52,15 +57,27 @@ import kotlinx.coroutines.sync.Mutex
 import kotlin.uuid.Uuid
 
 private data class SharedDraftSelection(
-    val defaultEnvironmentId: String?,
-    val defaultRunner: SharedRunnerDefault?,
+    val userRevision: Long,
+    val tenantRevision: Long,
+    val defaultWorkspace: SettingChoice<AgentCwd>,
+    val defaultRunner: SettingChoice<RecordedRunnerSetting>,
 )
 
-private fun EffectiveSharedSettings.draftSelection(): SharedDraftSelection =
-    SharedDraftSelection(
-        defaultEnvironmentId = defaultEnvironment.selected,
-        defaultRunner = defaultRunner.selected,
+private fun SharedSettingsSnapshot.draftSelection(): SharedDraftSelection {
+    val effective = this.effective
+    return SharedDraftSelection(
+        userRevision = userRevision,
+        tenantRevision = tenantRevision,
+        defaultWorkspace = effective.defaultWorkspace,
+        defaultRunner = effective.defaultRunner,
     )
+}
+
+private data class DefaultLocationTarget(
+    val environmentId: String,
+    val path: String,
+    val followedWorkspace: AgentCwd?,
+)
 
 private data class HomeResolutionTarget(
     val environmentId: String,
@@ -68,23 +85,42 @@ private data class HomeResolutionTarget(
 )
 
 private sealed interface FirstSubmitSlot {
-    val provider: AgentProviderSelection
-    val inheritedResponses: SharedRunnerDefault.Responses?
+    val cwd: AgentCwd
+    val locationRevision: Long
+    val provider: LlmConfig
+    val capturedSelection: SharedDraftSelection
+    val followWorkspace: Boolean
+    val followProvider: Boolean
 
     data class Creating(
-        override val provider: AgentProviderSelection,
-        override val inheritedResponses: SharedRunnerDefault.Responses?,
+        override val cwd: AgentCwd,
+        override val locationRevision: Long,
+        override val provider: LlmConfig,
+        override val capturedSelection: SharedDraftSelection,
+        override val followWorkspace: Boolean,
+        override val followProvider: Boolean,
     ) : FirstSubmitSlot
 
     data class PendingRoot(
-        override val provider: AgentProviderSelection,
-        override val inheritedResponses: SharedRunnerDefault.Responses?,
+        override val cwd: AgentCwd,
+        override val locationRevision: Long,
+        override val provider: LlmConfig,
+        override val capturedSelection: SharedDraftSelection,
+        override val followWorkspace: Boolean,
+        override val followProvider: Boolean,
         val rootAgentId: AgentId,
         val initialRevertClock: RevertClock,
         val commandId: String,
         val draftRevision: Long,
     ) : FirstSubmitSlot
 }
+
+private data class VerifiedPendingRoot<L>(
+    val location: L,
+    val selection: SharedDraftSelection,
+    val catalogs: List<ProviderCatalogEntry>,
+    val acpClients: List<AcpClientConfig>?,
+)
 
 internal class RpcSessionDraft constructor(
     private val initialWorkingDirectory: String,
@@ -96,10 +132,11 @@ internal class RpcSessionDraft constructor(
     private val backend = views.draftBackend
     private val reportFailure = views::reportDraftFailure
     private val preferredEnvironmentId = initialEnvironmentId.trim()
+    private val acpClients: StateFlow<List<AcpClientConfig>?> = global.acpClientsOrNull
     private val sharedSelection: StateFlow<SharedDraftSelection> =
-        global.sharedSnapshots.projectState { it.effective.draftSelection() }
-    private val seedEnvironmentId = defaultEnvironment(
-        global.sharedSnapshots.value.effective.draftSelection(),
+        global.sharedSnapshots.projectState { it.draftSelection() }
+    private val seedLocation = resolveDefaultLocation(
+        global.sharedSnapshots.value.draftSelection(),
         global.environments.value.onlineIds(),
     )
     private val submission = Mutex()
@@ -110,20 +147,28 @@ internal class RpcSessionDraft constructor(
         val environmentId: String,
         val path: String,
         val revision: Long,
-        val providerOverride: DraftProviderSelection? = null,
-        val environmentEdited: Boolean = false,
+        val locationOverride: DraftLocationOverride? = null,
+        val locationEditedBlankPath: Boolean = false,
+        val providerOverride: DraftProviderOverride? = null,
         val localOverrideModified: Boolean = false,
+        val followedWorkspace: AgentCwd? = null,
+        val pathFromHomeExpansion: Boolean = false,
     ) {
-        val cwd: AgentCwd? get() = environmentId.takeIf(String::isNotBlank)?.let { id ->
-            path.takeIf(String::isNotBlank)?.let { AgentCwd(id, it) }
+        val cwd: AgentCwd? get() = environmentId.takeIf { it.isNotBlank() && '\u0000' !in it }?.let { id ->
+            path.takeIf { it.isNotBlank() && '\u0000' !in it }?.let { AgentCwd(id, it) }
         }
 
+        val isLocationOverridden: Boolean
+            get() = locationOverride != null || locationEditedBlankPath
+
         fun homeTarget(): HomeResolutionTarget? =
-            if (path == "~" && environmentId.isNotBlank()) HomeResolutionTarget(environmentId, revision) else null
+            if (path == "~" && environmentId.isNotBlank() && '\u0000' !in environmentId) {
+                HomeResolutionTarget(environmentId, revision)
+            } else null
 
         fun toLocalOverrides(): NewSessionLocalOverrides = NewSessionLocalOverrides(
-            explicitLocation = if (environmentEdited) cwd else null,
-            providerOverride = (providerOverride as? DraftProviderSelection.Selected)?.configuration,
+            locationOverride = locationOverride,
+            providerOverride = providerOverride,
         )
     }
 
@@ -134,7 +179,14 @@ internal class RpcSessionDraft constructor(
     )
 
     private val state = MutableStateFlow(
-        DraftState(DraftLocation(seedEnvironmentId, defaultPath(seedEnvironmentId), 0)),
+        DraftState(
+            DraftLocation(
+                environmentId = seedLocation.environmentId,
+                path = seedLocation.path,
+                revision = 0,
+                followedWorkspace = seedLocation.followedWorkspace,
+            ),
+        ),
     )
     private val location: StateFlow<DraftLocation> = state.projectState { it.location }
     private val owner = SupervisorJob(requireNotNull(ownerScope.coroutineContext[Job]) {
@@ -147,19 +199,28 @@ internal class RpcSessionDraft constructor(
     override val localOverrides: StateFlow<NewSessionLocalOverrides?> =
         location.projectState { loc -> if (!loc.localOverrideModified) null else loc.toLocalOverrides() }
     override val settings: StateFlow<NewSessionDraftSettings> =
-        combine(global.newSessionDefaults, location, ::project)
-            .stateIn(composerScope, SharingStarted.Eagerly, project(global.newSessionDefaults.value, location.value))
+        combine(sharedSelection, providerCatalog, acpClients, location, ::project)
+            .stateIn(
+                composerScope,
+                SharingStarted.Eagerly,
+                project(sharedSelection.value, providerCatalog.value, acpClients.value, location.value),
+            )
     override val hasMatchingPendingFirstSubmit: StateFlow<Boolean> =
-        combine(state, sharedSelection) { current, selection ->
+        combine(state, sharedSelection, providerCatalog, acpClients) { current, selection, catalogs, clients ->
             !current.closed &&
                 current.firstSubmit is FirstSubmitSlot.PendingRoot &&
-                current.firstSubmit.matches(current.location, selection)
+                current.firstSubmit.matches(current.location, selection, catalogs, clients)
         }.stateIn(composerScope, SharingStarted.Eagerly, false)
 
-    private fun project(defaults: KodexNewSessionSettings, loc: DraftLocation): NewSessionDraftSettings =
+    private fun project(
+        selection: SharedDraftSelection,
+        catalogs: List<ProviderCatalogEntry>,
+        clients: List<AcpClientConfig>?,
+        loc: DraftLocation,
+    ): NewSessionDraftSettings =
         NewSessionDraftSettings(
             cwd = loc.cwd,
-            providerSelection = providerFor(defaults, loc),
+            providerSelection = providerFor(selection, catalogs, clients, loc),
         )
 
     override val composer: ComposerViewModel = createComposerDraft(ComposerOwnerId("session-draft"), composerScope)
@@ -171,7 +232,9 @@ internal class RpcSessionDraft constructor(
                 sharedSelection,
                 state,
                 environments.projectState { it.onlineIds() },
-            ) { _, _, _ -> Unit }.collect {
+                providerCatalog,
+                acpClients,
+            ) { _, _, _, _, _ -> Unit }.collect {
                 reconcileState()
             }
         }
@@ -189,26 +252,30 @@ internal class RpcSessionDraft constructor(
     }
 
     private fun currentSharedSelection(): SharedDraftSelection =
-        global.sharedSnapshots.value.effective.draftSelection()
+        global.sharedSnapshots.value.draftSelection()
 
     private fun reconcileState() {
         state.update { current ->
             if (current.closed) return@update current
             val selection = currentSharedSelection()
+            val catalogs = global.providerCatalogs.value
+            val clients = global.acpClientsOrNull.value
             val online = global.environments.value.onlineIds()
-            val activeSlot = current.firstSubmit?.takeIf { it.matches(current.location, selection) }
+            val activeSlot = current.firstSubmit?.takeIf { it.matches(current.location, selection, catalogs, clients) }
             if (activeSlot != null) return@update current
             val loc = current.location
-            val reconciledLocation = if (loc.environmentEdited) {
+            val reconciledLocation = if (loc.isLocationOverridden) {
                 loc
             } else {
-                val targetEnvId = defaultEnvironment(selection, online)
-                if (targetEnvId == loc.environmentId) {
+                val target = resolveDefaultLocation(selection, online)
+                if (target.environmentId == loc.environmentId && target.followedWorkspace == loc.followedWorkspace) {
                     loc
                 } else {
-                    loc.next(targetEnvId, defaultPath(targetEnvId)).copy(
+                    loc.next(target.environmentId, target.path).copy(
+                        followedWorkspace = target.followedWorkspace,
+                        pathFromHomeExpansion = false,
                         providerOverride = if (loc.providerOverride != null) {
-                            loc.providerAfterMove(selection, targetEnvId)
+                            loc.providerAfterMove(target.environmentId)
                         } else null,
                     )
                 }
@@ -221,46 +288,115 @@ internal class RpcSessionDraft constructor(
         }
     }
 
-    private fun defaultEnvironment(selection: SharedDraftSelection, online: Set<String>): String =
-        selection.defaultEnvironmentId ?: preferredEnvironmentId.takeIf { it in online }.orEmpty()
-
-    private fun providerFor(defaults: KodexNewSessionSettings, location: DraftLocation): DraftProviderSelection =
-        location.providerOverride ?: when (val provider = defaults.providerConfig) {
-            is AgentProviderSelection.Responses -> if (provider.providerId == null) {
-                DraftProviderSelection.Unselected
-            } else DraftProviderSelection.Selected(provider)
-            is AgentProviderConfig.Gemini -> DraftProviderSelection.Selected(provider)
-            is AgentProviderConfig.Acp -> if (defaults.defaultEnvironmentId == null ||
-                defaults.defaultEnvironmentId == location.environmentId
-            ) {
-                DraftProviderSelection.Selected(provider)
-            } else DraftProviderSelection.Unselected
-        }
-
-    private fun DraftLocation.hasAcpSelection(selection: SharedDraftSelection): Boolean =
-        when (val override = providerOverride) {
-            null -> selection.defaultRunner is SharedRunnerDefault.Acp &&
-                (selection.defaultEnvironmentId == null || selection.defaultEnvironmentId == environmentId)
-            is DraftProviderSelection.Selected -> override.configuration is AgentProviderConfig.Acp
-            DraftProviderSelection.Unselected -> false
-        }
-
-    private fun DraftLocation.providerAfterMove(
+    private fun resolveDefaultLocation(
         selection: SharedDraftSelection,
-        targetEnvironment: String,
-    ): DraftProviderSelection? =
-        if (targetEnvironment != environmentId && hasAcpSelection(selection)) {
-            DraftProviderSelection.Unselected
-        } else {
-            providerOverride
+        online: Set<String>,
+    ): DefaultLocationTarget = when (val choice = selection.defaultWorkspace) {
+        // Explicit configured workspace must not fall back to another environment when offline or missing.
+        is SettingChoice.Set -> DefaultLocationTarget(
+            environmentId = choice.value.environmentId,
+            path = choice.value.path,
+            followedWorkspace = choice.value,
+        )
+        SettingChoice.Default, SettingChoice.Unset -> {
+            val envId = preferredEnvironmentId.takeIf { it in online }.orEmpty()
+            DefaultLocationTarget(
+                environmentId = envId,
+                path = fallbackPath(envId),
+                followedWorkspace = null,
+            )
         }
+    }
 
-    private fun defaultPath(environmentId: String): String = when {
+    private fun fallbackPath(environmentId: String): String = when {
         environmentId.isEmpty() -> ""
-        environmentId == seedEnvironmentId && initialWorkingDirectory.isNotBlank() &&
+        initialWorkingDirectory.isNotBlank() &&
             (preferredEnvironmentId.isBlank() || environmentId == preferredEnvironmentId) -> initialWorkingDirectory
         else -> "~"
     }
+
+    private fun resetPathForEnvironment(environmentId: String, selection: SharedDraftSelection): String = when {
+        environmentId.isEmpty() -> ""
+        selection.defaultWorkspace is SettingChoice.Set && selection.defaultWorkspace.value.environmentId == environmentId ->
+            selection.defaultWorkspace.value.path
+        initialWorkingDirectory.isNotBlank() &&
+            (preferredEnvironmentId.isBlank() || environmentId == preferredEnvironmentId) &&
+            selection.defaultWorkspace !is SettingChoice.Set ->
+            initialWorkingDirectory
+        else -> "~"
+    }
+
+    private fun resolveSharedDefault(
+        selection: SharedDraftSelection,
+        catalogs: List<ProviderCatalogEntry>,
+        clients: List<AcpClientConfig>?,
+        environmentId: String,
+    ): DraftProviderSelection = when (val choice = selection.defaultRunner) {
+        SettingChoice.Default, SettingChoice.Unset -> DraftProviderSelection.Unselected
+        is SettingChoice.Set -> when (val recorded = choice.value) {
+            is Recorded.Current -> when (val config = recorded.value) {
+                is LlmConfig.Acp -> resolveSharedAcpDefault(config, clients, environmentId)
+                is LlmConfig.Structured -> DraftProviderSelection.Following(config)
+            }
+            is Recorded.Legacy -> {
+                val legacy = recorded.value
+                val resolved = catalogs.responsesProviderFor(legacy.providerId)?.let { legacy.resolve(it) }
+                if (resolved != null) {
+                    DraftProviderSelection.Following(resolved)
+                } else {
+                    DraftProviderSelection.Unavailable(
+                        ExecutionUnavailableReason.ProviderUnavailable(legacy.providerId),
+                    )
+                }
+            }
+        }
+    }
+
+    private fun resolveSharedAcpDefault(
+        config: LlmConfig.Acp,
+        clients: List<AcpClientConfig>?,
+        environmentId: String,
+    ): DraftProviderSelection {
+        // ACP catalog not yet loaded: do not judge the default invalid prematurely.
+        val catalog = clients ?: return DraftProviderSelection.Following(config)
+        val client = catalog.firstOrNull { it.id == config.clientConfigId }
+            ?: return DraftProviderSelection.Unavailable(
+                ExecutionUnavailableReason.AcpClientUnavailable(config.clientConfigId),
+            )
+        if (environmentId.isNotEmpty() && client.environmentId != environmentId) {
+            return DraftProviderSelection.Unavailable(
+                reason = ExecutionUnavailableReason.AcpClientUnavailable(config.clientConfigId),
+                conflict = DraftProviderConflict.AcpEnvironmentMismatch(
+                    clientConfigId = config.clientConfigId,
+                    clientName = client.name,
+                    clientEnvironmentId = client.environmentId,
+                    workspaceEnvironmentId = environmentId,
+                ),
+            )
+        }
+        return DraftProviderSelection.Following(config)
+    }
+
+    private fun providerFor(
+        selection: SharedDraftSelection,
+        catalogs: List<ProviderCatalogEntry>,
+        clients: List<AcpClientConfig>?,
+        location: DraftLocation,
+    ): DraftProviderSelection = when (val override = location.providerOverride) {
+        null -> resolveSharedDefault(selection, catalogs, clients, location.environmentId)
+        is DraftProviderOverride.Selected -> DraftProviderSelection.Selected(override.configuration)
+        DraftProviderOverride.PendingReselection -> DraftProviderSelection.Unavailable(null)
+    }
+
+    private fun DraftLocation.providerAfterMove(targetEnvironment: String): DraftProviderOverride? =
+        if (targetEnvironment != environmentId &&
+            providerOverride is DraftProviderOverride.Selected &&
+            providerOverride.configuration is LlmConfig.Acp
+        ) {
+            DraftProviderOverride.PendingReselection
+        } else {
+            providerOverride
+        }
 
     private fun DraftLocation.next(environmentId: String, path: String): DraftLocation {
         check(revision < Long.MAX_VALUE) { "Working directory revisions exhausted." }
@@ -268,44 +404,79 @@ internal class RpcSessionDraft constructor(
     }
 
     private fun DraftLocation.withProvider(
-        selection: AgentProviderSelection,
-        effective: EffectiveSharedSettings,
+        configuration: LlmConfig,
+        selection: SharedDraftSelection,
         catalogs: List<ProviderCatalogEntry>,
+        clients: List<AcpClientConfig>?,
     ): DraftLocation {
-        val selected = DraftProviderSelection.Selected(selection)
-        val current = providerFor(effective.newSessionDefaults(catalogs), this)
-        val target = if (current == selected) this else next(environmentId, path)
-        return target.copy(providerOverride = selected, environmentEdited = true, localOverrideModified = true)
+        val selected = DraftProviderOverride.Selected(configuration)
+        val current = providerFor(selection, catalogs, clients, this)
+        val target = if (current == DraftProviderSelection.Selected(configuration)) this else next(environmentId, path)
+        // An explicit choice pins the current location, rather than following new global defaults.
+        val pinnedLocation = target.locationOverride ?: target.cwd?.let {
+            DraftLocationOverride.Environment(
+                environmentId = it.environmentId,
+                path = if (target.pathFromHomeExpansion) null else it.path,
+            )
+        }
+        return target.copy(
+            providerOverride = selected,
+            locationOverride = pinnedLocation,
+            localOverrideModified = true,
+            followedWorkspace = if (pinnedLocation != null) null else target.followedWorkspace,
+        )
     }
 
     private fun FirstSubmitSlot.matches(
         current: DraftLocation,
         selection: SharedDraftSelection,
+        catalogs: List<ProviderCatalogEntry>,
+        clients: List<AcpClientConfig>?,
     ): Boolean {
-        if (!current.environmentEdited) {
-            val targetEnvId = selection.defaultEnvironmentId ?: preferredEnvironmentId
-            if (targetEnvId != current.environmentId) return false
+        if (current.environmentId != cwd.environmentId) return false
+        if (current.path != cwd.path &&
+            !(cwd.path == "~" && current.revision == locationRevision && current.path.isNotBlank())
+        ) {
+            return false
         }
-        val override = current.providerOverride
-        if (override != null) {
-            return (override as? DraftProviderSelection.Selected)?.configuration == provider
+        if ((followWorkspace || followProvider) && (
+            selection.userRevision != capturedSelection.userRevision ||
+                selection.tenantRevision != capturedSelection.tenantRevision
+            )
+        ) {
+            return false
         }
-        return when (val requested = provider) {
-            is AgentProviderSelection.Responses ->
-                inheritedResponses != null && selection.defaultRunner == inheritedResponses
-            is AgentProviderConfig.Acp -> {
-                val runner = selection.defaultRunner as? SharedRunnerDefault.Acp ?: return false
-                runner.clientConfigId == requested.clientConfigId &&
-                    runner.opts == requested.configOverrides &&
-                    (selection.defaultEnvironmentId == null || selection.defaultEnvironmentId == current.environmentId)
+        if (followWorkspace) {
+            if (current.isLocationOverridden) return false
+            if (selection.defaultWorkspace != capturedSelection.defaultWorkspace) return false
+            val target = resolveDefaultLocation(selection, global.environments.value.onlineIds())
+            if (target.environmentId != current.environmentId) return false
+            if (target.path != current.path &&
+                !(target.path == "~" && current.pathFromHomeExpansion && current.path.isNotBlank())
+            ) {
+                return false
             }
-            is AgentProviderConfig.Gemini -> false
+        }
+        val expectedProvider = provider
+        if (expectedProvider is LlmConfig.Acp && clients != null) {
+            val client = clients.firstOrNull { it.id == expectedProvider.clientConfigId } ?: return false
+            if (client.environmentId != current.environmentId) return false
+        }
+        return if (followProvider) {
+            if (current.providerOverride != null) return false
+            if (selection.defaultRunner != capturedSelection.defaultRunner) return false
+            resolveSharedDefault(selection, catalogs, clients, current.environmentId) ==
+                DraftProviderSelection.Following(expectedProvider)
+        } else {
+            current.providerOverride == DraftProviderOverride.Selected(expectedProvider)
         }
     }
 
     private fun DraftState.withUpdatedLocation(
         nextLocation: DraftLocation,
         selection: SharedDraftSelection,
+        catalogs: List<ProviderCatalogEntry>,
+        clients: List<AcpClientConfig>?,
         allowHomeExpansion: Boolean = false,
     ): DraftState {
         val keptSlot = firstSubmit?.takeIf { slot ->
@@ -314,8 +485,8 @@ internal class RpcSessionDraft constructor(
                     (allowHomeExpansion && location.path == "~")
                 )
             sameLocation &&
-                slot.matches(location, selection) &&
-                slot.matches(nextLocation, selection)
+                slot.matches(location, selection, catalogs, clients) &&
+                slot.matches(nextLocation, selection, catalogs, clients)
         }
         return copy(location = nextLocation, firstSubmit = keptSlot)
     }
@@ -333,17 +504,40 @@ internal class RpcSessionDraft constructor(
         state.update { current ->
             if (current.closed || (onlyIfUntouched && userInteracted)) return@update current
             val loc = current.location
-            val explicit = overrides.explicitLocation
-            val nextEnvId = explicit?.environmentId?.trim()?.takeIf(String::isNotBlank) ?: loc.environmentId
-            val nextPath = explicit?.path?.takeIf(String::isNotBlank) ?: loc.path
-            val nextEnvEdited = explicit != null || loc.environmentEdited
-            val nextProvider = overrides.providerOverride?.let { DraftProviderSelection.Selected(it) }
-                ?: loc.providerOverride
-            val nextLocation = loc.next(nextEnvId, nextPath).copy(
-                environmentEdited = nextEnvEdited,
-                providerOverride = nextProvider,
+            val nextLoc = when (val locOverride = overrides.locationOverride) {
+                null -> loc
+                is DraftLocationOverride.PathOnly -> loc.next(
+                    locOverride.cwd.environmentId,
+                    locOverride.cwd.path,
+                ).copy(
+                    locationOverride = locOverride,
+                    locationEditedBlankPath = false,
+                    followedWorkspace = null,
+                    pathFromHomeExpansion = false,
+                )
+                is DraftLocationOverride.Environment -> loc.next(
+                    locOverride.environmentId,
+                    locOverride.path ?: "~",
+                ).copy(
+                    locationOverride = locOverride,
+                    locationEditedBlankPath = false,
+                    followedWorkspace = null,
+                    pathFromHomeExpansion = false,
+                )
+            }
+            val nextProvider = if (overrides.providerOverride != null) {
+                overrides.providerOverride
+            } else if (nextLoc.environmentId != loc.environmentId) {
+                loc.providerAfterMove(nextLoc.environmentId)
+            } else {
+                loc.providerOverride
+            }
+            current.withUpdatedLocation(
+                nextLoc.copy(providerOverride = nextProvider),
+                currentSharedSelection(),
+                global.providerCatalogs.value,
+                global.acpClientsOrNull.value,
             )
-            current.withUpdatedLocation(nextLocation, currentSharedSelection())
         }
     }
 
@@ -352,62 +546,17 @@ internal class RpcSessionDraft constructor(
         owner.ensureActive()
     }
 
-    override suspend fun <F> editDefaults(
-        select: (KodexNewSessionSettings) -> F,
-        replace: (KodexNewSessionSettings) -> KodexNewSessionSettings,
-    ) {
-        checkOpen()
-        check(global.editField(select, replace, ::checkOpen)) {
-            "The edited field changed. Review the latest value."
-        }
-    }
-
-    override suspend fun <F> editResponses(
-        select: (AgentProviderSelection.Responses) -> F,
-        replace: (AgentProviderSelection.Responses) -> AgentProviderSelection.Responses,
-    ) {
+    override fun selectProvider(expectedCwd: AgentCwd?, configuration: LlmConfig) {
         checkOpen()
         userInteracted = true
-        val before = state.value.location
-        if (before.providerOverride == null) {
-            val defaults = global.sharedSnapshots.value.effective.newSessionDefaults(global.providerCatalogs.value)
-            val provider = defaults.providerConfig as? AgentProviderSelection.Responses
-            check(provider?.providerId != null) { "Select a Responses provider first." }
-            super<NewSessionDraftPort>.editResponses(select, replace)
-        } else {
-            val provider = (before.providerOverride as? DraftProviderSelection.Selected)?.configuration
-            check(provider is AgentProviderSelection.Responses) { "Select a Responses provider first." }
-            val replacement = replace(provider)
-            val boundId = replacement.providerId ?: provider.providerId
-            if (boundId != null) {
-                selectProvider(before.cwd, replacement.bind(boundId))
-            } else {
-                state.update { current ->
-                    check(!current.closed) { "The draft is closed." }
-                    check(current.location.cwd == before.cwd) { "The workspace changed. Select a provider again." }
-                    val effective = global.sharedSnapshots.value.effective
-                    val nextLocation = current.location.withProvider(replacement, effective, global.providerCatalogs.value)
-                    current.withUpdatedLocation(nextLocation, effective.draftSelection())
-                }
-            }
-        }
-    }
-
-    override fun selectProvider(expectedCwd: AgentCwd?, configuration: AgentProviderConfig) {
-        checkOpen()
-        userInteracted = true
-        val selection: AgentProviderSelection = when (configuration) {
-            is AgentProviderConfig.Acp -> configuration
-            is AgentProviderConfig.Gemini -> configuration
-            is AgentProviderConfig.Responses -> configuration.toSelection()
-        }
         state.update { current ->
             check(!current.closed) { "The draft is closed." }
             check(current.location.cwd == expectedCwd) { "The workspace changed. Select a provider again." }
-            val effective = global.sharedSnapshots.value.effective
-            // An explicit choice pins the current location, rather than following new global defaults.
-            val nextLocation = current.location.withProvider(selection, effective, global.providerCatalogs.value)
-            current.withUpdatedLocation(nextLocation, effective.draftSelection())
+            val selection = currentSharedSelection()
+            val catalogs = global.providerCatalogs.value
+            val clients = global.acpClientsOrNull.value
+            val nextLocation = current.location.withProvider(configuration, selection, catalogs, clients)
+            current.withUpdatedLocation(nextLocation, selection, catalogs, clients)
         }
     }
 
@@ -417,37 +566,65 @@ internal class RpcSessionDraft constructor(
         state.update { current ->
             check(!current.closed) { "The draft is closed." }
             val loc = current.location
-            val edited = loc.environmentId.isNotBlank()
-            val nextLocation = loc.next(loc.environmentId, path).copy(
-                environmentEdited = edited,
-                localOverrideModified = loc.localOverrideModified || edited,
+            val validEnv = loc.environmentId.isNotBlank() && '\u0000' !in loc.environmentId
+            val validPath = path.isNotBlank() && '\u0000' !in path
+            val nextLocation = if (validEnv && validPath) {
+                val nextOverride = if (loc.locationOverride is DraftLocationOverride.Environment) {
+                    DraftLocationOverride.Environment(loc.environmentId, path)
+                } else {
+                    DraftLocationOverride.PathOnly(AgentCwd(loc.environmentId, path))
+                }
+                loc.next(loc.environmentId, path).copy(
+                    locationOverride = nextOverride,
+                    locationEditedBlankPath = false,
+                    localOverrideModified = true,
+                    followedWorkspace = null,
+                    pathFromHomeExpansion = false,
+                )
+            } else {
+                loc.next(loc.environmentId, path).copy(
+                    locationOverride = null,
+                    locationEditedBlankPath = true,
+                    localOverrideModified = loc.localOverrideModified || loc.locationOverride != null,
+                    followedWorkspace = null,
+                    pathFromHomeExpansion = false,
+                )
+            }
+            current.withUpdatedLocation(
+                nextLocation,
+                currentSharedSelection(),
+                global.providerCatalogs.value,
+                global.acpClientsOrNull.value,
             )
-            current.withUpdatedLocation(nextLocation, currentSharedSelection())
         }
     }
 
     override fun updateEnvironmentAndDirectory(environmentId: String, path: String) {
         checkOpen()
         val normalized = environmentId.trim()
-        if (normalized.isEmpty()) return
+        if (normalized.isEmpty() || '\u0000' in normalized) return
         userInteracted = true
         state.update { current ->
             check(!current.closed) { "The draft is closed." }
             val loc = current.location
             val selection = currentSharedSelection()
+            val validPath = path.isNotBlank() && '\u0000' !in path
             val nextLocation = loc.next(normalized, path).copy(
-                environmentEdited = true,
+                locationOverride = DraftLocationOverride.Environment(normalized, path.takeIf { validPath }),
+                locationEditedBlankPath = !validPath,
                 localOverrideModified = true,
-                providerOverride = loc.providerAfterMove(selection, normalized),
+                followedWorkspace = null,
+                pathFromHomeExpansion = false,
+                providerOverride = loc.providerAfterMove(normalized),
             )
-            current.withUpdatedLocation(nextLocation, selection)
+            current.withUpdatedLocation(nextLocation, selection, global.providerCatalogs.value, global.acpClientsOrNull.value)
         }
     }
 
     override suspend fun selectEnvironment(environmentId: String) {
         checkOpen()
         val normalized = environmentId.trim()
-        if (normalized.isEmpty()) return
+        if (normalized.isEmpty() || '\u0000' in normalized) return
         userInteracted = true
         var explicitRetry = false
         state.update { current ->
@@ -456,16 +633,32 @@ internal class RpcSessionDraft constructor(
             val selection = currentSharedSelection()
             val nextLocation = if (previous.environmentId == normalized) {
                 explicitRetry = previous.path == "~"
-                previous.copy(environmentEdited = true, localOverrideModified = true)
+                val nextOverride = when (val existing = previous.locationOverride) {
+                    is DraftLocationOverride.Environment -> existing
+                    is DraftLocationOverride.PathOnly -> DraftLocationOverride.Environment(normalized, existing.cwd.path)
+                    null -> if (previous.pathFromHomeExpansion || previous.path == "~" || previous.path.isBlank() || '\u0000' in previous.path) {
+                        DraftLocationOverride.Environment(normalized, path = null)
+                    } else {
+                        DraftLocationOverride.Environment(normalized, path = previous.path)
+                    }
+                }
+                previous.copy(
+                    locationOverride = nextOverride,
+                    localOverrideModified = true,
+                    followedWorkspace = null,
+                )
             } else {
                 explicitRetry = false
                 previous.next(normalized, "~").copy(
-                    environmentEdited = true,
+                    locationOverride = DraftLocationOverride.Environment(normalized, path = null),
+                    locationEditedBlankPath = false,
                     localOverrideModified = true,
-                    providerOverride = previous.providerAfterMove(selection, normalized),
+                    followedWorkspace = null,
+                    pathFromHomeExpansion = false,
+                    providerOverride = previous.providerAfterMove(normalized),
                 )
             }
-            current.withUpdatedLocation(nextLocation, selection)
+            current.withUpdatedLocation(nextLocation, selection, global.providerCatalogs.value, global.acpClientsOrNull.value)
         }
         if (explicitRetry) homeRetry.update { it + 1L }
     }
@@ -505,8 +698,10 @@ internal class RpcSessionDraft constructor(
                 // A successful home lookup is not a user edit; submission may already hold this revision.
                 if (current.closed || current.location.homeTarget() != expected) current
                 else current.withUpdatedLocation(
-                    current.location.copy(path = validated.path),
+                    current.location.copy(path = validated.path, pathFromHomeExpansion = true),
                     currentSharedSelection(),
+                    global.providerCatalogs.value,
+                    global.acpClientsOrNull.value,
                     allowHomeExpansion = true,
                 )
             }
@@ -520,12 +715,14 @@ internal class RpcSessionDraft constructor(
         }
     }
 
-    private fun verifyActivePendingRoot(intent: FirstSubmitSlot.PendingRoot): Pair<DraftLocation, EffectiveSharedSettings>? {
+    private fun verifyActivePendingRoot(intent: FirstSubmitSlot.PendingRoot): VerifiedPendingRoot<DraftLocation>? {
         checkOpen()
         val current = state.value
         if (current.closed || current.firstSubmit !== intent) return null
-        val effective = global.sharedSnapshots.value.effective
-        if (!intent.matches(current.location, effective.draftSelection())) {
+        val selection = currentSharedSelection()
+        val catalogs = global.providerCatalogs.value
+        val clients = global.acpClientsOrNull.value
+        if (!intent.matches(current.location, selection, catalogs, clients)) {
             clearSlot(intent)
             return null
         }
@@ -533,44 +730,40 @@ internal class RpcSessionDraft constructor(
         if (composerState.lifecycle != ComposerLifecycle.Open || composerState.revision != intent.draftRevision) {
             return null
         }
-        return current.location to effective
+        return VerifiedPendingRoot(current.location, selection, catalogs, clients)
     }
 
     private fun canAutoSendFirstSubmit(
         intent: FirstSubmitSlot.PendingRoot,
         currentLocation: DraftLocation,
         capturedLocationRevision: Long,
-        effective: EffectiveSharedSettings,
+        selection: SharedDraftSelection,
+        catalogs: List<ProviderCatalogEntry>,
+        clients: List<AcpClientConfig>?,
     ): Boolean {
         if (currentLocation.revision != capturedLocationRevision) return false
-        val selection = effective.draftSelection()
-        if (!currentLocation.environmentEdited &&
-            defaultEnvironment(selection, global.environments.value.onlineIds()) != currentLocation.environmentId
-        ) {
-            return false
-        }
-        val instantSelection = currentLocation.providerOverride
-            ?: providerFor(effective.newSessionDefaults(global.providerCatalogs.value), currentLocation)
-        return (instantSelection as? DraftProviderSelection.Selected)?.configuration == intent.provider
+        return intent.matches(currentLocation, selection, catalogs, clients)
     }
 
+    private fun matchesBoundRunner(boundSettings: KodexAgentSettings, expected: LlmConfig): Boolean =
+        when (val recorded = boundSettings.runner.providerConfig) {
+            is Recorded.Current -> recorded.value == expected
+            is Recorded.Legacy -> false
+        }
+
     private fun isBoundRunnerValid(boundSettings: KodexAgentSettings): Boolean =
-        when (val runner = boundSettings.runner.providerConfig) {
-            is AgentProviderConfig.Responses ->
-                global.providerCatalogs.value.responsesProviderFor(runner.providerId)?.chooseResponses(
-                    model = runner.model,
-                    reasoningEffort = runner.reasoningEffort,
-                    serviceTier = runner.serviceTier,
-                ) != null
-            is AgentProviderConfig.Gemini ->
-                global.providerCatalogs.value.llmProviderFor(runner.providerId)
-                    ?.chooseGemini(runner.model, runner.reasoningEffort) != null
-            is AgentProviderConfig.Acp ->
-                global.acpClientsOrNull.value.orEmpty().hasOnlineAcpClient(
-                    global.environments.value,
-                    boundSettings.cwd.environmentId,
-                    runner.clientConfigId,
-                )
+        when (val recorded = boundSettings.runner.providerConfig) {
+            is Recorded.Legacy -> false
+            is Recorded.Current -> when (val config = recorded.value) {
+                is LlmConfig.Structured ->
+                    global.providerCatalogs.value.llmProviderFor(config.providerId)?.accepts(config) == true
+                is LlmConfig.Acp ->
+                    global.acpClientsOrNull.value.orEmpty().hasOnlineAcpClient(
+                        global.environments.value,
+                        boundSettings.cwd.environmentId,
+                        config.clientConfigId,
+                    )
+            }
         }
 
     override suspend fun <T> submit(
@@ -588,7 +781,9 @@ internal class RpcSessionDraft constructor(
             if (captured.lifecycle != ComposerLifecycle.Open ||
                 captured.revision != expectedRevision || captured.text.isBlank()
             ) return null
-            var capturedEffective = global.sharedSnapshots.value.effective
+            var capturedSelection = currentSharedSelection()
+            var capturedCatalogs = global.providerCatalogs.value
+            var capturedClients = global.acpClientsOrNull.value
             var capturedState = state.value
             var previous: FirstSubmitSlot.PendingRoot? = null
             state.update { current ->
@@ -597,23 +792,24 @@ internal class RpcSessionDraft constructor(
                     previous = null
                     return@update current
                 }
-                val effective = global.sharedSnapshots.value.effective
-                val selection = effective.draftSelection()
+                val selection = currentSharedSelection()
+                val catalogs = global.providerCatalogs.value
+                val clients = global.acpClientsOrNull.value
                 val matching = (current.firstSubmit as? FirstSubmitSlot.PendingRoot)
-                    ?.takeIf { it.matches(current.location, selection) }
+                    ?.takeIf { it.matches(current.location, selection, catalogs, clients) }
+                capturedSelection = selection
+                capturedCatalogs = catalogs
+                capturedClients = clients
                 if (matching != null) {
-                    capturedEffective = effective
                     capturedState = current
                     previous = matching
                     current
                 } else if (current.firstSubmit != null) {
                     val cleared = current.copy(firstSubmit = null)
-                    capturedEffective = effective
                     capturedState = cleared
                     previous = null
                     cleared
                 } else {
-                    capturedEffective = effective
                     capturedState = current
                     previous = null
                     current
@@ -621,45 +817,47 @@ internal class RpcSessionDraft constructor(
             }
             checkOpen()
             val capturedLocation = capturedState.location
-            val capturedSelection = capturedEffective.draftSelection()
             val intent: FirstSubmitSlot.PendingRoot
             val persisted: T
             val existing = previous
             if (existing == null) {
-                if (!capturedLocation.environmentEdited &&
-                    defaultEnvironment(capturedSelection, global.environments.value.onlineIds()) != capturedLocation.environmentId
-                ) {
-                    return null
+                if (!capturedLocation.isLocationOverridden) {
+                    val target = resolveDefaultLocation(capturedSelection, global.environments.value.onlineIds())
+                    if (target.environmentId != capturedLocation.environmentId) return null
+                    if (target.path != capturedLocation.path &&
+                        !(target.path == "~" && capturedLocation.pathFromHomeExpansion && capturedLocation.path.isNotBlank())
+                    ) {
+                        return null
+                    }
                 }
-                val defaults = capturedEffective.newSessionDefaults(global.providerCatalogs.value)
-                val snapshot = project(defaults, capturedLocation)
+                val snapshot = project(capturedSelection, capturedCatalogs, capturedClients, capturedLocation)
                 if (!canSubmit(snapshot)) return null
                 val cwd = snapshot.cwd ?: return null
-                val provider = snapshot.providerConfig ?: return null
-                val inheritedResponses = if (capturedLocation.providerOverride == null &&
-                    provider is AgentProviderSelection.Responses
-                ) {
-                    capturedSelection.defaultRunner as? SharedRunnerDefault.Responses ?: return null
-                } else null
+                val (provider, followProvider) = when (val selection = snapshot.providerSelection) {
+                    is DraftProviderSelection.Following -> selection.configuration to true
+                    is DraftProviderSelection.Selected -> selection.configuration to false
+                    DraftProviderSelection.Unselected, is DraftProviderSelection.Unavailable ->
+                        return null
+                }
                 val creating = FirstSubmitSlot.Creating(
+                    cwd = cwd,
+                    locationRevision = capturedLocation.revision,
                     provider = provider,
-                    inheritedResponses = inheritedResponses,
+                    capturedSelection = capturedSelection,
+                    followWorkspace = !capturedLocation.isLocationOverridden,
+                    followProvider = followProvider,
                 )
                 val preCheckSelection = currentSharedSelection()
-                if (!creating.matches(capturedLocation, preCheckSelection)) return null
-                if (!capturedLocation.environmentEdited &&
-                    defaultEnvironment(preCheckSelection, global.environments.value.onlineIds()) != capturedLocation.environmentId
-                ) {
-                    return null
-                }
+                val preCheckCatalogs = global.providerCatalogs.value
+                val preCheckClients = global.acpClientsOrNull.value
+                if (!creating.matches(capturedLocation, preCheckSelection, preCheckCatalogs, preCheckClients)) return null
                 if (!state.compareAndSet(capturedState, capturedState.copy(firstSubmit = creating))) return null
                 val created = try {
                     checkOpen()
                     val postCheckSelection = currentSharedSelection()
-                    if (!creating.matches(capturedLocation, postCheckSelection) ||
-                        (!capturedLocation.environmentEdited &&
-                            defaultEnvironment(postCheckSelection, global.environments.value.onlineIds()) != capturedLocation.environmentId)
-                    ) {
+                    val postCheckCatalogs = global.providerCatalogs.value
+                    val postCheckClients = global.acpClientsOrNull.value
+                    if (!creating.matches(capturedLocation, postCheckSelection, postCheckCatalogs, postCheckClients)) {
                         clearSlot(creating)
                         return null
                     }
@@ -679,8 +877,12 @@ internal class RpcSessionDraft constructor(
                     throw failure
                 }
                 intent = FirstSubmitSlot.PendingRoot(
+                    cwd = cwd,
+                    locationRevision = capturedLocation.revision,
                     provider = provider,
-                    inheritedResponses = inheritedResponses,
+                    capturedSelection = capturedSelection,
+                    followWorkspace = creating.followWorkspace,
+                    followProvider = creating.followProvider,
                     rootAgentId = created.rootAgentId,
                     initialRevertClock = created.initialRevertClock,
                     commandId = Uuid.random().toString(),
@@ -692,7 +894,13 @@ internal class RpcSessionDraft constructor(
                         registered = false
                         current
                     } else if (current.firstSubmit === creating) {
-                        if (creating.matches(current.location, currentSharedSelection())) {
+                        if (creating.matches(
+                                current.location,
+                                currentSharedSelection(),
+                                global.providerCatalogs.value,
+                                global.acpClientsOrNull.value,
+                            )
+                        ) {
                             registered = true
                             current.copy(firstSubmit = intent)
                         } else {
@@ -707,8 +915,16 @@ internal class RpcSessionDraft constructor(
                 persisted = open(intent.rootAgentId)
                 checkOpen()
                 if (!registered) return persisted
-                val (activeLocation, activeEffective) = verifyActivePendingRoot(intent) ?: return persisted
-                if (!canAutoSendFirstSubmit(intent, activeLocation, capturedLocation.revision, activeEffective)) {
+                val verified = verifyActivePendingRoot(intent) ?: return persisted
+                if (!canAutoSendFirstSubmit(
+                        intent,
+                        verified.location,
+                        capturedLocation.revision,
+                        verified.selection,
+                        verified.catalogs,
+                        verified.acpClients,
+                    )
+                ) {
                     return persisted
                 }
             } else {
@@ -725,7 +941,13 @@ internal class RpcSessionDraft constructor(
                     if (current.closed || current.firstSubmit !== existing) {
                         updated = false
                         current
-                    } else if (!existing.matches(current.location, currentSharedSelection())) {
+                    } else if (!existing.matches(
+                            current.location,
+                            currentSharedSelection(),
+                            global.providerCatalogs.value,
+                            global.acpClientsOrNull.value,
+                        )
+                    ) {
                         updated = false
                         current.copy(firstSubmit = null)
                     } else {
@@ -738,7 +960,12 @@ internal class RpcSessionDraft constructor(
                 if (verifyActivePendingRoot(intent) == null) return persisted
                 val boundSettings = views.readyBoundSettingsForFirstSubmit(intent.rootAgentId, intent.initialRevertClock)
                 if (verifyActivePendingRoot(intent) == null) return persisted
-                if (boundSettings == null || !isBoundRunnerValid(boundSettings)) return persisted
+                if (boundSettings == null ||
+                    !matchesBoundRunner(boundSettings, intent.provider) ||
+                    !isBoundRunnerValid(boundSettings)
+                ) {
+                    return persisted
+                }
             }
             backend.admitFirstSubmit(
                 intent.rootAgentId,
@@ -753,7 +980,13 @@ internal class RpcSessionDraft constructor(
                 if (current.closed || current.firstSubmit !== intent) {
                     consumedLocation = null
                     current
-                } else if (!intent.matches(current.location, currentSharedSelection())) {
+                } else if (!intent.matches(
+                        current.location,
+                        currentSharedSelection(),
+                        global.providerCatalogs.value,
+                        global.acpClientsOrNull.value,
+                    )
+                ) {
                     consumedLocation = null
                     current.copy(firstSubmit = null)
                 } else {
@@ -763,14 +996,47 @@ internal class RpcSessionDraft constructor(
             }
             val acceptedLocation = consumedLocation ?: return persisted
             if (!composer.clear(intent.draftRevision)) return persisted
-            if (intent.provider !is AgentProviderConfig.Acp && acceptedLocation.revision == capturedLocation.revision) {
+            if (intent.provider !is LlmConfig.Acp && acceptedLocation.revision == capturedLocation.revision) {
                 state.update { current ->
                     if (current.closed || current.location != acceptedLocation || current.firstSubmit != null) {
                         current
-                    } else {
+                    } else if (!current.location.isLocationOverridden) {
+                        val target = resolveDefaultLocation(currentSharedSelection(), global.environments.value.onlineIds())
                         val next = current.location
-                            .next(current.location.environmentId, defaultPath(current.location.environmentId))
-                            .copy(localOverrideModified = current.location.localOverrideModified || current.location.environmentEdited)
+                            .next(target.environmentId, target.path)
+                            .copy(
+                                providerOverride = null,
+                                followedWorkspace = target.followedWorkspace,
+                                pathFromHomeExpansion = false,
+                            )
+                        current.copy(location = next)
+                    } else {
+                        val selection = currentSharedSelection()
+                        val target = resolveDefaultLocation(selection, global.environments.value.onlineIds())
+                        val resetPath = resetPathForEnvironment(current.location.environmentId, selection)
+                        val nextOverride = when {
+                            current.location.locationOverride is DraftLocationOverride.Environment ->
+                                DraftLocationOverride.Environment(
+                                    current.location.environmentId,
+                                    path = resetPath.takeUnless { it == "~" },
+                                )
+                            target.environmentId != current.location.environmentId ->
+                                DraftLocationOverride.Environment(
+                                    current.location.environmentId,
+                                    path = resetPath.takeUnless { it == "~" },
+                                )
+                            else -> null
+                        }
+                        val next = current.location
+                            .next(current.location.environmentId, resetPath)
+                            .copy(
+                                providerOverride = null,
+                                locationOverride = nextOverride,
+                                locationEditedBlankPath = false,
+                                localOverrideModified = true,
+                                followedWorkspace = if (nextOverride == null) target.followedWorkspace else null,
+                                pathFromHomeExpansion = false,
+                            )
                         current.copy(location = next)
                     }
                 }

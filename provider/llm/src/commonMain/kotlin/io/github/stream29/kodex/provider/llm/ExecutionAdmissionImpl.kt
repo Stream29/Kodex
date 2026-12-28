@@ -5,131 +5,152 @@ package io.github.stream29.kodex.provider.llm
 import io.github.stream29.kodex.agentstate.contract.ProviderUnavailableException
 import io.github.stream29.kodex.agentstate.contract.SwitchLlmRejection
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.FixedLegacyResponses
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Recorded
 import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent
-import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent.RunnerPatch
-import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent.RunnerPatch.ResponsesPatch
-import io.github.stream29.kodex.agentturn.contract.ExecutionRunnerChange
-import io.github.stream29.kodex.agentturn.contract.ExecutionRunnerTarget
-import io.github.stream29.kodex.agentturn.contract.GeminiReasoningEffortChange
-import io.github.stream29.kodex.agentturn.contract.runnerChangeOrNull
 import io.github.stream29.kodex.agentturn.contract.workspaceOrNull
-import io.github.stream29.kodex.openai.OpenAiModelId
-import io.github.stream29.kodex.openai.ServiceTier
+import io.github.stream29.kodex.openai.ReasoningEffort
 
 public actual class ExecutionAdmission actual constructor(
-    private val resolveResponses: suspend (AgentProviderConfig.Responses?, ResponsesPatch) -> AgentProviderConfig.Responses?,
-    private val resolveGemini: suspend (AgentProviderConfig.Gemini) -> AgentProviderConfig.Gemini?,
+    private val resolveResponses: suspend (Recorded<LlmConfig.Responses, FixedLegacyResponses>) -> LlmConfig.Responses?,
+    private val resolveGemini: suspend (LlmConfig.Gemini) -> LlmConfig.Gemini?,
     private val acpDefaultModel: suspend (clientId: String, environmentId: String) -> String?,
     private val guardDirectory: suspend (previous: AgentCwd, target: AgentCwd) -> Pair<AgentCwd, () -> Unit>,
     private val captureCatalogBasis: (suspend (KodexAgentSettings) -> (suspend () -> Unit)?)?,
 ) {
     /** Pure eligibility only. The owner must bind its frontier before calling resolve. */
     public actual fun canDrain(previous: KodexAgentSettings, intent: ExecutionConfigurationIntent): Boolean {
-        val change = intent.runnerChangeOrNull()
-        val eligible = when (change) {
-            is ExecutionRunnerTarget.Gemini,
-            is ExecutionRunnerTarget.Responses,
-            is ResponsesPatch -> true
-            is RunnerPatch.GeminiPatch -> previous.runner is AgentRunnerSettings.Gemini
-            null -> previous.runner is AgentRunnerSettings.Gemini || previous.runner is AgentRunnerSettings.Responses
-            else -> false
+        val eligible = when (intent) {
+            is ExecutionConfigurationIntent.Target -> when (val config = intent.config) {
+                is LlmConfig.Gemini,
+                is LlmConfig.Responses,
+                -> true
+                is LlmConfig.Acp ->
+                    previous.runner is AgentRunnerSettings.Acp &&
+                        config.overrides.keys.none(String::isBlank)
+            }
+            is ExecutionConfigurationIntent.ResponsesPreferences ->
+                previous.runner is AgentRunnerSettings.Responses
+            is ExecutionConfigurationIntent.Workspace ->
+                previous.runner is AgentRunnerSettings.Gemini ||
+                    previous.runner is AgentRunnerSettings.Responses ||
+                    previous.runner is AgentRunnerSettings.Acp
         }
         if (!eligible) return false
         return try {
             previous.targetCwd(intent)
-            when (change) {
-                is ExecutionRunnerTarget.Gemini, is RunnerPatch.GeminiPatch -> gemini(previous.runner, change) != null
-                null -> if (previous.runner is AgentRunnerSettings.Gemini) gemini(previous.runner, null) != null else true
-                else -> true
-            }
+            true
         } catch (_: RejectedControl) {
             false
         }
     }
 
-    /** Used by sampling only when no daemon normalization is needed. */
-    public actual fun isUnchangedForSampling(previous: KodexAgentSettings, intent: ExecutionConfigurationIntent): Boolean =
-        intent.workspaceOrNull() == null && previous.runner is AgentRunnerSettings.Gemini &&
-            gemini(previous.runner, intent.runnerChangeOrNull()) == previous.runner &&
-            previous.limit(intent) == previous.autoCompactionTokenLimit
-
-    private fun gemini(current: AgentRunnerSettings, change: ExecutionRunnerChange?): AgentRunnerSettings.Gemini? =
-        when (change) {
-            is ExecutionRunnerTarget.Gemini -> change.providerId.takeIf(String::isNotBlank)?.let {
-                AgentRunnerSettings.Gemini(AgentProviderConfig.Gemini(it, change.model, change.reasoningEffort))
-            }
-            is RunnerPatch.GeminiPatch -> (current as? AgentRunnerSettings.Gemini)?.let(change::applyTo)
-            null -> current as? AgentRunnerSettings.Gemini
-            else -> null
+    /** Used by sampling only when local state alone proves equality without catalog or daemon normalization. */
+    public actual fun isUnchangedForSampling(previous: KodexAgentSettings, intent: ExecutionConfigurationIntent): Boolean {
+        val cwdUnchanged = try {
+            previous.targetCwd(intent) == previous.cwd
+        } catch (_: RejectedControl) {
+            false
         }
+        if (!cwdUnchanged) return false
+        val current = previous.runner
+        return when (intent) {
+            is ExecutionConfigurationIntent.Target -> when (current) {
+                is AgentRunnerSettings.Responses ->
+                    current.currentResponsesConfigOrNull() == intent.config
+                is AgentRunnerSettings.Gemini ->
+                    current.providerConfig.value == intent.config
+                is AgentRunnerSettings.Acp -> {
+                    val config = intent.config
+                    config is LlmConfig.Acp &&
+                        config.overrides.keys.none(String::isBlank) &&
+                        current.providerConfig.value == config &&
+                        ("model" !in config.overrides || current.frozenDefaultModel == null)
+                }
+            }
+            is ExecutionConfigurationIntent.ResponsesPreferences ->
+                current is AgentRunnerSettings.Responses &&
+                    current.providerConfig is Recorded.Current &&
+                    intent.applyTo(current) == current
+            is ExecutionConfigurationIntent.Workspace -> when (current) {
+                is AgentRunnerSettings.Responses -> current.providerConfig is Recorded.Current
+                is AgentRunnerSettings.Gemini -> true
+                is AgentRunnerSettings.Acp ->
+                    current.providerConfig.value.overrides.keys.none(String::isBlank) &&
+                        ("model" !in current.providerConfig.value.overrides || current.frozenDefaultModel == null)
+            }
+        }
+    }
 
     public actual suspend fun resolve(previous: KodexAgentSettings, intent: ExecutionConfigurationIntent): AdmittedTarget {
         val current = previous.runner
-        val change = intent.runnerChangeOrNull()
         val cwd = previous.targetCwd(intent)
         val responses = current as? AgentRunnerSettings.Responses
         val acp = current as? AgentRunnerSettings.Acp
-        var responsesRevalidationPatch: ResponsesPatch? = null
-        val next = when (change) {
-            is ExecutionRunnerTarget.Responses -> with(change) {
-                val patch = ResponsesPatch(providerId ?: responses?.providerConfig?.providerId, model,
-                    reasoning.effort, reasoning.summary, reasoning.context, serviceTier, toolChoice,
-                    parallelToolCalls, include, text)
-                responsesRevalidationPatch = patch
-                AgentRunnerSettings.Responses(
-                    select(responses, patch), reasoning.summary, reasoning.context, toolChoice,
-                    parallelToolCalls, include, text, promptCacheKey,
-                )
-            }
-            is ResponsesPatch -> {
-                responsesRevalidationPatch = change
-                val selected = select(responses, change)
-                change.applyTo(responses ?: AgentRunnerSettings.Responses(selected)).copy(providerConfig = selected)
-            }
-            is ExecutionRunnerTarget.Acp -> {
-                if (change.clientConfigId.isBlank()) invalid()
-                AgentRunnerSettings.Acp(
-                    AgentProviderConfig.Acp(change.clientConfigId, change.configOverrides),
-                    frozenDefaultModel = acp?.takeIf { it.providerConfig.clientConfigId == change.clientConfigId }?.frozenDefaultModel,
-                )
-            }
-            is RunnerPatch.AcpOptions -> {
-                if (change.overrides.keys.any(String::isBlank)) {
-                    throw RejectedControl("INVALID_PAYLOAD", "Configuration option ID is blank.")
+        var responsesRevalidationInput: Recorded<LlmConfig.Responses, FixedLegacyResponses>? = null
+        var resolvedResponsesConfig: LlmConfig.Responses? = null
+        val next: AgentRunnerSettings = when (intent) {
+            is ExecutionConfigurationIntent.Target -> when (val config = intent.config) {
+                is LlmConfig.Responses -> {
+                    responsesRevalidationInput = Recorded.Current(config)
+                    val resolved = resolveCurrentResponses(config, enteringFromOtherRunner = responses == null)
+                    resolvedResponsesConfig = resolved
+                    val old = responses?.currentResponsesConfigOrNull()
+                    if (old != null && old.sameFamily(resolved) &&
+                        old.providerId == resolved.providerId && old.model == resolved.model
+                    ) {
+                        responses.copy(providerConfig = Recorded.Current(resolved))
+                    } else {
+                        AgentRunnerSettings.Responses(Recorded.Current(resolved))
+                    }
                 }
-                change.applyTo(acp ?: invalid())
+                is LlmConfig.Gemini -> AgentRunnerSettings.Gemini(Recorded.Current(config))
+                is LlmConfig.Acp -> {
+                    if (config.overrides.keys.any(String::isBlank)) {
+                        throw RejectedControl("INVALID_PAYLOAD", "Configuration option ID is blank.")
+                    }
+                    AgentRunnerSettings.Acp(Recorded.Current(config))
+                }
             }
-            is ExecutionRunnerTarget.Gemini, is RunnerPatch.GeminiPatch -> gemini(current, change) ?: invalid()
-            null -> when (current) {
+            is ExecutionConfigurationIntent.ResponsesPreferences -> {
+                val currentResponses = responses ?: invalid()
+                responsesRevalidationInput = currentResponses.providerConfig
+                val resolved = resolveStoredResponses(currentResponses.providerConfig)
+                resolvedResponsesConfig = resolved
+                intent.applyTo(currentResponses).copy(providerConfig = Recorded.Current(resolved))
+            }
+            is ExecutionConfigurationIntent.Workspace -> when (current) {
                 is AgentRunnerSettings.Responses -> {
-                    val emptyPatch = ResponsesPatch()
-                    responsesRevalidationPatch = emptyPatch
-                    current.copy(providerConfig = select(current, emptyPatch))
+                    responsesRevalidationInput = current.providerConfig
+                    val resolved = resolveStoredResponses(current.providerConfig)
+                    resolvedResponsesConfig = resolved
+                    current.copy(providerConfig = Recorded.Current(resolved))
                 }
-                is AgentRunnerSettings.Gemini -> current
-                is AgentRunnerSettings.Acp -> if (intent is ExecutionConfigurationIntent.AutoCompactionTokenLimit) invalid() else current
+                is AgentRunnerSettings.Gemini,
+                is AgentRunnerSettings.Acp,
+                -> current
             }
         }
-        val nextLimit = previous.limit(intent)
-        val preliminary = previous.copy(cwd = cwd, runner = next, autoCompactionTokenLimit = nextLimit)
+        val preliminary = previous.copy(cwd = cwd, runner = next)
         val catalogRevalidate: (suspend () -> Unit)? = when (next) {
             is AgentRunnerSettings.Responses -> {
                 val code = if (responses == null) SwitchLlmRejection.TargetUnavailable.name else SwitchLlmRejection.Unsupported.name
+                val config = checkNotNull(resolvedResponsesConfig)
                 captureCatalogBasis?.let { capture ->
                     try {
                         capture(preliminary)
                     } catch (failure: ProviderUnavailableException) {
                         val detail = failure.message?.takeIf(String::isNotBlank)
-                            ?: "Provider '${next.providerConfig.providerId}' is unavailable."
+                            ?: "Provider '${config.providerId}' is unavailable."
                         throw RejectedControl(code, detail, failure, unavailable = true)
                     }
                 }
             }
             is AgentRunnerSettings.Gemini -> {
-                val config = next.providerConfig
+                val config = next.providerConfig.value
                 if (captureCatalogBasis != null) {
                     try {
                         captureCatalogBasis.invoke(preliminary)
@@ -148,13 +169,14 @@ public actual class ExecutionAdmission actual constructor(
             is AgentRunnerSettings.Acp -> null
         }
         val clientDefault = if (next is AgentRunnerSettings.Acp) {
-            acpDefaultModel(next.providerConfig.clientConfigId, cwd.environmentId)
+            acpDefaultModel(next.providerConfig.value.clientConfigId, cwd.environmentId)
         } else null
         val guard = if (cwd != previous.cwd) guardDirectory(previous.cwd, cwd) else null
         try {
             val target = guard?.first ?: cwd
             val runner = when (next) {
                 is AgentRunnerSettings.Responses -> {
+                    val expected = checkNotNull(resolvedResponsesConfig)
                     if (guard != null) {
                         if (catalogRevalidate != null) {
                             try {
@@ -166,34 +188,37 @@ public actual class ExecutionAdmission actual constructor(
                                     SwitchLlmRejection.Unsupported.name
                                 }
                                 val detail = failure.message?.takeIf(String::isNotBlank)
-                                    ?: "Provider '${next.providerConfig.providerId}' is unavailable."
+                                    ?: "Provider '${expected.providerId}' is unavailable."
                                 throw RejectedControl(code, detail, failure, unavailable = true)
                             }
                         } else {
-                            val rechecked = select(responses, responsesRevalidationPatch ?: ResponsesPatch())
-                            if (rechecked != next.providerConfig) {
-                                val detail = "Provider '${next.providerConfig.providerId}' catalog changed during workspace validation."
+                            val rechecked = resolveResponses(checkNotNull(responsesRevalidationInput))
+                            if (rechecked != expected) {
+                                val detail = "Provider '${expected.providerId}' catalog changed during workspace validation."
                                 throw RejectedControl(
                                     SwitchLlmRejection.Unsupported.name,
                                     detail,
-                                    ProviderUnavailableException(next.providerConfig.providerId, detail),
+                                    ProviderUnavailableException(expected.providerId, detail),
                                     unavailable = true,
                                 )
                             }
                         }
                     }
+                    val old = responses?.currentResponsesConfigOrNull()
                     val same = responses?.takeIf {
-                        target == previous.cwd && it.providerConfig.providerId == next.providerConfig.providerId
+                        target == previous.cwd && old != null && old.sameFamily(expected) &&
+                            old.providerId == expected.providerId
                     }
                     next.copy(installationId = same?.installationId, sessionId = same?.sessionId)
                 }
                 is AgentRunnerSettings.Acp -> {
-                    val same = acp?.takeIf { it.providerConfig.clientConfigId == next.providerConfig.clientConfigId }
+                    val config = next.providerConfig.value
+                    val same = acp?.takeIf { it.providerConfig.value.clientConfigId == config.clientConfigId }
                     next.copy(
                         lastKnownConfigOptions = same?.takeIf { target == previous.cwd }?.lastKnownConfigOptions.orEmpty(),
                         frozenDefaultModel = when {
-                            "model" in next.providerConfig.configOverrides -> null
-                            same != null -> next.frozenDefaultModel
+                            "model" in config.overrides -> null
+                            same != null && "model" !in same.providerConfig.value.overrides -> same.frozenDefaultModel
                             else -> clientDefault
                         },
                     )
@@ -201,7 +226,7 @@ public actual class ExecutionAdmission actual constructor(
                 is AgentRunnerSettings.Gemini -> {
                     // The catalog may have changed while directory validation was suspended.
                     if (guard != null) {
-                        val config = next.providerConfig
+                        val config = next.providerConfig.value
                         if (catalogRevalidate != null) {
                             try {
                                 catalogRevalidate()
@@ -217,10 +242,10 @@ public actual class ExecutionAdmission actual constructor(
                     next
                 }
             }
-            val settings = previous.copy(cwd = target, runner = runner, autoCompactionTokenLimit = nextLimit)
+            val settings = previous.copy(cwd = target, runner = runner)
             return AdmittedTarget(
                 settings = settings,
-                unchanged = runner is AgentRunnerSettings.Gemini && settings == previous,
+                unchanged = settings == previous,
                 releaseGuard = guard?.second,
                 revalidateCatalog = catalogRevalidate,
             )
@@ -230,9 +255,9 @@ public actual class ExecutionAdmission actual constructor(
         }
     }
 
-    private fun rejectGeminiUnavailable(config: AgentProviderConfig.Gemini): Nothing {
+    private fun rejectGeminiUnavailable(config: LlmConfig.Gemini): Nothing {
         val detail = "Gemini provider '${config.providerId}' is unavailable or does not support " +
-            "model '${config.model.value}' with reasoning effort '${config.reasoningEffort?.wireName ?: "default"}'. " +
+            "model '${config.model.value}' with reasoning effort '${config.thinkingLevel?.wireName ?: "default"}'. " +
             "Refresh the catalog or choose another configuration."
         throw RejectedControl(
             SwitchLlmRejection.Unsupported.name,
@@ -242,70 +267,86 @@ public actual class ExecutionAdmission actual constructor(
         )
     }
 
-    private suspend fun select(old: AgentRunnerSettings.Responses?, patch: ResponsesPatch): AgentProviderConfig.Responses =
-        resolveResponses(old?.providerConfig, patch) ?: if (old == null) {
-            val detail = patch.providerId?.let { "Responses provider '$it' is unavailable or incompatible." }
-                ?: "No compatible Responses target."
-            throw RejectedControl(
-                SwitchLlmRejection.TargetUnavailable.name,
-                detail,
-                ProviderUnavailableException(patch.providerId.orEmpty(), detail),
-                unavailable = true,
-            )
+    private suspend fun resolveCurrentResponses(
+        config: LlmConfig.Responses,
+        enteringFromOtherRunner: Boolean,
+    ): LlmConfig.Responses {
+        val code = if (enteringFromOtherRunner) SwitchLlmRejection.TargetUnavailable.name else SwitchLlmRejection.Unsupported.name
+        val resolved = resolveResponses(Recorded.Current(config))
+        if (resolved == config) return resolved
+        val detail = if (resolved == null) {
+            val tierSuffix = if (config is LlmConfig.Codex) " or service tier '${config.tier?.requestValue ?: "standard"}'" else ""
+            "Provider '${config.providerId}' is unavailable or does not support model '${config.model.value}', " +
+                "reasoning effort '${config.effort.wireName}'$tierSuffix."
         } else {
-            val targetProviderId = patch.providerId ?: old.providerConfig.providerId
-            val detail = "Provider '$targetProviderId' is unavailable or does not support the requested model, " +
-                "reasoning effort '${patch.reasoningEffort?.wireName ?: "default"}' or service tier."
-            throw RejectedControl(
-                SwitchLlmRejection.Unsupported.name,
-                detail,
-                ProviderUnavailableException(targetProviderId, detail),
-                unavailable = true,
-            )
+            "Provider '${config.providerId}' returned a mismatched Responses configuration."
         }
+        throw RejectedControl(
+            code,
+            detail,
+            ProviderUnavailableException(config.providerId, detail),
+            unavailable = true,
+        )
+    }
 
-    /** Convert untyped provider flags to the existing queue protocol, not to resolved settings. */
-    public actual fun providerChange(
-        current: AgentRunnerSettings,
-        providerId: String?,
-        model: OpenAiModelId?,
-        effort: GeminiReasoningEffortChange?,
-        tier: ServiceTier?,
-        geminiDefault: OpenAiModelId?,
-    ): ExecutionRunnerChange {
-        val old = (current as? AgentRunnerSettings.Gemini)?.providerConfig
-        val value = (effort as? GeminiReasoningEffortChange.Set)?.value
-        if (geminiDefault != null || (providerId == null && old != null)) {
-            if (tier != null) throw RejectedControl("Unsupported", "Gemini Interactions does not support --service-tier.")
-            if (providerId == null) return RunnerPatch.GeminiPatch(model, effort)
-            val selected = model ?: old?.takeIf { it.providerId == providerId }?.model ?: requireNotNull(geminiDefault)
-            return ExecutionRunnerTarget.Gemini(providerId, selected, value)
+    private suspend fun resolveStoredResponses(
+        recorded: Recorded<LlmConfig.Responses, FixedLegacyResponses>,
+    ): LlmConfig.Responses = when (recorded) {
+        is Recorded.Current -> resolveCurrentResponses(recorded.value, enteringFromOtherRunner = false)
+        is Recorded.Legacy -> {
+            val legacy = recorded.value
+            val resolved = resolveResponses(recorded)
+            if (resolved == null ||
+                resolved.providerId != legacy.providerId ||
+                resolved.model != legacy.model ||
+                (legacy.effort is ReasoningEffort.Known && resolved.effort != legacy.effort) ||
+                legacy.tier != (resolved as? LlmConfig.Codex)?.tier
+            ) {
+                val detail = "Legacy Responses provider '${legacy.providerId}' is unavailable or incompatible."
+                throw RejectedControl(
+                    SwitchLlmRejection.Unsupported.name,
+                    detail,
+                    ProviderUnavailableException(legacy.providerId, detail),
+                    unavailable = true,
+                )
+            }
+            resolved
         }
-        if (effort == GeminiReasoningEffortChange.Clear) {
-            throw RejectedControl("Unsupported", "--reasoning-effort default is only supported by Gemini Interactions.")
-        }
-        return ResponsesPatch(providerId, model, value, serviceTier = tier)
     }
 }
 
+private fun AgentRunnerSettings.Responses.currentResponsesConfigOrNull(): LlmConfig.Responses? =
+    when (val recorded = providerConfig) {
+        is Recorded.Current -> recorded.value
+        is Recorded.Legacy -> null
+    }
+
+private fun LlmConfig.Responses.sameFamily(other: LlmConfig.Responses): Boolean =
+    when (this) {
+        is LlmConfig.Codex -> other is LlmConfig.Codex
+        is LlmConfig.DeepSeek -> other is LlmConfig.DeepSeek
+    }
+
 private fun invalid(): Nothing =
     throw RejectedControl("INVALID_PAYLOAD", "Execution intent is not applicable to the current runner.")
-
-private fun KodexAgentSettings.limit(intent: ExecutionConfigurationIntent): Long? =
-    if (intent is ExecutionConfigurationIntent.AutoCompactionTokenLimit) intent.limit else autoCompactionTokenLimit
 
 private fun KodexAgentSettings.targetCwd(intent: ExecutionConfigurationIntent): AgentCwd {
     val workspace = intent.workspaceOrNull() ?: return cwd
     val id = workspace.environmentId ?: cwd.environmentId
     val path = workspace.path
     if (id != cwd.environmentId) {
-        val change = intent.runnerChangeOrNull()
-        if (runner is AgentRunnerSettings.Acp && (change == null || change is RunnerPatch.AcpOptions)) {
-            throw RejectedControl(SwitchLlmRejection.AcpEnvironmentMismatch.name,
-                "Changing an ACP workspace's environment requires a matching ACP runner target.")
+        if (runner is AgentRunnerSettings.Acp && intent !is ExecutionConfigurationIntent.Target) {
+            throw RejectedControl(
+                SwitchLlmRejection.AcpEnvironmentMismatch.name,
+                "Changing an ACP workspace's environment requires a matching ACP runner target.",
+            )
         }
-        if (!path.isAbsoluteOrHome()) throw RejectedControl(SwitchLlmRejection.InvalidWorkspace.name,
-            "A cross-environment workspace requires an absolute or home-relative path.")
+        if (!path.isAbsoluteOrHome()) {
+            throw RejectedControl(
+                SwitchLlmRejection.InvalidWorkspace.name,
+                "A cross-environment workspace requires an absolute or home-relative path.",
+            )
+        }
         return AgentCwd(id, path)
     }
     if (path.isBlank()) throw RejectedControl(SwitchLlmRejection.InvalidWorkspace.name, "Working directory is blank.")

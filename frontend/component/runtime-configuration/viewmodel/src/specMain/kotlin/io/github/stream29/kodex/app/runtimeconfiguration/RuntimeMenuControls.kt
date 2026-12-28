@@ -1,40 +1,20 @@
 package io.github.stream29.kodex.app.runtimeconfiguration
 
+import io.github.stream29.kodex.acp.contract.AcpClientConfig
+import io.github.stream29.kodex.acp.contract.AcpConfigOptionMetadata
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmConfig
 import io.github.stream29.kodex.app.settings.contract.ExecutionUnavailableReason
-import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.ReasoningEffort
 import io.github.stream29.kodex.openai.ServiceTier
 
 /**
- * Typed leaf selection emitted when the operator chooses a value from any [RuntimeMenuControl].
- * Dispatched through [RuntimeConfigurationViewModel.select] without leaking host callbacks into state.
+ * Typed leaf selection or action emitted from any [RuntimeMenuControl].
+ * Dispatched through [RuntimeConfigurationViewModel.select] or [RuntimeConfigurationViewModel.submit]
+ * without leaking host callbacks into state.
  */
 public sealed interface RuntimeMenuSelection {
-    /** Atomic 4-tuple selection for the built-in Responses runner (`Provider -> Model -> Effort -> Tier`). */
-    public data class ResponsesModel(
-        public val providerId: String?,
-        public val model: OpenAiModelId,
-        public val effort: ReasoningEffort,
-        public val tier: ServiceTier,
-    ) : RuntimeMenuSelection
-
-    public data class GeminiModel(
-        public val providerId: String,
-        public val model: OpenAiModelId,
-        public val reasoningEffort: ReasoningEffort? = null,
-    ) : RuntimeMenuSelection
-
-    /** Dynamic ACP session config option update (`configId -> value`). */
-    public data class AcpOption(
-        public val configId: String,
-        public val value: String,
-    ) : RuntimeMenuSelection
-
-    /** Complete override map for the selected client; unchanged active values need not become overrides. */
-    public data class AcpConfiguration(
-        public val clientConfigId: String,
-        public val configOverrides: Map<String, String>,
-    ) : RuntimeMenuSelection
+    /** Complete runner configuration committed atomically from a leaf selection. */
+    public data class Configure(public val config: LlmConfig) : RuntimeMenuSelection
 
     /** Retry discovery for the selected draft client's options; performs no configuration write. */
     public data object RetryAcpProbe : RuntimeMenuSelection
@@ -119,15 +99,75 @@ public sealed interface RuntimeMenuControl {
 /** Pure projection from [RuntimeConfigurationState] to polymorphic [RuntimeMenuControl] triggers. */
 public expect fun projectRuntimeMenuControls(state: RuntimeConfigurationState): List<RuntimeMenuControl>
 
+/**
+ * Pure projection of complete [LlmConfig] menu branches shared by runtime controls and settings.
+ *
+ * When [allowOfflineAcp] is true (shared settings), offline ACP clients remain selectable and
+ * navigate via cached options; empty option lists still emit an empty-override leaf.
+ * Callers own surrounding choices such as inherit/unset or retry-probe actions.
+ */
+public expect fun projectLlmConfigMenuOptions(
+    active: LlmConfig?,
+    providerOptions: List<RuntimeConfigurationProviderOption>,
+    acpClients: List<AcpClientConfig> = emptyList(),
+    allowOfflineAcp: Boolean = false,
+): List<RuntimeMenuOption>
+
+/** One selectable choice (follow client or explicit value) inside an [AcpDefaultDimension]. */
+public data class AcpDefaultChoice(
+    public val key: String,
+    public val label: String,
+    public val value: String?,
+    public val selected: Boolean,
+    public val description: String? = null,
+)
+
+/** One declared selectable dimension in a fixed ACP client's resource defaults editor. */
+public data class AcpDefaultDimension(
+    public val optionId: String,
+    public val fieldLabel: String,
+    public val selectedKey: String,
+    public val outOfTable: Boolean,
+    public val choices: List<AcpDefaultChoice>,
+)
+
+/** One saved resource default whose dimension is absent or hidden in the current option table. */
+public data class AcpUnknownDefault(
+    public val optionId: String,
+    public val value: String,
+    public val label: String,
+    public val reason: String,
+    public val disabledForAgy: Boolean = false,
+)
+
+/**
+ * Reusable resource-default projection for a single fixed ACP client, sharing option filtering,
+ * model-first ordering, choice disambiguation, and out-of-table handling with [projectRuntimeMenuControls]
+ * without merging resource defaults with session `LlmConfig.Acp` overrides or frozen values.
+ */
+public data class AcpClientDefaultsProjection(
+    public val dimensions: List<AcpDefaultDimension>,
+    public val unknownDefaults: List<AcpUnknownDefault>,
+)
+
+/** Projects a fixed ACP client's declared selectable options and sparse resource [defaults]. */
+public expect fun projectAcpClientDefaults(
+    options: List<AcpConfigOptionMetadata>,
+    defaults: Map<String, String>,
+    isAgy: Boolean = false,
+    launchChanged: Boolean = false,
+    choiceButtonText: ((String) -> String)? = null,
+): AcpClientDefaultsProjection
+
 /** Adapts flat picker choices into leaf [RuntimeMenuOption] entries for unified menu renderers. */
 public expect fun RuntimeMenuControl.Picker.toMenuOptions(): List<RuntimeMenuOption.Leaf>
 
-/** Formats the built-in Responses model trigger label (omits Default tier suffix). */
+/** Formats the built-in Responses model trigger label (omits standard routing suffix when [tier] is null). */
 public expect fun formatResponsesTriggerLabel(
     providerLabel: String?,
     showProviderPrefix: Boolean,
     modelLabel: String,
-    reasoning: ReasoningEffort,
-    tier: ServiceTier,
+    reasoning: ReasoningEffort.Known,
+    tier: ServiceTier? = null,
     unavailableReason: ExecutionUnavailableReason.ProviderUnavailable? = null,
 ): String

@@ -39,6 +39,8 @@ import io.github.stream29.kodex.app.backend.persistence.PostgresAuthTokenStore
 import io.github.stream29.kodex.app.backend.persistence.PostgresEnvironmentStore
 import io.github.stream29.kodex.app.backend.persistence.RedisStreamingStore
 import io.github.stream29.kodex.auth.AdminPasswordHash
+import io.github.stream29.kodex.auth.AuthReason
+import io.github.stream29.kodex.auth.AuthRejected
 import io.github.stream29.kodex.auth.CloudTlsConfig
 import io.github.stream29.kodex.auth.UserPasswordRecord
 import io.github.stream29.kodex.auth.UserStore
@@ -48,10 +50,11 @@ import io.github.stream29.kodex.backend.http.IssuedDeviceToken
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.TokenRole
 import io.github.stream29.kodex.environment.host.PersistedEnvironmentRecord
+import io.github.stream29.kodex.identity.ResourceOwner
 import io.github.stream29.kodex.identity.ResourceScope
-import io.github.stream29.kodex.identity.TenantId
-import io.github.stream29.kodex.identity.UserId
-import io.github.stream29.kodex.identity.validUserId
+import io.github.stream29.kodex.rpc.models.LoginIdentity
+import io.github.stream29.kodex.rpc.models.normalizeDisplayName
+import io.github.stream29.kodex.rpc.models.parseLoginIdentity
 import io.github.stream29.kodex.openai.client.OpenAiClient
 import io.github.stream29.kodex.openai.client.OpenAiClientConfig
 import io.github.stream29.kodex.openai.client.OpenAiTransportObserver
@@ -69,7 +72,11 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.put
 import org.slf4j.LoggerFactory
 
@@ -214,9 +221,12 @@ private class MigrateCommand : PostgresCliCommand(name = "migrate") {
     )
 
     override fun help(context: Context): String =
-        "Initialize an empty PostgreSQL schema to v$PostgresSchemaVersion, upgrade v28 -> v$PostgresSchemaVersion " +
-            "in one transaction, or verify v$PostgresSchemaVersion idempotently (with all backends stopped). " +
-            "For v22–v27, first run the applicable offline scripts through scripts/maintenance/v27-to-v28.sql."
+        "Initialize an empty PostgreSQL schema to v$PostgresSchemaVersion or verify an existing " +
+            "v$PostgresSchemaVersion schema idempotently (verify-only, no automatic upgrades; run with all backends stopped). " +
+            "For existing older schemas, take a consistent full backup and verify an isolated restore first, " +
+            "upgrade offline sequentially by source version to v29, then run scripts/maintenance/v29-to-v30.sql, " +
+            "scripts/maintenance/v30-to-v31.py, and scripts/maintenance/v31-to-v32.sql (do not start services at " +
+            "intermediate v30 or v31) before verifying v$PostgresSchemaVersion."
 
     override fun run() {
         val resolvedAppRole = pgAppRole?.trim()?.takeIf(String::isNotEmpty) ?: pgUser
@@ -269,11 +279,17 @@ internal class UserCommand : CoreCliktCommand(name = "user") {
     override fun run() = Unit
 }
 
+private const val PasswordStdinHelp: String =
+    "Read one password line from standard input (never pass the password as an argument)."
+
 internal abstract class UserScopedCommand(name: String) : PostgresCliCommand(name) {
-    private val login: String by option("--user-id", help = "Account ID for this operation").required()
-    protected val userId: UserId get() = if (validUserId(login)) UserId(login) else throw UsageError("Invalid --user-id.")
+    private val login: String by option("--login", metavar = "USERNAME_OR_EMAIL", help = "Username or email for this operation")
+        .required()
+    protected val loginIdentity: LoginIdentity
+        get() = parseLoginIdentity(login) ?: throw UsageError("Invalid --login.")
 
     protected fun withAccount(action: (PostgresDatabase, UserStore, UserPasswordRecord) -> Unit) {
+        val identity = loginIdentity
         openPostgresDatabase(includeReadOnly = false).use { database ->
             requireKodexPostgresSchema(database)
             val users: UserStore = PostgresUserTenantStore(
@@ -281,70 +297,87 @@ internal abstract class UserScopedCommand(name: String) : PostgresCliCommand(nam
                 effects = { _, _, _, _ -> error("Member deletion is not a local account operation.") },
                 onRevoked = {},
             )
-            action(database, users, users.read(userId) ?: throw UsageError("No active account for --user-id."))
+            action(database, users, users.readByLogin(identity) ?: throw UsageError("No active account for --login."))
         }
     }
 }
 
-internal abstract class UserPasswordCommand(name: String) : UserScopedCommand(name) {
-    private val passwordStdin: Boolean by option(
-        "--password-stdin", help = "Read one password line from standard input (never pass the password as an argument).",
-    ).flag()
-
-    protected fun readNewPasswordHash(): String {
-        val password = if (passwordStdin) {
-            System.`in`.bufferedReader(Charsets.UTF_8).readLine()?.toCharArray()
-        } else {
-            val console = System.console()
-                ?: throw UsageError("No interactive console. Use --password-stdin.")
-            val value = console.readPassword("New password: ")
-                ?: throw UsageError("No password was read.")
-            val confirmed = console.readPassword("Confirm password: ")
-            try {
-                if (confirmed == null || !value.contentEquals(confirmed)) {
-                    value.fill('\u0000')
-                    throw UsageError("Passwords did not match.")
-                }
-            } finally {
-                confirmed?.fill('\u0000')
+private fun readNewPasswordHash(passwordStdin: Boolean): String {
+    val password = if (passwordStdin) {
+        System.`in`.bufferedReader(Charsets.UTF_8).readLine()?.toCharArray()
+    } else {
+        val console = System.console()
+            ?: throw UsageError("No interactive console. Use --password-stdin.")
+        val value = console.readPassword("New password: ")
+            ?: throw UsageError("No password was read.")
+        val confirmed = console.readPassword("Confirm password: ")
+        try {
+            if (confirmed == null || !value.contentEquals(confirmed)) {
+                value.fill('\u0000')
+                throw UsageError("Passwords did not match.")
             }
-            value
-        } ?: throw UsageError("No password was read.")
-        return try {
-            if (!AdminPasswordHash.isValidNewPassword(password)) {
-                throw UsageError("Password must be 12–1024 characters and not blank.")
-            }
-            AdminPasswordHash.hash(password)
         } finally {
-            password.fill('\u0000')
+            confirmed?.fill('\u0000')
         }
+        value
+    } ?: throw UsageError("No password was read.")
+    return try {
+        if (!AdminPasswordHash.isValidNewPassword(password)) {
+            throw UsageError("Password must be 12–1024 characters and not blank.")
+        }
+        AdminPasswordHash.hash(password)
+    } finally {
+        password.fill('\u0000')
     }
 }
 
-internal class UserInitCommand : UserPasswordCommand(name = "init") {
-    override fun help(context: Context): String = "Create a new tenant and its first owner atomically."
-    private val tenant: String by option("--tenant-id", help = "New immutable tenant ID").required()
+internal class UserInitCommand : PostgresCliCommand(name = "init") {
+    override fun help(context: Context): String =
+        "Create a new tenant and its first owner without an email address (bind and verify email after sign-in)."
     private val tenantName: String by option("--tenant-name", help = "Tenant display name").required()
+    private val username: String by option("--username", help = "Owner username").required()
+    private val displayName: String by option("--display-name", help = "Owner display name").required()
+    private val passwordStdin: Boolean by option("--password-stdin", help = PasswordStdinHelp).flag()
 
     override fun run() {
-        if (tenant.isBlank() || tenantName.isBlank() || '\u0000' in tenant || '\u0000' in tenantName) {
-            throw UsageError("Expected a valid --tenant-id and --tenant-name.")
+        if (tenantName.trim().isEmpty() || '\u0000' in tenantName) {
+            throw UsageError("Expected a valid --tenant-name.")
         }
-        val owner = userId
-        val hash = readNewPasswordHash()
+        val parsedUsername = parseLoginIdentity(username) as? LoginIdentity.Username
+            ?: throw UsageError("Invalid --username.")
+        val parsedDisplayName = normalizeDisplayName(displayName)
+            ?: throw UsageError("Invalid --display-name.")
+        val hash = readNewPasswordHash(passwordStdin)
         openPostgresDatabase(includeReadOnly = false).use { database ->
             requireKodexPostgresSchema(database)
-            database.provisionTenantOwner(TenantId(tenant), tenantName, owner, hash)
+            try {
+                database.provisionTenantOwner(
+                    name = tenantName,
+                    username = parsedUsername,
+                    email = null,
+                    displayName = parsedDisplayName,
+                    passwordHash = hash,
+                )
+            } catch (rejected: AuthRejected) {
+                val message = when (rejected.reason) {
+                    AuthReason.LOGIN_IDENTITY_UNAVAILABLE -> "Username is already in use."
+                    AuthReason.INVALID_INPUT -> "Expected a valid --tenant-name, --username, and --display-name."
+                    else -> throw rejected
+                }
+                throw UsageError(message)
+            }
         }
         echo("Tenant and owner created.")
     }
 }
 
-internal class UserResetPasswordCommand : UserPasswordCommand(name = "reset-password") {
+internal class UserResetPasswordCommand : UserScopedCommand(name = "reset-password") {
     override fun help(context: Context): String = "Reset a user's password and revoke that user's browser sessions."
+    private val passwordStdin: Boolean by option("--password-stdin", help = PasswordStdinHelp).flag()
 
     override fun run() {
-        val hash = readNewPasswordHash()
+        loginIdentity
+        val hash = readNewPasswordHash(passwordStdin)
         withAccount { _, users, account ->
             if (!users.resetPassword(account, hash)) throw UsageError("Account changed; retry password reset.")
         }
@@ -489,6 +522,11 @@ internal open class ServeCommand(
         envvar = "KODEX_VAPID_SUBJECT",
         help = "Optional mailto: or https:// VAPID subject for browser Web Push",
     )
+    private val smtpConfig: String? by option(
+        "--smtp-config",
+        envvar = "KODEX_SMTP_CONFIG",
+        help = "Optional path to instance-level SMTP and verification MAC key JSON config (API/All only; omit both to disable)",
+    )
 
     internal var openAiWsV2Enabled: Boolean = true
         private set
@@ -535,6 +573,7 @@ internal open class ServeCommand(
             injectKodexSystemPrompt = injectKodexSystemPrompt,
             sseMaxPerCredential = sseMaxPerCredential,
             sseMaxPerInstance = sseMaxPerInstance,
+            smtpConfigPath = if (role.runsApi) smtpConfig else null,
         )
         if (role.runsApi) validateTransportConfig(serverConfig)
         val logging = CloudBackendLogging.install(env = { name -> currentContext.readEnvvar(name) })
@@ -565,7 +604,7 @@ internal open class ServeCommand(
                 "sseMaxPerCredential=${serverConfig.sseMaxPerCredential} sseMaxPerInstance=${serverConfig.sseMaxPerInstance} " +
                 "pg=$pgHost:$pgPort/$pgDatabase redis=$redisConnectionConfig " +
                 "turnKeyPrefix=${serverConfig.turnKeyPrefix} wakeupStreamKey=$wakeupStreamKey " +
-                "openAiWsV2=$openAiWsV2Enabled"
+                "openAiWsV2=$openAiWsV2Enabled smtpConfigured=${serverConfig.smtpConfigPath != null}"
         }
 
         val telemetryEnabled = System.getenv("KODEX_OTEL_ENABLED").equals("true", ignoreCase = true)
@@ -755,9 +794,22 @@ internal class EnvListCommand : UserScopedCommand(name = "list") {
     override fun run() {
         withAccount { database, _, account ->
             val environments = PostgresEnvironmentStore(database).listVisibleEnvironments(account.user)
-            echo(CliJson.encodeToString(ListSerializer(PersistedEnvironmentRecord.serializer()), environments))
+            val payload = JsonArray(environments.map(PersistedEnvironmentRecord::toCliJson))
+            echo(CliJson.encodeToString(JsonArray.serializer(), payload))
         }
     }
+}
+
+private fun PersistedEnvironmentRecord.toCliJson(): JsonObject {
+    val ownerScope = when (owner) {
+        is ResourceOwner.User -> "user"
+        is ResourceOwner.Tenant -> "tenant"
+        ResourceOwner.Platform -> "platform"
+    }
+    return JsonObject(
+        CliJson.encodeToJsonElement(PersistedEnvironmentRecord.serializer(), this).jsonObject +
+            ("owner" to JsonPrimitive(ownerScope)),
+    )
 }
 
 internal class EnvRevokeCommand : UserScopedCommand(name = "revoke") {
@@ -770,7 +822,7 @@ internal class EnvRevokeCommand : UserScopedCommand(name = "revoke") {
         val envId = EnvironmentId(environmentId.trim())
         withAccount { database, _, account ->
             val revoked = PostgresEnvironmentStore(database)
-                .revokeEnvironmentAndTokens(account.user, envId, PostgresAuthTokenStore(database)).first
+                .revokeEnvironmentAndTokens(account.user, null, envId, PostgresAuthTokenStore(database)).first
             echo(
                 CliJson.encodeToString(
                     kotlinx.serialization.json.JsonObject.serializer(),

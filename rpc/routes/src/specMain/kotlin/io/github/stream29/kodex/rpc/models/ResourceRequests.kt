@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.rpc.models
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.identity.ResourceScope
 import io.github.stream29.kodex.mcp.contract.McpServerDraft
 import kotlinx.serialization.Serializable
@@ -9,16 +10,27 @@ import kotlinx.serialization.Serializable
 public data class CompareAndSetUserSettingsRequest(
     public val expectedRevision: Long,
     public val patch: SharedSettingsPatch,
-    public val rejectedTenantContextDirs: List<String>,
-    public val userCustomContextDirs: List<String>,
-)
+    public val rejectedTenantContextDirs: List<AgentCwd>,
+    public val userCustomContextDirs: List<AgentCwd>,
+) {
+    init {
+        (patch.defaultWorkspace as? SettingChoice.Set)?.value?.let(::requireSettingsDirectory)
+        rejectedTenantContextDirs.forEach(::requireSettingsDirectory)
+        userCustomContextDirs.forEach(::requireSettingsDirectory)
+    }
+}
 
 @Serializable
 public data class CompareAndSetTenantSettingsRequest(
     public val expectedRevision: Long,
     public val patch: SharedSettingsPatch,
-    public val tenantContextDirs: List<String>,
-)
+    public val tenantContextDirs: List<AgentCwd>,
+) {
+    init {
+        (patch.defaultWorkspace as? SettingChoice.Set)?.value?.let(::requireSettingsDirectory)
+        tenantContextDirs.forEach(::requireSettingsDirectory)
+    }
+}
 
 /** Resolve the original name in the authorized scope and reject a same-name replacement. */
 @Serializable

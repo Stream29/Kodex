@@ -33,7 +33,7 @@ val controlSelectionPolicyTest by testSuite {
         val termPhase = AgentState.AwaitPending(terminal)
         val note = TurnControl.ProgressNote("n1", cur, "first")
         val second = TurnControl.ProgressNote("n2", cur, "second")
-        val input = steer("s1").copy(targetEpoch = cur)
+        val input = steer("s1").copy(targetRevertClock = cur)
         val revert = TurnControl.Revert("rev", cur, untilExclusive = 1L, resume = false)
         val compact = TurnControl.Compact("c1", cur, resume = false)
         val stable = listOf<Pair<AgentState, List<PendingRecord>>>(
@@ -43,8 +43,8 @@ val controlSelectionPolicyTest by testSuite {
             AgentState.Empty to emptyList(),
             AgentState.AwaitPending(event) to event,
         )
-        val corrupted = snapshot(note.copy(targetEpoch = stale), null, null)
-        val staleNotes = snapshot(input, note.copy(targetEpoch = stale), second.copy(targetEpoch = RevertClock(3)))
+        val corrupted = snapshot(note.copy(targetRevertClock = stale), null, null)
+        val staleNotes = snapshot(input, note.copy(targetRevertClock = stale), second.copy(targetRevertClock = RevertClock(3)))
         for ((phase, pending) in stable + listOf(toolPhase to read, termPhase to terminal)) {
             assertEquals(SelectedControlEntry(corrupted.entries[1], 1), selectRunnable(phase, pending, corrupted, cur))
             assertEquals(SelectedControlEntry(staleNotes.entries[1], 1), selectRunnable(phase, pending, staleNotes, cur))
@@ -52,7 +52,7 @@ val controlSelectionPolicyTest by testSuite {
 
         val noteThenRevert = snapshot(note, revert)
         assertEquals(1, selectRunnable(toolPhase, read, noteThenRevert, cur)?.index)
-        assertEquals(null, selectRunnable(toolPhase, read, snapshot(note, revert.copy(targetEpoch = stale)), cur))
+        assertEquals(null, selectRunnable(toolPhase, read, snapshot(note, revert.copy(targetRevertClock = stale)), cur))
         assertEquals(null, selectRunnable(toolPhase, read, snapshot(input, revert), cur))
         assertEquals(null, selectRunnable(toolPhase, read, snapshot(note), cur))
 
@@ -74,14 +74,14 @@ val controlSelectionPolicyTest by testSuite {
     test("hasValidPreemptingHead ignores ProgressNote without shadowing subsequent Steer or Revert") {
         val storage = InMemoryKodexAgentStorage(testSettings, testAgent)
         val frontier = storage.currentMainTrackFrontier()
-        val epoch = frontier.revertClock
-        val note = TurnControl.ProgressNote("n1", epoch, "first")
+        val revertClock = frontier.revertClock
+        val note = TurnControl.ProgressNote("n1", revertClock, "first")
         suspend fun preempts(vararg controls: TurnControl) =
             storage.hasValidPreemptingHead(listOf(note, *controls), frontier, scriptedAdmission)
 
         assertFalse(preempts())
-        assertTrue(preempts(steer("s1").copy(targetEpoch = epoch)))
-        assertTrue(preempts(TurnControl.Revert("r1", epoch, untilExclusive = 1L, resume = false)))
-        assertFalse(preempts(TurnControl.Resume("res-1", epoch)))
+        assertTrue(preempts(steer("s1").copy(targetRevertClock = revertClock)))
+        assertTrue(preempts(TurnControl.Revert("r1", revertClock, untilExclusive = 1L, resume = false)))
+        assertFalse(preempts(TurnControl.Resume("res-1", revertClock)))
     }
 }

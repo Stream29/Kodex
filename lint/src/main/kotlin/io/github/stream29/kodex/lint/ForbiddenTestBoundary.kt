@@ -237,7 +237,7 @@ class ForbiddenTestBoundary(config: Config) : Rule(
                 "CompactionPoint.Handoff" -> method?.calleeExpression?.text == "render" &&
                     file.exposes("$STABLE.CompactionPoint") && file.exposes("$STABLE.render") &&
                     listOf("Preceding items", "History through", "--agent ", "Never replay").any { it in text }
-                "StableTerminalExitedEvent" -> selector.text == "notice" && file.exposes("$STABLE.$type") &&
+                "StableScriptRunExitedEvent" -> selector.text == "notice" && file.exposes("$STABLE.$type") &&
                     listOf("exited with code", "was killed", "disconnected (exit code unknown)").any { it in text }
                 "AgentSummary" -> method?.calleeExpression?.text == "statusTokens" && method.valueArguments.isEmpty() &&
                     file.exposes("$CATALOG.AgentSummary") && file.exposes("$CATALOG.statusTokens") &&

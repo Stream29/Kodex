@@ -12,7 +12,7 @@ import io.github.stream29.kodex.tool.awaitevent.AwaitEventOutput
 import io.github.stream29.kodex.tool.readmedia.MediaDetail
 import io.github.stream29.kodex.tool.readmedia.ReadMediaToolArguments
 import io.github.stream29.kodex.tool.readmedia.ReadMediaToolOutput
-import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
+import io.github.stream29.kodex.tool.spawnterminal.ScriptRunRef
 import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalArguments
 import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalOutput
 import io.github.stream29.kodex.tool.spawnterminal.TerminalExecutionStatus
@@ -49,7 +49,7 @@ val stableSpecializedToolEventSerializationTest by testSuite {
         val awaitEvent = StableAwait(
             callId = "call_await_event",
             itemId = ResponseItemId("item_await_event"),
-            arguments = AwaitEventArguments(listOf(1, 3).map { AwaitEventInput.TerminalExited(it) }, name = "Wait for either terminal"),
+            arguments = AwaitEventArguments(listOf(1, 3).map { AwaitEventInput.ScriptRunExited(it) }, name = "Wait for either terminal"),
             result = StableAwaitEventResult.Output(
                 AwaitEventOutput(Instant.parse("2026-11-16T00:00:00Z")),
             ),
@@ -76,7 +76,7 @@ val stableSpecializedToolEventSerializationTest by testSuite {
     }
 
     test("round trips a completed spawn and replays its function call and output") {
-        val terminalId = EnvironmentTerminalRef("AAAAAAAAAAAAAAAAAAAAAA")
+        val terminalId = ScriptRunRef("AAAAAAAAAAAAAAAAAAAAAA")
         val args = SpawnTerminalArguments("echo ready", "Run fixture", timeout = 5, notifyOnExit = false)
         val outcome = SpawnTerminalOutput(
             chunkId = "chunk",
@@ -104,15 +104,22 @@ val stableSpecializedToolEventSerializationTest by testSuite {
         assertEquals(event, type.decodePayloadJson(payload))
         val (call, output) = event.toResponseHistoryItems()
         val function = assertIs<ResponseItem.FunctionCall>(call)
-        assertEquals("spawn_terminal", function.name)
+        assertEquals("spawn_script", function.name)
         assertEquals(event.itemId, function.id)
         val arguments = specializedToolJson.parseToJsonElement(function.arguments).jsonObject
         assertEquals(JsonPrimitive(5), arguments["timeout"])
         assertEquals(JsonPrimitive(false), arguments["notify_on_exit"])
-        assertEquals(args, specializedToolJson.decodeFromString<SpawnTerminalArguments>(function.arguments))
+        assertEquals(JsonPrimitive(args.cmd), arguments["script"])
+        assertEquals(JsonPrimitive(args.name), arguments["name"])
+        assertEquals(null, arguments["cmd"])
         val result = assertIs<ResponseItem.FunctionCallOutput>(output)
         val body = assertIs<FunctionCallOutputBody.Text>(result.output.body)
-        assertEquals(outcome, specializedToolJson.decodeFromString<SpawnTerminalOutput>(body.text))
+        val outputJson = specializedToolJson.parseToJsonElement(body.text).jsonObject
+        assertEquals(JsonPrimitive(terminalId.value), outputJson["run_id"])
+        assertEquals(null, outputJson["terminal_id"])
+        assertEquals(JsonPrimitive("ready"), outputJson["output"])
+        assertEquals(JsonPrimitive("running"), outputJson["status"])
+        assertEquals(JsonPrimitive(true), outputJson["timed_out"])
 
         assertFailsWith<SerializationException> {
             specializedToolJson.decodeFromString<WorkCommit>(

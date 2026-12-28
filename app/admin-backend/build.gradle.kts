@@ -168,6 +168,7 @@ tasks.named<ProcessResources>("processResources") {
 dependencies {
     api(project(":admin-contract"))
     api(project(":auth"))
+    implementation(project(":auth-contract"))
     api(project(":backend-persistence"))
     implementation(project(":agent-core-identity"))
     implementation(project(":agent-core-storage-postgres"))

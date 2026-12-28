@@ -10,13 +10,13 @@ import io.github.stream29.kodex.cli.server.contract.CliContract
 import io.github.stream29.kodex.cli.server.contract.DynamicMcpCommand
 import io.github.stream29.kodex.cli.server.contract.DynamicMcpTool
 import io.github.stream29.kodex.cli.server.contract.formatCliArg
+import io.github.stream29.kodex.cli.server.contract.isDynamicCandidate
 import io.github.stream29.kodex.identity.AgentAction
 import io.github.stream29.kodex.mcp.contract.McpCatalogSchemaSerializer
 import io.github.stream29.kodex.mcp.contract.McpClient
 import io.github.stream29.kodex.mcp.contract.McpClientState
 import io.github.stream29.kodex.mcp.contract.McpManagedServerState
 import io.github.stream29.kodex.mcp.contract.McpTool
-import io.github.stream29.kodex.mcp.contract.isMountableMcpServerName
 import io.github.stream29.kodex.openai.CallToolResult
 import io.ktor.http.HttpStatusCode
 import kotlin.time.Duration
@@ -37,7 +37,7 @@ private suspend fun CliResourceBackend.currentMcpServers(): List<McpManagedServe
 }
 
 internal suspend fun CliResourceBackend.discoverCliMcpCommands(): List<DynamicMcpCommand> = currentMcpServers().asSequence()
-    .filter { isMountableMcpServerName(it.serverName) }
+    .filter { isDynamicCandidate(it.serverName) }
     .map { DynamicMcpCommand(it.serverName, it.toolListSummary()) }
     .toList()
 

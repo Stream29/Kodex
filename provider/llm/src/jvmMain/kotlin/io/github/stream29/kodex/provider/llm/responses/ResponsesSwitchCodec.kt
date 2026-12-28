@@ -2,15 +2,27 @@ package io.github.stream29.kodex.provider.llm.responses
 
 import io.github.stream29.kodex.agentcontext.prefix.contract.ContextScanRejected
 import io.github.stream29.kodex.agentcontext.prefix.render.renderBuiltIn
-import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
-import io.github.stream29.kodex.provider.llm.*
 import io.github.stream29.kodex.agentstate.contract.ProviderExecutionTarget
 import io.github.stream29.kodex.agentstate.contract.ProviderUnavailableException
 import io.github.stream29.kodex.agentstate.contract.ResponsesCompactionMode
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
 import io.github.stream29.kodex.openai.*
+import io.github.stream29.kodex.provider.llm.*
 
 internal class SwitchTargetUnsupportedException(message: String) : IllegalArgumentException(message)
+
+internal val Recorded<LlmConfig.Responses, FixedLegacyResponses>.providerId: String
+    get() = when (this) {
+        is Recorded.Current -> value.providerId
+        is Recorded.Legacy -> value.providerId
+    }
+
+internal val Recorded<LlmConfig.Responses, FixedLegacyResponses>.model: OpenAiModelId
+    get() = when (this) {
+        is Recorded.Current -> value.model
+        is Recorded.Legacy -> value.model
+    }
 
 internal data class ResponsesRequestInput(
     val instructions: String,
@@ -22,7 +34,8 @@ internal data class ResponsesRequestInput(
 
 /** Provenance-aware Responses binding derived from one live catalog snapshot. */
 internal class ResponsesBinding(
-    val config: AgentProviderConfig.Responses,
+    val config: LlmConfig.Responses,
+    val recordedConfig: Recorded<LlmConfig.Responses, FixedLegacyResponses>,
     val executionTarget: ProviderExecutionTarget,
     val rowSource: ModelCatalogRowSource,
     val effectiveWindow: Long?,
@@ -36,6 +49,7 @@ internal class ResponsesBinding(
 
     fun requireSame(actual: ResponsesBinding) {
         if (actual.config != config ||
+            actual.recordedConfig != recordedConfig ||
             actual.providerId != providerId ||
             actual.executionTarget.catalogIdentity !== executionTarget.catalogIdentity ||
             actual.rowSource != rowSource ||
@@ -43,7 +57,8 @@ internal class ResponsesBinding(
             actual.target != target ||
             actual.compactionMode != compactionMode ||
             actual.effectiveWindow != effectiveWindow ||
-            actual.threshold != threshold
+            actual.threshold != threshold ||
+            actual.supportsImage != supportsImage
         ) {
             throw ProviderUnavailableException(
                 config.providerId,
@@ -53,37 +68,85 @@ internal class ResponsesBinding(
     }
 }
 
+private fun OpenAiResponsesProtocol.isCodexFamily(): Boolean =
+    this == OpenAiResponsesProtocol.ChatGptOAuth || this == OpenAiResponsesProtocol.CodexApi
+
+private fun resolveResponsesConfigOrError(
+    recorded: Recorded<LlmConfig.Responses, FixedLegacyResponses>,
+    protocol: OpenAiResponsesProtocol,
+    row: CatalogModelRow,
+): Pair<LlmConfig.Responses?, String?> {
+    val providerId = recorded.providerId
+    val efforts = row.model.availableReasoningEfforts(protocol, row.source)
+    return when (recorded) {
+        is Recorded.Current -> when (val value = recorded.value) {
+            is LlmConfig.Codex -> when {
+                !protocol.isCodexFamily() ->
+                    null to "Codex configuration does not match protocol '$protocol' for provider '$providerId'."
+                value.effort !in efforts ||
+                    (value.tier != null && value.tier !in row.model.availableServiceTiers(protocol, row.source)) ->
+                    null to "The selected model, reasoning effort, or service tier is unavailable for provider '$providerId'."
+                else -> value to null
+            }
+            is LlmConfig.DeepSeek -> when {
+                protocol != OpenAiResponsesProtocol.DeepSeekResponses ->
+                    null to "DeepSeek configuration does not match protocol '$protocol' for provider '$providerId'."
+                value.effort !in efforts ->
+                    null to "The selected model or reasoning effort is unavailable for provider '$providerId'."
+                else -> value to null
+            }
+        }
+        is Recorded.Legacy -> {
+            val legacy = recorded.value
+            val normalized = protocol.normalizeEffort(legacy.effort) as? ReasoningEffort.Known
+                ?: return null to "The legacy reasoning effort is unavailable for provider '$providerId'."
+            when {
+                protocol.isCodexFamily() -> when {
+                    normalized !in efforts ||
+                        (legacy.tier != null && legacy.tier !in row.model.availableServiceTiers(protocol, row.source)) ->
+                        null to "The selected model, reasoning effort, or service tier is unavailable for provider '$providerId'."
+                    else -> LlmConfig.Codex(legacy.providerId, legacy.model, normalized, legacy.tier) to null
+                }
+                protocol == OpenAiResponsesProtocol.DeepSeekResponses -> when {
+                    legacy.tier != null ->
+                        null to "Legacy service tier is not supported on DeepSeek provider '$providerId'."
+                    normalized !in efforts ->
+                        null to "The selected model or reasoning effort is unavailable for provider '$providerId'."
+                    else -> LlmConfig.DeepSeek(legacy.providerId, legacy.model, normalized) to null
+                }
+                else -> null to "Unsupported protocol '$protocol' for provider '$providerId'."
+            }
+        }
+    }
+}
+
 internal fun tryResolveResponsesBinding(
     settings: KodexAgentSettings,
     resolved: ProviderExecutionTarget?,
     requireImage: Boolean = false,
 ): ResponsesBinding? {
-    val config = (settings.runner as AgentRunnerSettings.Responses).providerConfig
+    val recorded = (settings.runner as AgentRunnerSettings.Responses).providerConfig
     val target = resolved?.takeIf {
-        it.providerId == config.providerId &&
+        it.providerId == recorded.providerId &&
             it.catalogIdentity != null &&
             it.protocol != OpenAiResponsesProtocol.Unknown
     } ?: return null
     val protocol = target.protocol
-    val row = target.catalogRow(config.model) ?: return null
+    val row = target.catalogRow(recorded.model) ?: return null
     if (!row.model.isResponsesEligible(protocol, row.source, requireImage = requireImage) ||
         (requireImage && !row.model.supportsImageInput(row.source))
     ) {
         return null
     }
-    val normalizedEffort = protocol.normalizeEffort(config.reasoningEffort)
-    if (normalizedEffort !is ReasoningEffort.Known ||
-        normalizedEffort !in row.model.availableReasoningEfforts(protocol, row.source) ||
-        config.serviceTier !in row.model.availableServiceTiers(protocol, row.source)
-    ) {
-        return null
-    }
+    val (config, _) = resolveResponsesConfigOrError(recorded, protocol, row)
+    if (config == null) return null
     return ResponsesBinding(
         config = config,
+        recordedConfig = recorded,
         executionTarget = target,
         rowSource = row.source,
         effectiveWindow = row.model.effectiveContextWindow()?.takeIf { it > 0L },
-        threshold = row.model.compactionThreshold(settings.autoCompactionTokenLimit),
+        threshold = row.model.compactionThreshold(),
         supportsImage = row.model.supportsImageInput(row.source),
     )
 }
@@ -93,48 +156,45 @@ internal fun resolveResponsesBinding(
     resolved: ProviderExecutionTarget?,
     requireImage: Boolean = false,
 ): ResponsesBinding {
-    val config = (settings.runner as AgentRunnerSettings.Responses).providerConfig
+    val recorded = (settings.runner as AgentRunnerSettings.Responses).providerConfig
+    val providerId = recorded.providerId
+    val model = recorded.model
     val target = resolved?.takeIf {
-        it.providerId == config.providerId &&
+        it.providerId == providerId &&
             it.catalogIdentity != null &&
             it.protocol != OpenAiResponsesProtocol.Unknown
-    } ?: throw ProviderUnavailableException(config.providerId)
+    } ?: throw ProviderUnavailableException(providerId)
     val protocol = target.protocol
-    val row = target.catalogRow(config.model) ?: throw ProviderUnavailableException(
-        config.providerId,
-        "Model '${config.model.value}' is unavailable for provider '${config.providerId}'. Refresh the catalog or select another model.",
+    val row = target.catalogRow(model) ?: throw ProviderUnavailableException(
+        providerId,
+        "Model '${model.value}' is unavailable for provider '$providerId'. Refresh the catalog or select another model.",
     )
     if (!row.model.isResponsesEligible(protocol, row.source, requireImage = requireImage) ||
         (requireImage && !row.model.supportsImageInput(row.source))
     ) {
         val detail = when {
             !row.model.isApiSupported(protocol, row.source) ->
-                "Model '${config.model.value}' is not supported in the API for provider '${config.providerId}'."
+                "Model '${model.value}' is not supported in the API for provider '$providerId'."
             !row.model.supportsTextInput(row.source) ->
-                "Model '${config.model.value}' does not support text input for provider '${config.providerId}'."
+                "Model '${model.value}' does not support text input for provider '$providerId'."
             requireImage && !row.model.supportsImageInput(row.source) ->
-                "Model '${config.model.value}' does not support image input for provider '${config.providerId}'."
+                "Model '${model.value}' does not support image input for provider '$providerId'."
             else ->
-                "Model '${config.model.value}' is not eligible for Responses execution on provider '${config.providerId}'."
+                "Model '${model.value}' is not eligible for Responses execution on provider '$providerId'."
         }
-        throw ProviderUnavailableException(config.providerId, detail)
+        throw ProviderUnavailableException(providerId, detail)
     }
-    val normalizedEffort = protocol.normalizeEffort(config.reasoningEffort)
-    if (normalizedEffort !is ReasoningEffort.Known ||
-        normalizedEffort !in row.model.availableReasoningEfforts(protocol, row.source) ||
-        config.serviceTier !in row.model.availableServiceTiers(protocol, row.source)
-    ) {
-        throw ProviderUnavailableException(
-            config.providerId,
-            "The selected model, reasoning effort, or service tier is unavailable for provider '${config.providerId}'.",
-        )
+    val (config, error) = resolveResponsesConfigOrError(recorded, protocol, row)
+    if (config == null) {
+        throw ProviderUnavailableException(providerId, checkNotNull(error))
     }
     return ResponsesBinding(
         config = config,
+        recordedConfig = recorded,
         executionTarget = target,
         rowSource = row.source,
         effectiveWindow = row.model.effectiveContextWindow()?.takeIf { it > 0L },
-        threshold = row.model.compactionThreshold(settings.autoCompactionTokenLimit),
+        threshold = row.model.compactionThreshold(),
         supportsImage = row.model.supportsImageInput(row.source),
     )
 }
@@ -175,7 +235,7 @@ internal suspend fun projectResponsesRequestInput(
 }
 
 internal class ResponsesSwitchCodec(
-    private val contextBudgetTokens: (AgentProviderConfig.Responses, Long?) -> Long? = { _, _ -> null },
+    private val contextBudgetTokens: (LlmConfig.Responses) -> Long? = { null },
     private val tools: List<ToolSpec>,
     private val protocol: OpenAiResponsesProtocol,
     private val providerResolver: (suspend (String) -> ProviderExecutionTarget?)? = null,
@@ -192,23 +252,29 @@ internal class ResponsesSwitchCodec(
         frozen: FrozenSwitchWindow,
     ): SwitchCodec {
         val targetRunner = target.runner as? AgentRunnerSettings.Responses ?: return this
-        val targetConfig = targetRunner.providerConfig
+        val targetConfig = when (val recorded = targetRunner.providerConfig) {
+            is Recorded.Current -> recorded.value
+            is Recorded.Legacy -> throw SwitchTargetUnsupportedException(
+                "Legacy Responses configuration cannot be used as a switch target.",
+            )
+        }
         val resolver = providerResolver ?: throw ProviderUnavailableException(targetConfig.providerId)
         val resolvedTarget = resolver(targetConfig.providerId)
         // Never veto a pure-text target based on old history images; check candidate content instead.
         val binding = resolveResponsesBinding(target, resolvedTarget, requireImage = false)
         val resolvedProtocol = binding.protocol
-        val resolvedBudget = binding.threshold.takeUnless { binding.compactionMode == ResponsesCompactionMode.Disabled }
         if (!resolvedProtocol.policy.supports(targetRunner, tools)) {
             throw SwitchTargetUnsupportedException("Unsupported DeepSeek request options or tools.")
         }
-        val sourceConfig = (source.runner as? AgentRunnerSettings.Responses)?.providerConfig
-        val allowOpaque = sourceConfig != null &&
+        val sourceConfig = ((source.runner as? AgentRunnerSettings.Responses)?.providerConfig as? Recorded.Current)?.value
+        val allowSuffixOpaque = resolvedProtocol.policy.nativeCompaction &&
+            sourceConfig is LlmConfig.Codex &&
+            targetConfig is LlmConfig.Codex &&
             sourceConfig.providerId == targetConfig.providerId &&
             sourceConfig.model == targetConfig.model &&
-            source.cwd == target.cwd &&
-            resolvedProtocol.policy === io.github.stream29.kodex.provider.llm.openai.OpenAiResponses
-        val epoch = frozen.frontier.revertClock
+            source.cwd == target.cwd
+        val effectiveInvalidThrough = maxHistoryPosition(source.privateInvalidThrough, target.privateInvalidThrough)
+        val revertClock = frozen.frontier.revertClock
         val agent = frozen.storage.agentId
         val boundary = frozen.handoffThrough
         val pointer = pureHandoffCheckpoint(boundary)
@@ -224,90 +290,99 @@ internal class ResponsesSwitchCodec(
 
         val allowImages = binding.supportsImage
         val capacity = binding.effectiveWindow
-        val deepSeek = !resolvedProtocol.policy.nativeCompaction
+        val modelWindow = frozen.window
+        val evidence = modelWindow.responsesSlots(frozen.settled)
+        val sampling = modelWindow.samplingEvidence()
 
-        val (plan, finalRequiresImage) = if (!prefixAvailable) {
-            SwitchWindowPlan(
+        val (plan, finalRequiresImage) = when {
+            !prefixAvailable -> SwitchWindowPlan(
                 mode = SwitchWindowMode.ReplaceWindow,
                 boundary = boundary,
-                checkpoint = pointer,
+                checkpoint = null,
                 progressEvidence = SwitchProgressEvidence.Unknown("Workspace prefix is temporarily unavailable."),
             ) to false
-        } else {
-            val replay = ResponsesWindow(target, resolvedProtocol, renderedPrefix, tools, agent, epoch.value, allowOpaque)
-            val originalSlots = try {
-                frozen.storage.responsesSlots(frozen.rows, epoch, frozen.through, frozen.settled, deepSeek, selecting = false)
-            } catch (failure: ReplayProjectionFailure) {
-                if (failure.position < 0) throw SwitchTargetUnsupportedException(failure.message.orEmpty())
-                null
-            }
-            if (originalSlots == null) {
-                SwitchWindowPlan(
-                    mode = SwitchWindowMode.ReplaceWindow,
-                    boundary = boundary,
-                    checkpoint = pointer,
-                    progressEvidence = SwitchProgressEvidence.Unknown("Previous window could not be expanded."),
-                ) to false
-            } else {
+            evidence.ambiguous -> SwitchWindowPlan(
+                mode = SwitchWindowMode.ReplaceWindow,
+                boundary = boundary,
+                checkpoint = null,
+                progressEvidence = SwitchProgressEvidence.Unknown("Previous checkpoint boundary is ambiguous."),
+            ) to false
+            else -> {
+                val replay = ResponsesWindow(
+                    settings = target,
+                    config = targetConfig,
+                    protocol = resolvedProtocol,
+                    prefix = renderedPrefix,
+                    tools = tools,
+                    agent = agent,
+                    epoch = revertClock.value,
+                    checkpointPosition = modelWindow.checkpoint?.position,
+                    privateInvalidThrough = effectiveInvalidThrough,
+                    writeNewFormat = false,
+                    allowSuffixOpaque = allowSuffixOpaque,
+                    privateBindingGeneration = null,
+                )
                 val fastInput = try {
-                    replay.project(originalSlots)
+                    replay.project(evidence)
                 } catch (failure: ReplayProjectionFailure) {
                     if (failure.position < 0) throw SwitchTargetUnsupportedException(failure.message.orEmpty())
                     null
                 }
-                val fastRequiresImage = fastInput?.containsImageInput() == true || originalSlots.containsImageSlotInput()
+                val fastRequiresImage = fastInput?.containsImageInput() == true || evidence.containsImageInput()
                 val fastCost = fastInput?.cost(resolvedProtocol)
+                // Switches never re-cut on soft thresholds; replay when full projection fits hard capacity.
                 val fastFits = fastInput != null &&
                     (allowImages || !fastRequiresImage) &&
-                    (capacity == null || (fastCost != null && fastCost <= capacity)) &&
-                    (resolvedBudget == null || (fastCost != null && fastCost < resolvedBudget))
-                if (fastFits) {
-                    SwitchWindowPlan(
+                    (capacity == null || (fastCost != null && fastCost <= capacity))
+                when {
+                    fastFits -> SwitchWindowPlan(
                         mode = SwitchWindowMode.ReplayWindow,
                         boundary = boundary,
                         checkpoint = null,
                         progressEvidence = SwitchProgressEvidence.Progressable("Full window replay passed strict checks."),
                     ) to fastRequiresImage
-                } else {
-                    val selectingSlots = try {
-                        frozen.storage.responsesSlots(frozen.rows, epoch, frozen.through, frozen.settled, deepSeek, selecting = true)
-                    } catch (failure: ReplayProjectionFailure) {
-                        if (failure.position < 0) throw SwitchTargetUnsupportedException(failure.message.orEmpty())
-                        null
-                    }
-                    if (selectingSlots == null) {
-                        SwitchWindowPlan(
-                            mode = SwitchWindowMode.ReplaceWindow,
-                            boundary = boundary,
-                            checkpoint = pointer,
-                            progressEvidence = SwitchProgressEvidence.Unknown("Previous window could not be expanded."),
-                        ) to false
-                    } else {
+                    sampling.blocksCompaction -> SwitchWindowPlan(
+                        mode = SwitchWindowMode.ReplaceWindow,
+                        boundary = boundary,
+                        checkpoint = null,
+                        progressEvidence = SwitchProgressEvidence.Blocked(
+                            "Unconfirmed dispatch or active retry budget blocks checkpoint replacement.",
+                        ),
+                    ) to false
+                    else -> {
                         val chosen = try {
-                            replay.selectForSwitch(
-                                slots = selectingSlots,
+                            replay.select(
+                                evidence = evidence,
                                 pointer = pointer,
-                                limit = resolvedBudget,
+                                limit = null,
+                                cause = HandoffCause.Soft,
                                 capacity = capacity,
                                 allowImages = allowImages,
-                                prefixAvailable = true,
-                                resume = frozen.resume,
+                                blocksCompaction = false,
                             )
                         } catch (failure: ReplayProjectionFailure) {
                             if (failure.position < 0) throw SwitchTargetUnsupportedException(failure.message.orEmpty())
+                            null
+                        }
+                        if (chosen == null) {
                             SwitchWindowPlan(
                                 mode = SwitchWindowMode.ReplaceWindow,
                                 boundary = boundary,
-                                checkpoint = pointer,
-                                progressEvidence = SwitchProgressEvidence.Unknown(failure.message ?: "Unreadable window."),
-                            )
+                                checkpoint = null,
+                                progressEvidence = SwitchProgressEvidence.Blocked(
+                                    "No legal checkpoint preserves active work within target constraints.",
+                                ),
+                            ) to false
+                        } else {
+                            SwitchWindowPlan(
+                                mode = SwitchWindowMode.ReplaceWindow,
+                                boundary = boundary,
+                                checkpoint = chosen,
+                                progressEvidence = SwitchProgressEvidence.Progressable(
+                                    "Local checkpoint preserved active work within target constraints.",
+                                ),
+                            ) to chosen.containsImageInput()
                         }
-                        val chosenRequiresImage = when (chosen.mode) {
-                            SwitchWindowMode.ReplayWindow -> fastRequiresImage
-                            SwitchWindowMode.ReplaceWindow -> chosen.checkpoint?.containsImageInput() == true
-                            SwitchWindowMode.ReuseContinuation -> false
-                        }
-                        chosen to chosenRequiresImage
                     }
                 }
             }
@@ -343,9 +418,13 @@ internal class ResponsesSwitchCodec(
     }
 
     override fun replacement(
-        window: List<AgentCommit>, through: HistoryPosition, target: KodexAgentSettings,
+        window: List<AgentCommit>,
+        through: HistoryPosition,
+        target: KodexAgentSettings,
         retainedItems: List<CompactionRetainedItem>,
-    ): CompactionPoint? = if (prepared) checkNotNull(preparedPlan).checkpoint else super.replacement(window, through, target, retainedItems)
+    ): CompactionPoint? =
+        if (prepared) checkNotNull(preparedPlan).checkpoint
+        else super.replacement(window, through, target, retainedItems)
 
     override fun preparedPlanOrNull(): SwitchWindowPlan? = if (prepared) checkNotNull(preparedPlan) else null
 
@@ -358,10 +437,11 @@ internal class ResponsesSwitchCodec(
     override fun canReplay(window: List<AgentCommit>, target: KodexAgentSettings): Boolean {
         if (prepared) return checkNotNull(preparedPlan).mode == SwitchWindowMode.ReplayWindow
         val runner = target.runner as? AgentRunnerSettings.Responses ?: return false
-        if (window.hasUnreplayableRecord()) return false
-        val limit = contextBudgetTokens(runner.providerConfig, target.autoCompactionTokenLimit) ?: target.autoCompactionTokenLimit
+        val config = (runner.providerConfig as? Recorded.Current)?.value ?: return false
+        if (window.hasUnreplayableRecord(allowOpaquePrivateHistory = false)) return false
+        val limit = contextBudgetTokens(config)
         return try {
-            val items = projectResponsesHistory(window, runner.providerConfig.model, protocol, agentId)
+            val items = projectResponsesHistory(window, config.model, protocol, agentId)
             limit == null || ResponsesRequestInput(target.instructions, items, tools).cost(protocol) < limit
         } catch (_: ReplayProjectionFailure) {
             false

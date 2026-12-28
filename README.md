@@ -2,6 +2,8 @@
 
 Kotlin Multiplatform implementation for Codex.
 
+> Candidate status: this documentation reflects an undeployed local candidate (`version.txt`: `0.21.2`, pending same-version bump before cutover; PostgreSQL schema `v32` via offline `v29 → v30 → v31 → v32` for email verification & SMTP, SQL query model `v4`). When neither `--smtp-config` nor `KODEX_SMTP_CONFIG` is configured on API/All, email verification is explicitly disabled (`EMAIL_VERIFICATION_DISABLED` / `409`); bootstrap tenants and the first Owner via email-less `user init`. R6 new compaction window format writing (`window_state`) is not authorized or enabled (`writeWindowState = false`). No production rollout or production verification conclusions apply. See [deployment and offline migration](app/cloud-backend/README.md) and [v31 → v32 migration guide](scripts/maintenance/v31-to-v32.md) for backend runbook details.
+
 [UI showcase](https://stream29.github.io/KodexDocs/)
 
 ## Try It
@@ -13,8 +15,8 @@ Give your coding agent this prompt:
 ## Command-line entry points
 
 - `kodex tui` opens the terminal interface and offers sign-in if credentials are missing or rejected. For the graphical interface, open your `kodex-cloud-backend` URL directly in a browser.
-- `kodex config login --backend-url <url>` uses browser approval, a hidden password prompt (`--password`), or a regular password file (`--file <path>` with `--username`) and saves the client token to unified `~/.kodex/auth.yml` (`0600`, shared across CLI and TUI). `--token` still accepts a preissued credential. `kodex config status` reports the effective configuration without printing tokens; `kodex config logout` clears the client token (deleting `auth.yml` when no daemon section is present).
-- `kodex daemon register --backend-url <url> --env-id <id> --name <name>` (or `kodex daemon enroll` via `/connect.sh`) saves the `daemon` section (and for `enroll`, its paired 1:1 `client_token`) into `~/.kodex/auth.yml` (`0600`). `kodex daemon run` connects the outbound local execution daemon to `kodex-cloud-backend`.
+- `kodex config login --backend-url <url>` uses browser approval, a hidden password prompt (`--login <USERNAME_OR_EMAIL> --password`), or a regular password file (`--login <USERNAME_OR_EMAIL> --file <path>`) and saves the client token to unified `~/.kodex/auth.yml` (`0600`, shared across CLI and TUI). `--token` accepts a preissued credential and cannot be combined with `--login`, `--password`, or `--file`. `kodex config status` reports the effective configuration (`display_name`, `username`, `tenant_name`, `role`) without printing tokens or internal UUIDs; `kodex config logout` clears the client token (deleting `auth.yml` when no daemon section is present).
+- `kodex daemon register --backend-url <url> --env-id <id> --name <name>` (supporting the same `--login`/`--password`/`--file` or `--token` options) or `kodex daemon enroll` (redeeming a single-use `--token`, with optional `--scope`) saves the `daemon` section (and for `enroll`, its paired 1:1 `client_token`) into `~/.kodex/auth.yml` (`0600`). `kodex daemon run` connects the outbound local execution daemon to `kodex-cloud-backend`.
 - `kodex --help` shows the command tree.
 
 The next release changes the terminal entry point: update scripts and aliases from
@@ -83,12 +85,13 @@ back blindly: verify the name or use `:path:` to stay on the same environment.
 root Sessions; filter by `--parent ID`, repeatable/comma-separated `--types` from
 `Subagent`, `Root.Active`, `Root.Scheduled`, `Root.Archived`, `--offset`, and `--limit`).
 `agent read --agent ID` reads whole commit groups in ascending `(commit_index, ordinal)`
-order with optional `--types`, `[--from, --to]`, `--first`/`--last`, and `--expected-epoch`
-(re-check `agent status` on `revert_clock_mismatch`). `agent rename --agent ID --name TEXT`
+order with optional `--types`, `[--from, --to]`, and `--first`/`--last` (each call reads
+independently against the current `revert_clock`; consecutive pages may observe different
+clocks). `agent rename --agent ID --name TEXT`
 renames any root Agent or subagent immediately without affecting execution, while
 `session rename --agent ROOT_ID --name TEXT` remains root-only.
 
-`session list` returns root Session summaries in `result.sessions[]` (without
+`session list` returns root Session summaries in `result.items[]` (without
 `session_type` or `state`); pass a session's `root_agent_id` to
 `kodex agent status --agent ID` to read `result.session_type` and `result.state` for
 catalog role and execution progress. `agent list` also includes `session_type` and
@@ -104,11 +107,21 @@ history into a new independent Session. The JSON result contains the new
 `session fork` in a script, pass the source Agent ID to `--agent`, not the old
 `--session` value. There is no `session fork` alias.
 
-Successful calls print `{"ok":true,"result":...}`. Execution failures return a
-nonzero exit code and one JSON error on stdout. If the result is `unknown`, check
-what happened before retrying. `session delete --agent ID` is permanent and
-does not ask for confirmation. Run `kodex session --help` and `kodex agent --help`
-for the full argument lists.
+Remote CLI commands are classified by deliverable (`X-Kodex-Cli-Result: operation` or `raw`):
+
+- Operation (single JSON envelope on stdout): `session`, `agent` (including `config get/set` and all `sql` modes), `environment`, `schedule`, `script` (`list/refresh/add/update/remove`, `spawn/runs/details/write/kill` in the unreleased Script R1 candidate `3494b467`; currently released builds still expose `shell` and `terminal`), `acp`, static `mcp`, `provider`, `settings`, `hook`, and `ask create` (without `--wait`), `ask get`, `ask list`, `ask answer`.
+- Content (raw text or empty output): single `script read` (released builds: `terminal read`), `tool list`, `search`, `image`; local `launcher status/update/clean`, `daemon register`, default `daemon status`, non-foreground `daemon enroll`.
+- Native result (direct protocol payload, no envelope): `ask create --wait`, `ask wait`, `event await`, dynamic MCP (`CallToolResult` / `isError`); local `config login/status/logout`, `daemon status --json`.
+- Stream or interactive: `script read --follow` (JSON lines; released builds: `terminal read --follow`); local `tui`, `daemon run`, `daemon enroll --foreground`.
+
+Operation responses emit one UTF-8 JSON line with mutually exclusive `result` or `error` (never emitting the opposite branch key or `null`). Empty results use `{}`, and list responses use `result.items` (including `session list`, `script runs`, and `provider list`, which retains `tool_routing` and `default_provider_id`). In the unreleased Script R1 candidate (`3494b467`), `script list/refresh/add/update/remove` return `result.interpreters` and `result.defaultInterpreter` (with `owner` preserved and `spec.type` projected as `built_in` or `custom_script`), while `script spawn/write/details/runs` project `command` to `script`, `shell` to `interpreter`, and `exited_event_id` to `script:<ref>:exited` (retaining `ref`, `lifecycle`, counts, and `output_issue`). `provider models list` retains `result.baseModels`.
+
+```json
+{"ok":true,"result":{"items":[]}}
+{"ok":false,"error":{"code":"already_answered","message":"The question has already been answered.","phase":"answer","outcome":"rejected"}}
+```
+
+`error` always contains `code`, `message`, `phase`, and `outcome` (`rejected`, `failed`, or `unknown`), and omits unset optional `agent_id`, `root_agent_id`, `parent_agent_id`, and non-empty `details[]` (`{"type":...,"data":{...}}`, such as `acp_probe`, `acp_usage`, `mcp_oauth`, `provider_test`, or `sql`). Exit code `0` matches `ok:true` on HTTP 2xx; exit code `1` matches `ok:false` on HTTP 2xx/4xx/5xx (failure bodies are capped at 8 MiB; 2xx `agent read` payloads are not). Syntax and usage errors return raw diagnostics on stderr with exit code `2`. If `outcome` is `unknown`, check what happened before retrying. `session delete --agent ID` is permanent and does not ask for confirmation. Run `kodex session --help` and `kodex agent --help` for the full argument lists.
 
 ### Structured questions
 
@@ -147,19 +160,13 @@ pre-read a clock. A revert before submission or during file reading can
 leave the same question pending, so the answer can apply after that revert.
 
 Web and TUI bind the draft to the displayed form automatically. Their A58
-request still requires `expectedEpoch`. A mismatch (`REVERT_CLOCK_MISMATCH`,
+request still requires `expectedRevertClock`. A mismatch (`REVERT_CLOCK_MISMATCH`,
 409) writes nothing. Review the current form; never transfer an old draft
 automatically.
 
-Programs that require the version they read must verify the same backend,
-asking Agent, full ID, pending entry and draft. Automatically pass that
-entry's original `revert_clock` from asynchronous `create`, `list` or `get`
-as `--expected-revert-clock` (a nonnegative signed 64-bit integer, including
-zero; avoid floating point). Never put clocks in the form. Freeze the JSON
-or keep the checked file unchanged through the read. Stop on missing or
-mixed data, changed binding or `revert_clock_mismatch` (exit 1, no write).
-Never substitute a notification, settlement or freshly queried clock, or
-retry without the condition.
+CLI commands (`agent read`, `agent revert`, and `ask answer`) never take a
+clock flag; `--expected-epoch` and `--expected-revert-clock` are rejected as
+unknown options (exit 2) before any business call.
 
 #### Delivery and recovery
 
@@ -198,7 +205,7 @@ switch formats. Only the following structural fields change, never user keys:
 
 | Location | Previous | Current |
 | --- | --- | --- |
-| `ask answer` condition | required `--expected-epoch` | optional `--expected-revert-clock` |
+| `ask answer` condition | required `--expected-epoch` | removed (binds under the write lock) |
 | Async `create`, `get`, each `list` entry, `answer` result's `entry` | `expected_epoch` | `revert_clock` |
 | Entry's `answer` object | `resolved_epoch` | `resolved_revert_clock` |
 | Successful `answer` result, outside `entry` | `expected_epoch` | `resolved_revert_clock` |
@@ -210,28 +217,43 @@ The receipt reports the actual write clock. Later reads can show a newer
 answered legacy or forked entry without a settlement clock, the clock is
 omitted and the event ID is null. Wait payloads retain the local question ID.
 
-Raw snapshots, child notices and observed events retain `resolved_epoch`,
-`expected_epoch` and `epoch` respectively, including in `agent read` and SQL.
-`agent read` and `agent revert` keep `--expected-epoch`. Newly completed
-built-in waits save the new output even for old events. Replay preserves
-saved results. History readers must support both formats per record, even
-after fork or rollback. Never decode wait output as a raw event.
+Raw snapshots (`Snapshot.AskUser.entries[].answer`), child notices
+(`IndexEvent.Steer.SubagentAsk`) and observed `ask_answered` events use
+`resolved_revert_clock`, `child_revert_clock` and `resolved_revert_clock`
+respectively, including in `agent read` and SQL query model v4
+(`$.child_revert_clock`). Historical read-only
+`AwaitEventInput`/`AwaitEventTrigger.AgentStopped` records retain
+`(expected_)cache_nonce`.
+`agent read`, `agent revert` and `ask answer` reject `--expected-epoch` and
+`--expected-revert-clock` as unknown options (exit 2) before any business call.
+Each CLI invocation binds independently on the server. Never decode wait output
+as a raw event.
 
-1. Inventory scripts, strict readers, saved prompts and long waits. Prepare
-   readers for either shape at each location, rejecting mixed keys within
-   one payload. Stop incompatible consumers and drain or isolate in-flight
-   calls. Recompile Kotlin consumers against the renamed APIs.
+1. Inventory scripts, strict readers, saved prompts and long waits. Stop
+   incompatible consumers, drain in-flight calls and outbox deliveries, and
+   run the offline `v29 → v30 → v31 → v32` migrations before enabling the new release (no dual-read or
+   dual-write, no mixed old/new versions; see [v31 → v32 migration guide](scripts/maintenance/v31-to-v32.md)). Recompile Kotlin consumers against the renamed APIs.
 2. Switch backend, runtime, help and instructions together. Verify every
    instance before enabling new calls. Previously delivered text stays stale.
-   Old, repeated or mixed answer options fail before writing (exit 2).
-   Check the question first; for a guarded call change only the option name,
-   keeping the original verified value.
-3. To roll back, stop new calls and restore consumers and services together.
-   Old servers require the old option for both roles; do not fetch a clock
-   to replay an unguarded call. Retire dual reading only for live responses
-   after old servers and the rollback window are gone.
+   `--expected-epoch`, `--expected-revert-clock`, repeated or mixed answer options
+   fail before writing (exit 2). Remove clock flags from CLI callers; RPC and
+   UI callers keep their versioned requests.
+3. Before writes resume, roll back consumers, services and data together to
+   the matching pre-cutover snapshot; old servers require the old option for
+   both roles, so do not fetch a clock to replay an unguarded call. After
+   writes resume, fix forward instead of downgrading.
 
-### Switching ACP clients and Responses providers
+#### Upgrading Script integrations (`3494b467` candidate, unreleased)
+
+In the local Script R1 candidate (`3494b467`, `version.txt`: `0.21.2`, PG schema `v32`, not yet released or fully verified end-to-end), `kodex shell` and `kodex terminal` merge into `kodex script` (`list`, `refresh`, `add`, `update`, `remove`, `spawn`, `runs`, `details`, `read`, `write`, `kill`; `--interpreter` replaces `--shell`, `runs` replaces `terminal list`, `SCRIPT` replaces `COMMAND`), and the model tool becomes `spawn_script(script, name, timeout, notify_on_exit?, workdir?, interpreter?, max_output_tokens?)` (`interpreter` remains optional in `3494b467`).
+
+- Retired commands and MCP names: `shell` and `terminal` are kept in `retiredCliTopLevelNames` (exit code `2`, usage diagnostic pointing to `kodex script`, no execution aliases, omitted from normal help and `tool list`). `cliReservedTopLevelNames` reserves active names plus `shell` and `terminal` against new or renamed MCP servers; existing `script`, `shell`, or `terminal` MCP entries remain inspectable, renamable, and deletable, are never mounted dynamically, and report `reserved_name_conflict` in `kodex mcp list`/`status`. Notify owners before cutover; do not auto-rewrite configs.
+- Unchanged contracts: HTTP routes `G67`/`G70`/`G71` and `G110`/`G111`/`G112`/`G114` (IDs, URLs, DTO wire names, error codes), Daemon control frames, CLI follow cursors, `cloud_environment_shells`, Redis keys, internal `terminal:<ref>:exited` ledger keys, and raw `agent read`/`agent sql` stored names do not change. Known stale wording: `tool/spawn-terminal/src/commonMain/kotlin/io/github/stream29/kodex/tool/spawnterminal/SpawnTerminalSchemas.kt:7` still references `<shells>` and `kodex shell list` and should be updated before merge.
+- Cutover: prepare matching artifacts, previous binaries, and the caller list; stop new dispatch; drain old processes, prepare tickets, readers, and pending exit deliveries (pause if draining cannot finish; never kill long-lived jobs or clear events). Switch backend, Daemon, CLI, and UI together without mixing versions, and verify protocol mismatch `426` and Daemon `agent_hello` `UNSUPPORTED_PROTOCOL` rejection. Old ACP hot connections do not resend static prompts: after draining old connections, resume via `DaemonAcpOwner.resume` with the original external ID and verify the system prompt or first fallback (clients with prompt injection disabled must be synced by their owners). Never clear history, blindly open new sessions, or replay old commands.
+- Rollback: if cutover fails before switching, keep the previous release. After switching, freeze dispatch, resolve unknown receipts, and drain in-flight work; roll back the whole set only on the same storage baseline when the previous binaries can read newly written rows and callers/context can revert together. Otherwise stop writes and fix forward without downgrading the database or replaying commands.
+- Caller inventory (for owners to migrate; do not modify unapproved external state): BuildKodex `.agents/skills/observe-kodex/scripts/collect.py:2717` (still calls `kodex terminal spawn`; migrate to `kodex script spawn`, keeping `ref`, inner exit code, and no-restart on lost receipts), external readers `#6168` (`#6168:73:1`), `#3788` (`#3788:14003:1`), callers of `~/.agents/skills/kanban-planner/watch_discussion.py`, plus uninventoried external scripts, schedule templates, armed readers, saved prompts, ACP clients, and reserved-name MCP configs.
+
+### Switching ACP clients and model providers
 
 You can delete a client or provider even if a root Agent, an archived Session
 or a subagent still references it. Deletion preserves the original ID in the
@@ -247,10 +269,45 @@ kodex acp client list
 kodex agent config set --agent 12 --acp-client "$CLIENT_ID" --resume false
 ```
 
-For Responses, use `kodex provider list` and `kodex agent config set --help`
-to choose a provider and model. A configuration receipt confirms acceptance;
-check the effective configuration before resuming. Both runners use
-`kodex agent submit`, `kodex agent status` and `kodex agent stop`.
+Each switch replaces the entire model selection. For ACP, pass one
+`--acp-config key=value` for each override you want to keep. Omitting all
+overrides selects the client's defaults.
+
+For a provider, choose a model and supported options from its catalog. For
+example, to select a Codex model that supports high reasoning effort:
+
+```sh
+kodex provider list
+kodex provider models list "$PROVIDER_ID"
+kodex agent config set --agent 12 --provider "$PROVIDER_ID" --model "$MODEL" \
+  --reasoning-effort high --resume false
+kodex agent config get --agent 12
+```
+
+Codex and DeepSeek require `--reasoning-effort`. For Gemini, `--reasoning-effort`
+is optional (omit it to use the server default). Only Codex accepts `--service-tier`
+(`priority`, `flex` or `ultrafast`); omit the option for standard routing.
+When a delegated caller's catalog does not contain the target provider ID, pass
+`--llm-kind codex|deepseek|gemini`; protocol is never guessed and the target owner
+revalidates at the safepoint.
+
+`agent config set` returns `agent_id`, `command_id`, and `accepted: true` (HTTP 202),
+confirming that the command was queued rather than applied. Query that command's
+local decision at the Agent's current `revert_clock` (no clock flag is accepted)
+with `--command-id`:
+
+```sh
+kodex agent config get --agent 12 --command-id "$COMMAND_ID"
+```
+
+The command-result response returns `agent_id`, `command_id`, `revert_clock`,
+`status` (`Applied`, `Unchanged`, `Rejected`, or `Unknown`), `compacted`, and
+`blocked` (plus `settings_index` and recorded config fields when present for
+`Applied`/`Unchanged`, or `rejection_code` when present for `Rejected`).
+`Rejected` and `Unknown` never return the latest configuration and must not be
+resubmitted automatically. Without `--command-id`, `kodex agent config get --agent 12`
+returns `runner_kind`, tagged `llm_config`, and ACP runtime fields when applicable.
+All runners use `kodex agent submit`, `kodex agent status` and `kodex agent stop`.
 
 Trying to run with a missing client or provider reports an error identifying
 the missing target. Kodex never silently switches the Agent to another one.
@@ -297,7 +354,7 @@ kodex event await --event agent:12:stopped:7 --timeout 300
 ```
 
 Replace the example ID with an event ID from command output. Agent status returns
-stop event IDs for individual turns; terminal commands return `exited_event_id`;
+stop event IDs for individual turns; `script` commands (released builds: `terminal`) return `exited_event_id` (`script:<ref>:exited` in Script R1 `3494b467`; `kodex event await` also accepts legacy `terminal:<ref>:exited`, rejects passing both forms for the same run, and projects known exit payloads as `script_run_exited` with `run_id`/`script`);
 and Ask receipts return `resolved_event_id`. Repeat `--event` to wait for any one
 of several events. Outside an Agent invocation, omit `--timeout` to wait indefinitely.
 

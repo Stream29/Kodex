@@ -66,6 +66,7 @@ import io.github.stream29.kodex.auth.AuthService
 import io.github.stream29.kodex.auth.AuthTokenStore
 import io.github.stream29.kodex.auth.AuthTransaction
 import io.github.stream29.kodex.auth.BrowserAuthMethod
+import io.github.stream29.kodex.auth.BusinessCredentialKey
 import io.github.stream29.kodex.auth.CloudPasskeyRecord
 import io.github.stream29.kodex.auth.DeviceAuthPoll
 import io.github.stream29.kodex.auth.DeviceAuthRequest
@@ -79,6 +80,7 @@ import io.github.stream29.kodex.auth.PasskeyLoginOptions
 import io.github.stream29.kodex.auth.PasskeyRegistrationOptions
 import io.github.stream29.kodex.auth.PasskeyRelyingParty
 import io.github.stream29.kodex.auth.PasskeyStore
+import io.github.stream29.kodex.auth.PasskeyUserIdentity
 import io.github.stream29.kodex.auth.PasskeyVerifyRequest
 import io.github.stream29.kodex.auth.TrustedProxyAllowlist
 import io.github.stream29.kodex.auth.UserPasswordRecord
@@ -139,7 +141,6 @@ import io.github.stream29.kodex.openai.ResponseItemId
 import io.github.stream29.kodex.openai.ResponsesApiRequest
 import io.github.stream29.kodex.openai.ResponsesStreamEvent
 import io.github.stream29.kodex.openai.ResponsesWsRequest
-import io.github.stream29.kodex.openai.ServiceTier
 import io.github.stream29.kodex.openai.jsoncodec.OpenAiJsonCodec
 import io.github.stream29.kodex.identity.ResourceOwner
 import io.github.stream29.kodex.identity.ResourceScope
@@ -148,6 +149,7 @@ import io.github.stream29.kodex.identity.TenantRole
 import io.github.stream29.kodex.identity.UserContext
 import io.github.stream29.kodex.identity.UserId
 import io.github.stream29.kodex.identity.validUserId
+import io.github.stream29.kodex.rpc.models.LoginIdentity
 import io.github.stream29.kodex.rpc.models.SettingChoice
 import io.github.stream29.kodex.rpc.models.SharedSettingsPatch
 import io.github.stream29.kodex.rpc.models.StreamingContentFrame
@@ -461,7 +463,7 @@ private fun warmupHttpJettySseWs(): Int {
     )
 
     val cursor = StreamingCursor(
-        epoch = RevertClock(1L),
+        revertClock = RevertClock(1L),
         turnClock = TurnClock(2L),
         flowId = "aot-flow-1",
         offset = 0uL,
@@ -683,7 +685,7 @@ private fun warmupSerializationModels(): Int {
     // 5. Shared settings model.
     val settings = SharedSettingsPatch(
         webSearchProvider = SettingChoice.Set("prov-aot-1"),
-        defaultEnvironment = SettingChoice.Set("aot-env-01"),
+        defaultWorkspace = SettingChoice.Set(AgentCwd("aot-env-01", "/aot")),
         sessionTitle = SettingChoice.Unset,
     )
     val encodedSettings = BusinessJson.encode(SharedSettingsPatch.serializer(), settings)
@@ -842,7 +844,6 @@ private fun warmupLlmAndAcpProtocols(): Int {
         ),
         instructions = "AOT warmup instructions",
         reasoning = Reasoning(effort = ReasoningEffort.Medium),
-        serviceTier = ServiceTier.Default,
     )
     val reqJson = OpenAiJsonCodec.encodeToString(ResponsesApiRequest.serializer(), openAiReq)
     check(OpenAiJsonCodec.decodeFromString(ResponsesApiRequest.serializer(), reqJson) == openAiReq)
@@ -1092,10 +1093,12 @@ private fun warmupAuthAndWebAuthn(): Int {
     val loginOpts = checkNotNull(authService.loginOptions(relyingParty))
     val regOpts = checkNotNull(authService.registerOptions(relyingParty, aotUser, "aot-key"))
     check(
-        AotJson.decodeFromString(
-            PasskeyLoginOptions.serializer(),
-            AotJson.encodeToString(PasskeyLoginOptions.serializer(), loginOpts),
-        ) == loginOpts &&
+        regOpts.user.name == AotUsername &&
+            regOpts.user.displayName == AotDisplayName &&
+            AotJson.decodeFromString(
+                PasskeyLoginOptions.serializer(),
+                AotJson.encodeToString(PasskeyLoginOptions.serializer(), loginOpts),
+            ) == loginOpts &&
             AotJson.decodeFromString(
                 PasskeyRegistrationOptions.serializer(),
                 AotJson.encodeToString(PasskeyRegistrationOptions.serializer(), regOpts),
@@ -1250,15 +1253,27 @@ private object AotTraceparentGetter : TextMapGetter<String> {
     override fun get(carrier: String?, key: String): String? = carrier.takeIf { key == "traceparent" }
 }
 
-private val aotUser = UserContext(UserId("aot-owner"), TenantId("aot-tenant"), TenantRole.Owner)
+private const val AotUsername = "aot-owner"
+private const val AotDisplayName = "AOT Owner"
+private val aotUser = UserContext(
+    UserId("00000000-0000-4000-8000-000000000001"),
+    TenantId("00000000-0000-4000-8000-000000000002"),
+    TenantRole.Owner,
+)
 
 private object AotInMemoryUserStore : UserStore, AuthTransaction {
     override val user: UserContext = aotUser
     private val record = UserPasswordRecord(user, AdminPasswordHash.dummyHash)
     override fun read(userId: UserId): UserPasswordRecord? = record.takeIf { userId == user.userId }
+    override fun readByLogin(login: LoginIdentity): UserPasswordRecord? =
+        record.takeIf { login is LoginIdentity.Username && login.value == AotUsername }
     override fun <T> issueIfUnchanged(previous: UserPasswordRecord, issue: AuthTransaction.() -> T): T? =
         if (previous == record) issue() else null
-    override fun resetPassword(expected: UserPasswordRecord, passwordHash: String): Boolean = false
+    override fun resetPassword(
+        expected: UserPasswordRecord,
+        passwordHash: String,
+        browser: BusinessCredentialKey.Browser?,
+    ): Boolean = false
     override fun revokeBrowserSessions(caller: UserContext) = Unit
 }
 
@@ -1280,6 +1295,9 @@ private object AotInMemoryPasskeyStore : PasskeyStore {
     override fun get(id: String): CloudPasskeyRecord? = null
     override fun list(userId: UserId): List<PasskeyInfo> = emptyList()
     override fun delete(userId: UserId, id: String): Boolean = false
+    override fun userIdentity(transaction: AuthTransaction): PasskeyUserIdentity? =
+        PasskeyUserIdentity(username = AotUsername, displayName = AotDisplayName)
+            .takeIf { transaction.user == aotUser }
     override fun insert(
         transaction: AuthTransaction,
         id: String,

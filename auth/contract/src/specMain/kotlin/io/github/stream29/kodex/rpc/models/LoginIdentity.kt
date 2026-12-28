@@ -23,3 +23,11 @@ public expect fun parseLoginIdentity(input: String): LoginIdentity?
  * @throws IllegalArgumentException if a supplied value is not an email address.
  */
 public expect fun parseOptionalEmail(input: String?): LoginIdentity.Email?
+
+/**
+ * Trims outer characters from the locale-independent whitespace table in
+ * `scripts/maintenance/v21-to-v22.sql:77-78`, then rejects empty output, NUL (`\u0000`),
+ * and remaining C0 (`\u0001`–`\u001F`), DEL (`\u007F`), or C1 (`\u0080`–`\u009F`) controls.
+ * Returns null for any invalid display name.
+ */
+public expect fun normalizeDisplayName(raw: String): String?

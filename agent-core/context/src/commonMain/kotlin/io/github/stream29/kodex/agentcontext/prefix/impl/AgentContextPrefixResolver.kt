@@ -77,18 +77,30 @@ public actual class AgentContextPrefixResolver actual constructor(
 
         val uniqueSkills = linkedMapOf<String, AvailableSkill>()
 
-        for (doc in documents) {
+        for (doc in orderContextDocuments(documents)) {
             when (doc.kind) {
                 "agents_md", "agents_override_md" -> {
                     val sourcePath = Path(doc.path)
                     if (doc.scope == "user") {
                         if (doc.content.isBlank()) continue
-                        globalInstructions += AgentsMdInstruction(source = sourcePath, text = doc.content)
+                        globalInstructions += AgentsMdInstruction(
+                            source = sourcePath,
+                            text = doc.content,
+                            environmentId = doc.environmentId,
+                            environmentName = doc.environmentName,
+                            customRootIndex = doc.customRootIndex,
+                        )
                     } else {
                         val step = projectBudget.consumeProjectInstruction(doc.content)
                         projectBudget = step.nextBudget
                         val acceptedText = step.acceptedContent ?: continue
-                        projectInstructions += AgentsMdInstruction(source = sourcePath, text = acceptedText)
+                        projectInstructions += AgentsMdInstruction(
+                            source = sourcePath,
+                            text = acceptedText,
+                            environmentId = doc.environmentId,
+                            environmentName = doc.environmentName,
+                            customRootIndex = doc.customRootIndex,
+                        )
                     }
                 }
                 "skill" -> {
@@ -101,10 +113,13 @@ public actual class AgentContextPrefixResolver actual constructor(
                         description = frontmatter.description,
                         path = skillPath,
                         source = SkillSource(
-                            authorityId = "remote",
+                            authorityId = doc.environmentId?.takeIf(String::isNotBlank) ?: "remote",
                             scope = scope,
                             root = skillRoot,
                         ),
+                        environmentId = doc.environmentId,
+                        environmentName = doc.environmentName,
+                        customRootIndex = doc.customRootIndex,
                     )
                     val existing = uniqueSkills[skill.name]
                     if (existing == null || skill.source.scope == SkillScope.Repo || existing.source.scope == SkillScope.User) {
@@ -128,3 +143,52 @@ public actual class AgentContextPrefixResolver actual constructor(
         )
     }
 }
+
+private data class IndexedRemoteDocument(
+    val document: RemoteContextDocument,
+    val group: Int,
+    val order: Int,
+)
+
+private fun orderContextDocuments(documents: List<RemoteContextDocument>): List<RemoteContextDocument> {
+    if (documents.size <= 1) return documents
+    val indexed = documents.mapIndexedTo(ArrayList(documents.size)) { index, document ->
+        IndexedRemoteDocument(document, document.groupOrder(), index)
+    }
+    indexed.sortWith(RemoteDocumentComparator)
+    return indexed.map { it.document }
+}
+
+private val RemoteDocumentComparator: Comparator<IndexedRemoteDocument> =
+    compareBy<IndexedRemoteDocument> { it.group }
+        .thenBy {
+            if (it.group == GroupCustomUserInstructions || it.group == GroupCustomUserSkills) {
+                it.document.customRootIndex ?: -1
+            } else {
+                0
+            }
+        }
+        .thenBy { if (it.group == GroupCustomUserSkills) it.document.path else "" }
+        .thenBy { it.order }
+
+private fun RemoteContextDocument.groupOrder(): Int = when (kind) {
+    "agents_md", "agents_override_md" -> when {
+        scope != "user" -> GroupProjectInstructions
+        customRootIndex == null -> GroupBuiltInUserInstructions
+        else -> GroupCustomUserInstructions
+    }
+    "skill" -> when {
+        scope != "user" -> GroupProjectSkills
+        customRootIndex == null -> GroupBuiltInUserSkills
+        else -> GroupCustomUserSkills
+    }
+    else -> GroupOther
+}
+
+private const val GroupBuiltInUserInstructions: Int = 0
+private const val GroupCustomUserInstructions: Int = 1
+private const val GroupProjectInstructions: Int = 2
+private const val GroupBuiltInUserSkills: Int = 3
+private const val GroupCustomUserSkills: Int = 4
+private const val GroupProjectSkills: Int = 5
+private const val GroupOther: Int = 6

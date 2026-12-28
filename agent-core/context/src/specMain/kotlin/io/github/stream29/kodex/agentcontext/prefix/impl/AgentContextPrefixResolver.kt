@@ -18,6 +18,8 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettin
  *
  * The configured cwd is independent of scanning. A null result from [remoteContextProvider]
  * means the environment is unavailable; an empty list is a successful scan.
+ * Documents preserve their structured source fields (`environmentId`, `environmentName`, and
+ * post-merge global `customRootIndex`) without prefixing environment names onto logical paths.
  * [agentPathProvider] supplies the ancestors from root to parent, even when offline or
  * when managed ACP skips document and shell lookups. Thrown failures propagate.
  */

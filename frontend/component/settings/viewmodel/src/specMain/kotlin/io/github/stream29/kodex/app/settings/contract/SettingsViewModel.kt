@@ -10,11 +10,17 @@ import kotlinx.coroutines.flow.StateFlow
 
 public data class SettingsIdentity(
     public val userId: UserId,
+    public val username: String,
+    public val email: String?,
     public val displayName: String,
     public val tenantId: TenantId,
     public val tenantName: String,
     public val role: TenantRole,
-)
+) {
+    override fun toString(): String =
+        "SettingsIdentity(userId=$userId, hasUsername=${username.isNotEmpty()}, hasEmail=${email != null}, " +
+            "hasDisplayName=${displayName.isNotEmpty()}, tenantId=$tenantId, hasTenantName=${tenantName.isNotEmpty()}, role=$role)"
+}
 
 public interface SettingsViewModel : AutoCloseable {
     public val identity: StateFlow<SettingsIdentity>

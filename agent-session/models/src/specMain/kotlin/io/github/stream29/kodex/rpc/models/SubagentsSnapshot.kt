@@ -2,7 +2,7 @@ package io.github.stream29.kodex.rpc.models
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.RecordedLlmConfig
 import kotlinx.serialization.Serializable
 import kotlin.time.Instant
 
@@ -28,7 +28,7 @@ public data class SubagentSummary(
     public val rootAgentId: AgentId,
     public val name: String?,
     public val cwd: AgentCwd,
-    public val providerConfig: AgentProviderConfig,
+    public val providerConfig: RecordedLlmConfig,
     public val state: AgentStateValue,
     public val updatedAt: Instant?,
     public val online: Boolean,

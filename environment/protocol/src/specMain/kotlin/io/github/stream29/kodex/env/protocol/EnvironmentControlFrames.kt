@@ -7,7 +7,7 @@ import io.github.stream29.kodex.mcp.contract.McpClientState
 import io.github.stream29.kodex.mcp.contract.redactMcpDiagnostic
 import io.github.stream29.kodex.openai.CallToolResult
 import io.github.stream29.kodex.rpc.models.EnvironmentEntry
-import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
+import io.github.stream29.kodex.tool.spawnterminal.ScriptRunRef
 import io.github.stream29.kodex.utils.shellclient.AutoDetectedShell
 import io.github.stream29.kodex.utils.shellclient.ResolvedShellSpec
 import kotlinx.serialization.SerialName
@@ -502,7 +502,7 @@ public sealed interface EnvironmentOperation {
     @Serializable
     @SerialName("spawn_terminal")
     public data class SpawnTerminal(
-        public val terminalId: EnvironmentTerminalRef,
+        public val terminalId: ScriptRunRef,
         /** The original claim identity. Control traffic only; never inject into the process environment. */
         public val dispatchTicket: String,
         public val command: String,
@@ -523,7 +523,7 @@ public sealed interface EnvironmentOperation {
     @Serializable
     @SerialName("write_terminal")
     public data class WriteTerminal(
-        public val terminalId: EnvironmentTerminalRef,
+        public val terminalId: ScriptRunRef,
         public val chars: String = "",
         public val closeInput: Boolean = false,
     ) : EnvironmentOperation
@@ -531,7 +531,7 @@ public sealed interface EnvironmentOperation {
     @Serializable
     @SerialName("kill_terminal")
     public data class KillTerminal(
-        public val terminalId: EnvironmentTerminalRef,
+        public val terminalId: ScriptRunRef,
     ) : EnvironmentOperation
 
     /**
@@ -541,7 +541,7 @@ public sealed interface EnvironmentOperation {
     @Serializable
     @SerialName("read_terminal_output")
     public data class ReadTerminalOutput(
-        public val terminalId: EnvironmentTerminalRef,
+        public val terminalId: ScriptRunRef,
         /** The original claim identity. Control traffic only; never log or expose to users. */
         public val dispatchTicket: String,
         public val offset: ULong,
@@ -666,14 +666,25 @@ public sealed interface EnvironmentOperation {
     ) : EnvironmentOperation
 
     /**
-     * Scans project and host-user context files under [workingDirectory] using [sources].
+     * Scans context files using [sources].
+     *
+     * When [workingDirectory] is `null`, this is an explicit custom-roots-only scan: the daemon
+     * ignores built-in user roots, git root, and project flags, returns no working directory or
+     * status, and tags each discovered file with its 0-based [DiscoveredContextFile.customRootIndex]
+     * in [AgentContextSourceSettings.customSources].
      */
     @Serializable
     @SerialName("scan_environment_context")
     public data class ScanEnvironmentContext(
-        public val workingDirectory: String,
+        public val workingDirectory: String? = null,
         public val sources: AgentContextSourceSettings = AgentContextSourceSettings(),
-    ) : EnvironmentOperation
+    ) : EnvironmentOperation {
+        init {
+            require(workingDirectory == null || (workingDirectory.isNotBlank() && '\u0000' !in workingDirectory)) {
+                "ScanEnvironmentContext.workingDirectory must be non-blank and must not contain NUL when present."
+            }
+        }
+    }
 
     @Serializable
     @SerialName("invoke_environment_hook")
@@ -711,7 +722,18 @@ public data class DiscoveredContextFile(
     public val scope: String,
     public val kind: String,
     public val content: String,
-)
+    /** Zero-based index into the request's `sources.customSources` for custom user roots; `null` for built-in user and project files. */
+    public val customRootIndex: Int? = null,
+) {
+    init {
+        require(customRootIndex == null || customRootIndex >= 0) {
+            "DiscoveredContextFile.customRootIndex must be non-negative when present."
+        }
+        require(customRootIndex == null || scope == "user") {
+            "Only user-scoped context files may carry customRootIndex."
+        }
+    }
+}
 
 /** Whether the requested directory was available for discovery of project context. */
 @Serializable
@@ -875,11 +897,12 @@ public sealed interface EnvironmentOperationResult {
     @Serializable
     @SerialName("environment_context_scanned")
     public data class EnvironmentContextScanned(
-        /** The canonical cwd when available, otherwise the normalized requested path. */
-        public val canonicalWorkingDirectory: String,
-        /** Only user-scoped files are returned when the cwd is missing or not a directory. */
+        /** The canonical cwd when requested and available, the requested path when missing, or `null` for custom-roots-only scans. */
+        public val canonicalWorkingDirectory: String? = null,
+        /** Only user-scoped files are returned when the cwd is missing or not a directory; custom-roots-only scans return only custom user files with [DiscoveredContextFile.customRootIndex]. */
         public val files: List<DiscoveredContextFile>,
-        public val workingDirectoryStatus: ContextWorkingDirectoryStatus = ContextWorkingDirectoryStatus.Available,
+        /** Non-null if and only if [canonicalWorkingDirectory] is non-null. */
+        public val workingDirectoryStatus: ContextWorkingDirectoryStatus? = null,
         /**
          * `true` when scan limits or isolated optional source/skill errors omitted files or directories,
          * or when a project instruction file (`scope == "project"` `agents_md` / `agents_override_md`)
@@ -887,7 +910,22 @@ public sealed interface EnvironmentOperationResult {
          * User instructions and skill files are always returned complete.
          */
         public val truncated: Boolean = false,
-    ) : EnvironmentOperationResult
+    ) : EnvironmentOperationResult {
+        init {
+            require((canonicalWorkingDirectory == null) == (workingDirectoryStatus == null)) {
+                "canonicalWorkingDirectory and workingDirectoryStatus must either both be present or both be null."
+            }
+            if (canonicalWorkingDirectory == null) {
+                require(files.all { it.scope == "user" && it.customRootIndex != null }) {
+                    "Custom-roots-only scans may only return user-scoped files with customRootIndex."
+                }
+            } else if (workingDirectoryStatus == ContextWorkingDirectoryStatus.MissingOrNotDirectory) {
+                require(files.all { it.scope == "user" }) {
+                    "Only user-scoped files may be returned when the working directory is unavailable."
+                }
+            }
+        }
+    }
 
     @Serializable
     @SerialName("hook_invoked")

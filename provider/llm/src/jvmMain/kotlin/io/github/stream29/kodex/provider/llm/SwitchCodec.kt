@@ -5,6 +5,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
 import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
 import io.github.stream29.kodex.agentstorage.contract.ext.IndexedContinuation
+import io.github.stream29.kodex.agentstorage.contract.ext.ModelWindow
 
 internal class FrozenSwitchWindow(
     public val storage: KodexAgentStorage,
@@ -16,6 +17,7 @@ internal class FrozenSwitchWindow(
     public val settled: List<AgentCommit.CompletedTool>,
     public val prefixSource: AgentContextPrefixSource?,
     public val resume: Boolean = true,
+    public val window: ModelWindow,
 ) {
     // Only a non-empty settlement pins the exact replay head under the append lock.
     // Part zero clears pending tools; the results occupy parts 1..n before settings.
@@ -40,7 +42,7 @@ internal interface SwitchCodec {
         through: HistoryPosition,
         target: KodexAgentSettings,
         retainedItems: List<CompactionRetainedItem>,
-    ): CompactionPoint? = defaultReplacement(window, through, target, retainedItems)
+    ): CompactionPoint? = null
 
     fun canReuseContinuation(
         source: KodexAgentSettings,
@@ -66,12 +68,26 @@ internal fun SwitchCodec.switchPlan(
     preparedPlanOrNull()?.let { return it }
     val reuse = continuation != null && continuationValidAfterSettlement &&
         canReuseContinuation(source, continuation, target)
-    if (reuse) return SwitchWindowPlan(SwitchWindowMode.ReuseContinuation, through)
-    if (canReplay(window, target)) return SwitchWindowPlan(SwitchWindowMode.ReplayWindow, through)
+    if (reuse) return SwitchWindowPlan(
+        mode = SwitchWindowMode.ReuseContinuation,
+        boundary = through,
+        progressEvidence = SwitchProgressEvidence.Progressable("Continuation cursor reused."),
+    )
+    if (canReplay(window, target)) return SwitchWindowPlan(
+        mode = SwitchWindowMode.ReplayWindow,
+        boundary = through,
+        progressEvidence = SwitchProgressEvidence.Progressable("Window replay passed codec checks."),
+    )
+    val checkpoint = replacement(window, through, target, retainedItems)
     return SwitchWindowPlan(
         mode = SwitchWindowMode.ReplaceWindow,
         boundary = through,
-        checkpoint = replacement(window, through, target, retainedItems),
+        checkpoint = checkpoint,
+        progressEvidence = if (checkpoint == null) {
+            SwitchProgressEvidence.Blocked("Incompatible window cannot be replaced without a prepared checkpoint.")
+        } else {
+            SwitchProgressEvidence.Unknown("Unprepared replacement checkpoint was not verified for progressability.")
+        },
     )
 }
 
@@ -118,7 +134,14 @@ internal data class SwitchWindowPlan(
 
     fun withInvalidatedContinuation(boundary: HistoryPosition = this.boundary): SwitchWindowPlan =
         if (mode != SwitchWindowMode.ReuseContinuation) this
-        else copy(mode = SwitchWindowMode.ReplaceWindow, boundary = boundary, checkpoint = null)
+        else copy(
+            mode = SwitchWindowMode.ReplaceWindow,
+            boundary = boundary,
+            checkpoint = null,
+            progressEvidence = SwitchProgressEvidence.Unknown(
+                "Continuation invalidated before write; cold-start replay required.",
+            ),
+        )
 }
 
 internal data class SwitchCommitPlan(
@@ -144,66 +167,7 @@ internal fun SwitchCodec.switchCommits(
     )
 }
 
-private fun SwitchCodec.defaultReplacement(
-    window: List<AgentCommit>,
-    through: HistoryPosition,
-    target: KodexAgentSettings,
-    retainedItems: List<CompactionRetainedItem>,
-): CompactionPoint {
-    val repaired = LocalWindow(window)
-    if (repaired.changed && !repaired.items.containsNativeCompaction()) {
-        val candidate = CompactionPoint.Repaired(repaired.items)
-        if (canReplay(listOf(candidate), target)) return candidate
-    }
-    return repaired.prune(through)?.takeIf { canReplay(listOf(it), target) }
-        ?: pureHandoffCheckpoint(through, retainedItems)
-}
-
-internal fun repairWindowForLocalFallback(window: List<AgentCommit>): List<AgentCommit> = LocalWindow(window).items
-
 internal fun pureHandoffCheckpoint(
     through: HistoryPosition,
     retainedItems: List<CompactionRetainedItem> = emptyList(),
 ): CompactionPoint.Handoff = CompactionPoint.Handoff(through.commitIndex, through.partIndex, retainedItems)
-
-internal class LocalWindow(window: List<AgentCommit>) {
-    var changed = false
-        private set
-    val items = buildList<AgentCommit> {
-        fun expand(record: AgentCommit) {
-            when (record) {
-                is CompactionPoint.Repaired -> record.items.forEach(::expand)
-                is CompactionPoint.Pruned -> record.items.forEach(::expand)
-                is CompactionPoint.Summary -> add(record.copy(retainedItems = record.retainedItems.map { it.checkpointItem() }))
-                is CompactionPoint.Native -> add(record.copy(retainedItems = record.retainedItems.map { it.checkpointItem() }))
-                is CompactionPoint.Handoff -> add(record.copy(retainedItems = record.retainedItems.map { it.checkpointItem() }))
-                is CompactionRetainedItem -> add(record.checkpointItem())
-                is StableReasoning -> {
-                    val item = record.item
-                    val readable = item.summary.isNotEmpty() || !item.content.isNullOrEmpty()
-                    if (!readable || item.encryptedContent != null) changed = true
-                    if (readable) add(StableReasoning(item.copy(encryptedContent = null)))
-                }
-                else -> add(record)
-            }
-        }
-        window.forEach(::expand)
-    }
-
-    fun prune(through: HistoryPosition): CompactionPoint.Pruned? {
-        var removed = changed
-        val pruned = buildList {
-            for (record in items) when (record) {
-                is AgentCommit.CompletedTool, is UnknownWork -> removed = true
-                is CompactionPoint.Native -> {
-                    removed = true
-                    addAll(record.retainedItems)
-                }
-                is CompactionPoint.Handoff -> addAll(record.retainedItems)
-                else -> add(record)
-            }
-        }
-        if (!removed || pruned.isEmpty()) return null
-        return CompactionPoint.Pruned(pruned + pureHandoffCheckpoint(through))
-    }
-}

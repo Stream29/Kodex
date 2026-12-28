@@ -16,6 +16,7 @@ import io.github.stream29.kodex.app.settings.contract.SettingsAccountUsageState
 import io.github.stream29.kodex.app.settings.contract.TestProviderConnectionResult
 import io.github.stream29.kodex.cli.settings.ResourcesTab
 import io.github.stream29.kodex.cli.settings.SettingsNavState
+import io.github.stream29.kodex.identity.ResourceOwner
 import io.github.stream29.kodex.identity.ResourceScope
 import io.github.stream29.kodex.identity.UserContext
 import io.github.stream29.kodex.app.settings.contract.UpdateProviderRequest
@@ -290,7 +291,7 @@ public data class AcpClientEditorDraft(
     }
 
     public fun visibleCachedConfigOptions(saved: AcpClientConfig?): List<AcpConfigOption> =
-        if (saved != null && hasUnsavedLaunchChanges(saved)) emptyList() else cachedConfigOptions
+        if (saved == null || saved.readOnly || hasUnsavedLaunchChanges(saved)) emptyList() else cachedConfigOptions
 }
 
 /** Primary route axis for `Settings > Providers` (L1 Overview vs L2 in-place ProviderDetail). */
@@ -551,6 +552,34 @@ public interface ProvidersSettingsViewModel : AutoCloseable {
 
     /** Reloads registered ACP client profiles from the data source. */
     public fun refreshAcpClients(): Unit
+
+    /**
+     * Begins an ACP client refresh cycle for an acknowledged ownership transfer without starting
+     * a page-owned request. Immediately returns to Overview without restoring row focus when the
+     * active detail matches [clientId] and is no longer owned under [transferredOwner].
+     *
+     * Returns a single-use receiver bound to the claimed generation, or `null` when inactive,
+     * not on the ACP tab, or without an active owner context.
+     */
+    public fun beginAcpTransferRefresh(
+        clientId: String,
+        transferredOwner: ResourceOwner,
+    ): ((Result<List<AcpClientConfig>>) -> Boolean)?
+
+    /**
+     * Captures a one-shot receiver for an automatic ACP client list read matching the current
+     * ACP tab, active state, owner context, and catalog generation. Returns `null` when
+     * inapplicable.
+     *
+     * Passing a non-null list reconciles membership against the fetched raw rows without
+     * flashing loading or overwriting retained rows; passing `null` signals that the automatic
+     * read succeeded behind the global floor and only requests a trailing follow-up when needed.
+     * While a foreground ACP refresh is in flight, either outcome stores [requestRefresh] as a
+     * single replaceable callback invoked once after the matching foreground refresh settles.
+     */
+    public fun captureAcpMembershipRefresh(
+        requestRefresh: () -> Unit,
+    ): ((List<AcpClientConfig>?) -> Unit)?
 
     /** Opens the Add ACP client modal. */
     public fun openAddAcpClient(defaultEnvironmentId: String? = null): Unit

@@ -5,15 +5,16 @@ import io.github.stream29.kodex.acp.contract.AcpConfigOption
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Recorded
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.RecordedLlmConfig
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent
 import io.github.stream29.kodex.agentturn.contract.ExecutionWorkspace
-import io.github.stream29.kodex.agentturn.contract.GeminiReasoningEffortChange
 import io.github.stream29.kodex.agentturn.contract.StopResult
 import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.frontend.component.agent.contract.AgentHistoryActionState
@@ -37,16 +38,18 @@ import io.github.stream29.kodex.app.history.contract.AgentHistoryViewModel
 import io.github.stream29.kodex.app.history.contract.HistoryRowKey
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationResult
 import io.github.stream29.kodex.app.runtimeconfiguration.configurationMessage
+import io.github.stream29.kodex.app.runtimeconfiguration.switchLocalAppliedMessage
+import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.FrontendToastHost
+import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.FrontendToastSeverity
 import io.github.stream29.kodex.app.runtimeconfiguration.hasOnlineAcpClient
 import io.github.stream29.kodex.app.runtimeconfiguration.withWorkspaceOnlineStatus
 import io.github.stream29.kodex.app.sessioncatalog.contract.defaultSessionCatalogEnvironmentsState
 import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.SelectProviderToSend
 import io.github.stream29.kodex.app.settings.contract.ExecutionUnavailableReason
 import io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry
-import io.github.stream29.kodex.app.settings.contract.chooseGemini
-import io.github.stream29.kodex.app.settings.contract.chooseResponses
+import io.github.stream29.kodex.app.settings.contract.accepts
 import io.github.stream29.kodex.app.settings.contract.llmProviderFor
-import io.github.stream29.kodex.app.settings.contract.responsesProviderFor
+import io.github.stream29.kodex.app.settings.contract.resolveLegacyResponses
 import io.github.stream29.kodex.backend.http.BusinessCallException
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.frontend.component.historyindex.viewmodel.agent.createHistoryIndexViewModel
@@ -57,12 +60,9 @@ import io.github.stream29.kodex.frontend.component.history.viewmodel.createAgent
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.UnknownEnvironmentLabel
 import io.github.stream29.kodex.env.protocol.formatEnvironmentDirectory
-import io.github.stream29.kodex.openai.OpenAiModelId
-import io.github.stream29.kodex.openai.ReasoningEffort
-import io.github.stream29.kodex.openai.ServiceTier
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.rpc.contract.http.BusinessRequests
-import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
+import io.github.stream29.kodex.tool.spawnterminal.ScriptRunRef
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalOutputFrame
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalSummary
 import io.github.stream29.kodex.rpc.models.TerminalLifecycle
@@ -103,6 +103,7 @@ internal fun createRpcAgentViewModel(
     environments: StateFlow<List<EnvironmentDescriptor>> = defaultSessionCatalogEnvironmentsState(),
     providerCatalog: StateFlow<List<ProviderCatalogEntry>> = defaultAgentProviderCatalogState(),
     acpClients: StateFlow<List<AcpClientConfig>?> = unloadedAcpClients,
+    toastHost: FrontendToastHost? = null,
 ): RpcAgentViewModel = RpcAgentViewModel(
     binding = binding,
     scope = scope,
@@ -111,6 +112,7 @@ internal fun createRpcAgentViewModel(
     environments = environments,
     providerCatalog = providerCatalog,
     acpClients = acpClients,
+    toastHost = toastHost,
 )
 
 /** Original Agent behavior and children share one disposable, binding-scoped owner. */
@@ -122,13 +124,14 @@ internal class RpcAgentViewModel(
     private val environments: StateFlow<List<EnvironmentDescriptor>> = defaultSessionCatalogEnvironmentsState(),
     override val providerCatalog: StateFlow<List<ProviderCatalogEntry>> = defaultAgentProviderCatalogState(),
     internal val acpClients: StateFlow<List<AcpClientConfig>?> = unloadedAcpClients,
+    private val toastHost: FrontendToastHost? = null,
 ) : AgentViewModel {
     private val owner = Job(scope.coroutineContext[Job])
     private val local = CoroutineScope(scope.coroutineContext + owner)
     private data class PendingWorkspace(
         val target: AgentCwd,
         val baselineSettingsCwd: AgentCwd,
-        val baselineProvider: AgentProviderConfig,
+        val baselineProvider: RecordedLlmConfig,
     )
     private val pending = MutableStateFlow<PendingWorkspace?>(null)
     override val pendingWorkspace = pending.projectState { it?.target }
@@ -173,11 +176,11 @@ internal class RpcAgentViewModel(
     override val acpConfigOptions: StateFlow<List<AcpConfigOption>> = binding.acpConfigOptions
     override val executionUnavailable: StateFlow<ExecutionUnavailableReason?> =
         combine(settings, providerCatalog, acpClients) { current, catalogs, clients ->
-            computeExecutionUnavailable(current.runner.providerConfig, catalogs, clients)
+            computeExecutionUnavailable(current.runner, catalogs, clients)
         }.stateIn(
             local,
             SharingStarted.Eagerly,
-            computeExecutionUnavailable(settings.value.runner.providerConfig, providerCatalog.value, acpClients.value),
+            computeExecutionUnavailable(settings.value.runner, providerCatalog.value, acpClients.value),
         )
     override val runtimeConfiguration = createBoundRuntimeConfigurationViewModel(this, local, ::report)
     override val tokenCount: StateFlow<Long?> = binding.tokenCount.projectState { it?.totalTokens }
@@ -203,7 +206,7 @@ internal class RpcAgentViewModel(
     override val historyAction: StateFlow<AgentHistoryActionState> = mutableHistoryAction.asStateFlow()
     private var nextHistoryRequest = 1L
     private data class TerminalRegistryState(
-        val entries: Map<EnvironmentTerminalRef, TerminalView> = emptyMap(),
+        val entries: Map<ScriptRunRef, TerminalView> = emptyMap(),
         val status: AgentTerminalsLoadState = AgentTerminalsLoadState.Loading,
     )
 
@@ -215,7 +218,7 @@ internal class RpcAgentViewModel(
 
     @OptIn(kotlinx.coroutines.ExperimentalForInheritanceCoroutinesApi::class)
     override val terminals: AgentTerminalRegistry = object : AgentTerminalRegistry {
-        override val terminals: StateFlow<Map<EnvironmentTerminalRef, AgentTerminal>> = terminalRegistry.projectState { it.entries }
+        override val terminals: StateFlow<Map<ScriptRunRef, AgentTerminal>> = terminalRegistry.projectState { it.entries }
         override val loadState: StateFlow<AgentTerminalsLoadState> = object : TerminalSessionsRetry,
             StateFlow<AgentTerminalsLoadState> by terminalRegistry.projectState({ it.status }) {
             override fun retry(failure: AgentTerminalsLoadState.Failed) = binding.retryTerminals(failure)
@@ -264,8 +267,8 @@ internal class RpcAgentViewModel(
     override val requestUserInput: RequestUserInputViewModel = createRequestUserInputViewModel(
         dependencies = object : RequestUserInputDependencies {
             override val askUserUpdates = binding.askUserTrackUpdates
-            override suspend fun submitAnswer(askId: AskId, expectedEpoch: RevertClock, response: RequestUserInputResponse) =
-                binding.submitAskUserAnswer(askId, BusinessRequests.SubmitAnswer(expectedEpoch, response))
+            override suspend fun submitAnswer(askId: AskId, expectedRevertClock: RevertClock, response: RequestUserInputResponse) =
+                binding.submitAskUserAnswer(askId, BusinessRequests.SubmitAnswer(expectedRevertClock, response))
         },
         ownerScope = local,
     )
@@ -285,17 +288,17 @@ internal class RpcAgentViewModel(
     }
 
     private fun projectTerminals(
-        previous: Map<EnvironmentTerminalRef, TerminalView>,
-        snapshot: Map<EnvironmentTerminalRef, EnvironmentTerminalSummary>,
+        previous: Map<ScriptRunRef, TerminalView>,
+        snapshot: Map<ScriptRunRef, EnvironmentTerminalSummary>,
         directory: List<EnvironmentDescriptor>,
-    ): Map<EnvironmentTerminalRef, TerminalView> {
+    ): Map<ScriptRunRef, TerminalView> {
         val names = directory.associate { it.environmentId.value to it.displayName }
         return snapshot.mapValues { (id, summary) ->
             val displayName = names[summary.environmentId]?.takeIf(String::isNotBlank)
                 ?: summary.environmentName.ifBlank { summary.environmentId }
-            val old = previous[id]
-            val handle = old?.takeIf { it.environmentName == displayName }
-                ?: TerminalView(summary, displayName, old)
+            val handle = previous[id]?.takeIf { it.environmentId == summary.environmentId }
+                ?: TerminalView(summary, displayName)
+            handle.observedEnvironmentName.value = displayName
             handle.observedLifecycle.value = summary.lifecycle
             handle
         }
@@ -432,120 +435,51 @@ internal class RpcAgentViewModel(
         }
     }
 
-    private suspend fun reconfigureResponses(
-        transform: (AgentProviderConfig.Responses) -> AgentProviderConfig.Responses,
-    ) {
-        val result = tryReconfigureResponses(transform)
-        if (result is RuntimeConfigurationResult.Rejected) error(result.message)
-    }
-
-    private suspend fun tryReconfigureResponses(
-        transform: (AgentProviderConfig.Responses) -> AgentProviderConfig.Responses,
-    ): RuntimeConfigurationResult {
-        return selectExecution(resume = false, allowModelPatch = true) { current ->
-            val currentResponses = current as? AgentProviderConfig.Responses
-                ?: error("Select a Responses provider first.")
-            transform(currentResponses)
-        }
-    }
-
-    private suspend fun selectExecution(
+    internal suspend fun selectExecution(
+        config: LlmConfig,
         resume: Boolean,
-        allowModelPatch: Boolean = false,
-        target: (AgentProviderConfig) -> AgentProviderConfig,
     ): RuntimeConfigurationResult = executionMutex.withLock {
         owner.ensureActive()
         binding.commandEpoch()
         val current = settings.value
         val staged = validPending()
         val targetCwd = staged?.target ?: current.cwd
-        val configuration = target(current.runner.providerConfig)
-        if (configuration is AgentProviderConfig.Gemini) {
-            val previous = current.runner.providerConfig as? AgentProviderConfig.Gemini
-            if (!resume && staged == null && previous == configuration) {
-                return@withLock RuntimeConfigurationResult.Unchanged
-            }
-            check(providerCatalog.value.llmProviderFor(configuration.providerId)
-                ?.chooseGemini(configuration.model, configuration.reasoningEffort) != null) {
-                "The selected provider, model or effort is unavailable. Refresh the catalog or choose another configuration."
-            }
-            if (previous != null && previous.providerId == configuration.providerId &&
-                (previous.model == configuration.model || allowModelPatch)
-            ) {
-                val patch = if (previous.model != configuration.model) {
-                    ExecutionConfigurationIntent.RunnerPatch.GeminiPatch(model = configuration.model)
-                } else ExecutionConfigurationIntent.RunnerPatch.GeminiPatch(
-                    reasoningEffort = configuration.reasoningEffort?.let { GeminiReasoningEffortChange.Set(it) }
-                        ?: GeminiReasoningEffortChange.Clear,
-                )
-                val intent = staged?.let { ExecutionConfigurationIntent.Target(it.target, patch) } ?: patch
-                return@withLock applyExecutionIntent(intent, targetCwd, resume)
-            }
-        }
-        if (configuration is AgentProviderConfig.Responses) {
-            if (!resume && staged == null && configuration == current.runner.providerConfig) {
-                return@withLock RuntimeConfigurationResult.Applied
-            }
-            check(
-                providerCatalog.value.responsesProviderFor(configuration.providerId)
-                    ?.chooseResponses(
-                        model = configuration.model,
-                        reasoningEffort = configuration.reasoningEffort,
-                        serviceTier = configuration.serviceTier,
-                    ) != null,
-            ) {
-                "The selected provider, model, reasoning effort or service tier is unavailable. Refresh the catalog or choose another configuration."
-            }
-        }
-        if (configuration is AgentProviderConfig.Acp) {
-            check(
-                acpClients.value.orEmpty().hasOnlineAcpClient(
-                    environments.value,
-                    targetCwd.environmentId,
-                    configuration.clientConfigId,
-                ),
-            ) { "Select an online ACP provider for this workspace." }
-            val previous = current.runner.providerConfig as? AgentProviderConfig.Acp
-            if (staged == null && targetCwd == current.cwd && previous?.clientConfigId == configuration.clientConfigId) {
-                val changed = (previous.configOverrides.keys + configuration.configOverrides.keys).filter {
-                    previous.configOverrides[it] != configuration.configOverrides[it]
-                }.associateWith { configuration.configOverrides[it] }
-                if (changed.isNotEmpty()) {
-                    return@withLock applyExecutionIntent(ExecutionConfigurationIntent.RunnerPatch.AcpOptions(changed), targetCwd, resume)
+        when (config) {
+            is LlmConfig.Gemini -> {
+                val previous = (current.runner as? AgentRunnerSettings.Gemini)?.providerConfig?.value
+                if (!resume && staged == null && previous == config) {
+                    return@withLock RuntimeConfigurationResult.Unchanged
                 }
-                if (!resume) return@withLock RuntimeConfigurationResult.Applied
+                check(providerCatalog.value.llmProviderFor(config.providerId)?.accepts(config) == true) {
+                    "The selected provider, model or thinking level is unavailable. Refresh the catalog or choose another configuration."
+                }
             }
-        }
-        if (staged == null) {
-            current.singleResponsesPatch(targetCwd, configuration, allowModelPatch)?.let {
-                return@withLock applyExecutionIntent(it, targetCwd, resume)
+            is LlmConfig.Responses -> {
+                val previous = ((current.runner as? AgentRunnerSettings.Responses)?.providerConfig as? Recorded.Current)?.value
+                if (!resume && staged == null && previous == config) {
+                    return@withLock RuntimeConfigurationResult.Unchanged
+                }
+                check(providerCatalog.value.llmProviderFor(config.providerId)?.accepts(config) == true) {
+                    "The selected provider, model, reasoning effort or service tier is unavailable. Refresh the catalog or choose another configuration."
+                }
+            }
+            is LlmConfig.Acp -> {
+                check(
+                    acpClients.value.orEmpty().hasOnlineAcpClient(
+                        environments.value,
+                        targetCwd.environmentId,
+                        config.clientConfigId,
+                    ),
+                ) { "Select an online ACP provider for this workspace." }
+                val previous = (current.runner as? AgentRunnerSettings.Acp)?.providerConfig?.value
+                if (!resume && staged == null && targetCwd == current.cwd && previous == config) {
+                    return@withLock RuntimeConfigurationResult.Unchanged
+                }
             }
         }
         // The settings collector clears staging when the committed binding is published.
-        applyExecutionIntent(current.executionTarget(staged?.target, configuration), targetCwd, resume)
+        applyExecutionIntent(executionTarget(staged?.target, config), targetCwd, resume)
     }
-
-    internal suspend fun selectAcpConfiguration(clientId: String, overrides: Map<String, String>, resume: Boolean): RuntimeConfigurationResult =
-        selectExecution(resume) { AgentProviderConfig.Acp(clientId, overrides) }
-
-    internal suspend fun selectGeminiConfiguration(
-        providerId: String, model: OpenAiModelId, reasoningEffort: ReasoningEffort?, resume: Boolean,
-    ): RuntimeConfigurationResult =
-        selectExecution(resume) { AgentProviderConfig.Gemini(providerId, model, reasoningEffort) }
-
-    internal suspend fun applyAcpConfigOption(configId: String, value: String, resume: Boolean): RuntimeConfigurationResult =
-        executionMutex.withLock {
-            owner.ensureActive()
-            binding.ensureActive()
-            val current = settings.value
-            if (validPending() != null || current.runner !is AgentRunnerSettings.Acp) {
-                val reason = ReconfigureAgentExecutionRejection.BaselineMismatch
-                return@withLock RuntimeConfigurationResult.Rejected(
-                    ReconfigureAgentExecutionResult.Rejected(reason), reason.configurationMessage(),
-                )
-            }
-            applyExecutionIntent(ExecutionConfigurationIntent.RunnerPatch.AcpOptions(mapOf(configId to value)), current.cwd, resume)
-        }
 
     private suspend fun applyExecutionIntent(
         intent: ExecutionConfigurationIntent,
@@ -554,28 +488,36 @@ internal class RpcAgentViewModel(
     ): RuntimeConfigurationResult = when (val result = binding.applyExecutionIntent(intent, resume, checkOwner = owner::ensureActive)) {
         is ReconfigureAgentExecutionResult.Updated -> {
             owner.ensureActive()
-            RuntimeConfigurationResult.Observed(result.commitIndex)
+            if (result.blocked) reportBlockedSwitch(result.commitIndex, unchanged = false)
+            RuntimeConfigurationResult.LocalApplied(
+                settingsCommitIndex = result.commitIndex,
+                unchanged = false,
+                blocked = result.blocked,
+                notice = switchLocalAppliedMessage(unchanged = false, blocked = result.blocked),
+            )
+        }
+        is ReconfigureAgentExecutionResult.Unchanged -> {
+            owner.ensureActive()
+            if (result.blocked) reportBlockedSwitch(result.commitIndex, unchanged = true)
+            RuntimeConfigurationResult.LocalApplied(
+                settingsCommitIndex = result.commitIndex,
+                unchanged = true,
+                blocked = result.blocked,
+                notice = switchLocalAppliedMessage(unchanged = true, blocked = result.blocked),
+            )
         }
         is ReconfigureAgentExecutionResult.Rejected ->
             RuntimeConfigurationResult.Rejected(result, rejectionMessage(result, cwd.environmentId, cwd.path))
     }
 
-    private suspend fun updateNativeField(model: OpenAiModelId? = null, effort: ReasoningEffort? = null) {
-        val result = selectExecution(resume = false, allowModelPatch = true) { current ->
-            when (current) {
-                is AgentProviderConfig.Gemini -> current.copy(
-                    model = model ?: current.model, reasoningEffort = effort ?: current.reasoningEffort,
-                )
-                is AgentProviderConfig.Responses -> current.copy(
-                    model = model ?: current.model, reasoningEffort = effort ?: current.reasoningEffort,
-                )
-                is AgentProviderConfig.Acp -> error("Select a native provider first.")
-            }
-        }
-        if (result is RuntimeConfigurationResult.Rejected) error(result.message)
+    private fun reportBlockedSwitch(commitIndex: Long?, unchanged: Boolean) {
+        val message = switchLocalAppliedMessage(unchanged = unchanged, blocked = true)
+        toastHost?.show(
+            message = message,
+            severity = FrontendToastSeverity.Warning,
+            key = "switch-blocked:${binding.agentId.value}:${commitIndex ?: "unchanged"}",
+        )
     }
-
-    override suspend fun updateModel(model: OpenAiModelId): Unit = updateNativeField(model = model)
 
     override suspend fun updateWorkingDirectory(workingDirectory: String): Unit = executionMutex.withLock {
         owner.ensureActive()
@@ -590,42 +532,55 @@ internal class RpcAgentViewModel(
 
     override suspend fun reconfigureExecution(
         targetCwd: AgentCwd,
-        targetProviderConfig: AgentProviderConfig,
+        targetProviderConfig: LlmConfig,
         resume: Boolean,
     ): KodexAgentSettings {
         owner.ensureActive()
         binding.commandEpoch()
         val current = settings.value
-        if (!resume && targetProviderConfig is AgentProviderConfig.Gemini && validPending() == null &&
-            current.cwd == targetCwd && current.runner.providerConfig == targetProviderConfig
+        val previousGemini = (current.runner as? AgentRunnerSettings.Gemini)?.providerConfig?.value
+        if (!resume && targetProviderConfig is LlmConfig.Gemini && validPending() == null &&
+            current.cwd == targetCwd && previousGemini == targetProviderConfig
         ) return current
         return when (val result = reconfigureExecutionResult(targetCwd, targetProviderConfig, resume)) {
-        is ReconfigureAgentExecutionResult.Updated -> {
-            val observed = binding.settings.value
-            if (observed.cwd == result.workspace &&
-                observed.runner == result.runner
-            ) {
-                observed
-            } else {
-                observed.copy(
-                    cwd = result.workspace,
-                    runner = result.runner,
-                )
+            is ReconfigureAgentExecutionResult.Updated -> {
+                if (result.blocked) reportBlockedSwitch(result.commitIndex, unchanged = false)
+                val observed = binding.settings.value
+                if (observed.cwd == result.workspace &&
+                    observed.runner == result.runner
+                ) {
+                    observed
+                } else {
+                    observed.copy(
+                        cwd = result.workspace,
+                        runner = result.runner,
+                    )
+                }
             }
-        }
-        is ReconfigureAgentExecutionResult.Rejected -> error(rejectionMessage(result, targetCwd.environmentId, targetCwd.path))
+            is ReconfigureAgentExecutionResult.Unchanged -> {
+                if (result.blocked) reportBlockedSwitch(result.commitIndex, unchanged = true)
+                val observed = binding.settings.value
+                val workspace = result.workspace
+                val runner = result.runner
+                if (workspace != null && runner != null && (observed.cwd != workspace || observed.runner != runner)) {
+                    observed.copy(cwd = workspace, runner = runner)
+                } else {
+                    observed
+                }
+            }
+            is ReconfigureAgentExecutionResult.Rejected -> error(rejectionMessage(result, targetCwd.environmentId, targetCwd.path))
         }
     }
 
     private suspend fun reconfigureExecutionResult(
         targetCwd: AgentCwd,
-        targetProviderConfig: AgentProviderConfig,
+        targetProviderConfig: LlmConfig,
         resume: Boolean,
     ): ReconfigureAgentExecutionResult {
         owner.ensureActive()
         binding.ensureActive()
         val request = ReconfigureAgentExecutionRequest(
-            expectNonce = head.value.revertClock.value.toString(),
+            expectedRevertClock = head.value.revertClock.value.toString(),
             targetCwd = targetCwd,
             targetProviderConfig = targetProviderConfig,
             resume = resume,
@@ -678,7 +633,7 @@ internal class RpcAgentViewModel(
             error("The working directory changed. Open the picker again.")
         }
         val target = AgentCwd(targetEnvironmentId, targetWorkingDirectory)
-        if (current.runner.providerConfig is AgentProviderConfig.Acp && target.environmentId != observed.environmentId) {
+        if (current.runner is AgentRunnerSettings.Acp && target.environmentId != observed.environmentId) {
             pending.value = PendingWorkspace(target, observed, current.runner.providerConfig)
             return@withLock target
         }
@@ -693,40 +648,15 @@ internal class RpcAgentViewModel(
     ): AgentCwd = when (val result = checkedExecutionResult(
         binding.applyExecutionIntent(intent, resume = false, checkOwner = owner::ensureActive),
     )) {
-        is ReconfigureAgentExecutionResult.Updated -> result.workspace
+        is ReconfigureAgentExecutionResult.Updated -> {
+            if (result.blocked) reportBlockedSwitch(result.commitIndex, unchanged = false)
+            result.workspace
+        }
+        is ReconfigureAgentExecutionResult.Unchanged -> {
+            if (result.blocked) reportBlockedSwitch(result.commitIndex, unchanged = true)
+            result.workspace ?: binding.settings.value.cwd
+        }
         is ReconfigureAgentExecutionResult.Rejected -> error(rejectionMessage(result, target.environmentId, target.path))
-    }
-
-    override suspend fun updateReasoningEffort(reasoningEffort: ReasoningEffort): Unit =
-        updateNativeField(effort = reasoningEffort)
-
-    override suspend fun updateServiceTier(serviceTier: ServiceTier): Unit =
-        reconfigureResponses { it.copy(serviceTier = serviceTier) }
-
-    override suspend fun updateModelConfiguration(
-        model: OpenAiModelId, reasoningEffort: ReasoningEffort, serviceTier: ServiceTier,
-    ): Unit = updateModelConfiguration(null, model, reasoningEffort, serviceTier)
-
-    override suspend fun updateModelConfiguration(
-        providerId: String?,
-        model: OpenAiModelId,
-        reasoningEffort: ReasoningEffort,
-        serviceTier: ServiceTier,
-    ) {
-        val result = tryUpdateRuntimeModelConfiguration(providerId, model, reasoningEffort, serviceTier, resume = false)
-        if (result is RuntimeConfigurationResult.Rejected) error(result.message)
-    }
-
-    internal suspend fun tryUpdateRuntimeModelConfiguration(
-        providerId: String?,
-        model: OpenAiModelId,
-        reasoningEffort: ReasoningEffort,
-        serviceTier: ServiceTier,
-        resume: Boolean,
-    ): RuntimeConfigurationResult = selectExecution(resume) { previous ->
-        val id = providerId ?: (previous as? AgentProviderConfig.Responses)?.providerId
-            ?: error("Select a Responses provider first.")
-        AgentProviderConfig.Responses(id, model, reasoningEffort, serviceTier)
     }
 
     override suspend fun revertHistory(untilExclusive: Long, expectedGeneration: Long, resume: Boolean) {
@@ -742,23 +672,25 @@ internal class RpcAgentViewModel(
 
     private inner class TerminalView(
         summary: EnvironmentTerminalSummary,
-        override val environmentName: String,
-        previous: TerminalView?,
+        initialEnvironmentName: String,
     ) : AgentTerminal {
         override val id = summary.ref
         override val environmentId = summary.environmentId
+        val observedEnvironmentName: MutableStateFlow<String> = MutableStateFlow(initialEnvironmentName)
+        override val environmentName: StateFlow<String> = observedEnvironmentName.asStateFlow()
         override val name = summary.name
         override val command = summary.command
         override val cwd = summary.cwd
         override val shell = summary.shell
         override val createdAt = summary.createdAt
         override val hardDeadlineAt = summary.hardDeadlineAt
-        val observedLifecycle: MutableStateFlow<TerminalLifecycle> =
-            previous?.observedLifecycle ?: MutableStateFlow(summary.lifecycle)
-        override val lifecycle: StateFlow<TerminalLifecycle> = previous?.lifecycle ?: observedLifecycle.asStateFlow()
+        val observedLifecycle: MutableStateFlow<TerminalLifecycle> = MutableStateFlow(summary.lifecycle)
+        override val lifecycle: StateFlow<TerminalLifecycle> = observedLifecycle.asStateFlow()
 
         private fun current(): EnvironmentTerminalSummary? =
-            binding.environmentTerminals.value[id]?.takeIf { terminalRegistry.value.entries[id] === this }
+            binding.environmentTerminals.value[id]?.takeIf {
+                it.environmentId == environmentId && terminalRegistry.value.entries[id] === this
+            }
 
         override fun followOutput(offset: ULong): Flow<EnvironmentTerminalOutputFrame> = flow {
             owner.ensureActive()
@@ -786,29 +718,40 @@ internal class RpcAgentViewModel(
 private fun AgentStateSnapshot.canForceCompact(): Boolean = canCompact
 
 private fun computeExecutionUnavailable(
-    runner: AgentProviderConfig,
+    runner: AgentRunnerSettings,
     catalogs: List<ProviderCatalogEntry>,
     acpClients: List<AcpClientConfig>?,
 ): ExecutionUnavailableReason? = when (runner) {
-    is AgentProviderConfig.Responses -> {
-        val providerId = runner.providerId
-        if (catalogs.responsesProviderFor(providerId)?.chooseResponses(
-                model = runner.model,
-                reasoningEffort = runner.reasoningEffort,
-                serviceTier = runner.serviceTier,
-            ) == null
-        ) {
-            ExecutionUnavailableReason.ProviderUnavailable(providerId)
+    is AgentRunnerSettings.Responses -> when (val recorded = runner.providerConfig) {
+        is Recorded.Current -> {
+            val providerId = recorded.value.providerId
+            if (catalogs.llmProviderFor(providerId)?.accepts(recorded.value) != true) {
+                ExecutionUnavailableReason.ProviderUnavailable(providerId)
+            } else {
+                null
+            }
+        }
+        is Recorded.Legacy -> {
+            val providerId = recorded.value.providerId
+            if (catalogs.llmProviderFor(providerId)?.resolveLegacyResponses(recorded.value) == null) {
+                ExecutionUnavailableReason.ProviderUnavailable(providerId)
+            } else {
+                null
+            }
+        }
+    }
+    is AgentRunnerSettings.Gemini -> {
+        val config = runner.providerConfig.value
+        if (catalogs.llmProviderFor(config.providerId)?.accepts(config) != true) {
+            ExecutionUnavailableReason.ProviderUnavailable(config.providerId)
         } else {
             null
         }
     }
-    is AgentProviderConfig.Gemini ->
-        if (catalogs.llmProviderFor(runner.providerId)?.chooseGemini(runner.model, runner.reasoningEffort) == null)
-            ExecutionUnavailableReason.ProviderUnavailable(runner.providerId) else null
-    is AgentProviderConfig.Acp -> {
-        if (acpClients != null && acpClients.none { it.id == runner.clientConfigId }) {
-            ExecutionUnavailableReason.AcpClientUnavailable(runner.clientConfigId)
+    is AgentRunnerSettings.Acp -> {
+        val clientConfigId = runner.providerConfig.value.clientConfigId
+        if (acpClients != null && acpClients.none { it.id == clientConfigId }) {
+            ExecutionUnavailableReason.AcpClientUnavailable(clientConfigId)
         } else {
             null
         }

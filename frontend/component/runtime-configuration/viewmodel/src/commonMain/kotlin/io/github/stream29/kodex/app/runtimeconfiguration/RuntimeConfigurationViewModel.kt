@@ -5,17 +5,14 @@ import io.github.stream29.kodex.acp.contract.AcpConfigOption
 import io.github.stream29.kodex.app.settings.contract.ProviderCapability
 import io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry
 import io.github.stream29.kodex.app.settings.contract.ProviderProtocol
-import io.github.stream29.kodex.app.settings.contract.chooseGemini
-import io.github.stream29.kodex.app.settings.contract.chooseResponses
 import io.github.stream29.kodex.app.settings.contract.defaultEffort
 import io.github.stream29.kodex.app.settings.contract.isLlmCatalogConnected
 import io.github.stream29.kodex.app.settings.contract.modelPickerRows
+import io.github.stream29.kodex.app.settings.contract.recommend
 import io.github.stream29.kodex.app.settings.contract.remoteModels
 import io.github.stream29.kodex.openai.ModelCatalogSource
 import io.github.stream29.kodex.openai.ModelInfo
 import io.github.stream29.kodex.openai.OpenAiModelId
-import io.github.stream29.kodex.openai.ReasoningEffort
-import io.github.stream29.kodex.openai.ServiceTier
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -128,37 +125,14 @@ private class DefaultRuntimeConfigurationViewModel(
             throw UnsupportedOperationException("Continuing is not available for this configuration owner.")
         }
         when (selection) {
-            is RuntimeMenuSelection.ResponsesModel -> dependencies.updateModelConfiguration(
-                selection.providerId,
-                selection.model,
-                selection.effort,
-                selection.tier,
-                resume,
-            )
-            is RuntimeMenuSelection.GeminiModel ->
-                dependencies.selectGeminiConfiguration(selection.providerId, selection.model, selection.reasoningEffort, resume)
-            is RuntimeMenuSelection.AcpConfiguration ->
-                dependencies.selectAcpConfiguration(selection.clientConfigId, selection.configOverrides, resume)
-            is RuntimeMenuSelection.AcpOption ->
-                dependencies.applyAcpConfigOption(selection.configId, selection.value, resume)
+            is RuntimeMenuSelection.Configure ->
+                dependencies.select(selection.config, resume)
             RuntimeMenuSelection.RetryAcpProbe -> {
                 check(!resume) { "Retrying a draft probe cannot resume an Agent." }
                 dependencies.retryAcpProbe()
                 RuntimeConfigurationResult.Applied
             }
         }
-    }
-
-    override suspend fun updateModelConfiguration(
-        providerId: String?,
-        model: OpenAiModelId,
-        effort: ReasoningEffort,
-        tier: ServiceTier,
-    ): RuntimeConfigurationResult =
-        select(RuntimeMenuSelection.ResponsesModel(providerId, model, effort, tier))
-
-    override suspend fun updateAcpConfigOption(configId: String, value: String) {
-        select(RuntimeMenuSelection.AcpOption(configId, value))
     }
 
     // This scope is a child of the caller. Close cancels only the local wait.
@@ -185,6 +159,33 @@ private class DefaultRuntimeConfigurationViewModel(
     }
 }
 
+public actual fun ProviderCatalogEntry.toRuntimeProviderOption(
+    forTitle: Boolean,
+): RuntimeConfigurationProviderOption {
+    val rows = modelPickerRows()
+    val labels = modelPickerBaseLabels(rows.map { it.row.model })
+    val models = rows.mapNotNull { candidate ->
+        if (!candidate.selectable) return@mapNotNull null
+        val slug = candidate.row.model.slug
+        RuntimeConfigurationModelOption(
+            model = slug,
+            efforts = candidate.efforts,
+            tiers = candidate.tiers,
+            defaultEffort = candidate.defaultEffort,
+            label = labels.getValue(slug),
+            source = candidate.row.source,
+        )
+    }
+    return RuntimeConfigurationProviderOption(
+        providerId = provider.id,
+        label = provider.label,
+        protocol = provider.protocol,
+        models = models,
+        defaultModel = recommend(forTitle)?.model,
+        emptyReason = if (models.isEmpty()) runtimeEmptyReason() else null,
+    )
+}
+
 private fun project(
     runner: RuntimeRunnerConfiguration,
     providerCatalog: List<ProviderCatalogEntry>,
@@ -194,30 +195,7 @@ private fun project(
     val providerOptions = providerCatalog
         .filter { ProviderCapability.Llm in it.provider.capabilities }
         .distinctBy { it.provider.id }
-        .map { entry ->
-            val rows = entry.modelPickerRows()
-            val labels = modelPickerBaseLabels(rows.map { it.row.model })
-            val models = rows.mapNotNull { candidate ->
-                if (!candidate.selectable) return@mapNotNull null
-                val slug = candidate.row.model.slug
-                RuntimeConfigurationModelOption(
-                    model = slug,
-                    efforts = candidate.efforts,
-                    tiers = candidate.tiers,
-                    defaultEffort = candidate.defaultEffort,
-                    label = labels.getValue(slug),
-                    source = candidate.row.source,
-                )
-            }
-            RuntimeConfigurationProviderOption(
-                providerId = entry.provider.id,
-                label = entry.provider.label,
-                protocol = entry.provider.protocol,
-                models = models,
-                defaultModel = entry.chooseGemini()?.model ?: entry.chooseResponses()?.model,
-                emptyReason = if (models.isEmpty()) entry.runtimeEmptyReason() else null,
-            )
-        }
+        .map { it.toRuntimeProviderOption() }
     return RuntimeConfigurationState(
         runner = runner,
         providerOptions = providerOptions,

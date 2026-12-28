@@ -26,6 +26,18 @@ private fun List<ResponseItem>.wirePayload() = joinToString("\n") {
 }
 
 val localCompactionSummaryTest by testSuite(compartment = { TestCompartment.Concurrent }) {
+    test("closed remote input strips progress without applying stale slot numbers to its projection") {
+        val user = testUserMessage("same")
+        val progress = IndexEvent.NoSteer.ProgressNote("p")
+        val retained = listOf(progress, user, user)
+        val state = CompactionWindowState(v = 1, anchor = 2)
+        val point = CompactionPoint.Native(encryptedContent = "opaque", retainedItems = retained, windowState = state)
+        val projected = listOf(point, progress, user).withoutStructuredProgress()
+        assertEquals(listOf(CompactionPoint.Native(encryptedContent = "opaque", retainedItems = listOf(user, user)), user), projected)
+        assertEquals(state, point.windowState)
+        assertEquals(retained, point.retainedItems)
+    }
+
     test("active message window starts at the latest checkpoint and requires the captured generation") {
         val storage = InMemoryKodexAgentStorage(testResponsesSettings(), agentId = AgentId(101))
         val host = TestTurnOwner(storage).also { it.acquire() }
@@ -98,12 +110,19 @@ val localCompactionSummaryTest by testSuite(compartment = { TestCompartment.Conc
 
         for (checkpoint in listOf<AgentCommit>(pruned, repaired)) {
             val rendered = listOf(checkpoint).withoutStructuredProgress().renderHandoffs(agentId, 3L)
+            val expanded = assertIs<CompactionPoint>(rendered.single()).expandWindow()
+            assertFalse(expanded.ambiguous)
+            assertEquals(listOf<CompactionRetainedItem>(keptUser), expanded.history)
+            assertIs<CompactionPoint.Summary>(expanded.artifact)
+            assertTrue(expanded.active.isEmpty())
+
             val projected = ModelHistoryProjection().project(rendered)
-            assertEquals(if (checkpoint == pruned) listOf(encryptedReasoning.item) else emptyList(),
-                projected.filterIsInstance<ResponseItem.Reasoning>())
+            // Pre-boundary reasoning belongs to history and must not be extracted into Responses or DeepSeek replay.
+            assertTrue(projected.filterIsInstance<ResponseItem.Reasoning>().isEmpty())
             val serialized = projected.wirePayload()
             assertTrue("kept active user message" in serialized)
             assertFalse("nested progress note" in serialized)
+            assertFalse("secret-reasoning" in serialized)
 
             val deepSeekInput = projectDeepSeekHistory(
                 rendered,
@@ -119,6 +138,23 @@ val localCompactionSummaryTest by testSuite(compartment = { TestCompartment.Conc
                 assertTrue(estimateResponsesSuffixTokens(listOf(checkpoint), protocol, agentId = null, revertClock = 0L) > 0L)
             }
         }
+
+        // Post-boundary reasoning stays in active (raw Responses projection only; trust gating lives in ResponsesWindow).
+        val activePruned = CompactionPoint.Pruned(listOf(keptUser, nestedProgress, nestedHandoff, encryptedReasoning))
+        val renderedActive = listOf(activePruned).withoutStructuredProgress().renderHandoffs(agentId, 3L)
+        val expandedActive = assertIs<CompactionPoint>(renderedActive.single()).expandWindow()
+        assertFalse(expandedActive.ambiguous)
+        assertEquals(listOf<CompactionRetainedItem>(keptUser), expandedActive.history)
+        assertIs<CompactionPoint.Summary>(expandedActive.artifact)
+        assertEquals(listOf<AgentCommit>(encryptedReasoning), expandedActive.active)
+        assertEquals(
+            listOf(encryptedReasoning.item),
+            ModelHistoryProjection().project(renderedActive).filterIsInstance<ResponseItem.Reasoning>(),
+        )
+        val activeDeepSeekSerialized = projectDeepSeekHistory(renderedActive, OpenAiModelId("deepseek-v4-pro")).wirePayload()
+        assertTrue("kept active user message" in activeDeepSeekSerialized)
+        assertFalse("nested progress note" in activeDeepSeekSerialized)
+        assertFalse("secret-reasoning" in activeDeepSeekSerialized)
     }
 
     test("Responses preserves valid encrypted history while deterministic summaries expose only readable content") {

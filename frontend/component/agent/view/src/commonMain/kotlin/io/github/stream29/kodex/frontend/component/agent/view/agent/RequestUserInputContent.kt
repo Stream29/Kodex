@@ -12,7 +12,7 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.launch
 
 internal data class AskIdentity(
-    val owner: RequestUserInputViewModel, val askId: AskId, val epoch: RevertClock, val instanceId: Long,
+    val owner: RequestUserInputViewModel, val askId: AskId, val revertClock: RevertClock, val instanceId: Long,
 )
 
 internal class AgentPageAskSession {
@@ -34,18 +34,18 @@ internal fun RequestUserInputState.Pending.nextFocus(index: Int): UserInputFocus
 public actual fun RequestUserInputContent(
     viewModel: RequestUserInputViewModel, state: RequestUserInputState.Pending, renderer: UserInputRenderer,
 ) {
-    key(viewModel, state.askId, state.expectedEpoch, state.instanceId) {
+    key(viewModel, state.askId, state.expectedRevertClock, state.instanceId) {
         val scope = rememberCoroutineScope()
         val questions = state.arguments.questions
         val session = LocalAgentPageAskSession.current
-        val identity = remember { AskIdentity(viewModel, state.askId, state.expectedEpoch, state.instanceId) }
+        val identity = remember { AskIdentity(viewModel, state.askId, state.expectedRevertClock, state.instanceId) }
         val initialFocus = remember(session) {
             if (session?.lastMounted != identity && state.canEdit && questions.isNotEmpty()) state.questionFocus(0) else null
         }
         SideEffect { session?.lastMounted = identity }
         fun currentDraft(): RequestUserInputState.Pending? =
             (viewModel.state.value as? RequestUserInputState.Pending)?.takeIf {
-                it.askId == identity.askId && it.expectedEpoch == identity.epoch &&
+                it.askId == identity.askId && it.expectedRevertClock == identity.revertClock &&
                     it.instanceId == identity.instanceId && it.canEdit
             }
         renderer.Frame(state.askId, state.instanceId, questions.size, initialFocus, { currentDraft()?.revision }) { controls ->

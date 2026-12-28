@@ -5,7 +5,9 @@ package io.github.stream29.kodex.cli.rpc
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.acp.contract.AcpClientConfig
 import io.github.stream29.kodex.app.mcpsettings.McpWriteFailureTarget
+import io.github.stream29.kodex.app.sessioncatalog.contract.CatalogSlotSignal
 import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.SidebarWidthRequests
+import io.github.stream29.kodex.frontend.component.sessioncatalog.viewmodel.contract.TrailingRefreshScheduler
 import io.github.stream29.kodex.frontend.component.sessioncatalog.viewmodel.contract.createTrailingRefreshScheduler
 import io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry
 import io.github.stream29.kodex.app.settings.contract.ProviderSummary
@@ -13,7 +15,6 @@ import io.github.stream29.kodex.app.settings.contract.SettingsOperationFailure
 import io.github.stream29.kodex.app.settings.contract.SharedPreferencesOperationFeedback
 import io.github.stream29.kodex.app.settings.contract.toSettingsOperationFailure
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
-import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
 import io.github.stream29.kodex.cli.settings.SettingsScope
 import io.github.stream29.kodex.cli.settings.ToolWindowSide
 import io.github.stream29.kodex.env.protocol.ConnectionGeneration
@@ -35,15 +36,15 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
@@ -57,7 +58,6 @@ import kotlin.time.Duration.Companion.seconds
 public actual class RpcGlobalSettings private constructor(
     private val rpc: GlobalBusiness,
     private val mutableSharedSnapshots: MutableStateFlow<SharedSettingsSnapshot>,
-    private val runtime: StateFlow<RuntimeSettings>,
     public actual val providerCatalogs: StateFlow<List<ProviderCatalogEntry>>,
     public actual val mcp: StateFlow<List<McpManagedServerState>>,
     public actual val environments: StateFlow<List<EnvironmentDescriptor>>,
@@ -74,13 +74,10 @@ public actual class RpcGlobalSettings private constructor(
         return mutableSharedSnapshots.updateAndGet { mergeSharedSettings(it, snapshot) }
     }
 
-    internal val newSessionDefaults: StateFlow<KodexNewSessionSettings> =
-        runtime.projectState { it.newSession }
-
     public actual val settings: SuspendMutableStateFlow<BackendSettings> by lazy {
-        runtime
-            .map { it.backend }
-            .stateIn(localScope, SharingStarted.Eagerly, runtime.value.backend)
+        sharedSnapshots
+            .map(SharedSettingsSnapshot::backendSettings)
+            .stateIn(localScope, SharingStarted.Eagerly, sharedSnapshots.value.backendSettings())
             .asSuspendMutableStateFlow(::compareAndSetBackendSettings)
     }
 
@@ -90,34 +87,11 @@ public actual class RpcGlobalSettings private constructor(
     ): Boolean {
         owner.ensureActive()
         val snapshot = sharedSnapshots.value
-        val entries = providerCatalogs.value
-        if (RuntimeSettings(snapshot, entries).backend != expect) return false
+        if (snapshot.backendSettings() != expect) return false
         if (expect == update) return true
-        val receipt = rpc.compareAndSetUserSettings(snapshot.userSettingsEdit(expect, update, entries)) ?: return false
+        val receipt = rpc.compareAndSetUserSettings(snapshot.userSettingsEdit(expect, update)) ?: return false
         publishSharedSettings(receipt)
         return true
-    }
-
-    /**
-     * One editing intent keeps its target's initial value. Only false is retried; a lost response,
-     * cancellation, or expired owner is never interpreted as permission to replay a write.
-     */
-    internal suspend fun <F> editField(
-        select: (KodexNewSessionSettings) -> F,
-        replace: (KodexNewSessionSettings) -> KodexNewSessionSettings,
-        checkOwner: () -> Unit = {},
-    ): Boolean {
-        val initial = select(newSessionDefaults.value)
-        while (true) {
-            currentCoroutineContext().ensureActive()
-            checkOwner()
-            ensureActive()
-            val frame = runtime.value
-            if (select(frame.newSession) != initial) return false
-            val expect = frame.backend
-            if (compareAndSetBackendSettings(expect, expect.copy(newSession = replace(expect.newSession)))) return true
-            delay(50)
-        }
     }
     public actual val providers: StateFlow<List<ProviderSummary>> =
         providerCatalogs.projectState { entries -> entries.map { it.provider } }
@@ -152,40 +126,38 @@ public actual class RpcGlobalSettings private constructor(
         readEpoch: Long,
         fetched: List<AcpClientConfig>,
         forDraft: Boolean,
-    ) {
-        mutableAcpClientsState.update { state ->
-            if (readEpoch > state.floorEpoch) {
-                val (mergedGlobal, remainingProbeEpochs) = mergeGlobalWithProtectedProbes(
-                    currentGlobal = state.clients,
-                    fetched = fetched,
-                    probedOptionEpochs = state.probedOptionEpochs,
-                    readEpoch = readEpoch,
-                )
-                if (readEpoch > state.draftEpoch) {
-                    state.copy(
-                        floorEpoch = readEpoch,
-                        draftEpoch = readEpoch,
-                        clients = mergedGlobal,
-                        draftClients = fetched,
-                        probedOptionEpochs = remainingProbeEpochs,
-                    )
-                } else {
-                    state.copy(
-                        floorEpoch = readEpoch,
-                        clients = mergedGlobal,
-                        probedOptionEpochs = remainingProbeEpochs,
-                    )
-                }
-            } else if (forDraft && readEpoch > state.draftEpoch) {
+    ): Boolean = mutableAcpClientsState.updateAndGet { state ->
+        if (readEpoch > state.floorEpoch) {
+            val (mergedGlobal, remainingProbeEpochs) = mergeGlobalWithProtectedProbes(
+                currentGlobal = state.clients,
+                fetched = fetched,
+                probedOptionEpochs = state.probedOptionEpochs,
+                readEpoch = readEpoch,
+            )
+            if (readEpoch > state.draftEpoch) {
                 state.copy(
+                    floorEpoch = readEpoch,
                     draftEpoch = readEpoch,
-                    draftClients = state.draftClients ?: emptyList(),
+                    clients = mergedGlobal,
+                    draftClients = fetched,
+                    probedOptionEpochs = remainingProbeEpochs,
                 )
             } else {
-                state
+                state.copy(
+                    floorEpoch = readEpoch,
+                    clients = mergedGlobal,
+                    probedOptionEpochs = remainingProbeEpochs,
+                )
             }
+        } else if (forDraft && readEpoch > state.draftEpoch) {
+            state.copy(
+                draftEpoch = readEpoch,
+                draftClients = state.draftClients ?: emptyList(),
+            )
+        } else {
+            state
         }
-    }
+    }.floorEpoch == readEpoch
 
     private fun settleDraftAcpClientsFailure(readEpoch: Long) {
         mutableAcpClientsState.update { state ->
@@ -197,10 +169,20 @@ public actual class RpcGlobalSettings private constructor(
         }
     }
 
-    internal fun applySavedAcpClient(saved: AcpClientConfig) {
+    internal fun applySavedAcpClient(
+        saved: AcpClientConfig,
+        requestedId: String? = null,
+    ) {
+        val isEdit = !requestedId.isNullOrBlank()
         mutableAcpClientsState.update { state ->
-            val nextEpoch = state.epoch + 1L
             val current = state.clients.orEmpty()
+            if (isEdit) {
+                val savedOwner = saved.owner
+                if (savedOwner == null || current.none { it.id == saved.id && it.owner == savedOwner }) {
+                    return@update state
+                }
+            }
+            val nextEpoch = state.epoch + 1L
             val updated = (current.filterNot { it.id == saved.id } + saved)
                 .sortedWith(compareBy<AcpClientConfig> { it.name }.thenBy { it.id })
             state.copy(
@@ -266,21 +248,38 @@ public actual class RpcGlobalSettings private constructor(
         return clients
     }
 
-    internal fun refreshAcpClientsAsync(rpc: GlobalBusiness) {
+    internal fun refreshAcpClientsAsync(
+        rpc: GlobalBusiness,
+        beginPageRefresh: (() -> ((Result<List<AcpClientConfig>>) -> Boolean)?)? = null,
+    ) {
         if (!owner.isActive) return
+        val onResult = beginPageRefresh?.invoke()
         val readEpoch = nextAcpClientsEpoch()
         localScope.launch {
-            try {
-                val clients = rpc.listAcpClientConfigs()
-                currentCoroutineContext().ensureActive()
-                if (owner.isActive) {
-                    settleAcpClientsListSuccess(readEpoch, clients, forDraft = false)
-                }
+            val readResult: Result<List<AcpClientConfig>> = try {
+                Result.success(rpc.listAcpClientConfigs())
             } catch (cancelled: CancellationException) {
-                throw cancelled
+                Result.failure(cancelled)
             } catch (failure: Exception) {
-                reportOperationFailure("Could not refresh ACP clients", failure, visible = false)
+                Result.failure(failure)
             }
+            val failure = readResult.exceptionOrNull()
+            if (failure is CancellationException) {
+                if (currentCoroutineContext().isActive && owner.isActive) {
+                    onResult?.invoke(readResult)
+                }
+                throw failure
+            }
+            currentCoroutineContext().ensureActive()
+            if (!owner.isActive) return@launch
+            if (failure != null) {
+                if (onResult?.invoke(readResult) != true) {
+                    reportOperationFailure("Could not refresh ACP clients", failure, visible = false)
+                }
+                return@launch
+            }
+            settleAcpClientsListSuccess(readEpoch, readResult.getOrThrow(), forDraft = false)
+            onResult?.invoke(readResult)
         }
     }
 
@@ -288,11 +287,14 @@ public actual class RpcGlobalSettings private constructor(
         rpc: GlobalBusiness,
         notifications: RpcReconnectNotifications,
         backoffJitter: () -> Double,
+        acpInvalidations: Flow<CatalogSlotSignal>,
+        captureAcpPageRefresh: ((() -> Unit) -> ((List<AcpClientConfig>?) -> Unit)?)?,
     ) {
         if (notifications.isStopped || !owner.isActive) return
         val autoRefreshJob = Job(owner)
         val autoRefreshScope = CoroutineScope(localScope.coroutineContext + autoRefreshJob)
-        val scheduler = createTrailingRefreshScheduler(
+        lateinit var scheduler: TrailingRefreshScheduler
+        scheduler = createTrailingRefreshScheduler(
             scope = autoRefreshScope,
             window = Duration.ZERO,
             initialActive = true,
@@ -300,15 +302,14 @@ public actual class RpcGlobalSettings private constructor(
         ) {
             val backoff = SessionRecoveryBackoff(1.seconds, jitter = backoffJitter)
             while (!notifications.isStopped && owner.isActive) {
-                try {
-                    val readEpoch = nextAcpClientsEpoch()
-                    val clients = rpc.listAcpClientConfigs()
-                    currentCoroutineContext().ensureActive()
-                    if (owner.isActive && !notifications.isStopped) {
-                        settleAcpClientsListSuccess(readEpoch, clients, forDraft = false)
-                    }
-                    break
+                val onPageResult = captureAcpPageRefresh?.invoke(scheduler::requestRefresh)
+                val readEpoch = nextAcpClientsEpoch()
+                val clients = try {
+                    rpc.listAcpClientConfigs()
                 } catch (cancelled: CancellationException) {
+                    if (currentCoroutineContext().isActive && owner.isActive && !notifications.isStopped) {
+                        break
+                    }
                     throw cancelled
                 } catch (failure: Exception) {
                     if (notifications.upgradeQuiesced.value || failure.hasBusinessErrorCode(BusinessErrorCode.UPGRADE_REQUIRED)) {
@@ -321,7 +322,13 @@ public actual class RpcGlobalSettings private constructor(
                     reportOperationFailure("Could not load ACP clients", failure, visible = false)
                     if (!failure.isRetryableRpcRead() || notifications.isStopped) break
                     notifications.waitForRetry(backoff.next())
+                    continue
                 }
+                currentCoroutineContext().ensureActive()
+                if (!owner.isActive || notifications.isStopped) break
+                val acceptedAtReadEpoch = settleAcpClientsListSuccess(readEpoch, clients, forDraft = false)
+                onPageResult?.invoke(if (acceptedAtReadEpoch) clients else null)
+                break
             }
         }
         autoRefreshScope.launch(start = CoroutineStart.UNDISPATCHED) {
@@ -329,6 +336,11 @@ public actual class RpcGlobalSettings private constructor(
                 .map(::projectAcpRefreshTopology)
                 .distinctUntilChanged()
                 .collect { scheduler.requestRefresh() }
+        }
+        autoRefreshScope.launch(start = CoroutineStart.UNDISPATCHED) {
+            acpInvalidations.collect {
+                scheduler.requestRefresh()
+            }
         }
         localScope.launch(start = CoroutineStart.UNDISPATCHED) {
             notifications.awaitStop()
@@ -572,6 +584,8 @@ public actual class RpcGlobalSettings private constructor(
             notifications: RpcReconnectNotifications,
             onUnhandledOperationFailure: ((Throwable) -> Unit)? = null,
             acpRefreshJitter: () -> Double = { Random.nextDouble(0.8, 1.2) },
+            acpInvalidations: Flow<CatalogSlotSignal> = emptyFlow(),
+            captureAcpPageRefresh: ((() -> Unit) -> ((List<AcpClientConfig>?) -> Unit)?)? = null,
         ): RpcGlobalSettings = coroutineScope {
             require(applicationWidth >= 0)
             val owner = SupervisorJob(scope.coroutineContext[Job])
@@ -594,12 +608,9 @@ public actual class RpcGlobalSettings private constructor(
                 val environments = environmentReads.await().asStateFlow()
                 val snapshots = settings.await()
                 val catalogs = providerCatalogs.await().asStateFlow()
-                val runtime = combine(snapshots, catalogs, ::RuntimeSettings)
-                    .stateIn(local, SharingStarted.Eagerly, RuntimeSettings(snapshots.value, catalogs.value))
                 RpcGlobalSettings(
                     rpc = rpc,
                     mutableSharedSnapshots = snapshots,
-                    runtime = runtime,
                     providerCatalogs = catalogs,
                     mcp = mcp.await().asStateFlow(),
                     environments = environments,
@@ -609,7 +620,13 @@ public actual class RpcGlobalSettings private constructor(
                     notifications = notifications,
                     onUnhandledOperationFailure = onUnhandledOperationFailure,
                 ).also { instance ->
-                    instance.startAcpClientAutoRefresh(rpc, notifications, acpRefreshJitter)
+                    instance.startAcpClientAutoRefresh(
+                        rpc,
+                        notifications,
+                        acpRefreshJitter,
+                        acpInvalidations,
+                        captureAcpPageRefresh,
+                    )
                 }
             } catch (error: Throwable) {
                 owner.cancel()

@@ -24,17 +24,17 @@ public class AgentControlSubmission(
     /** Wraps queue admission, for example to attach server-generated trace context. */
     public var observeEnqueue: ControlEnqueueObserver? = null
 
-    public suspend fun targetEpoch(agentId: AgentId): RevertClock? =
+    public suspend fun targetRevertClock(agentId: AgentId): RevertClock? =
         agents.currentRevertClock(agentId)
 
     @OptIn(kotlin.uuid.ExperimentalUuidApi::class)
     internal suspend fun submitSteer(agentId: AgentId, event: AgentCommit.Steerable) {
         checkAgent(agentId)
-        val epoch = targetEpoch(agentId)
+        val targetRevertClock = targetRevertClock(agentId)
         // The frontier read can suspend while the target is deleted.
         checkAgent(agentId)
 
-        val command = TurnControl.Steer(Uuid.generateV7().toString(), epoch, listOf(event))
+        val command = TurnControl.Steer(Uuid.generateV7().toString(), targetRevertClock, listOf(event))
         val scope = if (event is StableUserMessage) {
             ControlDeduplicationScope.Client
         } else {

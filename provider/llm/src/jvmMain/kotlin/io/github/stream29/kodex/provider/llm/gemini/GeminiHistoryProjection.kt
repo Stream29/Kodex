@@ -7,6 +7,10 @@ import io.github.stream29.kodex.provider.llm.ReplayProjectionFailure
 import io.github.stream29.kodex.tool.applypatch.ApplyPatchTools
 import kotlinx.serialization.json.*
 
+private const val LegacySpawnTerminalToolName = "spawn_terminal"
+private const val SpawnScriptToolName = "spawn_script"
+private val LegacyTerminalExitedType = JsonPrimitive("terminal_exited")
+
 internal data class GeminiResponseProjection(
     val commits: List<AgentCommit>,
     val calls: List<ResponseItem.ToolCall>,
@@ -114,9 +118,9 @@ private class GeminiHistoryProjection(
                     val round = rounds.getValue(position)
                     val complete = round.results.size == commit.callIds.size
                     if (after != null && row.position <= after && round.results.values.any { commits[it.row].position > after } &&
-                        (!complete || scope != commit.scope)
+                        (!complete || scope != commit.scope || round.requiresReadableReplay)
                     ) reject(position, "Remote replay lacks a complete, matching Gemini tool round.")
-                    if (scope != null && scope == commit.scope && complete) {
+                    if (scope != null && scope == commit.scope && complete && !round.requiresReadableReplay) {
                         commit.steps.forEach { emit(position, it) }
                     } else {
                         // A partial round cannot replay its signatures: the signed call sequence
@@ -174,20 +178,34 @@ private class GeminiHistoryProjection(
                     val name = call.string("name") ?: reject(position, "Missing persisted Gemini function name.")
                     id to name
                 }
+                val argumentsById = calls.associate { call ->
+                    val id = call.string("id") ?: reject(position, "Missing persisted Gemini call ID.")
+                    id to (call["arguments"] as? JsonObject)
+                }
                 if (names.keys.toList() != commit.callIds || names.size != calls.size || commit.readableMessageCount < 0) {
                     reject(position, "Inconsistent persisted Gemini response.")
                 }
-                openRound = Round(names)
+                openRound = Round(names, argumentsById)
                 rounds[position] = openRound
             } else if (openRound != null && callId != null && callId in openRound.names) {
                 val pair = toolPair(commit, position)
                     ?: reject(position, "Gemini function call lacks a readable tool result.")
-                if (openRound.names[pair.id] != pair.call.string("name")) {
+                val recordedName = openRound.names.getValue(pair.id)
+                val projectedName = pair.call.string("name")
+                val legacySpawnRename = commit is StableSpawnTerminal &&
+                    recordedName == LegacySpawnTerminalToolName &&
+                    projectedName == SpawnScriptToolName
+                if (recordedName != projectedName && !legacySpawnRename) {
                     reject(position, "Gemini function result has a different function name.")
+                }
+                if (legacySpawnRename ||
+                    (commit is StableAwait && hasLegacyAwaitArgumentWire(openRound.argumentsById[pair.id], pair.call["arguments"] as? JsonObject))
+                ) {
+                    openRound.requiresReadableReplay = true
                 }
                 if (openRound.results.put(pair.id, pair) != null) reject(position, "Duplicate Gemini tool result.")
                 nativeResultRows[position] = pair
-            } else if (commit is StableUserMessage || commit is IndexEvent.Steer.TurnAborted ||
+            } else if (commit is CompactionPoint || commit is StableUserMessage || commit is IndexEvent.Steer.TurnAborted ||
                 commit is AssistantMessage && commit.phase != MessagePhase.Commentary
             ) {
                 openRound = null
@@ -205,6 +223,7 @@ private class GeminiHistoryProjection(
             return
         }
         if (commit.commitType !in (CommitType.IndexCommitTypes + CommitType.WorkCommitTypes) || commit is Resume) return
+        if (commit is UnknownWork) reject(position, "Unsupported unknown work item in Gemini history.")
         val pair = toolPair(commit, position)
         if (pair != null) {
             legacy += position to pair
@@ -219,20 +238,21 @@ private class GeminiHistoryProjection(
         flushLegacy()
         when (commit) {
             is CompactionPoint -> {
-                for (retained in commit.retainedItems) append(position, retained, retained = true)
-                flushLegacy()
-                when (commit) {
+                val expanded = commit.expandWindow()
+                if (expanded.ambiguous) reject(position, "Ambiguous legacy checkpoint boundaries.")
+                for (item in expanded.history) appendRetained(position, item)
+                when (val artifact = expanded.artifact) {
+                    null -> Unit
                     is CompactionPoint.Handoff -> error("Render Handoff with the current agent before projection")
-                    is CompactionPoint.Pruned -> commit.items.forEach { append(position, it, true) }
-                    is CompactionPoint.Repaired -> commit.items.forEach { append(position, it, true) }
                     is CompactionPoint.Native -> if (after == null || commits[position].position > after) {
-                        throw ReplayProjectionFailure(position, "Gemini cannot read an opaque Responses checkpoint.",
-)
+                        throw ReplayProjectionFailure(position, "Gemini cannot read an opaque Responses checkpoint.")
                     }
-                    is CompactionPoint.Summary -> commit.copy(retainedItems = emptyList()).toResponseHistoryItems().forEach {
+                    is CompactionPoint.Summary -> artifact.toResponseHistoryItems().forEach {
                         emit(position, (it as ResponseItem.Message).native(position))
                     }
+                    is CompactionPoint.Pruned, is CompactionPoint.Repaired -> error("Unexpected unexpanded container")
                 }
+                for (item in expanded.active) append(position, item, retained = true)
             }
             is StableAgentMessage -> {
                 val body = commit.content.joinToString("\n") {
@@ -245,6 +265,13 @@ private class GeminiHistoryProjection(
                 if (item is ResponseItem.Message) emit(position, item.native(position))
                 else reject(position, "Unsupported history item (${commit.commitType.wireName}).")
             }
+        }
+    }
+
+    private fun appendRetained(position: Int, item: CompactionRetainedItem) {
+        for (historyItem in item.toCompactionRetainedResponseHistoryItems()) {
+            if (historyItem is ResponseItem.Message) emit(position, historyItem.native(position))
+            else reject(position, "Unsupported retained history item.")
         }
     }
 
@@ -264,9 +291,22 @@ private class GeminiHistoryProjection(
         if (after == null || commits[position].position > after) steps += step
     }
 
-    private class Round(val names: Map<String, String>) {
+    private class Round(
+        val names: Map<String, String>,
+        val argumentsById: Map<String, JsonObject?>,
+    ) {
         val results = mutableMapOf<String, ToolPair>()
+        var requiresReadableReplay: Boolean = false
     }
+}
+
+private fun hasLegacyAwaitArgumentWire(recorded: JsonObject?, projected: JsonObject?): Boolean {
+    if (recorded == null || projected == null) return false
+    val legacyEvents = recorded["events"] as? JsonArray
+    if (legacyEvents != null && legacyEvents.any { (it as? JsonObject)?.get("type") == LegacyTerminalExitedType }) {
+        return true
+    }
+    return recorded["event_ids"] != projected["event_ids"]
 }
 
 private data class ToolPair(

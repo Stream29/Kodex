@@ -5,7 +5,7 @@ import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 
 /**
- * Includes the epoch and all ACP prompt coordinates on the command. Queue observations and the
+ * Includes the revert clock and all ACP prompt coordinates on the command. Queue observations and the
  * outer sealed-winner proof are not command identity. Object field order is insignificant.
  */
 public fun TurnControl.canonicalIdentity(): String {
@@ -17,21 +17,9 @@ public fun TurnControl.canonicalIdentity(): String {
 }
 
 private fun ExecutionConfigurationIntent.orderedIncludes(): ExecutionConfigurationIntent = when (this) {
-    is ExecutionConfigurationIntent.Target -> copy(runner = runner.orderedIncludes())
-    is ExecutionConfigurationIntent.RunnerPatch.ResponsesPatch -> copy(include = include?.sortedBy { it.name }?.toSet())
-    is ExecutionConfigurationIntent.RunnerPatch.AcpOptions,
-    is ExecutionConfigurationIntent.RunnerPatch.GeminiPatch,
-    is ExecutionConfigurationIntent.AutoCompactionTokenLimit,
+    is ExecutionConfigurationIntent.ResponsesPreferences -> copy(include = include?.sortedBy { it.name }?.toSet())
+    is ExecutionConfigurationIntent.Target,
     is ExecutionConfigurationIntent.Workspace -> this
-}
-
-private fun ExecutionRunnerChange.orderedIncludes(): ExecutionRunnerChange = when (this) {
-    is ExecutionRunnerTarget.Responses -> copy(include = include.sortedBy { it.name }.toSet())
-    is ExecutionConfigurationIntent.RunnerPatch.ResponsesPatch -> copy(include = include?.sortedBy { it.name }?.toSet())
-    is ExecutionRunnerTarget.Acp,
-    is ExecutionRunnerTarget.Gemini,
-    is ExecutionConfigurationIntent.RunnerPatch.AcpOptions,
-    is ExecutionConfigurationIntent.RunnerPatch.GeminiPatch -> this
 }
 
 private fun JsonElement.orderedObjects(): JsonElement = when (this) {

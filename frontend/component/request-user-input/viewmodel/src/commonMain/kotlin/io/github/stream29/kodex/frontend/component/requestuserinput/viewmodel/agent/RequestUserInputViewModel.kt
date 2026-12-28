@@ -48,7 +48,7 @@ internal class RequestUserInputViewModelImpl(
 ) : RequestUserInputViewModel {
     internal var observation: Job? = null
     private var pendingEntry: AskUserEntry? = null
-    private var pendingEpoch: RevertClock? = null
+    private var pendingRevertClock: RevertClock? = null
     private var nextPendingRevision = 0L
     private val mutableState = MutableStateFlow<RequestUserInputState>(RequestUserInputState.Idle)
     private var closed: Boolean = false
@@ -202,7 +202,7 @@ internal class RequestUserInputViewModelImpl(
         if (!mutableState.compareAndSet(captured, submitting)) return@async
         try {
             ensureActive()
-            dependencies.submitAnswer(askId, captured.expectedEpoch, response)
+            dependencies.submitAnswer(askId, captured.expectedRevertClock, response)
             mutableState.compareAndSet(
                 submitting,
                 submitting.copy(
@@ -225,22 +225,22 @@ internal class RequestUserInputViewModelImpl(
     internal fun synchronize(update: AskUserTrackSnapshot) {
         if (closed) return
         val pending = update.pendingAsk
-        val nextEpoch = if (pending != null) update.revertClock else null
+        val nextRevertClock = if (pending != null) update.revertClock else null
         if (pendingEntry?.askId == pending?.askId &&
             pendingEntry?.createdAt == pending?.createdAt &&
-            pendingEpoch == nextEpoch
+            pendingRevertClock == nextRevertClock
         ) {
             return
         }
         val previous = state.value as? RequestUserInputState.Pending
         if (previous != null) nextPendingRevision = previous.nextRevision()
         pendingEntry = pending
-        pendingEpoch = nextEpoch
+        pendingRevertClock = nextRevertClock
         mutableState.value = pending?.let { entry ->
             RequestUserInputState.Pending(
                 askId = entry.askId,
                 arguments = entry.questions,
-                expectedEpoch = update.revertClock,
+                expectedRevertClock = update.revertClock,
                 revision = nextPendingRevision,
                 instanceId = nextPendingRevision,
             )
@@ -266,7 +266,7 @@ internal class RequestUserInputViewModelImpl(
         observation?.cancel()
         observation = null
         pendingEntry = null
-        pendingEpoch = null
+        pendingRevertClock = null
         mutableState.value = RequestUserInputState.Idle
     }
 

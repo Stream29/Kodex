@@ -8,6 +8,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingReadMed
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTerminal
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingToolCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingToolDraft
+import io.github.stream29.kodex.eventbus.contract.encode
 import io.github.stream29.kodex.eventbus.contract.parseDynamicEventId
 import io.github.stream29.kodex.openai.ResponseItem
 import io.github.stream29.kodex.openai.client.contract.openAiFailureSummary
@@ -18,7 +19,7 @@ import io.github.stream29.kodex.tool.awaitevent.decodeAwaitEventArguments
 import io.github.stream29.kodex.tool.readmedia.ReadMediaToolArguments
 import io.github.stream29.kodex.tool.readmedia.ReadMediaTools
 import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalTools
-import io.github.stream29.kodex.tool.spawnterminal.decodeSpawnTerminalArguments
+import io.github.stream29.kodex.tool.spawnterminal.decodeSpawnScriptArguments
 import io.github.stream29.kodex.utils.applypatch.parsePatch
 import kotlinx.serialization.DeserializationStrategy
 import kotlinx.serialization.json.JsonElement
@@ -51,7 +52,7 @@ private fun ResponseItem.FunctionCall.toPendingToolDraft(): PendingToolDraft {
     return when {
         namespace == null && name == SpawnTerminalTools.Name ->
             try {
-                val decoded = decodeSpawnTerminalArguments(arguments)
+                val decoded = decodeSpawnScriptArguments(arguments)
                 PendingToolDraft.Ready(PendingSpawnTerminal(callId, id, decoded))
             } catch (failure: IllegalArgumentException) {
                 PendingToolDraft.Ready(invalidArguments(failure))
@@ -60,12 +61,12 @@ private fun ResponseItem.FunctionCall.toPendingToolDraft(): PendingToolDraft {
         namespace == null && name == AwaitEventTools.Name ->
             try {
                 val decoded = decodeAwaitEventArguments(arguments)
-                decoded.eventIds?.forEach { parseDynamicEventId(it) }
+                val normalized = decoded.eventIds?.map { parseDynamicEventId(it).encode() }
                 PendingToolDraft.Await(
                     PendingAwaitIntent(
                         callId = callId,
                         itemId = id,
-                        arguments = decoded,
+                        arguments = if (normalized != null) decoded.copy(eventIds = normalized) else decoded,
                     ),
                 )
             } catch (failure: IllegalArgumentException) {

@@ -1,7 +1,7 @@
 package io.github.stream29.kodex.clientagent
 
 import io.github.stream29.kodex.env.protocol.EnvironmentId
-import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
+import io.github.stream29.kodex.tool.spawnterminal.ScriptRunRef
 import io.github.stream29.kodex.utils.shellclient.InteractiveStdout.Seal
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Deferred
@@ -25,7 +25,7 @@ internal enum class TerminalMetadataOutcome { Accepted, Retry, Gone, Rejected }
 internal fun interface TerminalMetadataTransport {
     suspend fun report(
         dispatch: TerminalDispatch,
-        terminalId: EnvironmentTerminalRef,
+        terminalId: ScriptRunRef,
         totalByteCount: ULong,
         exitCode: Int?,
     ): TerminalMetadataOutcome
@@ -33,7 +33,7 @@ internal fun interface TerminalMetadataTransport {
 
 /** Single owner job, independent of the control connection and of output retention. */
 internal class TerminalMetadataReporter(
-    private val terminalId: EnvironmentTerminalRef,
+    private val terminalId: ScriptRunRef,
     private val dispatch: TerminalDispatch,
     private val transport: TerminalMetadataTransport,
     private val heartbeatMillis: Long,

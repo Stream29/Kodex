@@ -4,7 +4,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Resume
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstate.contract.AgentState
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AssistantMessage
@@ -21,7 +21,7 @@ import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.MessagePhase
 import io.github.stream29.kodex.openai.ResponseItem
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventArguments
-import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
+import io.github.stream29.kodex.tool.spawnterminal.ScriptRunRef
 import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalArguments
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -33,7 +33,7 @@ val agentStateFixtureTest by testSuite {
         val fixture = AgentStateFixture(
             KodexAgentSettings(
                 cwd = AgentCwd("fixture", "."),
-                runner = AgentRunnerSettings.fresh(AgentProviderConfig.Acp("fixture")),
+                runner = AgentRunnerSettings.fresh(LlmConfig.Acp("fixture", emptyMap())),
             ),
         )
         val command = SpawnTerminalArguments(cmd = "pwd", name = "Inspect cwd", timeout = 2)
@@ -42,7 +42,7 @@ val agentStateFixtureTest by testSuite {
         val spawnAwait = PendingSpawnTerminalAwait(
             callId = ordinary.callId,
             arguments = command,
-            terminalId = EnvironmentTerminalRef("AAAAAAAAAAAAAAAAAAAAAA"),
+            terminalId = ScriptRunRef("AAAAAAAAAAAAAAAAAAAAAA"),
             startedAt = startedAt,
             timeoutAt = startedAt + 2.seconds,
         )

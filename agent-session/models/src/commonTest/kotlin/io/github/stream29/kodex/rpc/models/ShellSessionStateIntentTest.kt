@@ -2,8 +2,9 @@ package io.github.stream29.kodex.rpc.models
 
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmConfig
 import io.github.stream29.kodex.openai.OpenAiModelId
+import io.github.stream29.kodex.openai.ReasoningEffort
 import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalArguments
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
@@ -41,16 +42,31 @@ val shellSessionStateIntentTest by testSuite {
     test("SessionSpawnRequest preserves cwd and provider overrides; DirectoryQuery contains only paths") {
         val spawn = SessionSpawnRequest(
             cwd = AgentCwd("env-macbook-pro", "/work/root/sub"),
-            providerConfig = AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("fixture")).toSelection(),
+            providerConfig = LlmConfig.Codex(
+                providerId = "test-provider",
+                model = OpenAiModelId("fixture"),
+                effort = ReasoningEffort.Medium,
+            ),
         )
         val encoded = Json.encodeToString(SessionSpawnRequest.serializer(), spawn)
         assertEquals(
             Json.parseToJsonElement(
-                """{"cwd":{"environmentId":"env-macbook-pro","path":"/work/root/sub"},"providerConfig":{"type":"responses","providerId":"test-provider","model":"fixture"}}""",
+                """{"cwd":{"environmentId":"env-macbook-pro","path":"/work/root/sub"},"providerConfig":{"type":"codex","providerId":"test-provider","model":"fixture","effort":"medium"}}""",
             ),
             Json.parseToJsonElement(encoded),
         )
         assertEquals(spawn, Json.decodeFromString<SessionSpawnRequest>(encoded))
+        for (invalidProviderConfig in listOf(
+            """{"type":"responses","providerId":"test-provider","model":"fixture"}""",
+            """{"type":"codex","providerId":"test-provider","model":"fixture","effort":"medium","tier":"default"}""",
+            """{"type":"current","value":{"type":"codex","providerId":"test-provider","model":"fixture","effort":"medium"}}""",
+        )) {
+            assertFailsWith<SerializationException>(invalidProviderConfig) {
+                Json.decodeFromString<SessionSpawnRequest>(
+                    """{"cwd":{"environmentId":"env-macbook-pro","path":"/work/root/sub"},"providerConfig":$invalidProviderConfig}""",
+                )
+            }
+        }
 
         val query = DirectoryQuery(
             path = "sub",

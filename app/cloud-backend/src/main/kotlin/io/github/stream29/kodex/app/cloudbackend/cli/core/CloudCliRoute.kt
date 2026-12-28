@@ -27,13 +27,24 @@ import io.github.stream29.kodex.backend.http.BusinessRejected
 import io.github.stream29.kodex.backend.http.BusinessSseKeepalive
 import io.github.stream29.kodex.backend.http.BusinessSseKeepaliveInterval
 import io.github.stream29.kodex.backend.http.BusinessSseWriteTimeout
+import io.github.stream29.kodex.backend.http.CliInvocation
+import io.github.stream29.kodex.backend.http.CliOperationEnvelope
+import io.github.stream29.kodex.backend.http.CliOperationOutcome
+import io.github.stream29.kodex.backend.http.CliOperationProtocol
+import io.github.stream29.kodex.backend.http.CliResultKind
+import io.github.stream29.kodex.backend.http.CliResumeCursor
 import io.github.stream29.kodex.backend.http.CliStreamFrame
 import io.github.stream29.kodex.backend.http.CliWireProtocol
+import io.github.stream29.kodex.backend.http.boundDiagnostic
+import io.github.stream29.kodex.backend.http.protectDiagnosticCredentials
 import io.github.stream29.kodex.backend.http.rejectBusiness
+import io.github.stream29.kodex.backend.http.singleLineDiagnostic
 import io.github.stream29.kodex.cli.server.core.CliContext
 import io.github.stream29.kodex.cli.server.core.CliEngine
 import io.github.stream29.kodex.cli.server.core.CliResult
 import io.github.stream29.kodex.cli.server.core.cliBusinessFailure
+import io.github.stream29.kodex.cli.server.core.cliOperationBusinessFailure
+import io.github.stream29.kodex.cli.server.core.cliOperationFailure
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
@@ -44,6 +55,7 @@ import io.ktor.server.plugins.callid.callId
 import io.ktor.server.request.contentType
 import io.ktor.server.request.receiveChannel
 import io.ktor.server.response.header
+import io.ktor.server.response.respondBytes
 import io.ktor.server.response.respondOutputStream
 import io.ktor.server.response.respondText
 import io.ktor.server.routing.Route
@@ -77,8 +89,12 @@ import kotlinx.coroutines.selects.onTimeout
 import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.SerializationException
 
 private val cliRouteLogger = KotlinLogging.logger {}
+private val CliSseKeepaliveBytes: ByteArray = BusinessSseKeepalive.encodeToByteArray()
+
+private class CliSseProtocolException(message: String, cause: Throwable? = null) : RuntimeException(message, cause)
 
 private const val CliPostgresConnectionUnavailableMessage =
     "Storage connection failed before a response was sent. " +
@@ -192,7 +208,7 @@ internal fun Route.installCloudCliRoute(
         val result = try {
             val identity = authentication.authenticateCli(call)
             if (!call.request.contentType().withoutParameters().match(ContentType.Application.Json)) {
-                CliResult.Text("Expected application/json.\n", 2, HttpStatusCode.UnsupportedMediaType)
+                CliResult.Text("Expected application/json.\n", exitCode = 1, status = HttpStatusCode.UnsupportedMediaType)
             } else {
                 val body = call.readCliRequestBody()
                 val request = try {
@@ -204,15 +220,37 @@ internal fun Route.installCloudCliRoute(
                 }
                 val headers = call.request.headers
                 if (!translateAuthRejection { identity.credential.verify() }) rejectBusiness(BusinessErrorCode.UNAUTHENTICATED)
+                val classifyFailure: (Throwable) -> BusinessRejected? = { failure ->
+                    if (failure is PostgresFailure && failure.kind == PostgresErrorKind.ConnectionException) {
+                        cliRouteLogger.warn(failure.forDiagnosticLog()) {
+                            "Storage connection failure on /api/cli (requestId=${call.callId ?: "none"})."
+                        }
+                        BusinessRejected(
+                            code = BusinessErrorCode.UNAVAILABLE,
+                            effect = BusinessEffect.Unknown,
+                            message = CliPostgresConnectionUnavailableMessage,
+                            cause = failure,
+                        )
+                    } else {
+                        null
+                    }
+                }
                 val context = when (identity) {
                     is CallerIdentity.AgentCli -> CliContext(
-                        identity, request, describe = Throwable::businessDiagnostic, forLog = Throwable::forDiagnosticLog,
+                        identity = identity,
+                        request = request,
+                        describe = Throwable::businessDiagnostic,
+                        forLog = Throwable::forDiagnosticLog,
+                        classifyFailure = classifyFailure,
                     )
                     is CallerIdentity.OperatorBearer -> CliContext(
-                        identity, request,
-                        headers.getAll(CliWireProtocol.AgentIdHeader)?.singleOrNull(),
-                        headers.getAll(CliWireProtocol.InvocationIdHeader)?.singleOrNull(),
-                        Throwable::businessDiagnostic, Throwable::forDiagnosticLog,
+                        identity = identity,
+                        request = request,
+                        agentHeader = headers.getAll(CliWireProtocol.AgentIdHeader)?.singleOrNull(),
+                        invocationHeader = headers.getAll(CliWireProtocol.InvocationIdHeader)?.singleOrNull(),
+                        describe = Throwable::businessDiagnostic,
+                        forLog = Throwable::forDiagnosticLog,
+                        classifyFailure = classifyFailure,
                     )
                 }
                 return@post drain.serve(call) {
@@ -224,36 +262,22 @@ internal fun Route.installCloudCliRoute(
                     val principal = userContextElement(identity.user)
                     val verifyAgent = AgentCallerVerifier { withContext(principal) { verifyCaller.verify() } }
                     withContext(principal + originalAgentCallerElement(identity.user) + verifyCaller + verifyAgent) {
-                        call.executeCli(context, execute, drain.draining, sseWriteTimeout, sseKeepaliveInterval)
+                        try {
+                            call.executeCli(context, execute, drain.draining, sseWriteTimeout, sseKeepaliveInterval)
+                        } catch (failure: CancellationException) {
+                            throw failure
+                        } catch (failure: Exception) {
+                            if (call.response.isCommitted) throw failure
+                            call.respondCliText(call.translatePreStreamCliFailure(failure))
+                        }
                     }
                 }
             }
-        } catch (failure: BusinessRejected) {
-            if (call.response.isCommitted) throw failure
-            cliBusinessFailure(failure, describe = Throwable::businessDiagnostic)
         } catch (failure: CancellationException) {
             throw failure
         } catch (failure: Exception) {
             if (call.response.isCommitted) throw failure
-            if (failure is PostgresFailure && failure.kind == PostgresErrorKind.ConnectionException) {
-                cliRouteLogger.warn(failure.forDiagnosticLog()) {
-                    "Storage connection failure on /api/cli (requestId=${call.callId ?: "none"})."
-                }
-                cliBusinessFailure(
-                    BusinessRejected(
-                        code = BusinessErrorCode.UNAVAILABLE,
-                        message = CliPostgresConnectionUnavailableMessage,
-                        cause = failure,
-                    ),
-                    describe = Throwable::businessDiagnostic,
-                )
-            } else {
-                // Do not echo request bodies, authentication material or upstream exception strings.
-                cliRouteLogger.error(failure.forDiagnosticLog()) {
-                    "Unhandled /api/cli failure (requestId=${call.callId ?: "none"})."
-                }
-                cliBusinessFailure(BusinessErrorCode.INTERNAL)
-            }
+            call.translatePreStreamCliFailure(failure)
         }
         call.respondCliText(result)
     }.apply {
@@ -291,13 +315,183 @@ private suspend fun RoutingCall.readCliRequestBody(): ByteArray {
     return bytes.toByteArray()
 }
 
+private fun RoutingCall.translatePreStreamCliFailure(failure: Exception): CliResult.Text = when {
+    failure is BusinessRejected -> cliBusinessFailure(failure, describe = Throwable::businessDiagnostic)
+    failure is PostgresFailure && failure.kind == PostgresErrorKind.ConnectionException -> {
+        cliRouteLogger.warn(failure.forDiagnosticLog()) {
+            "Storage connection failure on /api/cli (requestId=${callId ?: "none"})."
+        }
+        cliBusinessFailure(
+            BusinessRejected(
+                code = BusinessErrorCode.UNAVAILABLE,
+                effect = BusinessEffect.Unknown,
+                message = CliPostgresConnectionUnavailableMessage,
+                cause = failure,
+            ),
+            describe = Throwable::businessDiagnostic,
+        )
+    }
+    else -> {
+        // Do not echo request bodies, authentication material or upstream exception strings.
+        cliRouteLogger.error(failure.forDiagnosticLog()) {
+            "Unhandled /api/cli failure (requestId=${callId ?: "none"})."
+        }
+        cliBusinessFailure(BusinessErrorCode.INTERNAL)
+    }
+}
+
+private fun CliResumeCursor.expectedResultKind(): CliResultKind = when (this) {
+    is CliResumeCursor.OAuthAttempt -> CliResultKind.Operation
+    is CliResumeCursor.TerminalFollow -> CliResultKind.Raw
+}
+
+private fun String.sanitizeProtocolReason(): String =
+    protectDiagnosticCredentials().singleLineDiagnostic().boundDiagnostic(256)
+
+private fun validateOperationHttpResponse(result: CliResult.Text, requestId: String?): Pair<CliResult.Text, ByteArray> {
+    val failureReason = try {
+        val bytes = result.body.encodeToByteArray(throwOnInvalidSequence = true)
+        if ((result.exitCode != 0 || result.status.value !in 200..299) &&
+            bytes.size > CliOperationProtocol.MaxFailureBodyBytes
+        ) {
+            "failure response body exceeds ${CliOperationProtocol.MaxFailureBodyBytes} bytes (${bytes.size})"
+        } else {
+            CliOperationEnvelope.validateHttpReceipt(result.status.value, result.exitCode, result.body)
+            return result to bytes
+        }
+    } catch (failure: SerializationException) {
+        failure.message ?: "invalid operation envelope"
+    } catch (failure: IllegalArgumentException) {
+        failure.message ?: "invalid operation envelope"
+    } catch (_: CharacterCodingException) {
+        "invalid UTF-8 sequence in operation response"
+    }
+    cliRouteLogger.error {
+        "Invalid CLI operation HTTP response rejected (requestId=${requestId ?: "none"}, status=${result.status.value}, exitCode=${result.exitCode}): ${failureReason.sanitizeProtocolReason()}"
+    }
+    val fallback = cliOperationFailure(
+        code = "internal",
+        message = "Operation produced an invalid response receipt; its outcome is unconfirmed.",
+        phase = "encode_response",
+        outcome = CliOperationOutcome.Unknown,
+        status = HttpStatusCode.InternalServerError,
+    )
+    return fallback to fallback.body.encodeToByteArray(throwOnInvalidSequence = true)
+}
+
+private fun validateResumeTextResult(
+    result: CliResult.Text,
+    resumeCursor: CliResumeCursor?,
+    requestId: String?,
+): CliResult.Text = when (resumeCursor) {
+    is CliResumeCursor.TerminalFollow -> if (result.resultKind != CliResultKind.Raw) {
+        cliRouteLogger.error {
+            "CLI resume protocol mismatch (requestId=${requestId ?: "none"}, cursor=terminal_follow, resultKind=${result.resultKind.wireName})."
+        }
+        cliBusinessFailure(BusinessErrorCode.INTERNAL)
+    } else {
+        result
+    }
+    is CliResumeCursor.OAuthAttempt -> if (result.resultKind == CliResultKind.Raw && result.exitCode == 0) {
+        cliRouteLogger.error {
+            "CLI resume protocol mismatch (requestId=${requestId ?: "none"}, cursor=oauth_attempt, resultKind=raw, exitCode=0)."
+        }
+        cliOperationFailure(
+            code = "internal",
+            message = "Resume returned an unexpected non-operation result; its outcome is unconfirmed.",
+            phase = "oauth_resume",
+            outcome = CliOperationOutcome.Unknown,
+            status = HttpStatusCode.InternalServerError,
+        )
+    } else {
+        result
+    }
+    null -> result
+}
+
+private fun validateSseFrame(
+    frame: CliStreamFrame,
+    resultKind: CliResultKind,
+    activeCursor: CliResumeCursor?,
+): CliResumeCursor? = when (resultKind) {
+    CliResultKind.Operation -> when (frame) {
+        is CliStreamFrame.Stdout ->
+            throw CliSseProtocolException("stdout frame is forbidden in an operation stream")
+        is CliStreamFrame.TerminalOutput ->
+            throw CliSseProtocolException("terminal_output frame is forbidden in an operation stream")
+        is CliStreamFrame.Exit ->
+            throw CliSseProtocolException("exit frame is forbidden in an operation stream")
+        is CliStreamFrame.Stderr -> activeCursor
+        is CliStreamFrame.Cursor -> {
+            if (frame.cursor !is CliResumeCursor.OAuthAttempt) {
+                throw CliSseProtocolException("unexpected cursor kind in an operation stream")
+            }
+            if (activeCursor != null && frame.cursor != activeCursor) {
+                throw CliSseProtocolException("conflicting cursor in an operation stream")
+            }
+            frame.cursor
+        }
+        is CliStreamFrame.TerminalResult -> {
+            if (frame.resultKind != CliResultKind.Operation) {
+                throw CliSseProtocolException("unexpected result_kind '${frame.resultKind.wireName}' in an operation stream")
+            }
+            CliOperationEnvelope.validateOperationTerminalResult(frame.exitCode, frame.stdout, frame.stderr)
+            activeCursor
+        }
+    }
+    CliResultKind.Raw -> when (frame) {
+        is CliStreamFrame.Cursor -> {
+            if (frame.cursor !is CliResumeCursor.TerminalFollow) {
+                throw CliSseProtocolException("unexpected cursor kind in a raw stream")
+            }
+            if (activeCursor != null && frame.cursor != activeCursor) {
+                throw CliSseProtocolException("conflicting cursor in a raw stream")
+            }
+            frame.cursor
+        }
+        is CliStreamFrame.TerminalResult -> {
+            if (frame.resultKind != CliResultKind.Raw) {
+                throw CliSseProtocolException("unexpected result_kind '${frame.resultKind.wireName}' in a raw stream")
+            }
+            activeCursor
+        }
+        is CliStreamFrame.Stdout,
+        is CliStreamFrame.Stderr,
+        is CliStreamFrame.TerminalOutput,
+        is CliStreamFrame.Exit,
+        -> activeCursor
+    }
+}
+
+private fun encodeValidatedSseFrame(frame: CliStreamFrame): ByteArray {
+    val encoded = CliWireProtocol.encodeSseFrame(frame)
+    val bytes = try {
+        encoded.encodeToByteArray(throwOnInvalidSequence = true)
+    } catch (failure: CharacterCodingException) {
+        throw CliSseProtocolException("SSE frame contains an invalid UTF-8 sequence", failure)
+    }
+    if (bytes.size > CliWireProtocol.MaxSseFrameBytes) {
+        throw CliSseProtocolException("SSE frame exceeds ${CliWireProtocol.MaxSseFrameBytes} bytes (${bytes.size})")
+    }
+    return bytes
+}
+
 private suspend fun RoutingCall.respondCliText(result: CliResult.Text) {
     val observer = cliWriteDisconnectObserver()
     try {
         observer.withActiveWriter {
-            response.header(HttpHeaders.CacheControl, "no-store")
-            response.header(CliWireProtocol.ExitCodeHeader, result.exitCode.toString())
-            respondText(result.body, ContentType.parse(CliWireProtocol.TextContentType), result.status)
+            if (result.resultKind == CliResultKind.Operation) {
+                val (effective, bodyBytes) = validateOperationHttpResponse(result, callId)
+                response.header(HttpHeaders.CacheControl, "no-store")
+                response.header(CliOperationProtocol.ResultKindHeader, effective.resultKind.wireName)
+                response.header(CliWireProtocol.ExitCodeHeader, effective.exitCode.toString())
+                respondBytes(bodyBytes, ContentType.parse(effective.resultKind.httpContentType), effective.status)
+            } else {
+                response.header(HttpHeaders.CacheControl, "no-store")
+                response.header(CliOperationProtocol.ResultKindHeader, result.resultKind.wireName)
+                response.header(CliWireProtocol.ExitCodeHeader, result.exitCode.toString())
+                respondText(result.body, ContentType.parse(result.resultKind.httpContentType), result.status)
+            }
         }
     } catch (failure: CancellationException) {
         throw failure
@@ -317,61 +511,96 @@ private suspend fun RoutingCall.executeCli(
     sseKeepaliveInterval: Duration,
 ) {
     val observer = cliWriteDisconnectObserver()
+    val resumeCursor = (context.request as? CliInvocation.Resume)?.cursor
     var pending: CliResult.Stream? = null
     var terminal = false
     try {
         withClientDisconnectCancellation {
             when (val result = execute(context)) {
                 is CliResult.Text -> {
-                    if (context.requiresAgentDeliveryCheck) {
+                    val effective = if (context.requiresAgentDeliveryCheck) {
                         try {
                             checkNotNull(currentCoroutineContext()[AgentCallerVerifier]).verify()
+                            result
                         } catch (cancelled: CancellationException) {
                             throw cancelled
                         } catch (failure: Exception) {
                             // The handler may already have committed. Suppress the entire result,
                             // including diagnostics, without promising that replay is safe.
-                            throw BusinessRejected(
+                            val withheld = BusinessRejected(
                                 code = (failure as? BusinessRejected)?.code ?: BusinessErrorCode.UNAVAILABLE,
                                 effect = BusinessEffect.Unknown,
                                 message = "Result withheld. Any write outcome is unconfirmed; check before retrying.",
                             )
+                            if (result.resultKind == CliResultKind.Operation) {
+                                cliOperationBusinessFailure(
+                                    withheld,
+                                    phase = "delivery_check",
+                                    describe = Throwable::businessDiagnostic,
+                                    outcome = CliOperationOutcome.Unknown,
+                                )
+                            } else {
+                                cliBusinessFailure(withheld, describe = Throwable::businessDiagnostic)
+                            }
                         }
+                    } else {
+                        result
                     }
-                    respondCliText(result)
+                    respondCliText(validateResumeTextResult(effective, resumeCursor, callId))
                 }
                 is CliResult.Stream -> {
                     pending = result
-                    var streamBodyEntered = false
-                    var streamBodyReturnedNormally = false
-                    try {
-                        observer.withActiveWriter {
-                            response.header(HttpHeaders.CacheControl, "no-store")
-                            response.header("X-Accel-Buffering", "no")
-                            // Jetty closes OutputStreamContent synchronously. A successful frame flush alone
-                            // does not establish that the final socket write completed.
-                            respondOutputStream(ContentType.parse(CliWireProtocol.SseContentType)) {
-                                streamBodyEntered = true
-                                terminal = writeCliStream(
-                                    context = context,
-                                    stream = result,
-                                    draining = draining,
-                                    observer = observer,
-                                    writeTimeout = sseWriteTimeout,
-                                    keepaliveInterval = sseKeepaliveInterval,
+                    if (resumeCursor != null && result.resultKind != resumeCursor.expectedResultKind()) {
+                        cliRouteLogger.error {
+                            "CLI resume stream protocol mismatch (requestId=${callId ?: "none"}, expected=${resumeCursor.expectedResultKind().wireName}, actual=${result.resultKind.wireName})."
+                        }
+                        respondCliText(
+                            if (resumeCursor.expectedResultKind() == CliResultKind.Operation) {
+                                cliOperationFailure(
+                                    code = "internal",
+                                    message = "Resume returned an unexpected stream kind; its outcome is unconfirmed.",
+                                    phase = "resume",
+                                    outcome = CliOperationOutcome.Unknown,
+                                    status = HttpStatusCode.InternalServerError,
                                 )
-                                streamBodyReturnedNormally = true
+                            } else {
+                                cliBusinessFailure(BusinessErrorCode.INTERNAL)
+                            },
+                        )
+                    } else {
+                        var streamBodyEntered = false
+                        var streamBodyReturnedNormally = false
+                        try {
+                            observer.withActiveWriter {
+                                response.header(HttpHeaders.CacheControl, "no-store")
+                                response.header("X-Accel-Buffering", "no")
+                                // Jetty closes OutputStreamContent synchronously. A successful frame flush alone
+                                // does not establish that the final socket write completed.
+                                respondOutputStream(ContentType.parse(CliWireProtocol.SseContentType)) {
+                                    streamBodyEntered = true
+                                    terminal = writeCliStream(
+                                        context = context,
+                                        stream = result,
+                                        expectedCursor = resumeCursor,
+                                        requestId = callId,
+                                        draining = draining,
+                                        observer = observer,
+                                        writeTimeout = sseWriteTimeout,
+                                        keepaliveInterval = sseKeepaliveInterval,
+                                    )
+                                    streamBodyReturnedNormally = true
+                                }
                             }
+                        } catch (failure: CancellationException) {
+                            throw failure
+                        } catch (failure: BusinessSlowWriter) {
+                            throw failure
+                        } catch (failure: Exception) {
+                            if ((!streamBodyEntered || streamBodyReturnedNormally) && observer.isWriteDisconnect(failure)) {
+                                throw CancellationException("Client disconnected", failure)
+                            }
+                            throw failure
                         }
-                    } catch (failure: CancellationException) {
-                        throw failure
-                    } catch (failure: BusinessSlowWriter) {
-                        throw failure
-                    } catch (failure: Exception) {
-                        if ((!streamBodyEntered || streamBodyReturnedNormally) && observer.isWriteDisconnect(failure)) {
-                            throw CancellationException("Client disconnected", failure)
-                        }
-                        throw failure
                     }
                 }
             }
@@ -386,6 +615,8 @@ private suspend fun RoutingCall.executeCli(
 private suspend fun OutputStream.writeCliStream(
     context: CliContext,
     stream: CliResult.Stream,
+    expectedCursor: CliResumeCursor?,
+    requestId: String?,
     draining: Deferred<Unit>,
     observer: CliWriteDisconnectObserver,
     writeTimeout: Duration,
@@ -394,8 +625,7 @@ private suspend fun OutputStream.writeCliStream(
     val frames = produce<CliStreamFrame>(userContextElement(context.identity.user)) {
         context.withVerifiedCaller { stream.frames.collect { send(it) } }
     }
-    suspend fun sendFrame(text: String) {
-        val bytes = text.encodeToByteArray()
+    suspend fun sendFrameBytes(bytes: ByteArray) {
         try {
             withTimeoutOrNull(writeTimeout) {
                 try {
@@ -423,6 +653,7 @@ private suspend fun OutputStream.writeCliStream(
             throw failure
         }
     }
+    var activeCursor: CliResumeCursor? = expectedCursor
     var resumable = false
     var terminal = false
     try {
@@ -435,14 +666,49 @@ private suspend fun OutputStream.writeCliStream(
                     next.exceptionOrNull()?.let { throw it }
                     if (next.isClosed) return@onReceiveCatching false
                     val frame = next.getOrThrow()
-                    sendFrame(CliWireProtocol.encodeSseFrame(frame))
-                    if (frame is CliStreamFrame.Cursor) resumable = true
+                    val validated = try {
+                        val nextCursor = validateSseFrame(frame, stream.resultKind, activeCursor)
+                        val bytes = encodeValidatedSseFrame(frame)
+                        nextCursor to bytes
+                    } catch (failure: CancellationException) {
+                        throw failure
+                    } catch (failure: Exception) {
+                        val reason = (failure.message ?: failure.javaClass.simpleName).sanitizeProtocolReason()
+                        cliRouteLogger.error {
+                            "Invalid CLI SSE frame rejected (requestId=${requestId ?: "none"}, resultKind=${stream.resultKind.wireName}): $reason"
+                        }
+                        if (stream.resultKind == CliResultKind.Operation) {
+                            val fallback = cliOperationFailure(
+                                code = "internal",
+                                message = "Operation produced an invalid stream frame; its outcome is unconfirmed.",
+                                phase = "stream_protocol",
+                                outcome = CliOperationOutcome.Unknown,
+                                status = HttpStatusCode.InternalServerError,
+                            )
+                            val fallbackFrame = CliStreamFrame.TerminalResult(
+                                stdout = fallback.body,
+                                stderr = "",
+                                exitCode = fallback.exitCode,
+                                resultKind = CliResultKind.Operation,
+                            )
+                            validateSseFrame(fallbackFrame, CliResultKind.Operation, activeCursor)
+                            sendFrameBytes(encodeValidatedSseFrame(fallbackFrame))
+                            terminal = true
+                            return@onReceiveCatching false
+                        }
+                        throw IllegalStateException("Invalid CLI SSE frame: $reason", failure)
+                    }
+                    sendFrameBytes(validated.second)
+                    if (frame is CliStreamFrame.Cursor) {
+                        activeCursor = validated.first
+                        resumable = true
+                    }
                     terminal = frame is CliStreamFrame.Exit || frame is CliStreamFrame.TerminalResult
                     true
                 }
                 if (!resumable && stream.cancelOnDrain) draining.onAwait { false }
                 onTimeout(keepaliveInterval) {
-                    sendFrame(BusinessSseKeepalive)
+                    sendFrameBytes(CliSseKeepaliveBytes)
                     true
                 }
             }

@@ -27,7 +27,7 @@ public class RedisEnvironmentOwnerDirectory(
         channel: String, capacity: Int, block: suspend (kotlinx.coroutines.channels.ReceiveChannel<*>) -> T,
     ): T = bus.withSubscription(channel, capacity, block = block)
 
-    private val prefix = "${namespace.trimEnd(':')}:env:v22"
+    private val prefix = "${namespace.trimEnd(':')}:env:v30"
     override val changes: String = "$prefix:changes"
     internal fun key(id: EnvironmentId): String = "$prefix:owner:${id.value}"
     override fun takeover(id: EnvironmentId): String = "$prefix:takeover:${id.value}"

@@ -34,7 +34,7 @@ internal class MosaicAccessSettingsRenderer(override val fields: SettingsRendere
         label: String, value: String, autoFocus: Boolean, readOnly: Boolean,
         isReadOnly: () -> Boolean, onChange: (String) -> Unit,
     ) {
-        MosaicPasswordField(label, value, autoFocus, readOnly, onChange)
+        MosaicPasswordField(label, value, autoFocus, readOnly, onChange, isReadOnly = isReadOnly)
     }
 }
 

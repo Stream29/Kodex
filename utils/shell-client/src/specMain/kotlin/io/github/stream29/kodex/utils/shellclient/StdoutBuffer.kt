@@ -164,13 +164,25 @@ public val StdoutSlice.retainedByteCount: ULong
 public val StdoutSlice.isEmpty: Boolean
     get() = retainedByteCount == 0uL && omittedByteCount == 0uL
 
+/** Formats the retention-gap marker for a positive [omittedByteCount], or `null` when no bytes were omitted. */
+public fun formatStdoutOmissionMarker(omittedByteCount: ULong): String? =
+    if (omittedByteCount > 0uL) "\n... $omittedByteCount bytes omitted ...\n" else null
+
 /** Renders the slice bytes, placing a textual omission marker between [StdoutSlice.head] and [StdoutSlice.tail] when needed. */
 public fun StdoutSlice.renderedBytes(): ByteArray {
     val output = Buffer()
     output.write(head)
-    if (omittedByteCount > 0uL) {
-        output.write("\n... $omittedByteCount bytes omitted ...\n".encodeToByteArray())
+    formatStdoutOmissionMarker(omittedByteCount)?.let { marker ->
+        output.write(marker.encodeToByteArray())
     }
     output.write(tail)
     return output.readByteArray()
 }
+
+/** Renders the slice text, decoding [StdoutSlice.head] directly when there is no omission gap or [StdoutSlice.tail]. */
+public fun StdoutSlice.renderedText(): String =
+    if (omittedByteCount == 0uL && tail.isEmpty()) {
+        head.decodeToString()
+    } else {
+        renderedBytes().decodeToString()
+    }

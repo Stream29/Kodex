@@ -10,7 +10,9 @@ import io.github.stream29.kodex.frontend.component.application.viewmodel.contrac
 import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.TerminalOutputState
 import io.github.stream29.kodex.frontend.component.historyindex.view.historyindex.HistoryIndexSide
 import io.github.stream29.kodex.cli.settings.ToolWindowId
-import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
+import io.github.stream29.kodex.tool.spawnterminal.ScriptRunRef
+import io.github.stream29.kodex.tool.spawnterminal.publicScriptEventId
+import io.github.stream29.kodex.tool.spawnterminal.terminalExitedEventId
 import io.github.stream29.kodex.rpc.models.TerminalLifecycle
 import kotlinx.coroutines.flow.StateFlow
 
@@ -44,19 +46,22 @@ public class SidebarShellMenuOpening(public val interaction: SidebarShellInterac
 /** Metadata and command captured from the exact Terminal registration. */
 public class SidebarTerminalPreview(
     public val title: String,
-    public val id: EnvironmentTerminalRef,
+    public val id: ScriptRunRef,
     public val environmentName: String,
     public val lifecycle: TerminalLifecycle,
     public val workdir: String,
     public val shell: String?,
     public val command: String,
 ) {
+    public val exitedEventId: String = publicScriptEventId(terminalExitedEventId(id))
+
     public val metadataLines: List<String> = buildList {
-        add("Terminal: ${id.value}")
+        add("Run: ${id.value}")
+        add("Exit event: $exitedEventId")
         add("Environment: $environmentName")
         add("Status: ${lifecycle.sidebarStatusLabel()}")
         add("Workdir: $workdir")
-        if (!shell.isNullOrBlank()) add("Shell: $shell")
+        if (!shell.isNullOrBlank()) add("Interpreter: $shell")
     }
 }
 

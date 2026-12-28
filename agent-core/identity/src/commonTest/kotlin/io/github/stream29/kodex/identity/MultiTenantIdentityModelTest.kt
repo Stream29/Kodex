@@ -11,24 +11,50 @@ import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 val multiTenantIdentityModelTest by testSuite {
-    val w = TenantId("w")
-    val other = TenantId("other")
-    val u = UserId("user")
+    val w = TenantId("00000000-0000-4000-8000-000000000001")
+    val other = TenantId("00000000-0000-4000-8000-000000000002")
+    val u = UserId("00000000-0000-4000-8000-000000000011")
     val self = User(u, w)
-    val peer = User(UserId("peer"), w)
+    val peer = User(UserId("00000000-0000-4000-8000-000000000012"), w)
     val foreign = User(u, other)
     val tenant = Tenant(w)
     val outside = Tenant(other)
     val owners = listOf(Platform, tenant, outside, self, peer, foreign)
 
-    test("login identifiers preserve valid input and reject whitespace, controls and excess length") {
-        for (value in listOf("张", "a".repeat(128), "a/B:?")) {
+    test("internal user and tenant IDs accept only canonical lowercase UUIDs without trimming") {
+        for (value in listOf(
+            "00000000-0000-0000-0000-000000000000",
+            "01234567-89ab-cdef-0123-456789abcdef",
+            "ffffffff-ffff-ffff-ffff-ffffffffffff",
+            "a1b2c3d4-e5f6-7890-abcd-ef1234567890",
+        )) {
             assertTrue(validUserId(value))
             assertEquals(value, UserId(value).value)
+            assertEquals(value, TenantId(value).value)
         }
-        for (value in listOf("", "a".repeat(129), " x", "x\u00a0y", "x\n", "a\u0000", "\u007f", "\u0081")) {
+        for (value in listOf(
+            "",
+            "alice",
+            "张",
+            "a".repeat(36),
+            "00000000-0000-0000-0000-00000000000",
+            "00000000-0000-0000-0000-0000000000000",
+            " 00000000-0000-0000-0000-000000000000",
+            "00000000-0000-0000-0000-000000000000 ",
+            "00000000-0000-0000-0000-000000000000\n",
+            "\u00a00000000-0000-0000-0000-000000000000",
+            "00000000-0000-0000-0000-00000000000A",
+            "ABCDEF01-2345-6789-ABCD-EF0123456789",
+            "g0000000-0000-0000-0000-000000000000",
+            "000000000000000000000000000000000000",
+            "0000000-00000-0000-0000-000000000000",
+            "00000000-0000-0000-0000-00000000000\u0000",
+            "\u007f",
+            "\u0081",
+        )) {
             assertFalse(validUserId(value))
             assertFailsWith<IllegalArgumentException> { UserId(value) }
+            assertFailsWith<IllegalArgumentException> { TenantId(value) }
         }
     }
 

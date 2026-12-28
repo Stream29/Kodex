@@ -17,6 +17,7 @@ public data class TenantInfo(
 @Serializable
 public data class TenantMemberInfo(
     public val userId: UserId,
+    public val username: String,
     public val displayName: String,
     public val role: TenantRole,
     public val createdAt: Instant,
@@ -47,14 +48,60 @@ public class IssuedTenantInvitation(
 @Serializable
 public data class CreateTenantInvitationRequest(public val role: TenantRole, public val expiresInHours: Int)
 
+/** Never return tenant/user IDs, the inviter, accepted account or management ID to a link visitor. */
+@Serializable
+public data class TenantInvitationPreview(
+    public val tenantName: String,
+    public val role: TenantRole,
+    public val expiresAt: Instant,
+    public val emailVerificationEnabled: Boolean = false,
+)
+
+/**
+ * Request to send an email verification code for a pending tenant invitation.
+ */
+@Serializable
+public class InviteEmailCodeRequest(
+    public val token: String,
+    public val email: String,
+) {
+    init {
+        require(token.isNotBlank()) { "An invitation token must not be blank." }
+        require(email.isNotBlank()) { "An email address must not be blank." }
+    }
+
+    override fun toString(): String = "InviteEmailCodeRequest(redacted)"
+}
+
+/**
+ * Request to accept a tenant invitation and create a new user account.
+ *
+ * @property email Optional email address to bind; null or ASCII-space-only omits email registration.
+ * @property emailCode Verification code required when [email] is supplied; must be null when [email] is omitted.
+ */
 @Serializable
 public class AcceptTenantInvitationRequest(
     public val token: String,
-    public val userId: UserId,
+    public val username: String,
+    public val email: String? = null,
     public val displayName: String,
     public val password: String,
+    public val emailCode: String? = null,
 ) {
-    override fun toString(): String = "AcceptTenantInvitationRequest(token=<redacted>, userId=$userId, password=<redacted>)"
+    init {
+        val hasEmail = email != null && !email.all { it == ' ' }
+        if (hasEmail) {
+            require(!emailCode.isNullOrBlank()) {
+                "An email verification code is required when an email address is supplied."
+            }
+        } else {
+            require(emailCode == null) {
+                "An email verification code must not be supplied without an email address."
+            }
+        }
+    }
+
+    override fun toString(): String = "AcceptTenantInvitationRequest(redacted)"
 }
 
 @Serializable

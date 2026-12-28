@@ -32,7 +32,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableReasoning
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableResponsesObservation
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentAskEvent
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTerminalExitedEvent
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableScriptRunExitedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Work
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwaitRecord
@@ -59,12 +59,15 @@ import io.github.stream29.kodex.eventbus.contract.DynamicEventId
 import io.github.stream29.kodex.eventbus.contract.encode
 import io.github.stream29.kodex.agentturn.contract.QueuedControlEntry
 import io.github.stream29.kodex.agentturn.contract.RawControlsSnapshot
+import io.github.stream29.kodex.agentturn.contract.SwitchDecision
+import io.github.stream29.kodex.agentturn.contract.SwitchDecisionStatus
 import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.agentturn.contract.TurnError
 import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
 import io.github.stream29.kodex.agentturn.contract.TurnPhase
 import io.github.stream29.kodex.agentturn.contract.TurnStreamRenewalResult
 import io.github.stream29.kodex.agentturn.contract.TurnStreamSealResult
+import io.github.stream29.kodex.agentturn.contract.asEvidence
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
@@ -76,7 +79,7 @@ import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.agentturn.contract.TurnStore
 import io.github.stream29.kodex.agentturn.contract.TurnStream
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
-import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
+import io.github.stream29.kodex.tool.spawnterminal.ScriptRunRef
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
@@ -187,7 +190,7 @@ internal class ControlsMirror(
 internal fun TurnControl.AwaitTimeout.matchesActiveAwait(
     phase: AgentState,
     frontier: MainTrackFrontier,
-): Boolean = targetEpoch == frontier.revertClock && when (val anchor = anchor) {
+): Boolean = targetRevertClock == frontier.revertClock && when (val anchor = anchor) {
     is AwaitTimeoutAnchor.Builtin -> phase is AgentState.AwaitPending && phase.events.any { it.callId == anchor.callId }
     is AwaitTimeoutAnchor.Acp -> false
 }
@@ -213,7 +216,7 @@ internal suspend fun KodexAgentStorage.hasValidPreemptingHead(
     val ids = commands.filterIsInstance<TurnControl.Steer>().mapNotNullTo(mutableSetOf()) { it.sourceEventId }
     val committed = if (ids.isEmpty()) emptySet() else findCommittedSourceEventIds(ids, frontier.revertClock)
     for (command in commands) {
-        if (command.targetEpoch != null && command.targetEpoch != frontier.revertClock) continue
+        if (command.targetRevertClock != null && command.targetRevertClock != frontier.revertClock) continue
         when (command) {
             is TurnControl.ProgressNote, is TurnControl.AwaitTimeout -> continue
             is TurnControl.Steer -> {
@@ -230,10 +233,9 @@ internal suspend fun KodexAgentStorage.hasValidPreemptingHead(
                 val events = liveSubagentAskSteer(command).events
                 val refs = events.terminalExitCandidateRefs()
                 val absorbed = findAbsorbedTerminalRefs(frontier.revertClock, frontier.mainTrackIndex, refs)
-                if (events.any { it !is StableTerminalExitedEvent || it.terminalId !in absorbed }) return true
+                if (events.any { it !is StableScriptRunExitedEvent || it.terminalId !in absorbed }) return true
             }
             is TurnControl.ReconfigureExecution -> {
-                if (command.targetEpoch != frontier.revertClock || command.resume) return true
                 val current = getSettingsAtOrNull(frontier.mainTrackIndex) ?: return true
                 if (!admission.isUnchangedForSampling(current, command.intent)) return true
             }
@@ -1290,6 +1292,25 @@ internal class TurnOwner(
             explicitSourceEventIds = sourceId?.let { mapOf(0 to it) }.orEmpty(),
         )
 
+    suspend fun commitSwitchDecision(expected: MainTrackFrontier, decision: SwitchDecision): Long {
+        require(decision.agentId == agentId) {
+            "SwitchDecision agent mismatch: ${decision.agentId} != $agentId."
+        }
+        require(decision.revertClock == expected.revertClock) {
+            "SwitchDecision revertClock mismatch: ${decision.revertClock} != ${expected.revertClock}."
+        }
+        require(decision.status == SwitchDecisionStatus.Unchanged || decision.status == SwitchDecisionStatus.Rejected) {
+            "Standalone switch decision must be Unchanged or Rejected, got ${decision.status}."
+        }
+        return commitStrict(
+            expected = expected,
+            commits = listOf(decision.asEvidence()),
+            replayThrough = null,
+            cleanup = false,
+            explicitSourceEventIds = mapOf(0 to "control:${decision.commandId}"),
+        )
+    }
+
     suspend fun commitProgressNote(command: TurnControl.ProgressNote): Long = writes.withLock {
         persistProgressNoteLocked(command)
     }
@@ -1304,7 +1325,7 @@ internal class TurnOwner(
                     is QueuedControlEntry.Corrupted -> controls.isolateCorrupted(entry, snapshot.version, selected.index)
                     is QueuedControlEntry.Valid -> {
                         val note = entry.control as? TurnControl.ProgressNote ?: return
-                        if (note.targetEpoch == current.revertClock) persistProgressNoteLocked(note, current)
+                        if (note.targetRevertClock == current.revertClock) persistProgressNoteLocked(note, current)
                         controls.ackExact(entry, snapshot.version, refreshOnSuccess = false) {}
                     }
                 }
@@ -1317,8 +1338,8 @@ internal class TurnOwner(
         frontier: MainTrackFrontier? = null,
     ): Long {
         val current = frontier ?: ownedFrontier()
-        if (command.targetEpoch != current.revertClock) {
-            throw RevertClockMismatchException(command.targetEpoch, current.revertClock)
+        if (command.targetRevertClock != current.revertClock) {
+            throw RevertClockMismatchException(command.targetRevertClock, current.revertClock)
         }
         val commitIndex = mutableStorage.appendProgressNoteIfAt(
             expectedRevertClock = current.revertClock,
@@ -1567,7 +1588,7 @@ internal class TurnOwner(
             } else {
                 val sequence = inMemoryTerminalRefClocks.computeIfAbsent(agentId) { AtomicLong() }
                     .updateAndGet { current -> Math.incrementExact(current) }
-                val ref = EnvironmentTerminalRef.forAgent(agentId.value, sequence)
+                val ref = ScriptRunRef.forAgent(agentId.value, sequence)
                 val bound = pending.copy(terminalId = ref, dispatchTicket = dispatchTicket)
                 val idx = mutableStorage.replacePendingIfAt(
                     revertClock = current.revertClock,

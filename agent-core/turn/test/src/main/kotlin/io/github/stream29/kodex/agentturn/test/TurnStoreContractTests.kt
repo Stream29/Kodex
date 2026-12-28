@@ -43,11 +43,11 @@ import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
-private fun steer(id: String, epoch: RevertClock? = null, text: String = id): TurnControl.Steer =
-    TurnControl.Steer(id, epoch, listOf(StableUserMessage(content = listOf(ContentItem.InputText(text)))))
+private fun steer(id: String, revertClock: RevertClock? = null, text: String = id): TurnControl.Steer =
+    TurnControl.Steer(id, revertClock, listOf(StableUserMessage(content = listOf(ContentItem.InputText(text)))))
 
-private fun progressNote(id: String, epoch: RevertClock = RevertClock(0), message: String = id): TurnControl.ProgressNote =
-    TurnControl.ProgressNote(id, epoch, message)
+private fun progressNote(id: String, revertClock: RevertClock = RevertClock(0), message: String = id): TurnControl.ProgressNote =
+    TurnControl.ProgressNote(id, revertClock, message)
 
 private suspend fun TurnStore.ackHead(agent: AgentId, lease: TurnLeaseId): TurnControl {
     val snapshot = listRawControlsWithVersion(agent)
@@ -152,7 +152,7 @@ public object TurnStoreContractTests {
         val otherAgent = AgentId(102)
         val command = steer("message", RevertClock(4)).copy(traceparent = "first", enqueuedAtEpochMs = 10L)
         val retry = command.copy(traceparent = "retry", enqueuedAtEpochMs = 20L)
-        val otherPayload = steer(command.commandId, command.targetEpoch, text = "different")
+        val otherPayload = steer(command.commandId, command.targetRevertClock, text = "different")
         val initial = store.listControlsWithVersion(agent)
         assertEquals(ControlAdmission.Accepted, store.enqueueControl(agent, command))
         assertTrue(store.hasControlAdmission(agent, retry, ControlDeduplicationScope.Client))
@@ -163,7 +163,7 @@ public object TurnStoreContractTests {
         assertEquals(queued, store.listControlsWithVersion(agent))
         assertEquals(ControlAdmission.AlreadyAccepted, store.enqueueControl(agent, retry))
         assertEquals(ControlAdmission.PayloadConflict, store.enqueueControl(agent, otherPayload))
-        assertEquals(ControlAdmission.PayloadConflict, store.enqueueControl(agent, command.copy(targetEpoch = null)))
+        assertEquals(ControlAdmission.PayloadConflict, store.enqueueControl(agent, command.copy(targetRevertClock = null)))
         assertEquals(queued, store.listControlsWithVersion(agent), "a retry must retain the first observation")
         assertEquals(ControlAdmission.Accepted, store.enqueueControl(otherAgent, otherPayload))
 
@@ -190,7 +190,7 @@ public object TurnStoreContractTests {
         )
         assertEquals(
             ControlAdmission.PayloadConflict,
-            store.enqueueControl(noteAgent, note.copy(targetEpoch = RevertClock(4))),
+            store.enqueueControl(noteAgent, note.copy(targetRevertClock = RevertClock(4))),
         )
 
         // Same (agentId, commandId) is admitted independently across Client and System scopes.
@@ -709,7 +709,7 @@ public object TurnStoreContractTests {
             assertEquals(emptyList(), store.pruneControls(agent, clock))
             assertEquals(ControlAdmission.AlreadyAccepted, store.enqueueControl(agent, older))
             assertEquals(ControlAdmission.AlreadyAccepted, store.enqueueControl(agent, staleNote))
-            assertEquals(ControlAdmission.PayloadConflict, store.enqueueControl(agent, older.copy(targetEpoch = null)))
+            assertEquals(ControlAdmission.PayloadConflict, store.enqueueControl(agent, older.copy(targetRevertClock = null)))
             assertEquals(after, store.listControlsWithVersion(agent))
         }
     }
@@ -721,12 +721,12 @@ public object TurnStoreContractTests {
         val clock = TurnClock(17)
         val phase = TurnPhase.RequestLlm(TurnStream(RevertClock(3), clock, "stream-a", 4))
         val streaming = running.copy(turnClock = clock, phase = phase)
-        val bigEpoch = RevertClock(9_007_199_254_740_993L)
+        val bigRevertClock = RevertClock(9_007_199_254_740_993L)
         val bigIndex = 9_007_199_254_740_995L
         val bigTail1 = 9_007_199_254_740_994L
         val bigTail2 = 9_007_199_254_740_992L
         assertFailsWith<IllegalArgumentException> {
-            running.copy(workBoundary = TurnWorkBoundary(bigEpoch, bigIndex))
+            running.copy(workBoundary = TurnWorkBoundary(bigRevertClock, bigIndex))
         }
         store.subscribeTurnState(agent).observe { updates ->
             assertEquals(TurnState.NotActive, updates.receive())
@@ -739,16 +739,16 @@ public object TurnStoreContractTests {
             assertFalse(store.transitionTurnState(agent, streaming, running))
             assertFalse(store.transitionTurnState(agent, streaming, running.copy(turnClock = TurnClock(18))))
             assertFalse(store.transitionTurnState(agent, streaming, running.copy(turnClock = clock, phase = TurnPhase.Cancelling())))
-            val bounded = streaming.copy(workBoundary = TurnWorkBoundary(bigEpoch, bigIndex))
+            val bounded = streaming.copy(workBoundary = TurnWorkBoundary(bigRevertClock, bigIndex))
             assertTrue(store.transitionTurnState(agent, streaming, bounded))
             assertEquals(bounded, updates.receive())
             assertFalse(store.transitionTurnState(agent, bounded, streaming))
-            assertFalse(store.transitionTurnState(agent, bounded, bounded.copy(workBoundary = TurnWorkBoundary(RevertClock(bigEpoch.value + 1), bigIndex))))
-            assertFalse(store.transitionTurnState(agent, bounded, bounded.copy(workBoundary = TurnWorkBoundary(bigEpoch, bigIndex + 1))))
-            val reverted1 = bounded.copy(workBoundary = TurnWorkBoundary(bigEpoch, bigIndex, bigTail1))
+            assertFalse(store.transitionTurnState(agent, bounded, bounded.copy(workBoundary = TurnWorkBoundary(RevertClock(bigRevertClock.value + 1), bigIndex))))
+            assertFalse(store.transitionTurnState(agent, bounded, bounded.copy(workBoundary = TurnWorkBoundary(bigRevertClock, bigIndex + 1))))
+            val reverted1 = bounded.copy(workBoundary = TurnWorkBoundary(bigRevertClock, bigIndex, bigTail1))
             assertTrue(store.transitionTurnState(agent, bounded, reverted1))
             assertEquals(reverted1, updates.receive())
-            val reverted2 = reverted1.copy(workBoundary = TurnWorkBoundary(bigEpoch, bigIndex, bigTail2))
+            val reverted2 = reverted1.copy(workBoundary = TurnWorkBoundary(bigRevertClock, bigIndex, bigTail2))
             assertTrue(store.transitionTurnState(agent, reverted1, reverted2))
             assertEquals(reverted2, updates.receive())
             assertEquals(reverted2, store.getTurnState(agent))

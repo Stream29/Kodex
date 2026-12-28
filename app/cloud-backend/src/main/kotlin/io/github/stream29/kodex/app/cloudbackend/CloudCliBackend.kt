@@ -18,17 +18,14 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
-import io.github.stream29.kodex.agentstorage.contract.RevertClock
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmConfig
 import io.github.stream29.kodex.agentstorage.contract.compactionReceipt
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAtOrNull
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent
-import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent.RunnerPatch
-import io.github.stream29.kodex.agentturn.contract.ExecutionRunnerTarget
 import io.github.stream29.kodex.agentturn.contract.ExecutionWorkspace
 import io.github.stream29.kodex.agentturn.contract.QueuedControlEntry
 import io.github.stream29.kodex.agentturn.contract.TurnControl
@@ -40,7 +37,6 @@ import io.github.stream29.kodex.app.backend.persistence.PostgresMcpServerStore
 import io.github.stream29.kodex.app.backend.persistence.PostgresUserNotificationHookStore
 import io.github.stream29.kodex.app.backend.persistence.PostgresUnifiedSettingsStore
 import io.github.stream29.kodex.app.backend.persistence.resolveMcpOAuthRedirectUri as resolveBackendMcpOAuthRedirectUri
-import io.github.stream29.kodex.cli.server.core.CliAgentConfigChange
 import io.github.stream29.kodex.cli.server.core.CliAgentSnapshot
 import io.github.stream29.kodex.cli.server.core.CliCompactionStatus
 import io.github.stream29.kodex.cli.server.core.CliCoreBackend
@@ -51,11 +47,8 @@ import io.github.stream29.kodex.cli.server.core.resolveCliCwd
 import io.github.stream29.kodex.cli.server.streaming.CliImageBackend
 import io.github.stream29.kodex.cli.server.streaming.CliMcpOAuthRedirectUri
 import io.github.stream29.kodex.cli.server.streaming.CliOAuthBackend
-import io.github.stream29.kodex.app.settings.contract.ProviderProtocol
 import io.github.stream29.kodex.app.settings.contract.UpdateProviderRequest
 import io.github.stream29.kodex.app.settings.contract.UpsertApiKeyProviderRequest
-import io.github.stream29.kodex.app.settings.contract.GeminiDefaultModel
-import io.github.stream29.kodex.app.settings.contract.remoteModels
 import io.github.stream29.kodex.backend.http.BusinessEffect
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.BusinessRejected
@@ -99,7 +92,7 @@ import io.github.stream29.kodex.rpc.models.CompareAndSetTenantSettingsRequest
 import io.github.stream29.kodex.rpc.models.CompareAndSetUserSettingsRequest
 import io.github.stream29.kodex.rpc.models.DeleteEnvironmentShellRequest
 import io.github.stream29.kodex.rpc.models.EnvironmentConnectRequest
-import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
+import io.github.stream29.kodex.tool.spawnterminal.ScriptRunRef
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalSpawnRequest
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalWriteRequest
 import io.github.stream29.kodex.rpc.models.GeneratedImagePayload
@@ -110,11 +103,14 @@ import io.github.stream29.kodex.rpc.models.SaveMcpServerRequest
 import io.github.stream29.kodex.rpc.models.SaveUserNotificationHookRequest
 import io.github.stream29.kodex.rpc.models.SessionSpawnRequest
 import io.github.stream29.kodex.rpc.models.SubagentSpawnRequest
+import io.github.stream29.kodex.rpc.models.SwitchResult
+import io.github.stream29.kodex.rpc.models.SwitchResultQuery
+import io.github.stream29.kodex.rpc.models.TurnControlAccepted
 import io.github.stream29.kodex.rpc.models.TurnControlRequests
 import io.github.stream29.kodex.rpc.models.UpsertEnvironmentShellMode
 import io.github.stream29.kodex.rpc.models.UserNotificationHookKind
 import io.github.stream29.kodex.shell.ShellCatalogService
-import io.github.stream29.kodex.terminal.TerminalService
+import io.github.stream29.kodex.terminal.ScriptRunService
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import io.github.stream29.kodex.utils.rpcexception.AgentNotFound
@@ -148,7 +144,7 @@ internal class CloudCliBackend(
     private val remote: RemoteMcpService,
     private val client: OpenAiClient,
     private val turnStore: TurnStore,
-    private val terminals: TerminalService,
+    private val terminals: ScriptRunService,
     private val connectStore: EnvironmentInventory,
     private val oauthStore: ProviderOAuth,
     private val backendUrl: () -> String,
@@ -169,6 +165,8 @@ internal class CloudCliBackend(
     private val user: UserContext get() = currentUser()
 
     override suspend fun getEnvironments() = admission.read { environmentBridge.getEnvironments() }
+    override suspend fun matchManagedEnvironment(name: String): EnvironmentNameMatch =
+        admission.read { connectStore.matchManagedEnvironment(user, name) }
     override suspend fun getEnvironmentsForCwdDisplay() =
         admission.read { connectStore.snapshot(user) }
     override suspend fun createEnvironmentConnectCommand(request: EnvironmentConnectRequest) =
@@ -178,16 +176,17 @@ internal class CloudCliBackend(
             )
         }
 
-    private suspend fun <T> environmentWrite(id: EnvironmentId, scope: ResourceScope?, write: suspend () -> T) =
+    private suspend fun <T> environmentWrite(id: EnvironmentId, scope: ResourceScope?, write: suspend (ResourceOwner) -> T) =
         globalOutcome { admission.run {
-            connectStore.requireEnvironment(user, id, user.requireWriteOwner(scope))
-            write()
+            val owner = user.requireWriteOwner(scope)
+            connectStore.requireEnvironment(user, id, owner)
+            write(owner)
         } }
 
     override suspend fun renameEnvironment(environmentId: EnvironmentId, displayName: String, scope: ResourceScope) =
-        environmentWrite(environmentId, scope) { connectStore.renameChecked(user, environmentId, displayName) }
+        environmentWrite(environmentId, scope) { owner -> connectStore.renameChecked(user, owner, environmentId, displayName) }
     override suspend fun revokeEnvironment(environmentId: EnvironmentId, scope: ResourceScope) =
-        environmentWrite(environmentId, scope) { connectStore.revoke(user, environmentId) }
+        environmentWrite(environmentId, scope) { owner -> connectStore.revoke(user, owner, environmentId) }
 
     override suspend fun listEnvironmentShells(environmentId: EnvironmentId) =
         globalOutcome { admission.read {
@@ -202,22 +201,24 @@ internal class CloudCliBackend(
         script: String?,
         description: String?,
         scope: ResourceScope,
-    ) = environmentWrite(environmentId, scope) { shells.upsert(environmentId, name, mode, base, script, description) }
+    ) = environmentWrite(environmentId, scope) { owner ->
+        shells.upsert(environmentId, owner, name, mode, base, script, description)
+    }
     override suspend fun deleteEnvironmentShell(request: DeleteEnvironmentShellRequest) =
-        environmentWrite(request.environmentId, request.scope) { shells.removeDerived(request) }
+        environmentWrite(request.environmentId, request.scope) { owner -> shells.removeDerived(owner, request) }
     override suspend fun refreshEnvironmentShells(environmentId: EnvironmentId, scope: ResourceScope) =
-        environmentWrite(environmentId, scope) { shells.refresh(environmentId) }
+        environmentWrite(environmentId, scope) { owner -> shells.refresh(environmentId, owner) }
 
     override suspend fun spawnEnvironmentTerminal(host: AgentCliHostKey?, request: EnvironmentTerminalSpawnRequest) =
         terminals.spawn(host, request)
     override suspend fun listEnvironmentTerminals(environmentName: String?) = terminals.list(environmentName)
-    override suspend fun getEnvironmentTerminalDetails(ref: EnvironmentTerminalRef) = terminals.details(ref)
-    override suspend fun readEnvironmentTerminalOutput(ref: EnvironmentTerminalRef, offset: ULong, limit: UInt) =
+    override suspend fun getEnvironmentTerminalDetails(ref: ScriptRunRef) = terminals.details(ref)
+    override suspend fun readEnvironmentTerminalOutput(ref: ScriptRunRef, offset: ULong, limit: UInt) =
         terminals.read(ref, offset, limit)
     override suspend fun writeEnvironmentTerminal(
-        host: AgentCliHostKey?, ref: EnvironmentTerminalRef, request: EnvironmentTerminalWriteRequest,
+        host: AgentCliHostKey?, ref: ScriptRunRef, request: EnvironmentTerminalWriteRequest,
     ) = terminals.write(host, ref, request)
-    override suspend fun killEnvironmentTerminal(host: AgentCliHostKey?, ref: EnvironmentTerminalRef) =
+    override suspend fun killEnvironmentTerminal(host: AgentCliHostKey?, ref: ScriptRunRef) =
         terminals.kill(host, ref)
 
     override suspend fun createAskUserWithRevertClock(
@@ -229,8 +230,8 @@ internal class CloudCliBackend(
         globalOutcome { asks.readAskUserAtCurrentRevertClock(agentId, askId) }
     override suspend fun listAskUsers(agentId: AgentId?) = globalOutcome { asks.listAskUsers(agentId) }
     override suspend fun submitAskUserAnswer(
-        agentId: AgentId, askId: AskId, expectedRevertClock: RevertClock?, response: RequestUserInputResponse,
-    ): AskUserEntry = globalOutcome { asks.answer(agentId, askId, response, expectedRevertClock) }
+        agentId: AgentId, askId: AskId, response: RequestUserInputResponse,
+    ): AskUserEntry = globalOutcome { asks.answer(agentId, askId, response, expectedRevertClock = null) }
 
     override suspend fun createSchedule(agentId: AgentId, trigger: ScheduleTriggerSpec, description: String, message: String) =
         globalOutcome { admission.run { schedules.create(agentId, trigger, description, message) } }
@@ -265,8 +266,8 @@ internal class CloudCliBackend(
     override suspend fun renameAgent(agentId: AgentId, name: String): String = sessions.renameAgent(agentId, name)
     override suspend fun readAgentCommits(
         agentId: AgentId, types: Set<CommitType>, from: Long, to: Long?,
-        first: Int?, last: Int?, expectedEpoch: RevertClock?,
-    ) = globalOutcome { admission.read { agent.readAgentCommits(agentId, types, from, to, first, last, expectedEpoch) } }
+        first: Int?, last: Int?,
+    ) = globalOutcome { admission.read { agent.readAgentCommits(agentId, types, from, to, first, last) } }
 
     override suspend fun readCreationFacts(agentId: AgentId) =
         sessions.readCreationFacts(agentId) ?: rejectBusiness(BusinessErrorCode.AGENT_NOT_FOUND)
@@ -334,18 +335,23 @@ internal class CloudCliBackend(
     override suspend fun commitProgress(agentId: AgentId, commandId: String, message: String) =
         agent.commitProgress(agentId, commandId, message)
 
-    override suspend fun setAgentConfig(agentId: AgentId, commandId: String, change: CliAgentConfigChange, resume: Boolean): io.github.stream29.kodex.rpc.models.TurnControlAccepted {
+    override suspend fun setAgentConfig(
+        agentId: AgentId,
+        commandId: String,
+        cwd: String?,
+        providerConfig: LlmConfig?,
+        resume: Boolean,
+    ): TurnControlAccepted {
         val owner = database.requireAgentOwner(agentId, AgentAction.Configure)
         val storage = storage(agentId)
         val head = storage.currentHead()
         val previous = storage.getSettingsAt(head.headIndex)
-        val old = previous.runner.providerConfig
-        val workspace = change.cwd?.let { raw ->
-            val resolved = when (val cwd = resolveCliCwd(raw, ::getEnvironments)) {
+        val workspace = cwd?.let { raw ->
+            val resolved = when (val resolvedCwd = resolveCliCwd(raw, ::getEnvironments)) {
                 null -> throw CliOperationRejected("InvalidWorkspace", CLI_CWD_USAGE)
-                is CliCwd.Collision -> throw CliOperationRejected("InvalidWorkspace", cwd.message)
-                is CliCwd.Path -> return@let ExecutionWorkspace(cwd.path)
-                is CliCwd.Named -> cwd
+                is CliCwd.Collision -> throw CliOperationRejected("InvalidWorkspace", resolvedCwd.message)
+                is CliCwd.Path -> return@let ExecutionWorkspace(resolvedCwd.path)
+                is CliCwd.Named -> resolvedCwd
             }
             val named = resolved.cwd
             when (val match = resolved.match) {
@@ -361,44 +367,16 @@ internal class CloudCliBackend(
                     throw CliOperationRejected("InvalidWorkspace", "Environment '${named.environmentName}' has been revoked.")
             }
         }
-        if (change.hasAcpOptions && change.hasProviderOptions) {
-            throw CliOperationRejected("Unsupported", "Provider and model options cannot be used with ACP options.")
-        }
         val intent = try {
-            val runnerChange = when {
-                change.hasAcpOptions -> {
-                    val currentId = (old as? AgentProviderConfig.Acp)?.clientConfigId
-                    val id = change.acpClientId ?: currentId
-                        ?: throw CliOperationRejected("AcpEnvironmentMismatch", "Specify --acp-client to select an ACP profile.")
-                    if (id == currentId) RunnerPatch.AcpOptions(change.acpOverrides)
-                    else ExecutionRunnerTarget.Acp(id, change.acpOverrides.mapNotNull { (key, value) ->
-                        value?.let { key to it }
-                    }.toMap())
-                }
-                change.hasProviderOptions -> {
-                    val entry = change.providerId?.let { id -> getProviderCatalogs().firstOrNull { it.provider.id == id } }
-                    val isGeminiTarget = entry != null && entry.provider.protocol == ProviderProtocol.GeminiInteractions
-                    if (entry != null && isGeminiTarget && change.model == null &&
-                        (old as? AgentProviderConfig.Gemini)?.providerId != change.providerId &&
-                        entry.remoteModels.none { it.slug == GeminiDefaultModel }
-                    ) {
-                        // Configured Hydrogen never satisfies an implicit Gemini default recommendation.
-                        throw CliOperationRejected(
-                            "Unsupported",
-                            "Gemini provider '${entry.provider.id}' has no remote default model '${GeminiDefaultModel.value}'. Specify --model explicitly.",
-                        )
+            when {
+                providerConfig != null -> {
+                    if (providerConfig is LlmConfig.Acp && providerConfig.overrides.keys.any(String::isBlank)) {
+                        throw CliOperationRejected("INVALID_PAYLOAD", "Configuration option ID is blank.")
                     }
-                    executionAdmission.providerChange(
-                        previous.runner, change.providerId, change.model, change.reasoningEffort, change.serviceTier,
-                        GeminiDefaultModel.takeIf { isGeminiTarget },
-                    )
+                    ExecutionConfigurationIntent.Target(workspace, providerConfig)
                 }
-                else -> null
-            }
-            when (runnerChange) {
-                null -> ExecutionConfigurationIntent.Workspace(requireNotNull(workspace))
-                is RunnerPatch -> workspace?.let { ExecutionConfigurationIntent.Target(it, runnerChange) } ?: runnerChange
-                is ExecutionRunnerTarget -> ExecutionConfigurationIntent.Target(workspace, runnerChange)
+                workspace != null -> ExecutionConfigurationIntent.Workspace(workspace)
+                else -> throw CliOperationRejected("INVALID_PAYLOAD", "Specify --cwd or a complete model/ACP configuration.")
             }.also {
                 // A peer's opaque references are resolved only by the target's execution owner.
                 if (owner.userId == originalAgentCaller().userId) executionAdmission.resolve(previous, it).releaseGuard?.invoke()
@@ -415,9 +393,9 @@ internal class CloudCliBackend(
         agentId: AgentId, commandId: String, content: List<ContentItem>, expectedInvocationId: String?,
     ) = agent.submit(agentId, TurnControlRequests.Submit(commandId, content, expectedInvocationId = expectedInvocationId))
     override suspend fun resumeAgent(agentId: AgentId, commandId: String) =
-        agent.resume(agentId, TurnControlRequests.AtEpoch(commandId, targetEpoch = null))
+        agent.resume(agentId, TurnControlRequests.AtRevertClock(commandId, targetRevertClock = null))
     override suspend fun compactAgent(agentId: AgentId, commandId: String, resume: Boolean) =
-        agent.compact(agentId, TurnControlRequests.Compact(commandId, targetEpoch = null, resume = resume))
+        agent.compact(agentId, TurnControlRequests.Compact(commandId, targetRevertClock = null, resume = resume))
 
     override suspend fun readCompactionStatus(agentId: AgentId, commandId: String): CliCompactionStatus {
         val head = agent.getHead(agentId)
@@ -430,8 +408,28 @@ internal class CloudCliBackend(
         })
     }
 
-    override suspend fun revertAgent(agentId: AgentId, commandId: String, expectedEpoch: RevertClock, untilExclusive: Long, resume: Boolean) =
-        agent.revertTo(agentId, TurnControlRequests.RevertTo(commandId, expectedEpoch, untilExclusive, resume))
+    override suspend fun readAgentSwitchResult(agentId: AgentId, commandId: String): SwitchResult {
+        val head = agent.getHead(agentId)
+        val result = agent.switchResult(agentId, SwitchResultQuery(commandId, head.revertClock))
+        if (result.commandId != commandId) {
+            throw BusinessRejected(
+                BusinessErrorCode.INTERNAL,
+                BusinessEffect.Unknown,
+                message = "Switch result returned a different command ID.",
+            )
+        }
+        if (result.revertClock != head.revertClock) {
+            throw BusinessRejected(
+                BusinessErrorCode.INTERNAL,
+                BusinessEffect.Unknown,
+                message = "Switch result returned a different revert clock.",
+            )
+        }
+        return result
+    }
+
+    override suspend fun revertAgent(agentId: AgentId, commandId: String, untilExclusive: Long, resume: Boolean) =
+        agent.revertAtCurrentClock(agentId, commandId, untilExclusive, resume)
     override suspend fun getActiveTurnLeaseId(agentId: AgentId): TurnLeaseId? {
         database.requireAgentOwner(agentId, AgentAction.Control)
         return (turnStore.getTurnState(agentId) as? TurnState.Active)?.leaseId
@@ -539,17 +537,17 @@ internal class CloudCliBackend(
             user.requireWriteOwner(request.scope)
             providers.update(user, request)
         } }
-    private suspend fun <T> providerWrite(id: String, scope: ResourceScope, write: suspend () -> T) =
+    private suspend fun <T> providerWrite(id: String, scope: ResourceScope, write: suspend (ResourceOwner) -> T) =
         globalOutcome { admission.run {
-            providers.requireProviderScope(user, id, scope)
-            write()
+            val owner = providers.requireProviderScope(user, id, scope)
+            write(owner)
         } }
     override suspend fun deleteProvider(providerId: String, scope: ResourceScope) =
-        providerWrite(providerId, scope) { providers.delete(user, providerId) }
+        providerWrite(providerId, scope) { owner -> providers.delete(user, owner, providerId) }
     override suspend fun testProviderConnection(providerId: String, scope: ResourceScope) =
-        providerWrite(providerId, scope) { providers.testConnection(user, providerId) }
+        providerWrite(providerId, scope) { owner -> providers.testConnection(user, owner, providerId) }
     override suspend fun refreshProviderModelCatalog(providerId: String, scope: ResourceScope) =
-        providerWrite(providerId, scope) { providers.catalog(user).refreshModelCatalog(providerId) }
+        providerWrite(providerId, scope) { owner -> providers.catalog(user).refreshModelCatalog(providerId, owner) }
     override suspend fun transferResourceScope(resource: ResourceRef, targetScope: ResourceScope): ResourceOwner =
         globalOutcome {
             admission.run {
@@ -557,9 +555,12 @@ internal class CloudCliBackend(
             }
         }
 
-    override val unboundResponsesMeansAutomatic: Boolean get() = false
-    override suspend fun getNewSessionSettings() = getCreationDefaults().legacySettings()
-    override suspend fun getCreationDefaults() = admission.read { unified.bind(user).newSessionSettings() }
+    override suspend fun getCreationDefaults() = admission.read {
+        val caller = user
+        unified.bind(caller).newSessionSettings { providerId ->
+            providers.execution(caller).resolveCreationCatalog(providerId)
+        }
+    }
     override suspend fun getSharedSettings() = admission.read { unified.read(user) }
     override suspend fun compareAndSetUserSettings(request: CompareAndSetUserSettingsRequest) = admission.run {
         settingsOutcome {

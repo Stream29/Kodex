@@ -4,10 +4,10 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.TurnClock
-import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
-/** Canonical one-shot identities within one Home; [encode] and [parseDynamicEventId] are inverses. */
+import io.github.stream29.kodex.tool.spawnterminal.ScriptRunRef
+/** Canonical internal one-shot identities within one Home; [encode] emits only `terminal:<ref>:exited` for exits. */
 public sealed interface DynamicEventId {
-    public data class Exited(public val ref: EnvironmentTerminalRef) : DynamicEventId
+    public data class Exited(public val ref: ScriptRunRef) : DynamicEventId
 
     public data class Resolved(
         public val agent: AgentId,
@@ -36,10 +36,12 @@ public expect fun dynamicEventDeliveryCommandId(eventKey: String, recipient: Age
 
 /**
  * Parses a canonical ASCII dynamic event string strictly according to the EBNF grammar.
+ * Wait ingress also accepts public `script:<ref>:exited` exit addresses and maps them to
+ * [DynamicEventId.Exited], whose [encode] value remains `terminal:<ref>:exited`.
  *
- * @throws IllegalArgumentException if [text] is not a canonical dynamic event identity.
+ * @throws IllegalArgumentException if [text] is not a canonical dynamic event identity or public script exit address.
  */
 public expect fun parseDynamicEventId(text: String): DynamicEventId
 
-/** Parses [text] into a [DynamicEventId], or returns `null` if invalid. */
+/** Parses [text] (including public `script:<ref>:exited` exit addresses) into a [DynamicEventId], or returns `null` if invalid. */
 public expect fun parseDynamicEventIdOrNull(text: String): DynamicEventId?

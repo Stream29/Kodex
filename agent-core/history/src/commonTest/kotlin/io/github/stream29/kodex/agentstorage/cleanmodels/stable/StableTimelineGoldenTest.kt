@@ -5,7 +5,11 @@ import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.MessageRole
 import io.github.stream29.kodex.openai.ResponseItem
 import io.github.stream29.kodex.openai.jsoncodec.OpenAiJsonCodec
+import kotlinx.serialization.SerializationException
+import kotlinx.serialization.json.jsonObject
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertIs
 
 private val indexGoldenInputs = listOf(
@@ -17,6 +21,46 @@ private val indexGoldenInputs = listOf(
 )
 
 val stableTimelineGoldenTest by testSuite {
+    test("legacy prefix tags are unchanged and titles are never timeline records") {
+        val sources = indexGoldenInputs.take(2) + listOf(
+            """{"type":"IndexEvent.Steer.Schedule","schedule_id":1,"description":"sample"}""",
+            """{"type":"IndexEvent.NoSteer.ProgressNote","message":"sample"}""",
+            """{"type":"IndexEvent.NoSteer.SubagentCreated","child_agent_id":1,"child_name":"x","prompt":""}""",
+        )
+        for (source in sources) {
+            val leaf = OpenAiJsonCodec.decodeFromString(CompactionRetainedItem.serializer(), source)
+            assertEquals(OpenAiJsonCodec.parseToJsonElement(source), OpenAiJsonCodec.encodeToJsonElement(
+                CompactionRetainedItem.serializer(), leaf,
+            ))
+        }
+        val title = """{"type":"ToolIntentTitle","title":"sample"}"""
+        val leaf = OpenAiJsonCodec.decodeFromString(CompactionRetainedItem.serializer(), title)
+        assertEquals(ToolIntentTitle("sample"), leaf)
+        assertIs<ResponseItem.Message>(leaf.toCompactionRetainedResponseHistoryItems().single())
+        assertFailsWith<SerializationException> { OpenAiJsonCodec.decodeFromString(AgentCommit.serializer(), title) }
+    }
+
+    test("absent state stays absent and a versioned state survives all five checkpoint codecs") {
+        val old = listOf(
+            """{"type":"CompactionPoint.Native","encrypted_content":"opaque","command_id":"c"}""",
+            """{"type":"CompactionPoint.Summary","summary":"s","command_id":"c"}""",
+            """{"type":"CompactionPoint.Handoff","through_commit_index":3,"through_part_index":1}""",
+            """{"type":"CompactionPoint.Pruned","items":[]}""",
+            """{"type":"CompactionPoint.Repaired","items":[]}""",
+        )
+        for (source in old) {
+            val point = assertIs<CompactionPoint>(CommitType.CompactionPoint.decodePayloadJson(source))
+            assertEquals(emptyList(), point.retainedItems)
+            assertFalse("window_state" in point.encodePayloadJsonElement().jsonObject)
+            val versioned = source.dropLast(1) + ""","window_state":{"v":1}}"""
+            val decoded = assertIs<CompactionPoint>(CommitType.CompactionPoint.decodePayloadJson(versioned))
+            assertEquals(CompactionWindowState(v = 1), decoded.windowState)
+            assertEquals(decoded, CommitType.CompactionPoint.decodePayloadJson(decoded.encodePayloadJson()))
+            assertEquals(point.cut, decoded.cut)
+            assertEquals(point.commandId, decoded.commandId)
+        }
+    }
+
     test("index and retained serializers agree") {
         for (source in indexGoldenInputs) {
             val event = OpenAiJsonCodec.decodeFromString(AgentCommit.serializer(), source)

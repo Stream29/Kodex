@@ -10,7 +10,6 @@ import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonObject
-import kotlin.time.Instant
 
 /** Anonymous probes advertise server capabilities, never an account or a cache partition. */
 @OptIn(ExperimentalSerializationApi::class)
@@ -22,6 +21,8 @@ public data class AuthSession(
     @EncodeDefault(EncodeDefault.Mode.NEVER) @SerialName("backend_instance_id") public val backendInstanceId: String? = null,
     @SerialName("passkey_available") public val passkeyAvailable: Boolean = false,
     @EncodeDefault(EncodeDefault.Mode.NEVER) @SerialName("user_id") public val userId: UserId? = null,
+    @EncodeDefault(EncodeDefault.Mode.NEVER) public val username: String? = null,
+    @EncodeDefault(EncodeDefault.Mode.NEVER) public val email: String? = null,
     @EncodeDefault(EncodeDefault.Mode.NEVER) @SerialName("display_name") public val displayName: String? = null,
     @EncodeDefault(EncodeDefault.Mode.NEVER) @SerialName("tenant_id") public val tenantId: TenantId? = null,
     @EncodeDefault(EncodeDefault.Mode.NEVER) @SerialName("tenant_name") public val tenantName: String? = null,
@@ -29,30 +30,51 @@ public data class AuthSession(
 ) {
     init {
         if (authenticated) {
-            require(!backendInstanceId.isNullOrBlank() && userId != null && displayName != null)
+            require(!backendInstanceId.isNullOrBlank() && userId != null && username != null && displayName != null)
+            require((parseLoginIdentity(username) as? LoginIdentity.Username)?.value == username)
+            if (email != null) require((parseLoginIdentity(email) as? LoginIdentity.Email)?.value == email)
+            require(normalizeDisplayName(displayName) == displayName)
             require(tenantId != null && !tenantName.isNullOrBlank() && role != null)
         } else {
-            require(tokenLabel == null && backendInstanceId == null && userId == null && displayName == null)
-            require(tenantId == null && tenantName == null && role == null)
+            require(tokenLabel == null && backendInstanceId == null && userId == null && username == null)
+            require(email == null && displayName == null && tenantId == null && tenantName == null && role == null)
         }
     }
+
+    override fun toString(): String =
+        "AuthSession(authenticated=$authenticated, businessProtocol=$businessProtocol, " +
+            "tokenLabel=$tokenLabel, backendInstanceId=$backendInstanceId, passkeyAvailable=$passkeyAvailable, " +
+            "userId=$userId, username=$username, email=${if (email != null) "<redacted>" else null}, " +
+            "displayName=$displayName, tenantId=$tenantId, tenantName=$tenantName, role=$role)"
+}
+
+/** Result of accepting a tenant invitation. Never discloses why an attempt was rejected. */
+@OptIn(ExperimentalSerializationApi::class)
+@Serializable
+public data class InvitationAcceptance(
+    public val session: AuthSession? = null,
+    @EncodeDefault(EncodeDefault.Mode.ALWAYS)
+    public val status: String = if (session == null) "Rejected" else "Accepted",
+) {
+    init {
+        if (session == null) {
+            require(status == "Rejected")
+        } else {
+            require(session.authenticated)
+            require(status == "Accepted")
+        }
+    }
+
+    override fun toString(): String = "InvitationAcceptance(status=$status)"
 }
 
 @Serializable
-public class PasswordLoginRequest(@SerialName("user_id") public val userId: UserId, public val password: String)
+public class PasswordLoginRequest(public val login: String, public val password: String) {
+    override fun toString(): String = "PasswordLoginRequest(redacted)"
+}
 
 @Serializable
 public class TokenLoginRequest(public val token: String)
-
-@Serializable
-public class CliPasswordLoginRequest(
-    @SerialName("user_id") public val userId: UserId,
-    public val password: String,
-    public val role: String,
-    public val label: String,
-    @SerialName("environment_id") public val environmentId: String? = null,
-    public val scope: ResourceScope? = null,
-)
 
 @Serializable
 public data class PasskeyLabelRequest(public val label: String)
@@ -93,11 +115,9 @@ public class DecideDeviceAuthRequest(
 )
 
 @Serializable
-public class LookupTenantInvitationRequest(public val token: String)
-
-/** Never return the inviter, accepted account or management ID to a link visitor. */
-@Serializable
-public data class TenantInvitationPreview(public val tenantId: TenantId, public val role: TenantRole, public val expiresAt: Instant)
+public class LookupTenantInvitationRequest(public val token: String) {
+    override fun toString(): String = "LookupTenantInvitationRequest(redacted)"
+}
 
 @Serializable
 public data class RevokeTenantInvitationRequest(public val inviteId: String)

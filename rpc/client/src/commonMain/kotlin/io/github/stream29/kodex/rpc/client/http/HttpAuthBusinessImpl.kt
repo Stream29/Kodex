@@ -26,5 +26,6 @@ private class HttpAuthBusiness(private val http: BusinessHttpClient) : AuthBusin
     override suspend fun decideDeviceAuth(request: DecideDeviceAuthRequest) = call(A.decideDeviceAuth, request)
     override suspend fun redeemEnvironment(request: EnvironmentEnrollmentRedeemRequest) = call(A.redeemEnvironment, request)
     override suspend fun lookupTenantInvitation(request: LookupTenantInvitationRequest) = call(A.lookupTenantInvitation, request)
+    override suspend fun sendInvitationEmailCode(request: InviteEmailCodeRequest) = call(A.sendInvitationEmailCode, request)
     override suspend fun acceptTenantInvitation(request: AcceptTenantInvitationRequest) = call(A.acceptTenantInvitation, request)
 }

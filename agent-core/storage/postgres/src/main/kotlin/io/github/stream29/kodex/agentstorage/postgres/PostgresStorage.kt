@@ -25,7 +25,7 @@ import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import io.github.stream29.kodex.tool.requestuserinput.requireValidRequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.requireValidRequestUserInputResponse
-import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
+import io.github.stream29.kodex.tool.spawnterminal.ScriptRunRef
 import io.github.stream29.kodex.tool.spawnterminal.TerminalExecutionStatus
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
@@ -51,6 +51,7 @@ import org.jetbrains.exposed.v1.core.lessEq
 import org.jetbrains.exposed.v1.core.longLiteral
 import org.jetbrains.exposed.v1.core.max
 import org.jetbrains.exposed.v1.core.notInList
+import org.jetbrains.exposed.v1.core.or
 import org.jetbrains.exposed.v1.core.wrapAsExpression
 import org.jetbrains.exposed.v1.jdbc.JdbcTransaction
 import org.jetbrains.exposed.v1.jdbc.batchInsert
@@ -253,7 +254,7 @@ private fun JdbcTransaction.syncAwaitsLevel4(
             val commandId = dynamicEventDeliveryCommandId(id, agent)
             terminalImmediateWakeups += DirectWakeup(agent, TurnControl.Steer(
                 commandId = commandId,
-                targetEpoch = locked.revertClock,
+                targetRevertClock = locked.revertClock,
                 events = listOf(Work.Event.DynamicEventObserved(id, notice = "")),
                 sourceEventId = commandId,
             ))
@@ -359,7 +360,7 @@ private val ProgressNoteLeafType: String = IndexEvent.NoSteer.ProgressNote.seria
 private val SubagentCreatedLeafType = IndexEvent.NoSteer.SubagentCreated.serializer().descriptor.serialName
 private val SubagentCompletedLeafType = StableSubagentCompletedEvent.serializer().descriptor.serialName
 private val SubagentAskLeafType = StableSubagentAskEvent.serializer().descriptor.serialName
-private val TerminalExitedLeafType = StableTerminalExitedEvent.serializer().descriptor.serialName
+private val TerminalExitedLeafType = StableScriptRunExitedEvent.serializer().descriptor.serialName
 private val SpawnTerminalLeafType = StableSpawnTerminal.serializer().descriptor.serialName
 private val PendingSpawnTerminalAwaitLeafType = PendingSpawnTerminalAwait.serializer().descriptor.serialName
 private val IndexEventNoSteerWireType: String = CommitType.IndexEventNoSteer.wireName
@@ -414,13 +415,17 @@ internal fun latestAskUserEntriesAt(sqlAgentId: Int, throughIndex: Long): List<A
         ?.let { (CommitType.SnapshotAskUser.decodePayloadJson(it[AgentCommitsTable.payload], OpenAiJsonCodec) as AskUserSnapshot).entries }
         .orEmpty()
 
-private fun latestContinuationRow(sqlAgentId: Int, throughIndex: Long = Long.MAX_VALUE): IndexedAgentCommit? =
+private fun latestContinuationRow(sqlAgentId: Int, throughIndex: Long, after: HistoryPosition?): IndexedAgentCommit? =
     AgentCommitsTable
         .select(AgentCommitsTable.commitIndex, AgentCommitsTable.partIndex, AgentCommitsTable.payload)
         .where {
             (AgentCommitsTable.agentId eq sqlAgentId) and
                 (AgentCommitsTable.commitType eq CommitType.Continuation.wireName) and
-                (AgentCommitsTable.commitIndex lessEq throughIndex)
+                AgentCommitsTable.commitIndex.between(after?.commitIndex ?: 1L, throughIndex) and
+                (if (after == null) Op.TRUE else
+                    (AgentCommitsTable.commitIndex greater after.commitIndex) or
+                        ((AgentCommitsTable.commitIndex eq after.commitIndex) and
+                            (AgentCommitsTable.partIndex greater after.partIndex)))
         }
         .orderBy(AgentCommitsTable.commitIndex to SortOrder.DESC, AgentCommitsTable.partIndex to SortOrder.DESC)
         .limit(1)
@@ -450,9 +455,12 @@ private fun latestCompactionPosition(
         .singleOrNull()
         ?.let { HistoryPosition(it[AgentCommitsTable.commitIndex], it[AgentCommitsTable.partIndex]) }
 
-private fun activeAcpContinuationInTx(sqlAgentId: Int): IndexedContinuation<Continuation.Acp>? {
-    val row = latestContinuationRow(sqlAgentId) ?: return null
-    val checkpoint = latestCompactionPosition(sqlAgentId, fromIndex = row.commitIndex)
+private fun activeAcpContinuationInTx(
+    sqlAgentId: Int,
+    throughIndex: Long = Long.MAX_VALUE,
+): IndexedContinuation<Continuation.Acp>? {
+    val checkpoint = latestCompactionPosition(sqlAgentId, throughIndex = throughIndex)
+    val row = latestContinuationRow(sqlAgentId, throughIndex, checkpoint) ?: return null
     val cursor = row.activeContinuationAfter(checkpoint) as? Continuation.Acp ?: return null
     return IndexedContinuation(row.commitIndex, row.partIndex, cursor)
 }
@@ -470,10 +478,8 @@ private fun resolveNonCompactionAcpOriginInTx(
         ) != null
         if (!hasCompactionInGroup) return candidate
         if (candidate.commitIndex <= 1L) return null
-        val upper = candidate.commitIndex - 1L
-        val prev = latestContinuationRow(sqlAgentId, throughIndex = upper) ?: return null
-        val prevCp = latestCompactionPosition(sqlAgentId, fromIndex = prev.commitIndex, throughIndex = upper)
-        val prevCursor = prev.activeContinuationAfter(prevCp) as? Continuation.Acp ?: return null
+        val prev = activeAcpContinuationInTx(sqlAgentId, candidate.commitIndex - 1L) ?: return null
+        val prevCursor = prev.cursor
         if (prevCursor.externalSessionId != active.cursor.externalSessionId ||
             prevCursor.clientConfigId != active.cursor.clientConfigId ||
             prevCursor.cwd != active.cursor.cwd ||
@@ -481,7 +487,7 @@ private fun resolveNonCompactionAcpOriginInTx(
         ) {
             return null
         }
-        candidate = IndexedContinuation(prev.commitIndex, prev.partIndex, prevCursor)
+        candidate = prev
     }
 }
 
@@ -540,7 +546,7 @@ private fun JdbcTransaction.resolveBatchSourceEventIds(
                     "event:${DynamicEventId.Exited(ref).encode()}:$sqlAgentId" to true
                 } else null
             }
-            is StableTerminalExitedEvent -> commit.terminalId?.let { "event:${DynamicEventId.Exited(it).encode()}:$sqlAgentId" to false }
+            is StableScriptRunExitedEvent -> commit.terminalId?.let { "event:${DynamicEventId.Exited(it).encode()}:$sqlAgentId" to false }
             else -> null
         }
         val eventId = explicitSourceEventIds[partIndex] ?: inferred?.first ?: continue
@@ -944,12 +950,12 @@ public class PostgresAgentStorage private constructor(
     private val sqlAgentId: Int = agentId.value
     private val publishMutex = Mutex()
     private val observableTail = MutableStateFlow(initialHead.headIndex)
-    private val observableNonce = MutableStateFlow(initialHead.revertClock.value)
+    private val observableRevertClock = MutableStateFlow(initialHead.revertClock.value)
     public override val latestIndexFlow: StateFlow<Long> = observableTail.asStateFlow()
-    public override val cacheNonce: StateFlow<Long> = observableNonce.asStateFlow()
+    public override val revertClockFlow: StateFlow<Long> = observableRevertClock.asStateFlow()
 
     private fun publishTimelineHead(head: TimelineHead) {
-        observableNonce.value = head.revertClock.value
+        observableRevertClock.value = head.revertClock.value
         observableTail.value = head.headIndex
     }
 
@@ -1162,7 +1168,7 @@ public class PostgresAgentStorage private constructor(
                                 val output = (commit.result as? StableAwaitEventResult.Output)?.value
                                 when (val outcome = outcomes[commit.callId]) {
                                     is EventOutcome.Occurred -> output != null && output.eventId == outcome.eventId &&
-                                        output.occurredAt == outcome.occurredAt && output.payload == outcome.awaitPayloadElement()
+                                        output.occurredAt == outcome.occurredAt && output.payload == outcome.publicPayloadElement()
                                     is EventOutcome.Retired -> output?.retiredReason != null && output.payload == null
                                     else -> output?.payload == null
                                 }
@@ -1365,7 +1371,7 @@ public class PostgresAgentStorage private constructor(
                 survivingTrailing
                     .filterNot { commit ->
                         commit.isTransparentSwitchCheckpoint() ||
-                            (commit is StableTerminalExitedEvent && commit.terminalId in targetTerminalIds)
+                            (commit is StableScriptRunExitedEvent && commit.terminalId in targetTerminalIds)
                     }
                     .executionPositionInGroup { it.commitType }
                     ?.commitType?.isExecutionResult() == true
@@ -1400,7 +1406,7 @@ public class PostgresAgentStorage private constructor(
         val trailingEvents = trailingCommits.map { commit ->
             when (commit) {
                 is Work.Event.DynamicEventObserved -> commit.eventId
-                is StableTerminalExitedEvent -> commit.terminalId?.let { DynamicEventId.Exited(it).encode() }
+                is StableScriptRunExitedEvent -> commit.terminalId?.let { DynamicEventId.Exited(it).encode() }
                 else -> null
             }
         }
@@ -1440,7 +1446,7 @@ public class PostgresAgentStorage private constructor(
         candidateSourceIds += trailingSourceEventIds.values
         for (commit in trailingCommits) {
             when (commit) {
-                is StableTerminalExitedEvent -> commit.terminalId?.let { candidateSourceIds += "event:${DynamicEventId.Exited(it).encode()}:$agentId" }
+                is StableScriptRunExitedEvent -> commit.terminalId?.let { candidateSourceIds += "event:${DynamicEventId.Exited(it).encode()}:$agentId" }
                 else -> Unit
             }
         }
@@ -1467,7 +1473,7 @@ public class PostgresAgentStorage private constructor(
             if (inboundOccurred != null && inboundOccurred.eventId !in visible) continue
             if (trailingEvents[idx]?.let { it !in visible } == true) continue
             val eventId = trailingSourceEventIds[idx] ?: when (commit) {
-                is StableTerminalExitedEvent -> commit.terminalId?.let { "event:${DynamicEventId.Exited(it).encode()}:$agentId" }
+                is StableScriptRunExitedEvent -> commit.terminalId?.let { "event:${DynamicEventId.Exited(it).encode()}:$agentId" }
                 else -> null
             }
             if (eventId != null && !emittedSourceIds.add(eventId)) continue
@@ -1595,7 +1601,7 @@ public class PostgresAgentStorage private constructor(
     }
 
     public override suspend fun settleParkedAwaitStopIfAt(
-        epoch: RevertClock,
+        expectedRevertClock: RevertClock,
         pendingSnapshotIndex: Long,
         expectedTurnClock: TurnClock,
         deferredProgressNotes: List<DeferredProgressNote>,
@@ -1605,7 +1611,7 @@ public class PostgresAgentStorage private constructor(
         return writeTimeline(lockParentAscending = true, callerAction = AgentAction.Control) { locked ->
             if (locked.turnOpen) return@writeTimeline WriteOutcome(head = null, result = null)
             try {
-                checkWriteFrontier(locked, epoch, expectedTurnClock, expectedLeaseId = null)
+                checkWriteFrontier(locked, expectedRevertClock, expectedTurnClock, expectedLeaseId = null)
             } catch (_: RevertClockMismatchException) {
                 return@writeTimeline WriteOutcome(head = null, result = null)
             } catch (_: MainTrackFrontierMismatchException) {
@@ -1727,8 +1733,8 @@ public class PostgresAgentStorage private constructor(
     }
 
     public override suspend fun readTerminalExits(
-        refs: Set<EnvironmentTerminalRef>,
-    ): Map<EnvironmentTerminalRef, EventOutcome.Occurred> {
+        refs: Set<ScriptRunRef>,
+    ): Map<ScriptRunRef, EventOutcome.Occurred> {
         if (refs.isEmpty()) return emptyMap()
         val ids = refs.associateBy { DynamicEventId.Exited(it).encode() }
         return reads.read {
@@ -1738,7 +1744,7 @@ public class PostgresAgentStorage private constructor(
                 for ((id, row) in rows) {
                     val ref = ids.getValue(id)
                     val occurred = row.toOccurredOrNull() ?: continue
-                    val exit = occurred.decodeBody() as? DynamicEventBody.TerminalExited
+                    val exit = occurred.decodeBody() as? DynamicEventBody.ScriptRunExited
                     if (occurred.eventId == id && exit?.terminalId == ref) put(ref, occurred)
                 }
             }
@@ -1787,12 +1793,12 @@ public class PostgresAgentStorage private constructor(
         AgentsTable.update({ AgentsTable.agentId eq sqlAgentId }) { it[askClock] = entry.askId.value }
         val outcome = appendBatch(sqlAgentId, locked, nextIndex(tailUnsafe(sqlAgentId)), listOf(AskUserSnapshot(entries + entry)), normalizedTimestamp, entry)
         enqueueSubagentAskInTx(locked, entry.askId, locked.revertClock, normalizedTimestamp)
-        val epoch = locked.revertClock
+        val revertClock = locked.revertClock
         val id = entry.askId
         val withdraw: (suspend (Instant) -> Boolean)? = if (deliveryMode == AskUserDeliveryMode.SynchronousCli) {
-            { at -> withdrawSynchronousAsk(id, epoch, at, callerAction = null) }
+            { at -> withdrawSynchronousAsk(id, revertClock, at, callerAction = null) }
         } else null
-        return WriteOutcome(outcome.head, AskUserCreation(entry, true, epoch, withdraw), outcome.catalogChanged, outcome.changedTypes)
+        return WriteOutcome(outcome.head, AskUserCreation(entry, true, revertClock, withdraw), outcome.catalogChanged, outcome.changedTypes)
     }
 
     public override suspend fun createAskUser(
@@ -2140,11 +2146,11 @@ public class PostgresAgentStorage private constructor(
     }
 
     private fun PendingEvent.terminalExitDescription(): String? {
-        val body = payload?.body as? DynamicEventBody.TerminalExited ?: return null
+        val body = payload?.body as? DynamicEventBody.ScriptRunExited ?: return null
         return when (body.status) {
-            StableTerminalExitedEvent.Status.Exited -> "exited with code ${body.exitCode}"
-            StableTerminalExitedEvent.Status.Killed -> "killed"
-            StableTerminalExitedEvent.Status.Disconnected -> "disconnected (exit code unknown)"
+            StableScriptRunExitedEvent.Status.Exited -> "exited with code ${body.exitCode}"
+            StableScriptRunExitedEvent.Status.Killed -> "killed"
+            StableScriptRunExitedEvent.Status.Disconnected -> "disconnected (exit code unknown)"
         }
     }
 }
@@ -2177,7 +2183,7 @@ private abstract class AgentReads(
 
     override suspend fun currentHead(): TimelineHead = read { snapshot ?: readTimelineHeadFor(sqlAgentId) }
     override suspend fun latestIndex(): Long = read { snapshot?.headIndex ?: tailUnsafe(sqlAgentId) }
-    override suspend fun cacheNonce(): Long = read { readRevertClock().value }
+    override suspend fun revertClock(): Long = read { readRevertClock().value }
 
     override suspend fun currentMainTrackFrontier(): MainTrackFrontier = read {
         val mainTrackExpr = wrapAsExpression<Long>(
@@ -2233,8 +2239,8 @@ private abstract class AgentReads(
     override suspend fun findAbsorbedTerminalRefs(
         revertClock: RevertClock,
         upperBound: Long,
-        candidateRefs: Set<EnvironmentTerminalRef>,
-    ): Set<EnvironmentTerminalRef> {
+        candidateRefs: Set<ScriptRunRef>,
+    ): Set<ScriptRunRef> {
         if (upperBound < 0L || candidateRefs.isEmpty()) return emptySet()
         val callerContext = currentCoroutineContext()
         return read(revertClock) {
@@ -2243,7 +2249,7 @@ private abstract class AgentReads(
             if (upper <= 0L) return@read emptySet()
             val jdbc = connection.connection as Connection
             val refByValue = candidateRefs.associateBy { it.value }
-            val absorbed = HashSet<EnvironmentTerminalRef>()
+            val absorbed = HashSet<ScriptRunRef>()
             val remaining = candidateRefs.toMutableSet()
 
             fun queryMatchedRefs(sql: String, bind: (PreparedStatement, java.sql.Array) -> Unit) {
@@ -2311,7 +2317,7 @@ private abstract class AgentReads(
             callerContext.ensureActive()
 
             // 3. PendingSpawnTerminalAwait snapshots for remaining refs, to match later notify_on_exit=false failures.
-            val earliestAwaitByKey = HashMap<Triple<EnvironmentTerminalRef, String, String?>, HistoryPosition>()
+            val earliestAwaitByKey = HashMap<Triple<ScriptRunRef, String, String?>, HistoryPosition>()
             val remainingArray = jdbc.createArrayOf("text", remaining.map { it.value }.toTypedArray())
             try {
                 jdbc.prepareStatement(
@@ -2442,6 +2448,49 @@ private abstract class AgentReads(
         limit: Int,
         expectedRevertClock: RevertClock?,
     ): List<IndexedAgentCommit> = decodeIndexedRows(readCommitGroups(range, types, limit, expectedRevertClock, SortOrder.DESC))
+
+    override suspend fun readCommitParts(
+        through: TimelineHead,
+        types: Set<CommitType>,
+        afterExclusive: HistoryPosition?,
+        throughPartIndex: Int,
+        limit: Int,
+        direction: CommitGroupPageDirection,
+    ): List<IndexedAgentCommit> {
+        val newest = direction == CommitGroupPageDirection.Last
+        val rows = read(through.revertClock) {
+            require(throughPartIndex >= 0 && limit >= 0)
+            val upper = upperBound(through.headIndex)
+            if (upper == 0L || types.isEmpty() || limit == 0) return@read ArrayDeque<RawIndexedCommitRow>()
+            val last = HistoryPosition(upper, if (upper == through.headIndex) throughPartIndex else Int.MAX_VALUE)
+            if (afterExclusive != null && afterExclusive >= last) return@read ArrayDeque<RawIndexedCommitRow>()
+            val order = if (newest) "DESC" else "ASC"
+            val sql = """
+                SELECT commit_index, part_index, commit_type, payload, created_at
+                FROM agent_commits
+                WHERE agent_id = ?
+                  AND (commit_index, part_index) > (?, ?)
+                  AND (commit_index, part_index) <= (?, ?)
+                  AND commit_type IN (${types.joinToString { "?" }})
+                ORDER BY commit_index $order, part_index $order
+                LIMIT ?
+            """.trimIndent()
+            val jdbc = connection.connection as Connection
+            jdbc.prepareStatement(sql).use { stmt ->
+                stmt.setInt(1, sqlAgentId)
+                stmt.setLong(2, afterExclusive?.commitIndex ?: 0L)
+                stmt.setInt(3, afterExclusive?.partIndex ?: 0)
+                stmt.setLong(4, last.commitIndex)
+                stmt.setInt(5, last.partIndex)
+                var parameter = 6
+                for (type in types) stmt.setString(parameter++, type.wireName)
+                stmt.setInt(parameter, limit)
+                stmt.executeQuery().use { rs -> rs.rawIndexedCommitRows() }
+            }
+        }
+        val decoded = decodeIndexedRows(rows)
+        return if (newest) decoded.asReversed() else decoded
+    }
 
     private fun latestAskEntrySql(whereClause: String, orderByClause: String): String = """
         SELECT ask.entry::text

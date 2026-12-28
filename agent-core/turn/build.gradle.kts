@@ -14,5 +14,8 @@ kotlin {
             api(libs.kotlinx.serialization.json)
             api(project(":agent-core-storage"))
         }
+        commonMain.dependencies {
+            implementation(libs.kotlincrypto.sha2)
+        }
     }
 }

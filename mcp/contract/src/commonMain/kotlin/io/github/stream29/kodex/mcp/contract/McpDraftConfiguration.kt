@@ -17,7 +17,7 @@ public actual fun resolveMcpServerName(serverName: String, originalName: String?
             trimmed.startsWith('-') -> "An MCP server name must not start with a dash."
             '\u0000' in trimmed -> "An MCP server name must not contain NUL characters."
             trimmed in ReservedMcpServerNames ->
-                "MCP server name '$trimmed' is reserved by a built-in kodex CLI command."
+                "MCP server name '$trimmed' is reserved by a built-in or retired kodex CLI command."
             else -> "Invalid MCP server name."
         }
     }

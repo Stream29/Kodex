@@ -1,10 +1,13 @@
 package io.github.stream29.kodex.cli.app
 
+import io.github.stream29.kodex.acp.contract.AcpClientConfig
 import io.github.stream29.kodex.app.pathpicker.contract.DirectoryPickerDependencies
 import io.github.stream29.kodex.app.pathpicker.contract.createRecentDirectoriesRegistry
 import io.github.stream29.kodex.app.pathpicker.createDirectoryPickerViewModel
 import io.github.stream29.kodex.app.sessioncatalog.contract.CatalogReadQuery
 import io.github.stream29.kodex.app.sessioncatalog.contract.CatalogReadResult
+import io.github.stream29.kodex.app.sessioncatalog.contract.CatalogScope
+import io.github.stream29.kodex.app.sessioncatalog.contract.CatalogSlotSignal
 import io.github.stream29.kodex.cli.rpc.RpcCatalogInvalidations
 import io.github.stream29.kodex.cli.rpc.RpcCatalogReads
 import io.github.stream29.kodex.app.settings.contract.OpenAiLoginDependencies
@@ -19,24 +22,75 @@ import io.github.stream29.kodex.cli.rpc.RpcGlobalSettings
 import io.github.stream29.kodex.cli.rpc.projectState
 import io.github.stream29.kodex.cli.rpc.rpcReconnectNotifications
 import io.github.stream29.kodex.cli.rpc.runtimeNewLineKey
+import io.github.stream29.kodex.cli.settings.ResourcesTab
+import io.github.stream29.kodex.cli.settings.SettingsNavState
+import io.github.stream29.kodex.cli.settings.SettingsSectionId
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.env.protocol.validateBackendEndpoint
+import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.ApplicationPopupState
+import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.ApplicationTabSelection
+import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.ApplicationViewModel
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusiness
+import io.github.stream29.kodex.rpc.models.AccessPasswordChangeResult
+import io.github.stream29.kodex.rpc.models.AccountEmailStatus
 import io.github.stream29.kodex.rpc.models.OAuthTarget
 import io.github.stream29.kodex.identity.ResourceScope
+import io.github.stream29.kodex.identity.UserContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.map
 
+@OptIn(ExperimentalCoroutinesApi::class)
 public actual suspend fun FrontendApplicationContext.openFrontendGlobalDomains(
     global: GlobalBusiness,
+    onAccountEmailStatus: (UserContext, AccountEmailStatus) -> Unit,
+    runPasswordChange: (suspend (suspend () -> AccessPasswordChangeResult) -> AccessPasswordChangeResult)?,
     startLogin: suspend (OAuthTarget, CoroutineScope, ResourceScope) -> KodexAuthLoginAttempt,
 ): FrontendGlobalDomains {
     val notifications = rpcReconnectNotifications()
+    val invalidations = RpcCatalogInvalidations(scope, global, notifications)
+    val acpClientInvalidations = acpClientsDemandFlow(application)
+        .flatMapLatest { needed ->
+            if (needed) invalidations.observe(CatalogScope.AcpClients) else emptyFlow()
+        }
+    val captureAcpPageRefresh: (() -> Unit) -> ((List<AcpClientConfig>?) -> Unit)? = { requestRefresh ->
+        val popup = application.value?.popup?.value as? ApplicationPopupState.Settings
+        if (popup != null && popup.viewModel.navigation.value.isAcpResourcesTab()) {
+            popup.viewModel.global.providersSettings.captureAcpMembershipRefresh {
+                if (isSameAcpSettingsPopup(application, popup)) {
+                    requestRefresh()
+                }
+            }?.let { deliver ->
+                { fetched ->
+                    if (isSameAcpSettingsPopup(application, popup)) {
+                        deliver(fetched)
+                    }
+                }
+            }
+        } else {
+            null
+        }
+    }
     val (settings, initialGroupHeads) = coroutineScope {
         val settingsDeferred = async {
-            RpcGlobalSettings.open(global, scope, applicationWidth ?: 0, notifications, reportUnhandledError)
+            RpcGlobalSettings.open(
+                global,
+                scope,
+                applicationWidth ?: 0,
+                notifications,
+                reportUnhandledError,
+                acpInvalidations = acpClientInvalidations,
+                captureAcpPageRefresh = captureAcpPageRefresh,
+            )
         }
         val groupHeadsDeferred = async {
             try {
@@ -51,7 +105,6 @@ public actual suspend fun FrontendApplicationContext.openFrontendGlobalDomains(
         onClose { opened.close() }
         opened to groupHeadsDeferred.await()
     }
-    val invalidations = RpcCatalogInvalidations(scope, global, notifications)
     val reads = RpcCatalogReads(global, settings.environments, invalidations)
     val accessBackendUrl = backendUrl?.let { url ->
         try {
@@ -85,7 +138,14 @@ public actual suspend fun FrontendApplicationContext.openFrontendGlobalDomains(
             createDirectoryPickerViewModel(path, deps, scope, normalized, label, recentDirectories)
         },
         editSettings = { RpcGlobalEditor(settings, global, scope, startLogin) },
-        editAccess = { createAccessSettingsViewModel(RpcAccessSettingsDataSource { global }, scope, accessBackendUrl) },
+        editAccess = {
+            createAccessSettingsViewModel(
+                RpcAccessSettingsDataSource({ global }, runPasswordChange),
+                scope,
+                accessBackendUrl,
+                onAccountEmailStatus,
+            )
+        },
         login = OpenAiLoginViewModelFactory { target, resourceScope ->
             createOpenAiLoginViewModel(
                 OpenAiLoginDependencies { startLogin(OAuthTarget.OpenAi(target), scope, resourceScope) }, scope,
@@ -105,4 +165,38 @@ public actual suspend fun FrontendApplicationContext.openFrontendGlobalDomains(
         catalogInvalidations = invalidations,
         tabInvalidations = invalidations.observeTabs(),
     )
+}
+
+@OptIn(ExperimentalCoroutinesApi::class)
+private fun acpClientsDemandFlow(
+    application: StateFlow<ApplicationViewModel?>,
+): Flow<Boolean> = application
+    .flatMapLatest { root ->
+        if (root == null) {
+            flowOf(false)
+        } else {
+            root.popup.flatMapLatest { popup ->
+                when (popup) {
+                    ApplicationPopupState.Closed -> root.navigation.map { nav ->
+                        nav.selection == ApplicationTabSelection.NewSession
+                    }
+                    is ApplicationPopupState.Settings -> popup.viewModel.navigation.map { nav ->
+                        nav.section == SettingsSectionId.SharedSettings || nav.isAcpResourcesTab()
+                    }
+                    else -> flowOf(false)
+                }
+            }
+        }
+    }
+    .distinctUntilChanged()
+
+private fun SettingsNavState.isAcpResourcesTab(): Boolean =
+    section == SettingsSectionId.Resources && resourcesTab == ResourcesTab.Acp
+
+private fun isSameAcpSettingsPopup(
+    application: StateFlow<ApplicationViewModel?>,
+    expected: ApplicationPopupState.Settings,
+): Boolean {
+    val current = application.value?.popup?.value as? ApplicationPopupState.Settings ?: return false
+    return current === expected && current.viewModel.navigation.value.isAcpResourcesTab()
 }

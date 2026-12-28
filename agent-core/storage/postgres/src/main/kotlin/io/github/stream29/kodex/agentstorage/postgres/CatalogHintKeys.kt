@@ -54,6 +54,9 @@ public object CatalogHintKeys {
     public fun acpConfig(configId: String): String =
         "acp:${Base64.getUrlEncoder().withoutPadding().encodeToString(configId.encodeToByteArray())}"
 
+    public fun acpScope(tenantId: TenantId): String =
+        "acp-scope:${ownerDigest(tenantId.value)}"
+
     public fun decodeAcpConfig(encoded: String): String? = runCatching {
         Base64.getUrlDecoder().decode(encoded).decodeToString()
     }.getOrNull()

@@ -12,7 +12,7 @@ import io.github.stream29.kodex.openai.*
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventArguments
 import io.github.stream29.kodex.tool.readmedia.*
 import io.github.stream29.kodex.tool.requestuserinput.*
-import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
+import io.github.stream29.kodex.tool.spawnterminal.ScriptRunRef
 import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalArguments
 import kotlinx.serialization.json.JsonObject
 import kotlin.random.Random
@@ -22,17 +22,17 @@ import kotlin.time.Instant
 internal val OracleAgentId = AgentId(42)
 internal val OracleTimestamp = Instant.fromEpochSeconds(1_700_000_000L)
 internal val OracleClock = object : Clock { override fun now(): Instant = OracleTimestamp }
-internal val ProviderAConfig = AgentProviderConfig.Responses("provider-a", OpenAiModelId("model-a"), ReasoningEffort.Medium)
+internal val ProviderAConfig = LlmConfig.Codex("provider-a", OpenAiModelId("model-a"), ReasoningEffort.Medium)
 internal val ProviderAAltModelConfig = ProviderAConfig.copy(model = OpenAiModelId("model-a-2"))
 internal val ProviderAAliasConfig = ProviderAConfig.copy(providerId = "provider-a-alias")
-internal val ProviderBConfig = AgentProviderConfig.Responses("provider-b", OpenAiModelId("model-b"), ReasoningEffort.Medium)
-internal val AcpConfig1 = AgentProviderConfig.Acp("acp-1")
-internal val AcpConfig2 = AgentProviderConfig.Acp("acp-2")
+internal val ProviderBConfig = LlmConfig.Codex("provider-b", OpenAiModelId("model-b"), ReasoningEffort.Medium)
+internal val AcpConfig1 = LlmConfig.Acp("acp-1", emptyMap())
+internal val AcpConfig2 = LlmConfig.Acp("acp-2", emptyMap())
 internal val CwdA = AgentCwd("env-a", "/repo/a")
 internal val CwdB = AgentCwd("env-b", "/repo/b")
 internal val OracleInitialSettings = KodexAgentSettings(
     cwd = CwdA, name = "oracle-agent", instructions = "Follow the math model.",
-    runner = AgentRunnerSettings.Responses(ProviderAConfig), threadId = "oracle-thread",
+    runner = AgentRunnerSettings.Responses(Recorded.Current(ProviderAConfig)), threadId = "oracle-thread",
     turnId = "initial-turn", windowNumber = 0L, firstWindowId = "win-0", previousWindowId = null, windowId = "win-0",
 )
 
@@ -46,7 +46,7 @@ internal fun oraclePendingAwait(tag: Int) = PendingAwait(
 )
 internal fun oracleSpawnAwait(tag: Int) = PendingSpawnTerminalAwait(
     callId = "spawn-$tag", arguments = SpawnTerminalArguments(cmd = "pwd", name = "spawn-$tag", timeout = 5),
-    terminalId = EnvironmentTerminalRef("AAAAAAAAAAAAAAAAAAAAAA"), startedAt = OracleTimestamp,
+    terminalId = ScriptRunRef("AAAAAAAAAAAAAAAAAAAAAA"), startedAt = OracleTimestamp,
     timeoutAt = Instant.fromEpochSeconds(OracleTimestamp.epochSeconds + 5),
 )
 internal fun oracleAskQuestions(id: Long) = RequestUserInputArgs(listOf(RequestUserInputQuestion("q-$id", "Q$id", "Proceed with $id?")))

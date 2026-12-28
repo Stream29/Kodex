@@ -85,7 +85,7 @@ public expect fun ModelInfo.availableReasoningEfforts(
     source: ModelCatalogRowSource,
 ): List<ReasoningEffort.Known>
 
-/** Selectable service tiers taking row provenance into account (configured IDs expose Default tier only). */
+/** Only remote Codex rows can advertise special routing. */
 public expect fun ModelInfo.availableServiceTiers(
     protocol: OpenAiResponsesProtocol,
     source: ModelCatalogRowSource,
@@ -194,7 +194,6 @@ public sealed interface ModelFieldSource {
 
 /** Origin before applying bounds. A provider override uses [ModelFieldSource.Rule]. */
 public sealed interface CompactionRequestSource {
-    public data object Session : CompactionRequestSource
     public data object Model : CompactionRequestSource
     public data object Window : CompactionRequestSource
     public data object Unknown : CompactionRequestSource
@@ -242,11 +241,10 @@ public data class EffectiveModelProjection(
     public val autoCompactionTokenLimit: Long?,
     public val autoCompactionTokenLimitSource: ModelFieldSource,
     public val effectiveContextWindow: Long?,
-    public val defaultCompaction: CompactionBudget,
-    public val currentCompaction: CompactionBudget,
+    public val compaction: CompactionBudget,
     public val warnings: Set<ModelOverrideWarning>,
 ) {
-    public val compactionThreshold: Long? get() = currentCompaction.threshold
+    public val compactionThreshold: Long? get() = compaction.threshold
 
     /** True when at least one matching override rule changed effective metadata or thresholds. */
     public val hasOverrideChange: Boolean
@@ -255,7 +253,7 @@ public data class EffectiveModelProjection(
                 effective.effectiveContextWindowPercent != base.effectiveContextWindowPercent ||
                 effective.autoCompactionTokenLimit != base.autoCompactionTokenLimit ||
                 effective.effectiveContextWindow() != base.effectiveContextWindow() ||
-                defaultCompaction.threshold != base.compactionThreshold(null)
+                compactionThreshold != base.compactionThreshold()
             )
 }
 
@@ -290,7 +288,6 @@ public expect fun applyModelOverrides(
 public expect fun projectEffectiveModel(
     baseModel: ModelInfo,
     rules: List<ProviderModelOverrideRule>,
-    sessionAutoCompactionLimit: Long? = null,
 ): EffectiveModelProjection
 
 /**

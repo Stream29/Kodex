@@ -7,6 +7,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingInvalidToolCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingToolDraft
 import io.github.stream29.kodex.agentstorage.contract.*
+import io.github.stream29.kodex.agentstorage.contract.ext.modelWindowAt
 import io.github.stream29.kodex.openai.*
 import io.github.stream29.kodex.tool.applypatch.ApplyPatchTools
 import kotlinx.coroutines.CancellationException
@@ -155,6 +156,7 @@ internal class GeminiLlmProvider(
         var evidence: SamplingEvidence? = null
         var expected: MainTrackFrontier? = null
         var retries = 0
+        var assessedRecovery = false
         var fallback: StableRetry? = null
         val attempts = mutableListOf<ResponsesAttemptDiagnostics>()
         val startedAt by lazy { clock.now().toString() }
@@ -187,11 +189,16 @@ internal class GeminiLlmProvider(
                 val settings = storage.geminiSettings(frontier)
                 val historyThrough = storage.contentHeadAt(frontier)
                 var replayThrough = historyThrough
+                val modelWindow = storage.modelWindowAt(
+                    TimelineHead(frontier.revertClock, historyThrough),
+                    GeminiWindowTypes,
+                )
+                val sampling = modelWindow.samplingEvidence()
+                evidence = sampling
                 // A checkpoint may advance the recovery boundary, but it does not start a new request.
-                if (evidence == null) {
-                    val facts = storage.samplingEvidenceAt(frontier, historyThrough)
-                    evidence = facts
-                    retries = facts.geminiRetries()
+                if (!assessedRecovery) {
+                    retries = sampling.geminiRetries()
+                    assessedRecovery = true
                 }
                 val binding = prepared?.also { recovery.revalidate(settings, it) }
                     ?: preemptable { binding(settings) }.also { prepared = it }
@@ -213,19 +220,19 @@ internal class GeminiLlmProvider(
                     if (isPreempted() || host.hasValidPreemptingControl()) throw PreemptedCancellation()
                     resolved
                 }
-                recoveryWindow.prepare(frontier, settings, binding, context, historyThrough)
-                val rows = storage.geminiWindow(historyThrough, frontier.revertClock)
+                recoveryWindow.prepare(frontier, settings, binding, context, historyThrough, modelWindow)
+                val rows = modelWindow.geminiWindowRows(storage.agentId, frontier.revertClock)
                 val scope = context.scope(storage, frontier, settings, binding.target)
                 val full = safeProjection(rows, scope)
                 if (full == null) {
+                    check(!sampling.blocksCompaction) { GeminiCompactionBlockedMessage }
                     check(recoveryWindow.forced(frontier, settings)) { GeminiRecoveryBudgetMessage }
                     continue
                 }
                 recoveryWindow.checkRetry(full)
-                if (!context.fits(full) && recoveryWindow.preCompact(frontier)) continue
+                if (!sampling.blocksCompaction && !context.fits(full) && recoveryWindow.preCompact(frontier)) continue
                 if (full.isEmpty()) return if (attempted) RequestFinish.Finish else RequestFinish.Skipped
-                val candidate = if (binding.target.store)
-                    storage.geminiCursor(historyThrough, frontier.revertClock, scope, rows) else null
+                val candidate = if (binding.target.store) modelWindow.geminiCursor(scope, rows) else null
                 var previous = candidate?.second?.interactionId
                 var input = candidate?.let { (position, _) -> safeProjection(rows, scope, after = position) }
                     ?.takeIf { it.isNotEmpty() } ?: full.also { previous = null }
@@ -236,7 +243,7 @@ internal class GeminiLlmProvider(
                     turnId = settings.turnId,
                     windowId = settings.windowId,
                     requestedModel = binding.config.model.value,
-                    requestedReasoningEffort = binding.config.reasoningEffort?.wireName,
+                    requestedReasoningEffort = binding.config.thinkingLevel?.wireName,
                     responses = ResponsesRequestDiagnostics(
                         logicalId,
                         binding.target.providerId,
@@ -464,7 +471,7 @@ internal class GeminiLlmProvider(
                             // The fenced write only retired the cursor; the sampled history is unchanged.
                             // Advance to that commit, not to a fresh head that may contain new input.
                             replayThrough = invalidated
-                            recoveryWindow.prepare(frontier, settings, binding, context, replayThrough)
+                            recoveryWindow.prepare(frontier, settings, binding, context, replayThrough, modelWindow)
                             previous = null
                             input = full
                             logicalId = UUID.randomUUID().toString()
@@ -472,7 +479,7 @@ internal class GeminiLlmProvider(
                             needsDispatch = true
                             continue
                         }
-                        host.commit(
+                        val rejectedIndex = host.commit(
                             frontier,
                             listOf(StableResponsesObservation(receipt("Rejected"))),
                             replayThrough = replayThrough,
@@ -485,8 +492,14 @@ internal class GeminiLlmProvider(
                             host.requireActiveTurn()
                             return preemptedFinish()
                         }
+                        val rejectedWindow = storage.modelWindowAt(
+                            TimelineHead(frontier.revertClock, rejectedIndex), GeminiWindowTypes,
+                        )
+                        val afterReject = rejectedWindow.samplingEvidence()
+                        evidence = afterReject
+                        if (afterReject.blocksCompaction) throw failure
                         recoveryWindow.rejected(full)
-                        if (recoveryWindow.forced(frontier, settings)) {
+                        if (recoveryWindow.forced(frontier, settings, rejectedWindow)) {
                             fallback = StableRetry(retries + 1, failure.kind.name)
                             retryOuterLoop = true
                             break
@@ -529,7 +542,7 @@ internal class GeminiLlmProvider(
     ): Long = recovery.compact(host, prefix, trigger)
 
     private suspend fun binding(settings: KodexAgentSettings): Binding {
-        val config = (settings.runner as AgentRunnerSettings.Gemini).providerConfig
+        val config = (settings.runner as AgentRunnerSettings.Gemini).providerConfig.value
         fun unavailable(detail: String): Nothing = throw ProviderUnavailableException(
             config.providerId, "Gemini $detail. Refresh the catalog and explicitly resume, or choose another model.",
         )
@@ -549,6 +562,9 @@ internal class GeminiLlmProvider(
         return recovery.binding(settings, target)
     }
 }
+
+private const val GeminiCompactionBlockedMessage =
+    "Unconfirmed dispatch or active retry budget blocks Gemini checkpoint replacement."
 
 internal fun GeminiInteractionsException.nextGeminiRetry(retries: Int, exposedText: Boolean): StableRetry? =
     if (kind == GeminiInteractionsErrorKind.OUTCOME_UNKNOWN && transient != null &&

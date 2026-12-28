@@ -1,6 +1,8 @@
 package io.github.stream29.kodex.provider
 
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Recorded
 import io.github.stream29.kodex.app.settings.contract.ProviderCapability
 import io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry
 import io.github.stream29.kodex.app.settings.contract.ProviderCompactionStrategy
@@ -18,6 +20,7 @@ import io.github.stream29.kodex.identity.UserId
 import io.github.stream29.kodex.openai.ModelCatalogSource
 import io.github.stream29.kodex.openai.ModelCatalogStatus
 import io.github.stream29.kodex.openai.OpenAiModelId
+import io.github.stream29.kodex.openai.ReasoningEffort
 import io.github.stream29.kodex.openai.accountusage.CodexAccountUsageSection
 import io.github.stream29.kodex.openai.accountusage.CodexAccountUsageSnapshot
 import io.github.stream29.kodex.openai.accountusage.CodexAccountUsageState
@@ -26,10 +29,11 @@ import io.github.stream29.kodex.openai.accountusage.CodexRateLimitResetCredits
 import io.github.stream29.kodex.rpc.models.BoundSetting
 import io.github.stream29.kodex.rpc.models.BoundSetting.Resolved
 import io.github.stream29.kodex.rpc.models.BoundSetting.Unset
+import io.github.stream29.kodex.rpc.models.LegacyRunnerRef
 import io.github.stream29.kodex.rpc.models.OAuthTarget
 import io.github.stream29.kodex.rpc.models.OpenAiOAuthTarget
+import io.github.stream29.kodex.rpc.models.RecordedRunnerSetting
 import io.github.stream29.kodex.rpc.models.SettingChoice
-import io.github.stream29.kodex.rpc.models.SharedRunnerDefault
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
@@ -39,11 +43,11 @@ import kotlin.test.assertTrue
 import kotlin.time.Instant
 
 val providerOwnershipTest by testSuite {
-    val tenant = ResourceOwner.Tenant(TenantId("tenant"))
-    val member = UserContext(UserId("member"), tenant.tenantId, TenantRole.Member)
-    val tenantAdmin = UserContext(UserId("tenant-admin"), tenant.tenantId, TenantRole.Admin)
-    val admin = UserContext(UserId("admin"), tenant.tenantId, TenantRole.Owner)
-    val outsider = UserContext(UserId("outsider"), TenantId("elsewhere"), TenantRole.Owner)
+    val tenant = ResourceOwner.Tenant(TenantId("00000000-0000-4000-8000-000000000011"))
+    val member = UserContext(UserId("00000000-0000-4000-8000-000000000001"), tenant.tenantId, TenantRole.Member)
+    val tenantAdmin = UserContext(UserId("00000000-0000-4000-8000-000000000002"), tenant.tenantId, TenantRole.Admin)
+    val admin = UserContext(UserId("00000000-0000-4000-8000-000000000003"), tenant.tenantId, TenantRole.Owner)
+    val outsider = UserContext(UserId("00000000-0000-4000-8000-000000000004"), TenantId("00000000-0000-4000-8000-000000000012"), TenantRole.Owner)
     val personal = ResourceOwner.User(member.userId, member.tenantId)
     val now = Instant.fromEpochSeconds(42)
     val summary = ProviderSummary(
@@ -143,16 +147,28 @@ val providerOwnershipTest by testSuite {
         }
     }
 
-    test("only bound Responses defaults can supply an implicit provider, never hard-disabled nested settings") {
-        val runner = SharedRunnerDefault.Responses("p", OpenAiModelId("model"))
-        val defaults = BoundSharedResources(Unset, Resolved(runner), Unset, Unset, Unset)
-        assertEquals(runner, defaults.responsesDefault)
-        for (choice in listOf(
-            Unset, BoundSetting.MissingOrIncompatible(runner), Resolved(SharedRunnerDefault.Acp("client")),
-            Resolved(runner.copy(reasoningEffort = SettingChoice.Unset)),
-            Resolved(runner.copy(serviceTier = SettingChoice.Unset)),
-        )) {
-            assertNull(defaults.copy(defaultRunner = choice).responsesDefault)
+    test("only bound non-ACP LLM defaults can supply an implicit provider, never hard-disabled nested settings") {
+        val model = OpenAiModelId("model")
+        val legacy = LegacyRunnerRef("p", model)
+        val defaults = BoundSharedResources(Unset, Unset, Unset, Unset, Unset)
+        val eligible: List<RecordedRunnerSetting> = listOf(
+            Recorded.Current(LlmConfig.Codex("p", model, ReasoningEffort.Medium)),
+            Recorded.Current(LlmConfig.DeepSeek("p", model, ReasoningEffort.Medium)),
+            Recorded.Current(LlmConfig.Gemini("p", model)),
+            Recorded.Legacy(legacy),
+        )
+        for (setting in eligible) {
+            assertEquals("p", defaults.copy(defaultRunner = Resolved(setting)).defaultLlmProviderId)
+        }
+        val ineligible: List<BoundSetting<RecordedRunnerSetting>> = listOf(
+            Unset,
+            BoundSetting.MissingOrIncompatible(Recorded.Legacy(legacy)),
+            Resolved(Recorded.Current(LlmConfig.Acp("client", emptyMap()))),
+            Resolved(Recorded.Legacy(legacy.copy(reasoningEffort = SettingChoice.Unset))),
+            Resolved(Recorded.Legacy(legacy.copy(serviceTier = SettingChoice.Unset))),
+        )
+        for (choice in ineligible) {
+            assertNull(defaults.copy(defaultRunner = choice).defaultLlmProviderId)
         }
     }
 }

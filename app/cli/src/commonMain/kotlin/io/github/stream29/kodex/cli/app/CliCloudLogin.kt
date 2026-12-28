@@ -11,8 +11,9 @@ import io.github.stream29.kodex.clientagent.ClientAgentConfigStore
 import io.github.stream29.kodex.clientagent.awaitCloudDeviceLogin
 import io.github.stream29.kodex.clientagent.loginCloudDeviceWithPassword
 import io.github.stream29.kodex.clientagent.requestCloudDeviceLogin
+import io.github.stream29.kodex.env.protocol.BackendPreflightProtocolMismatch
 import io.github.stream29.kodex.env.protocol.validateBackendEndpoint
-import io.github.stream29.kodex.identity.validUserId
+import io.github.stream29.kodex.rpc.models.parseLoginIdentity
 import io.github.stream29.kodex.utils.externalurl.OpenExternalUrlResult
 import io.github.stream29.kodex.utils.externalurl.openExternalUrl
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.CoroutineFileSystem
@@ -31,10 +32,10 @@ private val CliLoginInput = Dispatchers.IO.limitedParallelism(Int.MAX_VALUE, "Ko
 
 internal class CliDeviceLoginOptions(
     val password: Boolean,
-    val userId: String?,
+    val login: String?,
     val filePassword: String?,
 ) {
-    val requestsPassword: Boolean get() = password || filePassword != null || userId != null
+    val requestsPassword: Boolean get() = password || filePassword != null || login != null
 }
 
 internal class CliLoginTerminal(
@@ -92,14 +93,31 @@ private fun <T> withCliStdinEchoDisabled(read: () -> T): T {
 
 internal class CliCloudLogin(
     private val terminal: CliLoginTerminal = CliLoginTerminal(),
-    private val browserLogin: suspend (String, CloudDeviceLoginTarget, Boolean) -> String = { url, target, allowInsecure ->
-        val challenge = requestCloudDeviceLogin(url, target, allowInsecure)
-        presentCliBrowserApproval(challenge.verificationUri, challenge.userCode, terminal.write)
-        awaitCloudDeviceLogin(challenge)
-    },
-    private val passwordLogin: suspend (String, String, String, CloudDeviceLoginTarget, Boolean) -> String =
-        ::loginCloudDeviceWithPassword,
+    private val browserLogin: (suspend (String, CloudDeviceLoginTarget, Boolean) -> String)? = null,
+    private val passwordLogin: (suspend (String, String, String, CloudDeviceLoginTarget, Boolean) -> String)? = null,
+    private val protocolVersion: String = GeneratedKodexApplicationVersion,
 ) {
+    private suspend fun performBrowserLogin(
+        url: String,
+        target: CloudDeviceLoginTarget,
+        allowInsecure: Boolean,
+    ): String {
+        browserLogin?.let { return it(url, target, allowInsecure) }
+        val challenge = requestCloudDeviceLogin(url, target, protocolVersion, allowInsecure)
+        presentCliBrowserApproval(challenge.verificationUri, challenge.userCode, terminal.write)
+        return awaitCloudDeviceLogin(challenge)
+    }
+
+    private suspend fun performPasswordLogin(
+        url: String,
+        login: String,
+        password: String,
+        target: CloudDeviceLoginTarget,
+        allowInsecure: Boolean,
+    ): String {
+        passwordLogin?.let { return it(url, login, password, target, allowInsecure) }
+        return loginCloudDeviceWithPassword(url, login, password, target, protocolVersion, allowInsecure)
+    }
     suspend fun promptForBackendUrl(options: CliDeviceLoginOptions? = null, defaultUrl: String? = null): String {
         check(options?.filePassword == null && terminal.isInteractive()) {
             "Missing cloud backend URL. Pass --backend-url or set $KodexBackendUrlEnvironmentVariable."
@@ -118,17 +136,24 @@ internal class CliCloudLogin(
     ): String {
         validateBackendEndpoint(backendUrl, allowInsecureLoopback)
         val password = options?.requestsPassword == true || choosePassword()
-        if (!password) return browserLogin(backendUrl, target, allowInsecureLoopback)
+        if (!password) return performBrowserLogin(backendUrl, target, allowInsecureLoopback)
         val fromFile = options?.filePassword
         if (fromFile == null) {
             check(terminal.isInteractive()) { "Hidden password input requires a terminal. Use --file or browser sign-in." }
         }
-        val userId = options?.userId ?: terminal.prompt("User ID:") ?: throw CliLoginCancelled()
-        require(validUserId(userId)) { "Enter a valid user ID." }
+        val rawLogin = options?.login ?: terminal.prompt("Username or email:") ?: throw CliLoginCancelled()
+        val parsedLogin = parseLoginIdentity(rawLogin)
+            ?: throw IllegalArgumentException("Enter a valid username or email address.")
         val secret = fromFile ?: terminal.readHiddenPassword() ?: throw CliLoginCancelled()
-        require(!secret.isNullOrEmpty()) { "Sign-in requires a password." }
-        return withCliCredentialDiagnostics("Password sign-in failed.", secret) {
-            passwordLogin(backendUrl, userId, secret, target, allowInsecureLoopback)
+        require(secret.isNotEmpty()) { "Sign-in requires a password." }
+        return try {
+            performPasswordLogin(backendUrl, parsedLogin.value, secret, target, allowInsecureLoopback)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (upgrade: BackendPreflightProtocolMismatch) {
+            throw BackendPreflightProtocolMismatch(upgrade.cliDiagnostic(secret))
+        } catch (failure: Exception) {
+            throw CliCredentialFailure("Password sign-in failed.", failure, secret)
         }
     }
 

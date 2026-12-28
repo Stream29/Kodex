@@ -6,6 +6,7 @@ import io.github.stream29.kodex.tool.awaitevent.AwaitEventArguments
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventOutput
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.JsonObject
 
 /** Stable clean projection of a completed `await_event` tool call. */
 @Serializable
@@ -24,15 +25,13 @@ public data class StableAwait(
                 callId = callId,
                 itemId = itemId,
                 name = "await_event",
-                serializer = AwaitEventArguments.serializer(),
-                arguments = arguments,
+                arguments = projectAwaitEventArgumentsJson(arguments),
             ),
             when (result) {
                 is StableAwaitEventResult.Output ->
-                    stableJsonOutput(
+                    stableTextOutput(
                         callId = callId,
-                        serializer = AwaitEventOutput.serializer(),
-                        result = result.value,
+                        text = StableToolJson.encodeToString(JsonObject.serializer(), projectAwaitEventOutputJson(result.value)),
                         success = true,
                     )
                 is StableAwaitEventResult.Failure ->

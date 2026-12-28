@@ -3,6 +3,10 @@ package io.github.stream29.kodex.provider.llm
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
 import io.github.stream29.kodex.agentstorage.contract.*
+import io.github.stream29.kodex.agentstorage.contract.ext.ModelWindow
+import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
+import io.github.stream29.kodex.openai.OpenAiModelId
+import io.github.stream29.kodex.openai.ReasoningEffort
 import io.github.stream29.kodex.provider.llm.gemini.*
 import io.github.stream29.kodex.provider.llm.responses.MAX_RETRIES
 import io.github.stream29.kodex.provider.llm.responses.ResponsesAttemptFailure
@@ -154,7 +158,195 @@ val samplingRecoveryTest by testSuite {
             assertNull(receipt())
         }
     }
+
+    test("sampling evidence is closed to the checkpoint suffix and respects same-group part order") {
+        val point = IndexedAgentCommit(500, CompactionPoint.Pruned(listOf(CompactionPoint.Handoff(1L, 0))), partIndex = 2)
+        val preCut = IndexedAgentCommit(500, observation("pre", "OutcomeUnconfirmed"), partIndex = 1)
+        val postDispatch = IndexedAgentCommit(500, observation("post", "DispatchPending"), partIndex = 3)
+        val postRetry = IndexedAgentCommit(500, StableRetry(1, "post-retry"), partIndex = 4)
+        val expected = ModelWindow(point, listOf(postDispatch, postRetry)).samplingEvidence()
+        assertEquals(setOf("post"), expected.unconfirmed)
+        assertTrue(expected.blocksCompaction)
+        assertEquals(SamplingRecoveryDecision.Proceed(2), expected.decide(RemoteEffectMutability.Pure, MAX_RETRIES))
+        assertEquals(
+            SamplingRecoveryDecision.FenceRemoteUnconfirmed(listOf("post")),
+            expected.decide(RemoteEffectMutability.Stateful, MAX_RETRIES),
+        )
+        for (oldCount in listOf(0, 225)) {
+            val prefix = List(oldCount) { index ->
+                val commitIndex = index + 1L
+                if (index % 2 == 0) IndexedAgentCommit(commitIndex, CompactionPoint.Summary("old"))
+                else IndexedAgentCommit(commitIndex, observation("old-$index", "OutcomeUnconfirmed"))
+            }
+            val storage = InMemoryKodexAgentStorage.importCommits(
+                null,
+                prefix + listOf(
+                    IndexedAgentCommit(500, StableRetry(6, "old-retry"), partIndex = 0),
+                    preCut,
+                    point,
+                    postDispatch,
+                    postRetry,
+                ),
+            )
+            val actual = storage.samplingEvidenceAt(MainTrackFrontier(RevertClock(0), TurnClock(0), 500), 500)
+            assertEquals(expected.unconfirmed, actual.unconfirmed)
+            assertEquals(expected.blocksCompaction, actual.blocksCompaction)
+            assertEquals(
+                expected.decide(RemoteEffectMutability.Pure, MAX_RETRIES),
+                actual.decide(RemoteEffectMutability.Pure, MAX_RETRIES),
+            )
+        }
+        val empty = InMemoryKodexAgentStorage.importCommits(null, emptyList())
+        assertFailsWith<RevertClockMismatchException> {
+            empty.samplingEvidenceAt(MainTrackFrontier(RevertClock(1), TurnClock(0), 0), 0)
+        }
+        assertFailsWith<IllegalArgumentException> {
+            ModelWindow(point, listOf(preCut)).samplingEvidence()
+        }
+        assertFailsWith<IllegalArgumentException> {
+            ModelWindow(point, listOf(postRetry, postDispatch)).samplingEvidence()
+        }
+    }
+
+    test("settings, invalidations, switch-attached resumes and ignored types preserve evidence while explicit resumes reset by part") {
+        val requiredTypes = CommitType.StateHistoryCommitTypes +
+            CommitType.LogProviderRequest +
+            CommitType.LogOther +
+            CommitType.SnapshotLlmSettings +
+            CommitType.Continuation
+        assertTrue(samplingEvidenceTypes.containsAll(requiredTypes))
+
+        val settings = testCodexSettings(privateInvalidThrough = HistoryPosition(1, 0))
+        val invalid = Continuation.Invalid(SwitchLlmInvalidationReason)
+        val acpCursor = Continuation.Acp("client", AgentCwd("env", "/repo"), "session", 1)
+        val settled = testCompletedTool(testFunctionCall("a", "c1"), "ok")
+        val base = listOf(
+            IndexedAgentCommit(1, observation("id", "DispatchPending"), partIndex = 0),
+            IndexedAgentCommit(1, StableRetry(1, "retry"), partIndex = 1),
+        )
+        val nonResetting = listOf(
+            listOf(IndexedAgentCommit(2, settings)),
+            listOf(IndexedAgentCommit(2, invalid)),
+            listOf(IndexedAgentCommit(2, acpCursor)),
+            listOf(IndexedAgentCommit(2, IndexEvent.NoSteer.ProgressNote("note"))),
+            listOf(IndexedAgentCommit(2, Snapshot.PendingTools(emptyList()))),
+            listOf(
+                IndexedAgentCommit(2, settings, partIndex = 0),
+                IndexedAgentCommit(2, invalid, partIndex = 1),
+                IndexedAgentCommit(2, Resume(), partIndex = 2),
+            ),
+            listOf(
+                IndexedAgentCommit(2, settings, partIndex = 0),
+                IndexedAgentCommit(2, Resume(), partIndex = 1),
+            ),
+            listOf(
+                IndexedAgentCommit(2, Resume(), partIndex = 0),
+                IndexedAgentCommit(2, settings, partIndex = 1),
+            ),
+            listOf(
+                IndexedAgentCommit(2, Snapshot.PendingTools(emptyList()), partIndex = 0),
+                IndexedAgentCommit(2, settled, partIndex = 1),
+                IndexedAgentCommit(2, settings, partIndex = 2),
+                IndexedAgentCommit(2, invalid, partIndex = 3),
+                IndexedAgentCommit(2, Resume(), partIndex = 4),
+            ),
+        )
+        for (tail in nonResetting) {
+            val evidence = ModelWindow(null, base + tail).samplingEvidence()
+            assertEquals(setOf("id"), evidence.unconfirmed)
+            assertTrue(evidence.blocksCompaction)
+            assertEquals(SamplingRecoveryDecision.Proceed(2), evidence.decide(RemoteEffectMutability.Pure, MAX_RETRIES))
+        }
+
+        val compactionCut = IndexedAgentCommit(10, CompactionPoint.Native(encryptedContent = "c1"), partIndex = 0)
+        val compactionEvidence = ModelWindow(
+            compactionCut,
+            listOf(
+                IndexedAgentCommit(10, StableRetry(1, "obs"), partIndex = 1),
+                IndexedAgentCommit(10, Resume(), partIndex = 2),
+            ),
+        ).samplingEvidence()
+        assertTrue(compactionEvidence.blocksCompaction)
+        assertEquals(SamplingRecoveryDecision.Proceed(1), compactionEvidence.decide(RemoteEffectMutability.Pure, MAX_RETRIES))
+
+        val partBoundary = ModelWindow(
+            null,
+            listOf(
+                IndexedAgentCommit(3, observation("before", "DispatchPending"), partIndex = 0),
+                IndexedAgentCommit(3, Resume(ResumeReason.UserRequest), partIndex = 1),
+                IndexedAgentCommit(3, observation("after", "DispatchPending"), partIndex = 2),
+            ),
+        ).samplingEvidence()
+        assertEquals(setOf("after"), partBoundary.unconfirmed)
+        assertTrue(partBoundary.blocksCompaction)
+        assertEquals(SamplingRecoveryDecision.Proceed(1), partBoundary.decide(RemoteEffectMutability.Pure, MAX_RETRIES))
+
+        val storage = InMemoryKodexAgentStorage.importCommits(null, base)
+        val beforeResume = storage.currentHead().headIndex
+        val frontier = storage.currentMainTrackFrontier()
+        storage.appendTestCommits(Resume())
+        val afterResume = storage.samplingEvidenceAt(storage.currentMainTrackFrontier(), storage.currentHead().headIndex)
+        assertFalse(afterResume.blocksCompaction)
+        assertEquals(SamplingRecoveryDecision.Proceed(0), afterResume.decide(RemoteEffectMutability.Stateful, MAX_RETRIES))
+        assertNull(storage.successAfter(frontier, beforeResume, "id", "Success"))
+    }
+
+    test("blocksCompaction matches non-empty pending or positive retries") {
+        val pending = ResponsesRequestDiagnostics("a", "provider", "2026-12-20T00:00:00Z", 1, "DispatchPending", emptyList())
+        assertFalse(SamplingEvidence(0, emptyMap()).blocksCompaction)
+        assertTrue(SamplingEvidence(1, emptyMap()).blocksCompaction)
+        assertTrue(SamplingEvidence(0, mapOf("a" to pending)).blocksCompaction)
+        assertTrue(SamplingEvidence(1, mapOf("a" to pending)).blocksCompaction)
+
+        val rejectedWithoutRetry = ModelWindow(
+            null,
+            listOf(
+                IndexedAgentCommit(1, observation("a", "DispatchPending"), partIndex = 0),
+                IndexedAgentCommit(1, observation("a", "Rejected"), partIndex = 1),
+            ),
+        ).samplingEvidence()
+        assertFalse(rejectedWithoutRetry.blocksCompaction)
+
+        val rejectedAfterRetry = ModelWindow(
+            null,
+            listOf(
+                IndexedAgentCommit(1, observation("a", "DispatchPending"), partIndex = 0),
+                IndexedAgentCommit(1, StableRetry(1, "retry"), partIndex = 1),
+                IndexedAgentCommit(1, observation("a", "Rejected"), partIndex = 2),
+            ),
+        ).samplingEvidence()
+        assertTrue(rejectedAfterRetry.blocksCompaction)
+
+        val succeededWithoutRetry = ModelWindow(
+            null,
+            listOf(
+                IndexedAgentCommit(1, observation("a", "DispatchPending"), partIndex = 0),
+                IndexedAgentCommit(1, observation("a", "Success"), partIndex = 1),
+            ),
+        ).samplingEvidence()
+        assertFalse(succeededWithoutRetry.blocksCompaction)
+
+        val succeededAfterRetry = ModelWindow(
+            null,
+            listOf(
+                IndexedAgentCommit(1, observation("a", "DispatchPending"), partIndex = 0),
+                IndexedAgentCommit(1, StableRetry(1, "retry"), partIndex = 1),
+                IndexedAgentCommit(1, observation("a", "Success"), partIndex = 2),
+            ),
+        ).samplingEvidence()
+        assertTrue(succeededAfterRetry.unconfirmed.isEmpty())
+        assertTrue(succeededAfterRetry.blocksCompaction)
+    }
 }
+
+private fun testCodexSettings(privateInvalidThrough: HistoryPosition? = null): KodexAgentSettings =
+    KodexAgentSettings(
+        cwd = AgentCwd("env", "/repo"),
+        runner = AgentRunnerSettings.fresh(
+            LlmConfig.Codex("test-provider", OpenAiModelId("test-model"), ReasoningEffort.Medium),
+        ),
+        privateInvalidThrough = privateInvalidThrough,
+    )
 
 private fun observation(id: String, outcome: String) = StableResponsesObservation(TokenCountDiagnostics(
     responses = ResponsesRequestDiagnostics(id, "provider", "2026-12-20T00:00:00Z", 1, outcome, emptyList()),

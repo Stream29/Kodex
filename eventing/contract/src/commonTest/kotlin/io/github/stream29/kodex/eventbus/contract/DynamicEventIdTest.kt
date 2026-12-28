@@ -6,13 +6,13 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.EventOutcome
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCompletedEvent
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTerminalExitedEvent
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableScriptRunExitedEvent
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.TurnClock
-import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
+import io.github.stream29.kodex.tool.spawnterminal.ScriptRunRef
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
 import kotlin.test.assertEquals
@@ -24,7 +24,7 @@ import kotlin.time.Instant
 
 val dynamicEventIdTest by testSuite {
     test("DynamicEventId encode and parse form a strict bijection including lexical zeros") {
-        val v8Ref = EnvironmentTerminalRef.fromSequence(123456789L)
+        val v8Ref = ScriptRunRef.fromSequence(123456789L)
         val cases = listOf(
             DynamicEventId.Exited(v8Ref) to "terminal:${v8Ref.value}:exited",
             DynamicEventId.Resolved(AgentId(0), RevertClock(0L), AskId(0)) to "agent:0:ask:0:0:resolved",
@@ -74,14 +74,53 @@ val dynamicEventIdTest by testSuite {
         }
     }
 
+    test("script exit aliases normalize to canonical internal exit keys and reject invalid spellings") {
+        val refs = listOf(
+            ScriptRunRef.fromSequence(123456789L),
+            ScriptRunRef.forAgent(12, 7L),
+            ScriptRunRef.forCli(9L),
+            ScriptRunRef("AAAAAAAAAAAAAAAAAAAAAA"),
+        )
+        for (ref in refs) {
+            val publicId = "script:${ref.value}:exited"
+            val internalId = "terminal:${ref.value}:exited"
+            assertEquals(DynamicEventId.Exited(ref), parseDynamicEventId(publicId))
+            assertEquals(internalId, parseDynamicEventId(publicId).encode())
+            assertEquals(parseDynamicEventId(internalId), parseDynamicEventId(publicId))
+        }
+        val invalid = listOf(
+            "script:exited",
+            "script::exited",
+            "script:short:exited",
+            "script:AAAAAAAAAAAAAAAAAAAAAB:exited",
+            "script:AAAAAAAAAAAAAAAAAAAAAA:exited:extra",
+            "script:01:7:exited",
+            "script:12:0:exited",
+            "script:12:01:exited",
+            "script:12:7:8:exited",
+            "script:bad ref:exited",
+            "script:terminal:12:exited",
+            "terminal:script:12:exited",
+            " script:12:7:exited",
+            "script:12:7:exited ",
+            "SCRIPT:12:7:exited",
+        )
+        for (raw in invalid) {
+            assertNull(parseDynamicEventIdOrNull(raw), "Expected null for invalid script event id: '$raw'")
+            assertFailsWith<IllegalArgumentException>("Expected failure for invalid script event id: '$raw'") {
+                parseDynamicEventId(raw)
+            }
+        }
+    }
+
     test("observed, flat and legacy wrapped outcomes expose the same body independently of ownership") {
         val agent = AgentId(7)
-        val ref = EnvironmentTerminalRef.fromSequence(42L)
+        val ref = ScriptRunRef.fromSequence(42L)
         val events = listOf(
             Triple(
                 DynamicEventId.Exited(ref),
-                DynamicEventBody.TerminalExited(
-                    ref, "Build", "make", StableTerminalExitedEvent.Status.Exited, 0,
+                DynamicEventBody.ScriptRunExited(
+                    ref, "Build", "make", StableScriptRunExitedEvent.Status.Exited, 0,
                 ),
                 """{"type":"terminal_exited","terminal_id":"S0RYVAAAgACAAAAAAAAAKg","name":"Build","command":"make","status":"exited","exit_code":0}""",
             ),
@@ -91,7 +130,7 @@ val dynamicEventIdTest by testSuite {
                     agent, RevertClock(0), AskId(2), RequestUserInputArgs(emptyList()),
                     RequestUserInputResponse(emptyMap()), Instant.fromEpochMilliseconds(0),
                 ),
-                """{"type":"ask_answered","agent_id":7,"epoch":0,"ask_id":2,"questions":{"questions":[]},"response":{"answers":{}},"answered_at":"1970-01-01T00:00:00Z"}""",
+                """{"type":"ask_answered","agent_id":7,"resolved_revert_clock":0,"ask_id":2,"questions":{"questions":[]},"response":{"answers":{}},"answered_at":"1970-01-01T00:00:00Z"}""",
             ),
             Triple(
                 DynamicEventId.Completed(agent),
@@ -193,10 +232,10 @@ val dynamicEventIdTest by testSuite {
             assertEquals(completedId, occurredFallback.ownerSourceEventId())
         }
 
-        val ref = EnvironmentTerminalRef.fromSequence(42L)
+        val ref = ScriptRunRef.fromSequence(42L)
         val otherCases = listOf(
-            DynamicEventId.Exited(ref).encode() to DynamicEventBody.TerminalExited(
-                ref, "Build", "make", StableTerminalExitedEvent.Status.Exited, 0,
+            DynamicEventId.Exited(ref).encode() to DynamicEventBody.ScriptRunExited(
+                ref, "Build", "make", StableScriptRunExitedEvent.Status.Exited, 0,
             ),
             DynamicEventId.Resolved(parent, RevertClock(0), AskId(2)).encode() to DynamicEventBody.AskAnswered(
                 parent, RevertClock(0), AskId(2), RequestUserInputArgs(emptyList()),

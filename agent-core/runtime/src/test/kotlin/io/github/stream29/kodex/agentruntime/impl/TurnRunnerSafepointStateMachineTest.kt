@@ -20,7 +20,9 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionPoint
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Completed
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Recorded
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Resume
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Snapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSpawnTerminal
@@ -39,9 +41,10 @@ import io.github.stream29.kodex.agentstorage.contract.getCommitsIn
 import io.github.stream29.kodex.agentstorage.contract.getPendingToolsAtOrNull
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
 import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
-import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent.RunnerPatch.ResponsesPatch
+import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent.Target
 import io.github.stream29.kodex.agentturn.contract.QueuedControlEntry
 import io.github.stream29.kodex.agentturn.contract.RawControlsSnapshot
+import io.github.stream29.kodex.agentturn.contract.SwitchDecision
 import io.github.stream29.kodex.agentturn.contract.TurnAlreadyActiveException
 import io.github.stream29.kodex.agentturn.contract.TurnCancellingException
 import io.github.stream29.kodex.agentturn.contract.TurnControl
@@ -57,6 +60,7 @@ import io.github.stream29.kodex.agentturn.inmemory.InMemoryTurnStore
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.MessagePhase
 import io.github.stream29.kodex.openai.OpenAiModelId
+import io.github.stream29.kodex.openai.ReasoningEffort
 import io.github.stream29.kodex.openai.ToolSpec
 import io.github.stream29.kodex.provider.llm.CheckpointCommit
 import io.github.stream29.kodex.provider.llm.LlmProvider
@@ -141,20 +145,20 @@ val turnRunnerSafepointStateMachineTest by testSuite {
     }
 
     test("successLowerBoundFor uses I in E, J only in E+1, and avoids overflow") {
-        val bigEpoch = RevertClock(9_007_199_254_740_993L)
-        val withTail = TurnWorkBoundary(bigEpoch, mainTrackIndex = 10L, revertedHeadIndex = 7L)
-        assertEquals(10L, withTail.successLowerBoundFor(bigEpoch))
-        assertEquals(7L, withTail.successLowerBoundFor(RevertClock(bigEpoch.value + 1L)))
-        assertNull(withTail.successLowerBoundFor(RevertClock(bigEpoch.value + 2L)))
-        assertNull(withTail.successLowerBoundFor(RevertClock(bigEpoch.value - 1L)))
+        val bigRevertClock = RevertClock(9_007_199_254_740_993L)
+        val withTail = TurnWorkBoundary(bigRevertClock, mainTrackIndex = 10L, revertedHeadIndex = 7L)
+        assertEquals(10L, withTail.successLowerBoundFor(bigRevertClock))
+        assertEquals(7L, withTail.successLowerBoundFor(RevertClock(bigRevertClock.value + 1L)))
+        assertNull(withTail.successLowerBoundFor(RevertClock(bigRevertClock.value + 2L)))
+        assertNull(withTail.successLowerBoundFor(RevertClock(bigRevertClock.value - 1L)))
 
         val withoutTail = TurnWorkBoundary(RevertClock(5L), mainTrackIndex = 10L, revertedHeadIndex = null)
         assertEquals(10L, withoutTail.successLowerBoundFor(RevertClock(5L)))
         assertNull(withoutTail.successLowerBoundFor(RevertClock(6L)))
 
-        val maxEpoch = TurnWorkBoundary(RevertClock(Long.MAX_VALUE), mainTrackIndex = 10L, revertedHeadIndex = 7L)
-        assertEquals(10L, maxEpoch.successLowerBoundFor(RevertClock(Long.MAX_VALUE)))
-        assertNull(maxEpoch.successLowerBoundFor(RevertClock(0L)))
+        val maxRevertClock = TurnWorkBoundary(RevertClock(Long.MAX_VALUE), mainTrackIndex = 10L, revertedHeadIndex = 7L)
+        assertEquals(10L, maxRevertClock.successLowerBoundFor(RevertClock(Long.MAX_VALUE)))
+        assertNull(maxRevertClock.successLowerBoundFor(RevertClock(0L)))
     }
 
     test("late cancellation preserves same-turn committed success across final, explicit, compacted, release collision, takeover and repeated success") {
@@ -419,7 +423,6 @@ val turnRunnerSafepointStateMachineTest by testSuite {
             override fun openTurn(
                 agentId: AgentId,
                 specs: List<ToolSpec>,
-                readAcpHistoryBound: (suspend (AgentId, MainTrackFrontier) -> Long)?,
                 writes: RequestWrites,
                 control: RequestControl,
                 remote: RemoteToolWrites,
@@ -465,6 +468,7 @@ val turnRunnerSafepointStateMachineTest by testSuite {
                     resume: Boolean,
                     commandId: String,
                     revalidateTarget: (suspend () -> Unit)?,
+                    decision: SwitchDecision,
                 ): SwitchLlmResult = error("Unexpected reconfigure.")
 
                 override fun reset() = Unit
@@ -943,16 +947,48 @@ private class SafepointOracleModel {
         }
         val initialPhase = effectivePhase()
         if (initialPhase == ObservedPhase.Error && queue.isEmpty()) return park(initialPhase)
-        if (initialPhase != ObservedPhase.ToolPending && !canRequestLlm(initialPhase)) {
-            if (queue.any { it is QueuedCmd.Note }) {
-                if (terminalAwait == null) flushNotes()
-                if (queue.all { it is QueuedCmd.Note }) return park(initialPhase)
+        var fastPathHandled = false
+        var draining = false
+        while (true) {
+            val prePhase = effectivePhase()
+            val canSilentPark = prePhase == ObservedPhase.Empty ||
+                prePhase == ObservedPhase.AssistantFinal ||
+                prePhase == ObservedPhase.Error ||
+                prePhase == ObservedPhase.AwaitPending
+            val selectedIndex = when {
+                prePhase == ObservedPhase.ToolPending -> -1
+                terminalAwait != null -> queue.indexOfFirst { it !is QueuedCmd.Note }
+                else -> queue.indexOfFirst { it is QueuedCmd.Note }.takeIf { it >= 0 }
+                    ?: queue.indexOfFirst { it !is QueuedCmd.Note }
             }
-            while (true) {
-                val timeout = queue.firstOrNull() as? QueuedCmd.AwaitTimeout ?: break
-                if (timeout.callId == pendingAwait) break
-                consumed += queue.removeAt(0).id
-                if (queue.isEmpty()) return park(initialPhase)
+            val candidate = queue.getOrNull(selectedIndex)
+            val checkingIsolation = candidate is QueuedCmd.Reconfigure ||
+                (candidate is QueuedCmd.Note && queue.any { it is QueuedCmd.Reconfigure })
+            val parked = (checkingIsolation || draining) &&
+                prePhase != ObservedPhase.ToolPending && prePhase != ObservedPhase.Resuming
+            if (!canSilentPark && !parked) break
+            if (selectedIndex < 0) {
+                if (!fastPathHandled && queue.isEmpty()) break
+                return park(prePhase)
+            }
+            when (val cmd = queue[selectedIndex]) {
+                is QueuedCmd.Note -> {
+                    consumed += queue.removeAt(selectedIndex).id
+                    if ("note:${cmd.id}" !in commits) commits += "note:${cmd.id}"
+                    fastPathHandled = true
+                }
+                is QueuedCmd.Reconfigure -> {
+                    if (!parked || cmd.model != activeModel) break
+                    draining = true
+                    consumed += queue.removeAt(selectedIndex).id
+                    fastPathHandled = true
+                }
+                is QueuedCmd.AwaitTimeout -> {
+                    if (prePhase == ObservedPhase.AwaitPending && cmd.callId == pendingAwait) break
+                    consumed += queue.removeAt(selectedIndex).id
+                    fastPathHandled = true
+                }
+                is QueuedCmd.Steer, is QueuedCmd.Resume -> break
             }
         }
         turnClock++
@@ -1012,6 +1048,7 @@ private class SafepointOracleModel {
                         continue
                     }
                     is QueuedCmd.Reconfigure -> {
+                        if (cmd.model == activeModel) continue
                         settleTerminal()
                         if (pendingAwait != null) {
                             pendingAwait = null
@@ -1170,7 +1207,12 @@ private class TurnRunnerSut(
             is TurnRunnerAction.EnqueueReconfigure -> {
                 rawStore.enqueueControl(
                     testAgent,
-                    TurnControl.ReconfigureExecution(action.id, null, ResponsesPatch(model = OpenAiModelId(action.model)), resume = false),
+                    TurnControl.ReconfigureExecution(
+                        action.id,
+                        null,
+                        Target(config = LlmConfig.Codex("test-provider", OpenAiModelId(action.model), ReasoningEffort.Medium)),
+                        resume = false,
+                    ),
                 )
                 lastOutcome = StepOutcome.Ok
             }
@@ -1275,7 +1317,7 @@ private class TurnRunnerSut(
         val frontier = storage.currentMainTrackFrontier()
         val state = storage.getStateAt(frontier.revertClock, frontier.mainTrackIndex)
         val settings = storage.getSettingsAt(frontier.mainTrackIndex)
-        val model = (settings.runner as AgentRunnerSettings.Responses).providerConfig.model.value
+        val model = ((settings.runner as AgentRunnerSettings.Responses).providerConfig as Recorded.Current).value.model.value
         val commands = rawStore.listControlsWithVersion(testAgent).commands.map { it.commandId }
         val leaseHeld = rawStore.getTurnState(testAgent) is TurnState.Active
         val sources = mutableSetOf<String>()

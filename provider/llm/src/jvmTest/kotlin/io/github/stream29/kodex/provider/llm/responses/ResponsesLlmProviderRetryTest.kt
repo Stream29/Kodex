@@ -111,7 +111,7 @@ val responsesLlmProviderRetryTest by testSuite {
         val summary = ResponsesRequestDiagnostics("a", "provider", "2026-12-20T00:00:00Z", 1, "Success", emptyList())
         val success = TokenCountDiagnostics(
             turnId = "turn", windowId = "thread:0", requestedModel = "test-model",
-            requestedReasoningEffort = "medium", requestedServiceTier = "default",
+            requestedReasoningEffort = "medium", requestedServiceTier = null,
             responseId = "r", requestId = "request", model = "served", serviceTier = "raw",
             turnStateSent = false, turnStateReceived = false, turnStateAdopted = false,
             reasoningRemovals = removals, responses = summary,
@@ -121,7 +121,11 @@ val responsesLlmProviderRetryTest by testSuite {
                          response: Response = text, diagnostics: TokenCountDiagnostics = success, retries: Int = 0) {
             val attempt = CompletedAttempt(response, emptyList(), observed, ResponseOutputEstimate().estimatedTokens(response),
                 OpenAiResponseHeaders(null, "request"), null, "thread:0", null, null)
-            val actual = attempt.diagnostics(settings, settings.responsesRunner, summary)
+            val actual = attempt.diagnostics(
+                settings,
+                (settings.responsesRunner.providerConfig as Recorded.Current).value,
+                summary,
+            )
             val expected = if (meta is LlmRequestMeta.Response) listOf(meta.copy(diagnostics = diagnostics))
                 else listOfNotNull(meta, StableResponsesObservation(diagnostics))
             assertEquals(expected, samplingRecords(attempt.requestMeta(retries, actual), actual))

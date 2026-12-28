@@ -4,6 +4,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionPoint
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableReasoning
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnknownWork
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.expandWindow
 
 internal fun List<AgentCommit>.hasUnreplayableRecord(
     allowOpaquePrivateHistory: Boolean = false,
@@ -15,8 +16,10 @@ internal fun List<AgentCommit>.hasUnreplayableRecord(
             val encrypted = commit.item.encryptedContent
             !encrypted.isNullOrEmpty() && (!allowOpaquePrivateHistory || encrypted.isBlank())
         }
-        is CompactionPoint.Repaired -> commit.items.hasUnreplayableRecord(allowOpaquePrivateHistory)
-        is CompactionPoint.Pruned -> commit.items.hasUnreplayableRecord(allowOpaquePrivateHistory)
+        is CompactionPoint.Repaired ->
+            commit.expandWindow().ambiguous || commit.items.hasUnreplayableRecord(allowOpaquePrivateHistory)
+        is CompactionPoint.Pruned ->
+            commit.expandWindow().ambiguous || commit.items.hasUnreplayableRecord(allowOpaquePrivateHistory)
         else -> false
     }
 }

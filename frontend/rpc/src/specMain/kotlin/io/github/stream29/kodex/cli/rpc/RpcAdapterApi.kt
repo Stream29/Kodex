@@ -4,7 +4,6 @@ package io.github.stream29.kodex.cli.rpc
 
 
 
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.app.applicationpreferences.ApplicationPreferencesViewModel
 import io.github.stream29.kodex.app.environmentsettings.EnvironmentSettingsViewModel
 import io.github.stream29.kodex.app.mcpsettings.McpSettingsViewModel
@@ -15,12 +14,12 @@ import io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry
 import io.github.stream29.kodex.app.settings.contract.ProviderSummary
 import io.github.stream29.kodex.app.settings.contract.SessionSettingsDataSource
 import io.github.stream29.kodex.app.settings.contract.SessionSettingsDataState
-import io.github.stream29.kodex.app.settings.contract.SettingsTransferTarget
 import io.github.stream29.kodex.cli.auth.KodexAuthLoginAttempt
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.eventing.state.SuspendMutableStateFlow
 import io.github.stream29.kodex.mcp.contract.McpManagedServerState
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusiness
+import io.github.stream29.kodex.rpc.contract.http.ResourceRef
 import io.github.stream29.kodex.rpc.models.BackendSettings
 import io.github.stream29.kodex.rpc.models.OAuthTarget
 import io.github.stream29.kodex.identity.ResourceOwner
@@ -68,7 +67,7 @@ public expect class RpcGlobalEditor(
     override val operationFailure: StateFlow<io.github.stream29.kodex.app.settings.contract.SettingsOperationFailure?>
     override fun dismissOperationFailure(): Unit
     override suspend fun transferResourceScope(
-        target: SettingsTransferTarget,
+        target: ResourceRef.Selected,
         targetScope: ResourceScope,
     ): ResourceOwner
     override fun close(): Unit
@@ -89,10 +88,6 @@ public sealed interface SessionViewStatus {
  */
 public expect object UnavailableSessionSettingsDataSource : SessionSettingsDataSource {
     override val state: StateFlow<SessionSettingsDataState>
-    override suspend fun tryUpdateSettings(
-        expectedRevision: Long,
-        settings: KodexAgentSettings,
-    ): Boolean
     override suspend fun tryRenameSession(expectedRevision: Long, sessionName: String): Boolean
     override fun close(): Unit
 }

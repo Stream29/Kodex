@@ -4,6 +4,7 @@ import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.MessageRole
 import io.github.stream29.kodex.openai.OpenAiModelId
+import io.github.stream29.kodex.openai.ReasoningEffort
 import io.github.stream29.kodex.openai.ResponseItem
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -30,7 +31,7 @@ val agentCommitProjectionTest by testSuite {
         val records: List<AgentCommit> = listOf(
             KodexAgentSettings(
                 cwd = AgentCwd("env-1", "."),
-                runner = AgentRunnerSettings.Responses(AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("fixture"))),
+                runner = AgentRunnerSettings.fresh(LlmConfig.Codex("test-provider", OpenAiModelId("fixture"), ReasoningEffort.Medium)),
             ),
             LlmRequestMeta.Response(totalTokens = 5L, elapsedNanoseconds = 1_000_000L, outputTokens = 0),
             Snapshot.PendingTools(emptyList()),

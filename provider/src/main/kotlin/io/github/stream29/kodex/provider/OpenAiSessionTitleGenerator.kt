@@ -1,25 +1,10 @@
 package io.github.stream29.kodex.provider
 
-import io.github.stream29.kodex.openai.ContentItem
-import io.github.stream29.kodex.openai.MessageRole
-import io.github.stream29.kodex.openai.ModelCatalogRowSource
-import io.github.stream29.kodex.openai.OpenAiModelId
-import io.github.stream29.kodex.openai.Reasoning
-import io.github.stream29.kodex.openai.ReasoningEffort
-import io.github.stream29.kodex.openai.Response
-import io.github.stream29.kodex.openai.ResponseItem
-import io.github.stream29.kodex.openai.ResponsesStreamEvent
-import io.github.stream29.kodex.openai.TextControls
-import io.github.stream29.kodex.openai.TextFormat
-import io.github.stream29.kodex.openai.client.contract.OpenAiClient
-import io.github.stream29.kodex.openai.client.contract.collectResponseEvents
-import io.github.stream29.kodex.openai.client.toFailureDiagnostic
 import io.github.stream29.kodex.openai.jsoncodec.OpenAiJsonCodec
-import kotlin.uuid.ExperimentalUuidApi
-import kotlin.uuid.Uuid
 import kotlinx.schema.json.ObjectPropertyDefinition
 import kotlinx.schema.json.PropertyBuilder
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.encodeToJsonElement
 import kotlinx.serialization.json.jsonObject
 
@@ -29,143 +14,75 @@ public sealed interface OpenAiTitleResult {
     public data class Rejected(public val reason: String) : OpenAiTitleResult
 }
 
+/** Module-local port bridging one-shot structured generation without coupling `:provider` to `:provider-llm`. */
+public fun interface TitleStructuredOutput {
+    public suspend fun invoke(
+        target: SessionTitleTarget,
+        instructions: String,
+        input: String,
+        schemaName: String,
+        schema: JsonObject,
+        decode: (String) -> String?,
+        beforeSend: suspend () -> Unit,
+    ): String?
+}
+
 public class OpenAiSessionTitleGenerator(
-    private val client: OpenAiClient,
+    private val structuredOutput: TitleStructuredOutput,
     private val targetResolver: suspend () -> SessionTitleTarget?,
 ) {
-    @OptIn(ExperimentalUuidApi::class)
     public suspend fun generateTitle(
         userText: String,
-        model: OpenAiModelId,
-        reasoningEffort: ReasoningEffort,
-        expectedProviderId: String? = null,
-        expectedCatalogIdentity: Any? = null,
-        expectedRowSource: ModelCatalogRowSource? = null,
+        target: SessionTitleTarget,
     ): OpenAiTitleResult {
-        val current = targetResolver()
-            ?: return OpenAiTitleResult.Rejected("No title provider is configured.")
-        if ((expectedProviderId != null && current.selection.providerId != expectedProviderId) ||
-            current.selection.model != model ||
-            current.selection.reasoningEffort != reasoningEffort ||
-            (expectedCatalogIdentity != null && current.catalogIdentity !== expectedCatalogIdentity) ||
-            (expectedRowSource != null && current.rowSource != expectedRowSource)
-        ) {
-            return OpenAiTitleResult.Rejected("The title provider, model, reasoning effort, source, or connection has changed.")
-        }
-        val target = current.target
-        val pinnedProviderId = expectedProviderId ?: current.selection.providerId
-        val pinnedCatalogIdentity = expectedCatalogIdentity ?: current.catalogIdentity
-        val pinnedRowSource = expectedRowSource ?: current.rowSource
-        var terminal: TitleStreamTerminal = TitleStreamTerminal.Open
-        val threadId = Uuid.generateV7().toString()
-        val turnId = Uuid.generateV7().toString()
-        val windowId = "$threadId:0"
-        try {
-            client.createResponse(
-                model = model,
-                threadId = threadId,
-                turnId = turnId,
-                windowId = windowId,
-                threadSource = "thread_title",
-                input = listOf(
-                    ResponseItem.Message(
-                        role = MessageRole.User,
-                        content = listOf(
-                            ContentItem.InputText(
-                                "User prompt:\n${userText.trim()}\n",
-                            ),
-                        ),
-                    ),
-                ),
-                instructions = SessionTitlePrompt,
-                store = false,
-                tools = emptyList(),
-                parallelToolCalls = false,
-                reasoning = Reasoning(effort = reasoningEffort),
-                text = TextControls(
-                    format = TextFormat(
-                        name = "session_title",
-                        schema = OpenAiJsonCodec.encodeToJsonElement(SessionTitleOutputSchema).jsonObject,
-                    ),
-                ),
+        val decodedTitle = try {
+            structuredOutput.invoke(
                 target = target,
+                instructions = SessionTitlePrompt,
+                input = "User prompt:\n${userText.trim()}\n",
+                schemaName = SessionTitleSchemaName,
+                schema = SessionTitleOutputJsonSchema,
+                decode = ::decodeTitleOutput,
                 beforeSend = {
                     val latest = targetResolver()
-                    val matches = latest != null &&
-                        latest.selection.providerId == pinnedProviderId &&
-                        latest.selection.model == model &&
-                        latest.selection.reasoningEffort == reasoningEffort &&
-                        latest.catalogIdentity === pinnedCatalogIdentity &&
-                        latest.rowSource == pinnedRowSource &&
-                        latest.target == target
-                    if (!matches) {
+                    if (latest == null || !latest.matchesForSend(target)) {
                         throw TitleTargetChangedException(
-                            "The title provider, model, reasoning effort, source, or connection changed before send.",
+                            "The title provider, model, configuration, source, or connection changed before send.",
                         )
                     }
                 },
-            ).collectResponseEvents(target.protocol) { observed ->
-                when (val event = observed.event) {
-                    is ResponsesStreamEvent.Completed -> {
-                        val failure = event.toFailureDiagnostic()
-                        terminal = if (failure == null) TitleStreamTerminal.Completed(event.response)
-                        else TitleStreamTerminal.Rejected(
-                            failure.errorMessage?.takeIf(String::isNotBlank)
-                                ?: failure.incompleteReason?.takeIf(String::isNotBlank)
-                                ?: failure.errorCode?.takeIf(String::isNotBlank)
-                                ?: failure.errorType?.takeIf(String::isNotBlank)
-                                ?: "The title response did not complete successfully.",
-                        )
-                    }
-                    is ResponsesStreamEvent.Error -> terminal = TitleStreamTerminal.Rejected(
-                        event.error.message ?: "The title stream failed.",
-                    )
-                    is ResponsesStreamEvent.Failed -> terminal = TitleStreamTerminal.Rejected(
-                        event.response.error?.message ?: "The title response failed.",
-                    )
-
-                    is ResponsesStreamEvent.Incomplete -> terminal = TitleStreamTerminal.Rejected(
-                        event.response.incompleteDetails?.reason ?: "The title response was incomplete.",
-                    )
-
-                    else -> Unit
-                }
-            }
+            )
         } catch (changed: TitleTargetChangedException) {
             return OpenAiTitleResult.Rejected(changed.message ?: "The title target changed before send.")
-        }
-
-        val completed = when (val result = terminal) {
-            TitleStreamTerminal.Open -> return OpenAiTitleResult.Rejected(
-                "The title stream closed before response.completed.",
-            )
-
-            is TitleStreamTerminal.Rejected -> return OpenAiTitleResult.Rejected(result.reason)
-            is TitleStreamTerminal.Completed -> result.response
-        }
-        val rawTitle = completed.output.joinToString(separator = "") { item -> item.outputTextOrNull().orEmpty() }
-            .ifBlank { completed.outputText.orEmpty() }
-        if (rawTitle.isBlank()) {
-            return OpenAiTitleResult.Rejected("The completed title response contained no text.")
-        }
-        val decodedTitle = runCatching {
-            OpenAiJsonCodec.decodeFromString<SessionTitleOutput>(rawTitle).title
-        }.getOrDefault(rawTitle)
+        } ?: return OpenAiTitleResult.Rejected("The title response did not produce a usable title.")
         return OpenAiTitleResult.Generated(decodedTitle)
     }
 }
 
-/**
- * @return Text carried by a completed assistant message, or `null` when this
- * item has no model output text.
- */
-private fun ResponseItem.outputTextOrNull(): String? =
-    (this as? ResponseItem.Message)
-        ?.takeIf { message -> message.role == MessageRole.Assistant }
-        ?.content
-        ?.filterIsInstance<ContentItem.OutputText>()
-        ?.joinToString(separator = "") { item -> item.text }
-        ?.takeIf(String::isNotEmpty)
+private fun SessionTitleTarget.matchesForSend(expected: SessionTitleTarget): Boolean =
+    config == expected.config &&
+        catalogIdentity === expected.catalogIdentity &&
+        rowSource == expected.rowSource &&
+        executionTarget.matchesForSend(expected.executionTarget)
+
+private fun SessionTitleExecutionTarget.matchesForSend(expected: SessionTitleExecutionTarget): Boolean =
+    when (this) {
+        is SessionTitleExecutionTarget.Responses -> expected is SessionTitleExecutionTarget.Responses &&
+            target.providerId == expected.target.providerId &&
+            target.target == expected.target.target &&
+            target.protocol == expected.target.protocol
+        is SessionTitleExecutionTarget.Gemini -> expected is SessionTitleExecutionTarget.Gemini &&
+            target.providerId == expected.target.providerId &&
+            target.apiKey == expected.target.apiKey &&
+            target.store == expected.target.store
+    }
+
+private fun decodeTitleOutput(rawText: String): String =
+    runCatching {
+        OpenAiJsonCodec.decodeFromString<SessionTitleOutput>(rawText).title
+    }.getOrDefault(rawText)
+
+private const val SessionTitleSchemaName: String = "session_title"
 
 private val SessionTitleOutputSchema: ObjectPropertyDefinition =
     PropertyBuilder().obj {
@@ -176,16 +93,13 @@ private val SessionTitleOutputSchema: ObjectPropertyDefinition =
         }
     }
 
+private val SessionTitleOutputJsonSchema: JsonObject =
+    OpenAiJsonCodec.encodeToJsonElement(SessionTitleOutputSchema).jsonObject
+
 @Serializable
 private data class SessionTitleOutput(val title: String)
 
 private class TitleTargetChangedException(message: String) : RuntimeException(message)
-
-private sealed interface TitleStreamTerminal {
-    data object Open : TitleStreamTerminal
-    data class Completed(val response: Response) : TitleStreamTerminal
-    data class Rejected(val reason: String) : TitleStreamTerminal
-}
 
 private const val SessionTitlePrompt: String =
     """You are a helpful assistant. You will be presented with a user prompt, and your job is to provide a short title for a task that will be created from that prompt.

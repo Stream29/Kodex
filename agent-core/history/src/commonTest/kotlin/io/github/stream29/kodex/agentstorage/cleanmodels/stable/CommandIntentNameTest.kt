@@ -30,7 +30,7 @@ val commandIntentNameTest by testSuite {
         fun decodeCompleted(nameFragment: String) = json.decodeFromString<StableSpawnTerminal>(
             """{"call_id":"call","arguments":${argumentsWithName(nameFragment)},"result":{"type":"failure","message":"fixture"}}""",
         )
-        fun decodeExit(nameFragment: String) = json.decodeFromString<StableTerminalExitedEvent>(
+        fun decodeExit(nameFragment: String) = json.decodeFromString<StableScriptRunExitedEvent>(
             """{"session_id":2,"command":"pwd","exit_code":7$nameFragment}""",
         )
         val invalidFragments = listOf("", ""","name":null""") +
@@ -46,8 +46,8 @@ val commandIntentNameTest by testSuite {
         assertEquals(expected, decodeCompleted(valid).arguments.name)
         val exited = decodeExit(valid)
         assertEquals(expected, exited.name)
-        assertEquals(exited, json.decodeFromString<StableTerminalExitedEvent>(
-            json.encodeToString(StableTerminalExitedEvent.serializer(), exited),
+        assertEquals(exited, json.decodeFromString<StableScriptRunExitedEvent>(
+            json.encodeToString(StableScriptRunExitedEvent.serializer(), exited),
         ))
     }
 }

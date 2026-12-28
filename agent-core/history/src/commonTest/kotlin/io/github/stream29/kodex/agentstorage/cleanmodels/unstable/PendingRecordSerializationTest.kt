@@ -8,7 +8,7 @@ import io.github.stream29.kodex.openai.ResponseItemId
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventArguments
 import io.github.stream29.kodex.tool.readmedia.MediaDetail
 import io.github.stream29.kodex.tool.readmedia.ReadMediaToolArguments
-import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
+import io.github.stream29.kodex.tool.spawnterminal.ScriptRunRef
 import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalArguments
 import io.github.stream29.kodex.utils.applypatch.parsePatch
 import kotlinx.serialization.decodeFromString
@@ -29,7 +29,7 @@ private val pendingHierarchyJson = Json
 private val startedAt = Instant.parse("2026-12-11T00:00:00Z")
 private val timeoutAt = Instant.parse("2026-12-11T00:00:05Z")
 private val spawnArguments = SpawnTerminalArguments(cmd = "echo ready", name = "Run fixture", timeout = 5)
-private val terminalRef = EnvironmentTerminalRef("AAAAAAAAAAAAAAAAAAAAAA")
+private val terminalRef = ScriptRunRef("AAAAAAAAAAAAAAAAAAAAAA")
 
 val pendingToolEventHierarchySerializationTest by testSuite {
     test("round trips a pending hosted server tool search through the unstable root") {
@@ -199,7 +199,7 @@ val pendingToolEventHierarchySerializationTest by testSuite {
         val element = pendingHierarchyJson.parseToJsonElement(encoded).jsonObject
         assertEquals(JsonPrimitive("spawn_terminal"), element["type"])
         assertEquals(null, element["action"])
-        assertEquals("spawn_terminal", pending.toolName)
+        assertEquals("spawn_script", pending.toolName)
         assertEquals(pending, pendingHierarchyJson.decodeFromString<PendingRecord>(encoded))
     }
 

@@ -26,10 +26,10 @@ internal object DeepSeekResponses : ResponsesPolicy {
             }
         }
 
-    override fun project(commits: List<AgentCommit>, model: OpenAiModelId, agentId: AgentId?, epoch: Long) =
-        projectDeepSeekHistory(commits.renderHandoffs(agentId, epoch), model)
+    override fun project(commits: List<AgentCommit>, model: OpenAiModelId, agentId: AgentId?, revertClock: Long) =
+        projectDeepSeekHistory(commits.renderHandoffs(agentId, revertClock), model)
 
-    override fun estimateSuffix(prepared: List<AgentCommit>, agentId: AgentId?, epoch: Long) = estimateDeepSeekSuffix(prepared)
+    override fun estimateSuffix(prepared: List<AgentCommit>, agentId: AgentId?, revertClock: Long) = estimateDeepSeekSuffix(prepared)
 
     override fun canReplayPruned(candidate: CompactionPoint.Pruned, model: OpenAiModelId): Boolean = try {
         projectDeepSeekHistory(listOf(candidate).withoutHandoffs(), model)

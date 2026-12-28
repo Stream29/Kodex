@@ -407,7 +407,7 @@ public class RedisStreamingStore(
     // Explicit same-tenant subscriptions are allowed; the wakeup address derives from this same key.
     private fun key(agentId: AgentId, cursor: StreamingCursor): String {
         val tenant = Base64.UrlSafe.encode(currentUser().tenantId.value.encodeToByteArray())
-        return "$keyPrefix:tenant:$tenant:${agentId.value}:${cursor.epoch.value}:${cursor.turnClock.value}:${cursor.flowId}"
+        return "$keyPrefix:tenant:$tenant:${agentId.value}:${cursor.revertClock.value}:${cursor.turnClock.value}:${cursor.flowId}"
     }
 
     private fun wakeup(key: String): String = "$key:wakeup"

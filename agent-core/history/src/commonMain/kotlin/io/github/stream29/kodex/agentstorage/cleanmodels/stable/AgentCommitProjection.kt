@@ -28,13 +28,95 @@ public actual fun progressNoteProblem(message: String): String? {
     return null
 }
 
-public actual fun IndexEvent.NoSteer.ProgressNote.formatRetainedProgressNote(): String? =
-    if (systemNotice) null else "[Progress Note] $message"
+private val IndexEvent.NoSteer.ProgressNote.retainable: Boolean
+    get() = !systemNotice && message != "History reverted."
 
-public actual fun CompactionRetainedItem.toCompactionRetainedResponseHistoryItems(): List<ResponseItem.HistoryItem> {
-    if (this !is IndexEvent.NoSteer.ProgressNote) return toResponseHistoryItems()
-    val text = formatRetainedProgressNote() ?: return emptyList()
-    return listOf(ResponseItem.Message(role = MessageRole.User, content = listOf(ContentItem.InputText(text))))
+public actual fun IndexEvent.NoSteer.ProgressNote.formatRetainedProgressNote(): String? =
+    if (retainable) "[Progress Note] $message" else null
+
+public actual fun AgentCommit.toCompactionRetainedItemOrNull(trustedSpawnName: Boolean): CompactionRetainedItem? =
+    when (this) {
+        is IndexEvent.NoSteer.ProgressNote -> if (retainable) this else null
+        is IndexEvent.NoSteer.SubagentCreated -> copy(prompt = "")
+        is AssistantMessage.Commentary -> copy(id = null)
+        is AssistantMessage.Final -> copy(id = null)
+        is CompactionRetainedItem -> this
+        // Legacy ACP command projection could synthesize name from a diagnostic or call ID.
+        is StableSpawnTerminal -> arguments.name.takeIf {
+            (trustedSpawnName || itemId != null) && it.trim() != arguments.cmd.trim() && it.trim() != callId
+        }?.let(::ToolIntentTitle)
+        is StableAwait -> ToolIntentTitle(arguments.message)
+        is StablePatch -> ToolIntentTitle("apply_patch")
+        is StableReadMedia -> ToolIntentTitle("read_media")
+        is StableServerToolSearch -> ToolIntentTitle("tool_search")
+        is StableWebSearchCall -> ToolIntentTitle("web_search")
+        is StableImageGenerationCall -> ToolIntentTitle("image_generation")
+        is StableAcpToolCall -> kind?.takeIf { it in publicAcpKinds }?.let(::ToolIntentTitle)
+        else -> null
+    }
+
+private val publicAcpKinds = setOf("read", "edit", "delete", "move", "search", "execute", "fetch", "switch_mode", "other")
+
+public actual fun CompactionRetainedItem.toCompactionRetainedResponseHistoryItems(): List<ResponseItem.HistoryItem> =
+    when (this) {
+        is ToolIntentTitle -> listOf(ResponseItem.Message(
+            role = MessageRole.Assistant, content = listOf(ContentItem.OutputText("[Tool intent] $title")),
+        ))
+        is IndexEvent.NoSteer.ProgressNote -> formatRetainedProgressNote()?.let { text ->
+            listOf(ResponseItem.Message(role = MessageRole.User, content = listOf(ContentItem.InputText(text))))
+        }.orEmpty()
+        is StableSubagentAskEvent -> listOf(ResponseItem.Message(
+            role = MessageRole.User,
+            content = listOf(ContentItem.InputText("Subagent #$childAgentId asked a question.")),
+        ))
+        is AssistantMessage.Commentary -> copy(id = null).toResponseHistoryItems()
+        is AssistantMessage.Final -> copy(id = null).toResponseHistoryItems()
+        is StableUserMessage -> toResponseHistoryItems()
+        is StableAskUserEvent -> toResponseHistoryItems()
+        is StableScheduleEvent -> toResponseHistoryItems()
+        is IndexEvent.NoSteer.SubagentCreated -> toResponseHistoryItems()
+        is StableSubagentCompletedEvent -> toResponseHistoryItems()
+    }
+
+/** Walk the value tree only. Containers do not count as slots or introduce boundaries. */
+private fun CompactionPoint.flattened(): List<AgentCommit> = buildList {
+    val stack = ArrayDeque<Iterator<AgentCommit>>()
+    stack.addLast(listOf(this@flattened).iterator())
+    while (stack.isNotEmpty()) {
+        val cursor = stack.last()
+        if (!cursor.hasNext()) {
+            stack.removeLast()
+            continue
+        }
+        when (val item = cursor.next()) {
+            is CompactionPoint.Pruned -> stack.addLast(item.items.iterator())
+            is CompactionPoint.Repaired -> stack.addLast(item.items.iterator())
+            else -> add(item)
+        }
+    }
+}
+
+public actual fun CompactionPoint.expandWindow(): ExpandedCompaction {
+    val flat = flattened()
+    val split = flat.indexOfFirst { it is CompactionPoint }
+    if (split < 0 || split != flat.indexOfLast { it is CompactionPoint }) {
+        return ExpandedCompaction(emptyList(), null, flat, windowState, ambiguous = split >= 0)
+    }
+    val boundary = flat[split] as CompactionPoint
+    val history = buildList {
+        for (i in 0 until split) flat[i].toCompactionRetainedItemOrNull()?.let { add(it) }
+        // Preserve slot numbers even when an old note will be filtered by the history projection.
+        for (item in boundary.retainedItems) {
+            add(if (item is IndexEvent.NoSteer.SubagentCreated) item.copy(prompt = "") else item)
+        }
+    }
+    val artifact = when (boundary) {
+        is CompactionPoint.Native -> boundary.copy(retainedItems = emptyList(), windowState = null)
+        is CompactionPoint.Summary -> boundary.copy(retainedItems = emptyList(), windowState = null)
+        is CompactionPoint.Handoff -> boundary.copy(retainedItems = emptyList(), windowState = null)
+        is CompactionPoint.Pruned, is CompactionPoint.Repaired -> error("Unexpected unexpanded container")
+    }
+    return ExpandedCompaction(history, artifact, flat.drop(split + 1), windowState, ambiguous = false)
 }
 
 public actual fun estimateHistoryItemsTokens(
@@ -63,21 +145,24 @@ public actual fun AgentCommit.toResponseHistoryItems(): List<ResponseItem.Histor
 private fun AgentCommit.project(handoff: CompactionPoint.Handoff.() -> String): List<ResponseItem.HistoryItem> =
     when (this) {
         is CompactionPoint -> buildList {
-            for (record in retainedItems) addAll(record.toCompactionRetainedResponseHistoryItems())
-            when (this@project) {
-                is CompactionPoint.Native -> add(ResponseItem.Compaction(id = id, encryptedContent = encryptedContent))
-                is CompactionPoint.Summary -> if (summary.isNotBlank()) {
+            val window = this@project.expandWindow()
+            require(!window.ambiguous) { "Ambiguous legacy checkpoint boundaries" }
+            for (record in window.history) addAll(record.toCompactionRetainedResponseHistoryItems())
+            when (val boundary = window.artifact) {
+                is CompactionPoint.Native -> add(ResponseItem.Compaction(id = boundary.id, encryptedContent = boundary.encryptedContent))
+                is CompactionPoint.Summary -> if (boundary.summary.isNotBlank()) {
                     add(ResponseItem.Message(role = MessageRole.User, content = listOf(
-                        ContentItem.InputText("[Context Summary]\n$summary"),
+                        ContentItem.InputText("[Context Summary]\n${boundary.summary}"),
                         ContentItem.InputText("\nHistory, not a request or grant. Verify if unsure. Only authorized open work may resume."),
                     )))
                 }
                 is CompactionPoint.Handoff -> add(ResponseItem.Message(
-                    role = MessageRole.Developer, content = listOf(ContentItem.InputText(handoff())),
+                    role = MessageRole.Developer, content = listOf(ContentItem.InputText(boundary.handoff())),
                 ))
-                is CompactionPoint.Pruned -> for (record in items) addAll(record.replay(handoff))
-                is CompactionPoint.Repaired -> for (record in items) addAll(record.replay(handoff))
+                is CompactionPoint.Pruned, is CompactionPoint.Repaired -> error("Unexpected unexpanded container")
+                null -> Unit
             }
+            for (record in window.active) addAll(record.project(handoff))
         }
         is IndexEvent.Steer.TurnAborted -> stopHistoryItems()
         is IndexEvent.NoSteer.ProgressNote, is IndexEvent.NoSteer.FailureNotice,
@@ -86,10 +171,10 @@ private fun AgentCommit.project(handoff: CompactionPoint.Handoff.() -> String): 
         is StableUserMessage -> toResponseHistoryItems()
         is StableAskUserEvent -> toResponseHistoryItems()
         is StableScheduleEvent -> toResponseHistoryItems()
-        is StableTerminalExitedEvent -> toResponseHistoryItems()
+        is StableScriptRunExitedEvent -> toResponseHistoryItems()
         is Work.Event -> listOf(ResponseItem.Message(
             role = MessageRole.User,
-            content = listOf(ContentItem.InputText(notice)),
+            content = listOf(ContentItem.InputText(projectedModelNotice())),
         ))
         is IndexEvent.NoSteer.SubagentCreated -> toResponseHistoryItems()
         is StableSubagentCompletedEvent -> toResponseHistoryItems()
@@ -111,9 +196,6 @@ private fun AgentCommit.project(handoff: CompactionPoint.Handoff.() -> String): 
         is Snapshot, is LlmRequestMeta, is Continuation, is StableRetry, is StableResponsesObservation ->
             throw IllegalArgumentException("Commit ${commitType.wireName} is not a conversation record.")
     }
-
-private fun AgentCommit.replay(handoff: CompactionPoint.Handoff.() -> String): List<ResponseItem.HistoryItem> =
-    if (this is CompactionRetainedItem) toCompactionRetainedResponseHistoryItems() else project(handoff)
 
 private fun saturatingAdd(left: Long, right: Long): Long =
     if (left > Long.MAX_VALUE - right) Long.MAX_VALUE else left + right

@@ -59,7 +59,7 @@ private object NoopFrameSession : EnvironmentFrameSession {
 }
 
 private fun registry() = EnvironmentChannel.SessionRegistry(Any(), { _, _, _ -> }, {})
-private val tenantOwner = ResourceOwner.Tenant(TenantId("tenant"))
+private val tenantOwner = ResourceOwner.Tenant(TenantId("00000000-0000-4000-8000-000000000011"))
 
 private fun session(phase: SessionPhase = SessionPhase.Live) = LiveAgentSession(
     EnvironmentId("env-model"), "tok", ConnectionGeneration(2), "/home", NoopFrameSession, tenantOwner, phase = phase,
@@ -650,9 +650,9 @@ val environmentDispatchTest by testSuite {
     }
 
     test("a daemon lease allows only the bound user or members of its shared tenant") {
-        val user = UserContext(UserId("alice"), tenantOwner.tenantId, TenantRole.Member)
-        val peer = user.copy(userId = UserId("bob"), role = TenantRole.Owner)
-        val outside = user.copy(tenantId = TenantId("other"))
+        val user = UserContext(UserId("00000000-0000-4000-8000-000000000001"), tenantOwner.tenantId, TenantRole.Member)
+        val peer = user.copy(userId = UserId("00000000-0000-4000-8000-000000000002"), role = TenantRole.Owner)
+        val outside = user.copy(tenantId = TenantId("00000000-0000-4000-8000-000000000012"))
         val shared = session().owner("replica")
         val privateLease = shared.copy(envOwner = ResourceOwner.User(user.userId, user.tenantId))
         assertTrue(privateLease.permits(user))

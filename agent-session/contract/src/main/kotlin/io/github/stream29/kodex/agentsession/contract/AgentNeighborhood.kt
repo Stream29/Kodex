@@ -2,7 +2,7 @@ package io.github.stream29.kodex.agentsession.contract
 
 import io.github.stream29.kodex.agentstate.contract.AgentState
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.RecordedLlmConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
 import kotlin.time.Instant
 
@@ -27,7 +27,7 @@ public data class StoredAgentSummary(
     public val identity: StoredAgent,
     public val name: String?,
     public val cwd: AgentCwd,
-    public val providerConfig: AgentProviderConfig,
+    public val providerConfig: RecordedLlmConfig,
     public val updatedAt: Instant?,
     public val createdAt: Instant? = null,
     public val state: AgentState,

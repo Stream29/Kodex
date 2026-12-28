@@ -3,7 +3,8 @@ package io.github.stream29.kodex.agentstorage.postgres
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.RecordedLlmConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.RecordedLlmConfigSerializer
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.decodePayloadJson
@@ -45,7 +46,7 @@ public data class PostgresSessionSummaryRow(
 public data class PostgresSessionCatalogRow(
     public val rootAgentId: AgentId,
     public val cwd: AgentCwd,
-    public val providerConfig: AgentProviderConfig,
+    public val providerConfig: RecordedLlmConfig,
     public val name: String?,
     public val lifecycle: SessionLifecycle,
     public val createdAt: Instant?,
@@ -127,7 +128,7 @@ internal fun JdbcTransaction.updateAgentExecutionBindingInTx(
 ): Int {
     val jdbc = connection.connection as Connection
     val encodedProvider = OpenAiJsonCodec.encodeToString(
-        AgentProviderConfig.serializer(),
+        RecordedLlmConfigSerializer,
         settings.runner.providerConfig,
     )
     val timestampClause = if (timestamps != null) ",\n            created_at = ?,\n            updated_at = ?" else ""

@@ -1,32 +1,105 @@
 package io.github.stream29.kodex.app.settings.contract
 
 import io.github.stream29.kodex.acp.contract.AcpClientConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Recorded
+import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationProviderOption
+import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeMenuEntry
+import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeMenuSelection
+import io.github.stream29.kodex.app.runtimeconfiguration.formatResponsesTriggerLabel
+import io.github.stream29.kodex.app.runtimeconfiguration.projectLlmConfigMenuOptions
+import io.github.stream29.kodex.app.runtimeconfiguration.toEntry
+import io.github.stream29.kodex.app.runtimeconfiguration.toRuntimeProviderOption
 import io.github.stream29.kodex.cli.settings.NewLineKey
 import io.github.stream29.kodex.cli.settings.SettingsScope
+import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
-import io.github.stream29.kodex.frontend.component.settings.viewmodel.settings.SettingsModelOptions
+import io.github.stream29.kodex.env.protocol.UnknownEnvironmentLabel
+import io.github.stream29.kodex.env.protocol.formatEnvironmentDirectory
 import io.github.stream29.kodex.identity.ResourceOwner
 import io.github.stream29.kodex.identity.isDownwardClosedReference
 import io.github.stream29.kodex.openai.ModelCatalogSource
 import io.github.stream29.kodex.openai.ReasoningEffort
+import io.github.stream29.kodex.rpc.models.LegacyRunnerRef
+import io.github.stream29.kodex.rpc.models.LegacyServiceTier
+import io.github.stream29.kodex.rpc.models.LegacyTitleRef
+import io.github.stream29.kodex.rpc.models.RecordedRunnerSetting
+import io.github.stream29.kodex.rpc.models.RecordedTitleSetting
 import io.github.stream29.kodex.rpc.models.SettingChoice
-import io.github.stream29.kodex.rpc.models.SharedRunnerDefault
-import io.github.stream29.kodex.rpc.models.SharedSessionTitleDefault
 import io.github.stream29.kodex.rpc.models.SharedSettingsPatch
 import io.github.stream29.kodex.rpc.models.SharedSettingsSnapshot
 import io.github.stream29.kodex.rpc.models.evalSharedSettings
 import io.github.stream29.kodex.rpc.models.overrideOr
+import io.github.stream29.kodex.rpc.models.resolve
+
+internal const val DefaultWorkspaceFieldKey: String = "defaultWorkspace"
+internal const val DefaultRunnerFieldKey: String = "defaultRunner"
+internal const val SessionTitleFieldKey: String = "sessionTitle"
+
+private data object SharedDefaultChoiceKey
+private data object SharedUnsetChoiceKey
 
 private val emptyPatch = SharedSettingsPatch()
 private val system = evalSharedSettings(emptyPatch, emptyPatch)
 private val switches = mapOf(true to "Enabled", false to "Disabled")
 private val keys = mapOf(NewLineKey.ShiftEnter to "Shift+Enter", NewLineKey.Enter to "Enter")
 
+public actual fun SharedPreferenceCascadeField.toMenuEntries(
+    onSelectDefault: () -> Unit,
+    onSelectUnset: () -> Unit,
+    onSelectConfig: (LlmConfig) -> Unit,
+): List<RuntimeMenuEntry> = buildList {
+    add(
+        RuntimeMenuEntry.Command(
+            key = SharedDefaultChoiceKey,
+            label = defaultLabel,
+            selected = isDefaultSelected,
+            enabled = true,
+            onSelect = onSelectDefault,
+            supportingText = defaultSource,
+        ),
+    )
+    add(
+        RuntimeMenuEntry.Command(
+            key = SharedUnsetChoiceKey,
+            label = "Unset",
+            selected = isUnsetSelected,
+            enabled = true,
+            onSelect = onSelectUnset,
+        ),
+    )
+    val labeledProviders = if (providerOrigins.isEmpty()) providerOptions else providerOptions.map { option ->
+        val origin = providerOrigins[option.providerId]
+        if (origin != null) option.copy(label = "${option.label} ($origin)") else option
+    }
+    val labeledClients = if (!supportsAcp) emptyList() else if (clientOrigins.isEmpty()) acpClients else acpClients.map { client ->
+        val origin = clientOrigins[client.id]
+        if (origin != null) client.copy(name = "${client.name} ($origin)") else client
+    }
+    projectLlmConfigMenuOptions(
+        active = selectedConfig,
+        providerOptions = labeledProviders,
+        acpClients = labeledClients,
+        allowOfflineAcp = supportsAcp,
+    ).forEach { option ->
+        add(
+            option.toEntry(canApplyAndResume = false) { selection, _ ->
+                if (selection is RuntimeMenuSelection.Configure) onSelectConfig(selection.config)
+            },
+        )
+    }
+}
+
 internal data class SharedPreferenceHostRow(
     val id: String,
     val displayName: String,
     val owner: ResourceOwner,
-)
+    val status: EnvironmentStatus,
+) {
+    val online: Boolean get() = status == EnvironmentStatus.Online
+    val selectable: Boolean get() = owner != ResourceOwner.Platform && status != EnvironmentStatus.Revoked
+}
 
 internal data class SharedPreferenceProjectionInput(
     val user: SharedPreferencesLayer,
@@ -35,6 +108,16 @@ internal data class SharedPreferenceProjectionInput(
     val providerCatalogs: List<ProviderCatalogEntry>,
     val acpClients: List<AcpClientConfig>,
 )
+
+internal fun List<EnvironmentDescriptor>.visibleForSettings(scope: SettingsScope): List<EnvironmentDescriptor> {
+    val personal = scope == SettingsScope.User
+    return filter { env ->
+        val owner = env.owner ?: return@filter false
+        owner != ResourceOwner.Platform &&
+            env.status != EnvironmentStatus.Revoked &&
+            (personal || owner !is ResourceOwner.User)
+    }
+}
 
 // A CAS receipt and an SSE snapshot may arrive in either order, independently for each layer.
 internal fun SharedPreferencesDependencies.projectionInput(
@@ -49,10 +132,44 @@ internal fun SharedPreferencesDependencies.projectionInput(
         snapshot.tenantContextDirs))
     val hosts = environments.value.mapNotNull { env ->
         val owner = env.owner ?: return@mapNotNull null
-        if (owner == ResourceOwner.Platform || env.status == EnvironmentStatus.Revoked) return@mapNotNull null
-        SharedPreferenceHostRow(env.environmentId.value, env.displayName, owner)
+        if (owner == ResourceOwner.Platform) return@mapNotNull null
+        SharedPreferenceHostRow(env.environmentId.value, env.displayName, owner, env.status)
     }
     return SharedPreferenceProjectionInput(user, tenant, hosts, providerCatalogs.value, acpClients.value)
+}
+
+private fun isVisibleOwner(owner: ResourceOwner?, personal: Boolean): Boolean =
+    owner != null && (personal || owner !is ResourceOwner.User)
+
+private fun ResourceOwner?.originLabel(): String? = when (this) {
+    is ResourceOwner.User -> "User"
+    is ResourceOwner.Tenant -> "Tenant"
+    ResourceOwner.Platform -> "Platform"
+    null -> null
+}
+
+private fun List<ProviderCatalogEntry>.activeVisibleCatalogs(personal: Boolean): List<ProviderCatalogEntry> =
+    filter { isVisibleOwner(it.provider.owner, personal) && it.provider.health == ProviderHealth.Active }
+
+internal fun SharedPreferencesDependencies.visibleLlmCatalogsFor(scope: SettingsScope): List<ProviderCatalogEntry> =
+    providerCatalogs.value
+        .activeVisibleCatalogs(scope == SettingsScope.User)
+        .filter { ProviderCapability.Llm in it.provider.capabilities }
+        .distinctBy { it.provider.id }
+
+internal fun SharedPreferencesDependencies.visibleAcpClientFor(
+    clientId: String,
+    scope: SettingsScope,
+): AcpClientConfig? {
+    val personal = scope == SettingsScope.User
+    val client = acpClients.value.firstOrNull { it.id == clientId } ?: return null
+    val env = environments.value.firstOrNull { it.environmentId.value == client.environmentId } ?: return null
+    val hostOwner = env.owner ?: return null
+    if (hostOwner == ResourceOwner.Platform || env.status == EnvironmentStatus.Revoked) return null
+    if (!isVisibleOwner(hostOwner, personal)) return null
+    val clientOwner = client.owner ?: return null
+    if (!isVisibleOwner(clientOwner, personal) || !clientOwner.isDownwardClosedReference(hostOwner)) return null
+    return if (env.status != EnvironmentStatus.Online && client.online) client.copy(online = false) else client
 }
 
 internal fun SharedPreferenceProjectionInput.buildPages(): Map<SettingsScope, SharedPreferencesPage> =
@@ -66,16 +183,34 @@ private fun SharedPreferenceProjectionInput.page(
     val patch = layer.patch
     val parent = tenant?.patch ?: emptyPatch
     // The RPC pool is already caller-visible. Tenant defaults must additionally exclude private resources.
-    fun visible(owner: ResourceOwner?): Boolean = owner != null && (personal || owner !is ResourceOwner.User)
-    val hostsById = hosts.filter { personal || it.owner !is ResourceOwner.User }.associateBy { it.id }
-    val clients = acpClients.filter { client ->
-        val host = hostsById[client.environmentId]?.owner ?: return@filter false
-        val owner = client.owner ?: return@filter false
-        visible(owner) && owner.isDownwardClosedReference(host)
+    val visibleHostsById = hosts.filter { personal || it.owner !is ResourceOwner.User }.associateBy { it.id }
+    val activeHostsById = visibleHostsById.filterValues { it.selectable }
+    val clients = acpClients.mapNotNull { client ->
+        val host = activeHostsById[client.environmentId] ?: return@mapNotNull null
+        val owner = client.owner ?: return@mapNotNull null
+        if (!isVisibleOwner(owner, personal) || !owner.isDownwardClosedReference(host.owner)) return@mapNotNull null
+        if (!host.online && client.online) client.copy(online = false) else client
     }
-    val catalogs = providerCatalogs.filter { visible(it.provider.owner) && it.provider.health == ProviderHealth.Active }
+    val catalogs = providerCatalogs.activeVisibleCatalogs(personal)
+    val llmCatalogs = catalogs
+        .filter { ProviderCapability.Llm in it.provider.capabilities }
+        .distinctBy { it.provider.id }
+    val llmCatalogById = llmCatalogs.associateBy { it.provider.id }
+    val clientById = clients.associateBy { it.id }
     val owners = catalogs.associate { it.provider.id to it.provider.owner }
-    val clientOwners = clients.associate { it.id to it.owner }
+    val providerOrigins = buildMap {
+        for (entry in llmCatalogs) {
+            entry.provider.owner.originLabel()?.let { put(entry.provider.id, it) }
+        }
+    }
+    val clientOrigins = buildMap {
+        for (client in clients) {
+            client.owner.originLabel()?.let { put(client.id, it) }
+        }
+    }
+    val runnerProviderOptions = llmCatalogs.map { it.toRuntimeProviderOption(forTitle = false) }
+    val titleProviderOptions = llmCatalogs.map { it.toRuntimeProviderOption(forTitle = true) }
+
     fun providers(capability: ProviderCapability) = catalogs
         .filter { entry ->
             capability in entry.provider.capabilities &&
@@ -84,134 +219,526 @@ private fun SharedPreferenceProjectionInput.page(
                     entry.webSearchModel != null)
         }
         .associate { it.provider.id to it.provider.label }
-    val runner = (patch.defaultRunner as? SettingChoice.Set)?.value
-    val responsesRunner = runner as? SharedRunnerDefault.Responses
-    val title = (patch.sessionTitle as? SettingChoice.Set)?.value
-    val runnerCatalogIndex = responsesRunner?.let { r -> catalogs.indexOfFirst { it.provider.id == r.providerId } } ?: -1
-    val titleCatalogIndex = title?.let { t -> catalogs.indexOfFirst { it.provider.id == t.providerId } } ?: -1
-    var runnerModelRow: ProviderModelPickerRow? = null
-    var titleModelRow: ProviderModelPickerRow? = null
-    val runners = linkedMapOf<SharedRunnerDefault, String>()
-    val titles = linkedMapOf<SharedSessionTitleDefault, String>()
-    for (index in catalogs.indices) {
-        val entry = catalogs[index]
-        val provider = entry.provider
-        val isTopLevel = ProviderCapability.Llm in provider.capabilities && provider.protocol.responsesProtocol != null
-        val isRunnerMatch = index == runnerCatalogIndex
-        val isTitleMatch = index == titleCatalogIndex
-        if (!isTopLevel && !isRunnerMatch && !isTitleMatch) continue
-        val choices = SettingsModelOptions(entry)
-        if (isTopLevel && choices.rows.isNotEmpty()) {
-            val labels = choices.labels()
-            for (row in choices.rows) {
-                val model = row.row.model.slug
-                val label = "${labels[model] ?: model.value} (${provider.label})"
-                runners[SharedRunnerDefault.Responses(provider.id, model)] = label
-                titles[SharedSessionTitleDefault(provider.id, model)] = label
-            }
-        }
-        if (isRunnerMatch && responsesRunner != null) {
-            runnerModelRow = choices.selectableModel(responsesRunner.model)
-        }
-        if (isTitleMatch && title != null) {
-            titleModelRow = choices.selectableModel(title.model)
-        }
-    }
-    for (client in clients) runners[SharedRunnerDefault.Acp(client.id)] = "${client.name} (ACP)"
 
-    val sessions = buildList {
-        add(patch.field("newLineKey", "New line key", patch.newLineKey, keys, parent.newLineKey, system.newLineKey) {
-            copy(newLineKey = it)
-        })
-        add(patch.field("defaultEnvironment", "Default environment", patch.defaultEnvironment,
-            hostsById.mapValues { it.value.displayName }, parent.defaultEnvironment, system.defaultEnvironment,
-            owner = { hostsById[it]?.owner }) {
-            copy(defaultEnvironment = it)
-        })
-        add(patch.field("defaultRunner", "Default model", patch.defaultRunner, runners, parent.defaultRunner, system.defaultRunner,
-            owner = { when (it) {
-                is SharedRunnerDefault.Responses -> owners[it.providerId]
-                is SharedRunnerDefault.Acp -> clientOwners[it.clientConfigId]
-            } }) {
-            copy(defaultRunner = it)
-        })
-        when (runner) {
-            is SharedRunnerDefault.Responses -> {
-                val row = runnerModelRow
-                if (row != null) {
-                    add(patch.field("defaultRunner.effort", "Reasoning effort", runner.reasoningEffort, row.effortLabels()) {
-                        copy(defaultRunner = SettingChoice.Set(runner.copy(reasoningEffort = it)))
-                    })
-                    add(patch.field("defaultRunner.tier", "Service tier", runner.serviceTier, row.tiers.associateWith { it.name }) {
-                        copy(defaultRunner = SettingChoice.Set(runner.copy(serviceTier = it)))
-                    })
-                }
-            }
-            is SharedRunnerDefault.Acp -> {
-                val client = clients.find { it.id == runner.clientConfigId }
-                for (option in client?.cachedConfigOptions.orEmpty().distinctBy { it.id }) {
-                    if (option.options.isEmpty()) continue
-                    val optionId = option.id
-                    val selected = runner.opts[optionId]?.let { SettingChoice.Set(it) } ?: SettingChoice.Default
-                    add(patch.field("defaultRunner.acp:$optionId", option.name, selected,
-                        option.options.associate { it.value to it.name }, allowUnset = false) { choice ->
-                        val opts = if (choice is SettingChoice.Set) runner.opts + (optionId to choice.value)
-                            else runner.opts - optionId
-                        copy(defaultRunner = SettingChoice.Set(runner.copy(opts = opts)))
-                    })
-                }
-            }
-            null -> Unit
-        }
-        add(patch.field("sessionTitle", "Automatic session title", patch.sessionTitle, titles, parent.sessionTitle, system.sessionTitle,
-            owner = { owners[it.providerId] }) {
-            copy(sessionTitle = it)
-        })
-        if (title != null) {
-            val row = titleModelRow
-            if (row != null) add(patch.field("sessionTitle.effort", "Title reasoning effort", title.reasoningEffort, row.effortLabels()) {
-                copy(sessionTitle = SettingChoice.Set(title.copy(reasoningEffort = it)))
-            })
-        }
-    }
+    val sessions = listOf(
+        SharedPreferenceEntry.Choice(
+            patch.field("newLineKey", "New line key", patch.newLineKey, keys, parent.newLineKey, system.newLineKey) {
+                copy(newLineKey = it)
+            },
+        ),
+        SharedPreferenceEntry.Workspace(
+            buildWorkspaceField(
+                selected = patch.defaultWorkspace,
+                parent = parent.defaultWorkspace,
+                visibleHostsById = visibleHostsById,
+            ),
+        ),
+        SharedPreferenceEntry.Cascade(
+            buildRunnerCascadeField(
+                selected = patch.defaultRunner,
+                parent = parent.defaultRunner,
+                catalogById = llmCatalogById,
+                providerOptions = runnerProviderOptions,
+                providerOrigins = providerOrigins,
+                clients = clients,
+                clientById = clientById,
+                clientOrigins = clientOrigins,
+            ),
+        ),
+        SharedPreferenceEntry.Cascade(
+            buildTitleCascadeField(
+                selected = patch.sessionTitle,
+                parent = parent.sessionTitle,
+                catalogById = llmCatalogById,
+                providerOptions = titleProviderOptions,
+                providerOrigins = providerOrigins,
+            ),
+        ),
+    )
     val routing = listOf(
-        patch.field("webSearchProvider", "Web search provider", patch.webSearchProvider, providers(ProviderCapability.WebSearch),
-            parent.webSearchProvider, system.webSearchProvider, owner = owners::get) { copy(webSearchProvider = it) },
-        patch.field("imageProvider", "Image generation provider", patch.imageProvider, providers(ProviderCapability.Image),
-            parent.imageProvider, system.imageProvider, owner = owners::get) { copy(imageProvider = it) },
+        SharedPreferenceEntry.Choice(
+            patch.field("webSearchProvider", "Web search provider", patch.webSearchProvider, providers(ProviderCapability.WebSearch),
+                parent.webSearchProvider, system.webSearchProvider, owner = owners::get) { copy(webSearchProvider = it) },
+        ),
+        SharedPreferenceEntry.Choice(
+            patch.field("imageProvider", "Image generation provider", patch.imageProvider, providers(ProviderCapability.Image),
+                parent.imageProvider, system.imageProvider, owner = owners::get) { copy(imageProvider = it) },
+        ),
     )
     val context = listOf(
-        patch.field("environmentAgentsHome", "Environment agents home (~/.agents/)", patch.environmentAgentsHome, switches,
-            parent.environmentAgentsHome, system.environmentAgentsHome) { copy(environmentAgentsHome = it) },
-        patch.field("gitRoot", "Git root (<git-root>/)", patch.gitRoot, switches, parent.gitRoot, system.gitRoot) {
-            copy(gitRoot = it)
-        },
+        SharedPreferenceEntry.Choice(
+            patch.field("environmentAgentsHome", "Environment agents home (~/.agents/)", patch.environmentAgentsHome, switches,
+                parent.environmentAgentsHome, system.environmentAgentsHome) { copy(environmentAgentsHome = it) },
+        ),
+        SharedPreferenceEntry.Choice(
+            patch.field("gitRoot", "Git root (<git-root>/)", patch.gitRoot, switches, parent.gitRoot, system.gitRoot) {
+                copy(gitRoot = it)
+            },
+        ),
+    )
+    val inheritedDirs = tenant?.directories.orEmpty()
+    val rejectedSet = if (personal) layer.rejected.toSet() else emptySet()
+    val directoryItems = layer.directories.map { formatDirectoryItem(it, visibleHostsById, rejected = false) }
+    val inheritedDirectoryItems = inheritedDirs.map { formatDirectoryItem(it, visibleHostsById, rejected = it in rejectedSet) }
+    val conflict = detectWorkspaceRunnerConflict(
+        layer = layer,
+        tenant = tenant,
+        personal = personal,
+        visibleHostsById = visibleHostsById,
+        acpClients = acpClients,
     )
     return SharedPreferencesPage(
-        layer, mapOf("Sessions & input" to sessions, "Provider preferences" to routing, "Context" to context),
-        tenant?.directories.orEmpty(),
+        layer = layer,
+        sections = mapOf("Sessions & input" to sessions, "Provider preferences" to routing, "Context" to context),
+        inheritedDirectories = inheritedDirs,
+        directoryItems = directoryItems,
+        inheritedDirectoryItems = inheritedDirectoryItems,
+        workspaceRunnerConflict = conflict,
     )
 }
 
+internal fun SharedPreferencesPage.choiceField(fieldKey: String): SharedPreferenceField? =
+    sections.values.firstNotNullOfOrNull { entries ->
+        entries.firstNotNullOfOrNull { entry ->
+            (entry as? SharedPreferenceEntry.Choice)?.field?.takeIf { it.key == fieldKey }
+        }
+    }
+
+internal fun SharedPreferencesPage.cascadeField(fieldKey: String): SharedPreferenceCascadeField? =
+    sections.values.firstNotNullOfOrNull { entries ->
+        entries.firstNotNullOfOrNull { entry ->
+            (entry as? SharedPreferenceEntry.Cascade)?.field?.takeIf { it.key == fieldKey }
+        }
+    }
+
 internal fun SharedPreferencesPage.selectPatch(fieldKey: String, optionKey: String): SharedSettingsPatch? {
-    val field = sections.values.firstNotNullOfOrNull { fields -> fields.find { it.key == fieldKey } } ?: return null
+    val field = choiceField(fieldKey) ?: return null
     if (field.selectedKey == optionKey) return null
     val index = field.options.indexOfFirst { it.key == optionKey }
     if (index < 0) return null
     return (field.options as? SharedPreferenceOptions<*>)?.selectAt(index)
 }
 
-private fun ProviderModelPickerRow.effortLabels(): Map<ReasoningEffort, String> =
-    efforts.associateTo(linkedMapOf<ReasoningEffort, String>()) { it to it.wireName }
-
-// Model identity excludes its nested options. Selecting the current row must not reset those options.
-private fun valueKey(value: Any): String = when (value) {
-    is SharedRunnerDefault.Responses -> "${value.providerId.length}:${value.providerId}:${value.model.value}"
-    is SharedSessionTitleDefault -> "${value.providerId.length}:${value.providerId}:${value.model.value}"
-    is SharedRunnerDefault.Acp -> "acp:${value.clientConfigId}"
-    is ReasoningEffort -> value.wireName
-    else -> value.toString()
+private fun formatDirectoryItem(
+    cwd: AgentCwd,
+    visibleHostsById: Map<String, SharedPreferenceHostRow>,
+    rejected: Boolean = false,
+): SharedDirectoryItem {
+    val host = visibleHostsById[cwd.environmentId]
+    val envName = host?.displayName?.takeIf(String::isNotBlank) ?: UnknownEnvironmentLabel
+    val label = formatEnvironmentDirectory(envName, cwd.path)
+    val (statusLabel, unavailable) = when (host?.status) {
+        EnvironmentStatus.Online -> null to false
+        EnvironmentStatus.Offline -> "Offline" to true
+        EnvironmentStatus.Revoked -> "Revoked" to true
+        null -> "Unavailable" to true
+    }
+    return SharedDirectoryItem(
+        value = cwd,
+        displayLabel = label,
+        rejected = rejected,
+        statusLabel = statusLabel,
+        unavailable = unavailable,
+    )
 }
+
+private fun formatEnvironmentLabel(host: SharedPreferenceHostRow?): String {
+    if (host == null) return UnknownEnvironmentLabel
+    val name = host.displayName.takeIf(String::isNotBlank) ?: UnknownEnvironmentLabel
+    return when (host.status) {
+        EnvironmentStatus.Online -> name
+        EnvironmentStatus.Offline -> "$name (offline)"
+        EnvironmentStatus.Revoked -> "$name (revoked)"
+    }
+}
+
+private fun buildWorkspaceField(
+    selected: SettingChoice<AgentCwd>,
+    parent: SettingChoice<AgentCwd>,
+    visibleHostsById: Map<String, SharedPreferenceHostRow>,
+): SharedPreferenceWorkspaceField {
+    val fallback = parent overrideOr system.defaultWorkspace
+    val origin = if (parent == SettingChoice.Default) "System" else "Tenant"
+    val fallbackItem = (fallback as? SettingChoice.Set)?.let { formatDirectoryItem(it.value, visibleHostsById) }
+    val defaultLabel = when (fallback) {
+        SettingChoice.Default -> "Default ($origin: Unset)"
+        SettingChoice.Unset -> "Default ($origin: Unset)"
+        is SettingChoice.Set -> "Default ($origin: ${checkNotNull(fallbackItem).displayLabel})"
+    }
+    val selectedItem = (selected as? SettingChoice.Set)?.let { formatDirectoryItem(it.value, visibleHostsById) }
+    val selectedSource = (selected as? SettingChoice.Set)?.let { visibleHostsById[it.value.environmentId]?.owner.originLabel() }
+    val triggerLabel = when (selected) {
+        SettingChoice.Default -> defaultLabel
+        SettingChoice.Unset -> "Unset"
+        is SettingChoice.Set -> checkNotNull(selectedItem).displayLabel
+    }
+    val source = when (selected) {
+        SettingChoice.Default -> origin
+        SettingChoice.Unset -> null
+        is SettingChoice.Set -> selectedSource
+    }
+    val statusLabel = when (selected) {
+        SettingChoice.Default -> fallbackItem?.statusLabel
+        SettingChoice.Unset -> null
+        is SettingChoice.Set -> checkNotNull(selectedItem).statusLabel
+    }
+    val warning = when (selected) {
+        SettingChoice.Default -> fallbackItem?.unavailable == true
+        SettingChoice.Unset -> false
+        is SettingChoice.Set -> checkNotNull(selectedItem).unavailable
+    }
+    return SharedPreferenceWorkspaceField(
+        key = DefaultWorkspaceFieldKey,
+        label = "Default workspace",
+        triggerLabel = triggerLabel,
+        source = source,
+        statusLabel = statusLabel,
+        warning = warning,
+        defaultLabel = defaultLabel,
+        defaultSource = origin,
+        isDefaultSelected = selected == SettingChoice.Default,
+        isUnsetSelected = selected == SettingChoice.Unset,
+        selectedWorkspaceLabel = selectedItem?.let { item ->
+            if (item.statusLabel != null) "${item.displayLabel} (${item.statusLabel})" else item.displayLabel
+        },
+    )
+}
+
+private fun detectWorkspaceRunnerConflict(
+    layer: SharedPreferencesLayer,
+    tenant: SharedPreferencesLayer?,
+    personal: Boolean,
+    visibleHostsById: Map<String, SharedPreferenceHostRow>,
+    acpClients: List<AcpClientConfig>,
+): SharedWorkspaceRunnerConflict? {
+    val userPatch = if (personal) layer.patch else emptyPatch
+    val tenantPatch = if (personal) (tenant?.patch ?: emptyPatch) else layer.patch
+    val effective = evalSharedSettings(userPatch, tenantPatch)
+    val workspaceCwd = (effective.defaultWorkspace as? SettingChoice.Set)?.value ?: return null
+    val runnerConfig = ((effective.defaultRunner as? SettingChoice.Set)?.value as? Recorded.Current)?.value as? LlmConfig.Acp
+        ?: return null
+    val client = acpClients.firstOrNull { candidate ->
+        if (candidate.id != runnerConfig.clientConfigId) return@firstOrNull false
+        val host = visibleHostsById[candidate.environmentId] ?: return@firstOrNull false
+        val owner = candidate.owner ?: return@firstOrNull false
+        isVisibleOwner(owner, personal) && owner.isDownwardClosedReference(host.owner)
+    } ?: return null
+    if (client.environmentId == workspaceCwd.environmentId) return null
+    val workspaceHost = visibleHostsById[workspaceCwd.environmentId]
+    val runnerHost = visibleHostsById[client.environmentId]
+    val workspaceSource = if (personal && userPatch.defaultWorkspace != SettingChoice.Default) "User" else "Tenant"
+    val runnerSource = if (personal && userPatch.defaultRunner != SettingChoice.Default) "User" else "Tenant"
+    val workspaceLabel = formatEnvironmentDirectory(
+        workspaceHost?.displayName?.takeIf(String::isNotBlank) ?: UnknownEnvironmentLabel,
+        workspaceCwd.path,
+    )
+    return SharedWorkspaceRunnerConflict(
+        workspaceLabel = workspaceLabel,
+        workspaceSource = workspaceSource,
+        runnerLabel = formatAcpSummary(runnerConfig, client, unavailable = runnerHost?.selectable != true),
+        runnerEnvironmentLabel = formatEnvironmentLabel(runnerHost),
+        runnerSource = runnerSource,
+    )
+}
+
+private data class ResolvedCascadeSummary(
+    val label: String,
+    val source: String?,
+    val warning: Boolean,
+    val isLegacy: Boolean,
+    val selectedConfig: LlmConfig?,
+)
+
+private fun buildRunnerCascadeField(
+    selected: SettingChoice<RecordedRunnerSetting>,
+    parent: SettingChoice<RecordedRunnerSetting>,
+    catalogById: Map<String, ProviderCatalogEntry>,
+    providerOptions: List<RuntimeConfigurationProviderOption>,
+    providerOrigins: Map<String, String>,
+    clients: List<AcpClientConfig>,
+    clientById: Map<String, AcpClientConfig>,
+    clientOrigins: Map<String, String>,
+): SharedPreferenceCascadeField {
+    val fallback = parent overrideOr system.defaultRunner
+    val origin = if (parent == SettingChoice.Default) "System" else "Tenant"
+    val fallbackSummary = when (fallback) {
+        is SettingChoice.Set ->
+            summarizeRunner(fallback.value, catalogById, providerOptions, providerOrigins, clientById, clientOrigins)
+        SettingChoice.Default, SettingChoice.Unset -> null
+    }
+    val defaultLabel = when (fallback) {
+        SettingChoice.Default -> "Provider default"
+        SettingChoice.Unset -> "Default ($origin: Unset)"
+        is SettingChoice.Set -> "Default ($origin: ${checkNotNull(fallbackSummary).label})"
+    }
+    val activeSummary = when (selected) {
+        SettingChoice.Default -> ResolvedCascadeSummary(
+            label = defaultLabel,
+            source = origin,
+            warning = fallbackSummary?.warning == true,
+            isLegacy = false,
+            selectedConfig = null,
+        )
+        SettingChoice.Unset -> ResolvedCascadeSummary(
+            label = "Unset",
+            source = null,
+            warning = false,
+            isLegacy = false,
+            selectedConfig = null,
+        )
+        is SettingChoice.Set -> summarizeRunner(selected.value, catalogById, providerOptions, providerOrigins, clientById, clientOrigins)
+    }
+    return SharedPreferenceCascadeField(
+        key = DefaultRunnerFieldKey,
+        label = "Default model",
+        triggerLabel = activeSummary.label,
+        source = activeSummary.source,
+        warning = activeSummary.warning,
+        isLegacy = activeSummary.isLegacy,
+        defaultLabel = defaultLabel,
+        defaultSource = origin,
+        isDefaultSelected = selected == SettingChoice.Default,
+        isUnsetSelected = selected == SettingChoice.Unset,
+        selectedConfig = activeSummary.selectedConfig,
+        providerOptions = providerOptions,
+        acpClients = clients,
+        providerOrigins = providerOrigins,
+        clientOrigins = clientOrigins,
+        supportsAcp = true,
+    )
+}
+
+private fun buildTitleCascadeField(
+    selected: SettingChoice<RecordedTitleSetting>,
+    parent: SettingChoice<RecordedTitleSetting>,
+    catalogById: Map<String, ProviderCatalogEntry>,
+    providerOptions: List<RuntimeConfigurationProviderOption>,
+    providerOrigins: Map<String, String>,
+): SharedPreferenceCascadeField {
+    val fallback = parent overrideOr system.sessionTitle
+    val origin = if (parent == SettingChoice.Default) "System" else "Tenant"
+    val fallbackSummary = when (fallback) {
+        is SettingChoice.Set ->
+            summarizeTitle(fallback.value, catalogById, providerOptions, providerOrigins)
+        SettingChoice.Default, SettingChoice.Unset -> null
+    }
+    val defaultLabel = when (fallback) {
+        SettingChoice.Default -> "Provider default"
+        SettingChoice.Unset -> "Default ($origin: Unset)"
+        is SettingChoice.Set -> "Default ($origin: ${checkNotNull(fallbackSummary).label})"
+    }
+    val activeSummary = when (selected) {
+        SettingChoice.Default -> ResolvedCascadeSummary(
+            label = defaultLabel,
+            source = origin,
+            warning = fallbackSummary?.warning == true,
+            isLegacy = false,
+            selectedConfig = null,
+        )
+        SettingChoice.Unset -> ResolvedCascadeSummary(
+            label = "Unset",
+            source = null,
+            warning = false,
+            isLegacy = false,
+            selectedConfig = null,
+        )
+        is SettingChoice.Set -> summarizeTitle(selected.value, catalogById, providerOptions, providerOrigins)
+    }
+    return SharedPreferenceCascadeField(
+        key = SessionTitleFieldKey,
+        label = "Automatic session title",
+        triggerLabel = activeSummary.label,
+        source = activeSummary.source,
+        warning = activeSummary.warning,
+        isLegacy = activeSummary.isLegacy,
+        defaultLabel = defaultLabel,
+        defaultSource = origin,
+        isDefaultSelected = selected == SettingChoice.Default,
+        isUnsetSelected = selected == SettingChoice.Unset,
+        selectedConfig = activeSummary.selectedConfig,
+        providerOptions = providerOptions,
+        acpClients = emptyList(),
+        providerOrigins = providerOrigins,
+        clientOrigins = emptyMap(),
+        supportsAcp = false,
+    )
+}
+
+private fun summarizeRunner(
+    recorded: RecordedRunnerSetting,
+    catalogById: Map<String, ProviderCatalogEntry>,
+    providerOptions: List<RuntimeConfigurationProviderOption>,
+    providerOrigins: Map<String, String>,
+    clientById: Map<String, AcpClientConfig>,
+    clientOrigins: Map<String, String>,
+): ResolvedCascadeSummary = when (recorded) {
+    is Recorded.Current -> when (val config = recorded.value) {
+        is LlmConfig.Acp -> {
+            val client = clientById[config.clientConfigId]
+            val unavailable = client == null
+            ResolvedCascadeSummary(
+                label = formatAcpSummary(config, client, unavailable),
+                source = clientOrigins[config.clientConfigId],
+                warning = unavailable,
+                isLegacy = false,
+                selectedConfig = config,
+            )
+        }
+        is LlmConfig.Structured -> {
+            val available = catalogById[config.providerId]?.accepts(config) == true
+            ResolvedCascadeSummary(
+                label = formatStructuredSummary(config, providerOptions, unavailable = !available),
+                source = providerOrigins[config.providerId],
+                warning = !available,
+                isLegacy = false,
+                selectedConfig = config,
+            )
+        }
+    }
+    is Recorded.Legacy -> {
+        val legacy = recorded.value
+        val entry = catalogById[legacy.providerId]?.takeIf { it.provider.protocol.responsesProtocol != null }
+        val resolved = entry?.let { legacy.resolve(it) }
+        if (resolved != null) {
+            ResolvedCascadeSummary(
+                label = "${formatStructuredSummary(resolved, providerOptions, unavailable = false)} (legacy)",
+                source = providerOrigins[legacy.providerId],
+                warning = false,
+                isLegacy = true,
+                selectedConfig = null,
+            )
+        } else {
+            ResolvedCascadeSummary(
+                label = formatUnresolvedLegacyRunner(legacy, providerOptions),
+                source = providerOrigins[legacy.providerId],
+                warning = true,
+                isLegacy = true,
+                selectedConfig = null,
+            )
+        }
+    }
+}
+
+private fun summarizeTitle(
+    recorded: RecordedTitleSetting,
+    catalogById: Map<String, ProviderCatalogEntry>,
+    providerOptions: List<RuntimeConfigurationProviderOption>,
+    providerOrigins: Map<String, String>,
+): ResolvedCascadeSummary = when (recorded) {
+    is Recorded.Current -> {
+        val config = recorded.value
+        val available = catalogById[config.providerId]?.accepts(config) == true
+        ResolvedCascadeSummary(
+            label = formatStructuredSummary(config, providerOptions, unavailable = !available),
+            source = providerOrigins[config.providerId],
+            warning = !available,
+            isLegacy = false,
+            selectedConfig = config,
+        )
+    }
+    is Recorded.Legacy -> {
+        val legacy = recorded.value
+        val entry = catalogById[legacy.providerId]?.takeIf { it.provider.protocol.responsesProtocol != null }
+        val resolved = entry?.let { legacy.resolve(it) }
+        if (resolved != null) {
+            ResolvedCascadeSummary(
+                label = "${formatStructuredSummary(resolved, providerOptions, unavailable = false)} (legacy)",
+                source = providerOrigins[legacy.providerId],
+                warning = false,
+                isLegacy = true,
+                selectedConfig = null,
+            )
+        } else {
+            ResolvedCascadeSummary(
+                label = formatUnresolvedLegacyTitle(legacy, providerOptions),
+                source = providerOrigins[legacy.providerId],
+                warning = true,
+                isLegacy = true,
+                selectedConfig = null,
+            )
+        }
+    }
+}
+
+private fun formatAcpSummary(
+    config: LlmConfig.Acp,
+    client: AcpClientConfig?,
+    unavailable: Boolean,
+): String {
+    val name = when {
+        unavailable || client == null -> "ACP ${config.clientConfigId} (unavailable)"
+        client.online -> client.name
+        else -> "${client.name} (offline)"
+    }
+    if (config.overrides.isEmpty()) return name
+    val overrides = config.overrides.entries.sortedBy { it.key }.joinToString(", ") { "${it.key}=${it.value}" }
+    return "$name / $overrides"
+}
+
+private fun formatStructuredSummary(
+    config: LlmConfig.Structured,
+    providerOptions: List<RuntimeConfigurationProviderOption>,
+    unavailable: Boolean,
+): String {
+    val provider = providerOptions.firstOrNull { it.providerId == config.providerId }
+    val modelRow = provider?.models?.firstOrNull { it.model == config.model }
+    val providerLabel = provider?.label ?: config.providerId
+    val modelLabel = modelRow?.label ?: config.model.value
+    return when (config) {
+        is LlmConfig.Responses -> formatResponsesTriggerLabel(
+            providerLabel = providerLabel,
+            showProviderPrefix = true,
+            modelLabel = modelLabel,
+            reasoning = config.effort,
+            tier = (config as? LlmConfig.Codex)?.tier,
+            unavailableReason = if (unavailable) ExecutionUnavailableReason.ProviderUnavailable(config.providerId) else null,
+        )
+        is LlmConfig.Gemini -> {
+            val prefix = if (unavailable) "$providerLabel (unavailable) / " else "$providerLabel / "
+            val effortLabel = config.thinkingLevel?.wireName
+                ?: modelRow?.defaultEffort?.let { "Server default (${it.wireName})" }
+                ?: "Server default"
+            "$prefix$modelLabel $effortLabel"
+        }
+    }
+}
+
+private fun formatLegacyEffort(choice: SettingChoice<ReasoningEffort>): String = when (choice) {
+    SettingChoice.Default -> "default effort"
+    SettingChoice.Unset -> "effort unset"
+    is SettingChoice.Set -> choice.value.wireName
+}
+
+private fun formatLegacyTier(choice: SettingChoice<LegacyServiceTier>): String? = when (choice) {
+    SettingChoice.Default -> null
+    SettingChoice.Unset -> "tier unset"
+    is SettingChoice.Set -> when (choice.value) {
+        LegacyServiceTier.Default -> "default (legacy)"
+        LegacyServiceTier.Fast -> "fast"
+        LegacyServiceTier.Flex -> "flex"
+        LegacyServiceTier.Ultrafast -> "ultrafast"
+    }
+}
+
+private fun formatUnresolvedLegacyRunner(
+    legacy: LegacyRunnerRef,
+    providerOptions: List<RuntimeConfigurationProviderOption>,
+): String {
+    val providerLabel = providerOptions.firstOrNull { it.providerId == legacy.providerId }?.label ?: legacy.providerId
+    val suffix = listOfNotNull(formatLegacyEffort(legacy.reasoningEffort), formatLegacyTier(legacy.serviceTier))
+        .joinToString(" ")
+    return "$providerLabel (unavailable) / ${legacy.model.value} $suffix"
+}
+
+private fun formatUnresolvedLegacyTitle(
+    legacy: LegacyTitleRef,
+    providerOptions: List<RuntimeConfigurationProviderOption>,
+): String {
+    val providerLabel = providerOptions.firstOrNull { it.providerId == legacy.providerId }?.label ?: legacy.providerId
+    return "$providerLabel (unavailable) / ${legacy.model.value} ${formatLegacyEffort(legacy.reasoningEffort)}"
+}
+
+private fun valueKey(value: Any): String = value.toString()
 
 private class SharedPreferenceOptions<T : Any>(
     private val items: List<SharedPreferenceOption>,
@@ -260,12 +787,7 @@ private fun <T : Any> SharedSettingsPatch.field(
     for ((value, name) in values) {
         val optionKey = "set:${valueKey(value)}"
         optionValues.add(value)
-        val origin = when (owner?.invoke(value)) {
-            is ResourceOwner.User -> "User"
-            is ResourceOwner.Tenant -> "Tenant"
-            ResourceOwner.Platform -> "Platform"
-            null -> null
-        }
+        val origin = owner?.invoke(value).originLabel()
         items.add(SharedPreferenceOption(optionKey, name, this, origin))
         if (inheritedName == null && optionKey == fallbackKey) inheritedName = name
         if (!hasSelected && optionKey == selectedKey) hasSelected = true

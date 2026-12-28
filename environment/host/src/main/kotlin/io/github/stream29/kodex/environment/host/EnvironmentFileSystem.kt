@@ -287,8 +287,37 @@ public class EnvironmentFileSystem(
     public suspend fun scanContext(
         operation: EnvironmentOperation.ScanEnvironmentContext,
         expectedGeneration: ConnectionGeneration? = null,
-    ): RemoteExecutionResult<EnvironmentOperationResult.EnvironmentContextScanned> =
-        dispatchTyped(operation, expectedGeneration = expectedGeneration)
+    ): RemoteExecutionResult<EnvironmentOperationResult.EnvironmentContextScanned> {
+        val result = dispatchTyped<EnvironmentOperationResult.EnvironmentContextScanned>(
+            operation,
+            expectedGeneration = expectedGeneration,
+        )
+        if (result !is RemoteExecutionResult.Success) return result
+        val scanned = result.value
+        val customOnly = operation.workingDirectory == null
+        val validMode = customOnly == (scanned.canonicalWorkingDirectory == null) &&
+            (scanned.canonicalWorkingDirectory == null) == (scanned.workingDirectoryStatus == null)
+        val validFiles = scanned.files.all { file ->
+            val index = file.customRootIndex
+            if (index == null) {
+                !customOnly
+            } else {
+                file.scope == "user" &&
+                    index in operation.sources.customSources.indices &&
+                    operation.sources.customSources[index].enabled
+            }
+        }
+        if (validMode && validFiles) return result
+        val invalid = RemoteCallState.FailedToolError(
+            message = "Environment '${environmentId.value}' returned an invalid context scan response for the request.",
+            code = "INVALID_CONTEXT_SCAN_RESPONSE",
+        )
+        return RemoteExecutionResult.Failure(
+            state = invalid,
+            environmentId = environmentId,
+            agentFacingMessage = formatRemoteCallFailureForAgent(environmentId, invalid),
+        )
+    }
 
     public suspend fun invokeHook(
         operation: EnvironmentOperation.InvokeEnvironmentHook,

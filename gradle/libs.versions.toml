@@ -41,6 +41,9 @@ logback = "1.5.18"
 opentelemetry = "1.49.0"
 shadow = "9.6.1"
 zstd-jni = "1.5.7-4"
+jakarta-mail-api = "2.1.5"
+angus-smtp = "2.0.5"
+angus-activation = "2.0.3"
 
 [libraries]
 sqlx4k-sqlite = { module = "io.github.smyrgeorge:sqlx4k-sqlite", version.ref = "sqlx4k" }
@@ -132,6 +135,9 @@ opentelemetry-exporter-otlp = { module = "io.opentelemetry:opentelemetry-exporte
 opentelemetry-extension-kotlin = { module = "io.opentelemetry:opentelemetry-extension-kotlin", version.ref = "opentelemetry" }
 opentelemetry-proto = { module = "io.opentelemetry.proto:opentelemetry-proto", version = "1.5.0-alpha" }
 zstd-jni = { module = "com.github.luben:zstd-jni", version.ref = "zstd-jni" }
+jakarta-mail-api = { module = "jakarta.mail:jakarta.mail-api", version.ref = "jakarta-mail-api" }
+angus-smtp = { module = "org.eclipse.angus:smtp", version.ref = "angus-smtp" }
+angus-activation = { module = "org.eclipse.angus:angus-activation", version.ref = "angus-activation" }
 
 [bundles]
 ktor-client-linux-engines = ["ktor-client-curl"]

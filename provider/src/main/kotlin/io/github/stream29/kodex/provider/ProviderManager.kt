@@ -3,6 +3,7 @@
 package io.github.stream29.kodex.provider
 
 import io.github.oshai.kotlinlogging.KotlinLogging
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmConfig
 import io.github.stream29.kodex.app.settings.contract.ProviderCapability
 import io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry
 import io.github.stream29.kodex.app.settings.contract.ProviderHealth
@@ -11,6 +12,7 @@ import io.github.stream29.kodex.app.settings.contract.ProviderSummary
 import io.github.stream29.kodex.app.settings.contract.TestProviderConnectionResult
 import io.github.stream29.kodex.app.settings.contract.UpdateProviderRequest
 import io.github.stream29.kodex.app.settings.contract.UpsertApiKeyProviderRequest
+import io.github.stream29.kodex.app.settings.contract.accepts
 import io.github.stream29.kodex.app.settings.contract.maxCapabilities
 import io.github.stream29.kodex.provider.catalog.ProviderRejectionReason
 import io.github.stream29.kodex.backend.http.credentialFailure
@@ -159,6 +161,30 @@ public class ProviderManager(
     }
 
     /**
+     * Prepare before the settings transaction. Invoke only for a new or changed LLM binding after
+     * its CAS succeeds, with the locked provider. The check reads this replica's latest snapshot
+     * synchronously, without refreshing or following a replacement store.
+     */
+    public suspend fun prepareLlmCheck(
+        caller: UserContext,
+        config: LlmConfig.Structured,
+    ): ((StoredProvider) -> Unit)? = writes.withLock {
+        if (closed || !childScope.isActive) return@withLock null
+        val record = loadedRecords[config.providerId]?.takeIf { it.owner.isVisibleTo(caller) }
+            ?: return@withLock null
+        if (!record.protocol.matchesStructured(config) || !isRecordLlmUsable(record)) return@withLock null
+        val store = catalogManager.storeOrNull(config.providerId) ?: return@withLock null
+        val initialSnapshot = catalogManager.currentSnapshot(config.providerId, store) ?: return@withLock null
+        if (!catalogEntry(record, initialSnapshot, hasLiveStore = true).accepts(config)) return@withLock null
+        return@withLock { locked: StoredProvider ->
+            require(record.matchesForAdmission(locked))
+            require(!closed && childScope.isActive)
+            val snapshot = requireNotNull(catalogManager.currentSnapshot(config.providerId, store))
+            require(catalogEntry(locked, snapshot, hasLiveStore = true).accepts(config))
+        }
+    }
+
+    /**
      * Loads providers, starts local catalog reconciliation and cross-replica change sync, and
      * optionally starts the periodic OAuth refresh loop (controlled by [enableOAuthRefreshLoop],
      * defaulting to the constructor's setting / `true`).
@@ -275,7 +301,7 @@ public class ProviderManager(
 
     // close() is non-suspending and cannot take writes. Serialize it with publication.
     @Synchronized
-    internal fun publishCatalogsLocked() {
+    internal fun publishCatalogsLocked(reusableEntryIndices: Map<String, Int> = emptyMap()) {
         if (closed) return
         val snapshots = catalogManager.snapshots.value
         val previousSnapshots = lastPublishedSnapshots
@@ -284,11 +310,17 @@ public class ProviderManager(
             val previousEntries = mutableProviderCatalogs.value
             val nextEntries = loadedRecords.values.mapIndexed { index, record ->
                 val snapshot = snapshots[record.id]
-                // Equal record revisions guarantee identical row order, including providers without a store.
-                if (!recordsChanged && snapshot === previousSnapshots[record.id]) {
-                    return@mapIndexed previousEntries[index]
-                }
                 val liveStore = catalogManager.storeOrNull(record.id)
+                // Equal record revisions share row order; across revisions require a verified ID index.
+                val previousIndex = if (!recordsChanged) index else reusableEntryIndices[record.id]
+                if (
+                    previousIndex != null &&
+                    previousIndex in previousEntries.indices &&
+                    snapshot === previousSnapshots[record.id] &&
+                    (snapshot != null) == (liveStore != null)
+                ) {
+                    return@mapIndexed previousEntries[previousIndex]
+                }
                 catalogEntry(record, snapshot, hasLiveStore = liveStore != null)
             }
             mutableProviderCatalogs.value = nextEntries
@@ -407,12 +439,16 @@ public class ProviderManager(
         record.summary()
     }
 
-    public suspend fun delete(caller: UserContext, providerId: String): Boolean = providerMutations.withLock {
+    public suspend fun delete(
+        caller: UserContext,
+        expectedOwner: ResourceOwner,
+        providerId: String,
+    ): Boolean = providerMutations.withLock {
         childScope.ensureActive()
         if (providerId.isBlank()) return false
-        val owner = writes.withLock { catalog(caller).requireProviderLocked(providerId).owner }
-        owner.requireProviderWriter(caller)
-        val deleted = repository.delete(caller, owner, providerId)
+        writes.withLock { catalog(caller).requireProviderLocked(providerId, expectedOwner) }
+        expectedOwner.requireProviderWriter(caller)
+        val deleted = repository.delete(caller, expectedOwner, providerId)
         loadAndSyncProviders()
         deleted
     }
@@ -433,10 +469,14 @@ public class ProviderManager(
         record.owner
     }
 
-    public suspend fun testConnection(caller: UserContext, providerId: String): TestProviderConnectionResult {
+    public suspend fun testConnection(
+        caller: UserContext,
+        expectedOwner: ResourceOwner,
+        providerId: String,
+    ): TestProviderConnectionResult {
         val catalog = catalog(caller)
         val (record, store) = writes.withLock {
-            catalog.requireProviderLocked(providerId) to catalogManager.storeOrNull(providerId)
+            catalog.requireProviderLocked(providerId, expectedOwner) to catalogManager.storeOrNull(providerId)
         }
         record.owner.requireProviderWriter(caller)
         repository.requireWritableProvider(caller, record)
@@ -527,12 +567,25 @@ public class ProviderManager(
         val removedUsageStores = mutableListOf<CodexAccountUsageStore>()
         writes.withLock {
             childScope.ensureActive()
-            if (rows == loadedRecords.values.toList()) {
+            val previousRecords = loadedRecords.values.toList()
+            if (rows == previousRecords) {
                 return rows
             }
+            val previousRevisionPublished = loadedRecordsRevision == lastPublishedRecordsRevision
             loadedRecords.clear()
             rows.forEach { loadedRecords[it.id] = it }
             loadedRecordsRevision++
+            val reusableEntryIndices = if (previousRevisionPublished && previousRecords.isNotEmpty()) {
+                buildMap(previousRecords.size) {
+                    previousRecords.forEachIndexed { index, oldRecord ->
+                        if (loadedRecords[oldRecord.id] == oldRecord) {
+                            put(oldRecord.id, index)
+                        }
+                    }
+                }
+            } else {
+                emptyMap()
+            }
 
             val targets = rows.associate { record ->
                 record.id to record.toProviderTarget(defaultChatGptBaseUrl, defaultChatGptAccountBaseUrl)
@@ -582,7 +635,7 @@ public class ProviderManager(
             // Synchronize usageStores and model catalogs before publishing provider summaries so
             // downstream readers never observe a newly added provider before its stores exist.
             catalogManager.syncProviders(catalogConfigs)
-            publishCatalogsLocked()
+            publishCatalogsLocked(reusableEntryIndices)
         }
         removedUsageStores.forEach { runCatching { it.close() } }
         return rows

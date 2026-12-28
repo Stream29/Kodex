@@ -2,6 +2,7 @@ package io.github.stream29.kodex.openai.client
 
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.openai.*
+import io.github.stream29.kodex.openai.client.contract.encodeResponsesBody
 import io.github.stream29.kodex.openai.jsoncodec.OpenAiJsonCodec
 import kotlinx.schema.json.AdditionalPropertiesConstraint
 import kotlinx.schema.json.ObjectPropertyDefinition
@@ -21,6 +22,26 @@ private fun encodeTool(tool: ToolSpec): JsonElement =
     json.parseToJsonElement(json.encodeToString<ToolSpec>(tool))
 
 val openAiSubscriptionSerializationTest by testSuite {
+    test("HTTP, WebSocket and routing headers project the same requested tier") {
+        for ((tier, wire, hint) in listOf(
+            Triple(null, null, null),
+            Triple(ServiceTier.Fast, "priority", null),
+            Triple(ServiceTier.Flex, "flex", null),
+            Triple(ServiceTier.Ultrafast, "ultrafast", "model=test-model;tier=ultrafast"),
+        )) {
+            val request = projectResponsesApiRequest(OpenAiModelId("test-model"), emptyList(), serviceTier = tier)
+            val http = request.encodeResponsesBody(OpenAiResponsesProtocol.ChatGptOAuth).decodeToString()
+            for (body in listOf(http, encodeResponsesWsRequestText(request))) {
+                val fields = json.parseToJsonElement(body).jsonObject
+                assertEquals(wire?.let { JsonPrimitive(it) }, fields["service_tier"])
+            }
+            val headers = buildMap<String, String> {
+                applyCodexResponsesHeaders(request) { name, value -> put(name, value) }
+            }
+            assertEquals(hint, headers["x-codex-routing-hint"])
+        }
+    }
+
     test("ResponsesApiRequest encodes explicit wire names, forces stream=true, and omits default optional controls") {
         val minimal = ResponsesApiRequest(
             model = OpenAiModelId("test-model"),

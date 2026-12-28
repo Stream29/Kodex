@@ -342,10 +342,10 @@ public class HistoryScrollEffect(
  * Cache invalidation replaces the generation and releases obsolete children; late reads cannot
  * publish into the new generation. Structural failures publish [AgentHistoryLoadState.Failed];
  * cancellation is not converted into a successful or empty load.
- * With an authoritative cache nonce, destructive replacement is reconciled before navigation
- * for that nonce. Completion of the same external write only reconciles the actual latest
- * cursor, not its older captured end; completion from an obsolete nonce cannot regress the
- * window. Without a nonce, destructive external-write completion still invalidates the local
+ * With an authoritative revert clock, destructive replacement is reconciled before navigation
+ * for that revert clock. Completion of the same external write only reconciles the actual latest
+ * cursor, not its older captured end; completion from an obsolete revert clock cannot regress the
+ * window. Without a revert clock, destructive external-write completion still invalidates the local
  * generation, including a same-cursor rewrite, and withdraws its previous children/effect.
  *
  * The owner calls [close] when this Agent binding is released. Unmounting or changing tabs must

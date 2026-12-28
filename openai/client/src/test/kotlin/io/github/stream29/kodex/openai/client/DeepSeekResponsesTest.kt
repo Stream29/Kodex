@@ -91,11 +91,14 @@ val deepSeekResponsesTest by testSuite {
         assertEquals(expectedTools, wire["tools"])
         assertEquals(JsonPrimitive("auto"), wire["tool_choice"])
         assertEquals(setOf("format"), wire.getValue("text").jsonObject.keys)
+        assertFalse("service_tier" in wire)
+        for (tier in ServiceTier.entries) {
+            assertFailsWith<IllegalArgumentException> { snapshot.copy(serviceTier = tier).encodeResponsesBody(deepSeek) }
+        }
         for (bad in listOf(
             snapshot.copy(store = true),
             snapshot.copy(previousResponseId = "remote"),
             snapshot.copy(include = setOf(ResponseInclude.ReasoningEncryptedContent)),
-            snapshot.copy(serviceTier = ServiceTier.Ultrafast),
             snapshot.copy(text = TextControls(OpenAiVerbosity.High)),
             snapshot.copy(tools = listOf(patchTool.copy(name = "unavailable"))),
             snapshot.copy(toolChoice = ToolChoice.Required),

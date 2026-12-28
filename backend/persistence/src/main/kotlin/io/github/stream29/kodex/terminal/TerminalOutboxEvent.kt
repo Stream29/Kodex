@@ -1,12 +1,12 @@
 package io.github.stream29.kodex.terminal
 
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTerminalExitedEvent
-import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableScriptRunExitedEvent
+import io.github.stream29.kodex.tool.spawnterminal.ScriptRunRef
 import kotlinx.serialization.Serializable
 
 @Serializable
 public data class TerminalOutboxEvent(
-    public val ref: EnvironmentTerminalRef,
+    public val ref: ScriptRunRef,
     public val dispatchTicket: String,
     public val version: Long,
     public val environmentId: String = "",
@@ -15,6 +15,6 @@ public data class TerminalOutboxEvent(
     public val notifyOnExit: Boolean = false,
     public val name: String = "",
     public val command: String = "",
-    public val status: StableTerminalExitedEvent.Status,
+    public val status: StableScriptRunExitedEvent.Status,
     public val exitCode: Int? = null,
 )

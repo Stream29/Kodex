@@ -48,6 +48,9 @@ import io.github.stream29.kodex.identity.TenantId
 import io.github.stream29.kodex.identity.TenantRole
 import io.github.stream29.kodex.identity.UserId
 import io.github.stream29.kodex.identity.validUserId
+import io.github.stream29.kodex.rpc.models.LoginIdentity
+import io.github.stream29.kodex.rpc.models.normalizeDisplayName
+import io.github.stream29.kodex.rpc.models.parseLoginIdentity
 import io.github.stream29.kodex.utils.redis.SharedRedisClient
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
@@ -61,6 +64,7 @@ import io.ktor.server.plugins.callid.callId
 import io.ktor.server.request.httpMethod
 import io.ktor.server.request.path
 import io.ktor.server.request.receive
+import io.ktor.server.request.receiveText
 import io.ktor.server.response.header
 import io.ktor.server.response.respondBytes
 import io.ktor.server.response.respondFile
@@ -79,8 +83,13 @@ import kotlin.time.Instant
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.SerializationException
+import kotlinx.serialization.json.Json
 
 private val routesLogger = KotlinLogging.logger {}
+private val StrictCreateTenantJson: Json = Json(AdminWireJson) {
+    ignoreUnknownKeys = false
+}
 
 internal class AdminBackendDependencies(
     val config: AdminBackendConfig,
@@ -205,12 +214,29 @@ internal fun Application.installAdminRoutes(deps: AdminBackendDependencies) {
 
                 post("/tenants") {
                     val sourceIp = auditSourceIp(call, deps.trustedProxies)
-                    val request = call.receive<AdminCreateTenantRequest>()
-                    if (request.name.isBlank() || '\u0000' in request.name || '\u0000' in request.tenantId.value) {
-                        return@post call.respondInvalid("Tenant ID and non-blank name are required.")
+                    val request = try {
+                        StrictCreateTenantJson.decodeFromString(
+                            AdminCreateTenantRequest.serializer(),
+                            call.receiveText(),
+                        )
+                    } catch (_: SerializationException) {
+                        return@post call.respondInvalid("Invalid create tenant request body.")
+                    } catch (_: IllegalArgumentException) {
+                        return@post call.respondInvalid("Invalid create tenant request body.")
+                    }
+                    if (request.name.isBlank() || '\u0000' in request.name) {
+                        return@post call.respondInvalid("Tenant name must not be blank.")
                     }
                     when (val mode = request.mode) {
                         is AdminCreateTenantMode.DirectOwner -> {
+                            val canonicalUsername = (parseLoginIdentity(mode.username) as? LoginIdentity.Username)?.value
+                                ?: return@post call.respondInvalid(
+                                    "Username must be 1-64 lowercase ASCII characters ([a-z0-9][a-z0-9._-]{0,63}) and not a UUID.",
+                                )
+                            val normalizedDisplay = normalizeDisplayName(mode.displayName)
+                                ?: return@post call.respondInvalid(
+                                    "Display name must not be empty or contain control characters.",
+                                )
                             val password = mode.password.toCharArray()
                             val hash = try {
                                 if (!AdminPasswordHash.isValidNewPassword(password)) {
@@ -231,14 +257,16 @@ internal fun Application.installAdminRoutes(deps: AdminBackendDependencies) {
                                 password.fill('\u0000')
                             }
                             val summary = deps.adminStore.createTenantWithDirectOwner(
-                                tenantId = request.tenantId,
                                 tenantName = request.name,
-                                ownerUserId = mode.userId,
-                                ownerDisplayName = mode.displayName,
+                                ownerUsername = canonicalUsername,
+                                ownerDisplayName = normalizedDisplay,
                                 passwordHash = hash,
                                 sourceIp = sourceIp,
                             )
-                            call.respondNoStore(HttpStatusCode.Created, AdminCreateTenantResponse(summary, ownerUserId = mode.userId))
+                            call.respondNoStore(
+                                HttpStatusCode.Created,
+                                AdminCreateTenantResponse(summary, ownerUserId = summary.ownerUserId),
+                            )
                         }
 
                         is AdminCreateTenantMode.OwnerInvite -> {
@@ -248,7 +276,6 @@ internal fun Application.installAdminRoutes(deps: AdminBackendDependencies) {
                             val inviteId = UUID.randomUUID().toString()
                             val rawToken = randomUrlSafeToken(32)
                             val (summary, invite) = deps.adminStore.createTenantWithOwnerInvite(
-                                tenantId = request.tenantId,
                                 tenantName = request.name,
                                 inviteId = inviteId,
                                 expiresInHours = mode.expiresInHours,
@@ -327,7 +354,11 @@ internal fun Application.installAdminRoutes(deps: AdminBackendDependencies) {
                 // --- User Governance ---
                 get("/users") {
                     val (limit, offset) = call.pageParams()
-                    val tenantId = call.request.queryParameters["tenantId"]?.trim()?.takeIf(String::isNotEmpty)?.let(::TenantId)
+                    val tenantId = when (val parsed = call.optionalTenantIdQuery("tenantId")) {
+                        OptionalQueryId.Absent -> null
+                        is OptionalQueryId.Present -> parsed.value
+                        OptionalQueryId.Invalid -> return@get
+                    }
                     val role = call.request.queryParameters["role"]?.let(::parseTenantRoleOrNull)
                     val status = call.request.queryParameters["status"]?.let(::parseUserStatusOrNull)
                     val query = call.request.queryParameters["q"]
@@ -463,8 +494,16 @@ internal fun Application.installAdminRoutes(deps: AdminBackendDependencies) {
 
                 get("/environments") {
                     val (limit, offset) = call.pageParams()
-                    val tenantId = call.request.queryParameters["tenantId"]?.trim()?.takeIf(String::isNotEmpty)?.let(::TenantId)
-                    val userId = call.request.queryParameters["userId"]?.trim()?.takeIf(String::isNotEmpty)?.takeIf(::validUserId)?.let(::UserId)
+                    val tenantId = when (val parsed = call.optionalTenantIdQuery("tenantId")) {
+                        OptionalQueryId.Absent -> null
+                        is OptionalQueryId.Present -> parsed.value
+                        OptionalQueryId.Invalid -> return@get
+                    }
+                    val userId = when (val parsed = call.optionalUserIdQuery("userId")) {
+                        OptionalQueryId.Absent -> null
+                        is OptionalQueryId.Present -> parsed.value
+                        OptionalQueryId.Invalid -> return@get
+                    }
                     val includeRevoked = call.request.queryParameters["includeRevoked"]?.toBooleanStrictOrNull() ?: true
                     val page = deps.adminStore.listEnvironments(tenantId, userId, includeRevoked, limit, offset)
                     val activeIds = page.items.filter { it.second }.map { it.first.environmentId }
@@ -495,8 +534,16 @@ internal fun Application.installAdminRoutes(deps: AdminBackendDependencies) {
 
                 get("/access/device-tokens") {
                     val (limit, offset) = call.pageParams()
-                    val tenantId = call.request.queryParameters["tenantId"]?.trim()?.takeIf(String::isNotEmpty)?.let(::TenantId)
-                    val userId = call.request.queryParameters["userId"]?.trim()?.takeIf(String::isNotEmpty)?.takeIf(::validUserId)?.let(::UserId)
+                    val tenantId = when (val parsed = call.optionalTenantIdQuery("tenantId")) {
+                        OptionalQueryId.Absent -> null
+                        is OptionalQueryId.Present -> parsed.value
+                        OptionalQueryId.Invalid -> return@get
+                    }
+                    val userId = when (val parsed = call.optionalUserIdQuery("userId")) {
+                        OptionalQueryId.Absent -> null
+                        is OptionalQueryId.Present -> parsed.value
+                        OptionalQueryId.Invalid -> return@get
+                    }
                     val envId = call.request.queryParameters["environmentId"]?.trim()?.takeIf(String::isNotEmpty)?.let(::EnvironmentId)
                     val role = call.request.queryParameters["role"]?.let(::parseTokenRoleOrNull)
                     val includeRevoked = call.request.queryParameters["includeRevoked"]?.toBooleanStrictOrNull() ?: true
@@ -520,8 +567,16 @@ internal fun Application.installAdminRoutes(deps: AdminBackendDependencies) {
 
                 get("/access/browser-sessions") {
                     val (limit, offset) = call.pageParams()
-                    val tenantId = call.request.queryParameters["tenantId"]?.trim()?.takeIf(String::isNotEmpty)?.let(::TenantId)
-                    val userId = call.request.queryParameters["userId"]?.trim()?.takeIf(String::isNotEmpty)?.takeIf(::validUserId)?.let(::UserId)
+                    val tenantId = when (val parsed = call.optionalTenantIdQuery("tenantId")) {
+                        OptionalQueryId.Absent -> null
+                        is OptionalQueryId.Present -> parsed.value
+                        OptionalQueryId.Invalid -> return@get
+                    }
+                    val userId = when (val parsed = call.optionalUserIdQuery("userId")) {
+                        OptionalQueryId.Absent -> null
+                        is OptionalQueryId.Present -> parsed.value
+                        OptionalQueryId.Invalid -> return@get
+                    }
                     val includeRevoked = call.request.queryParameters["includeRevoked"]?.toBooleanStrictOrNull() ?: false
                     call.respondNoStore(HttpStatusCode.OK, deps.adminStore.listBrowserSessions(tenantId, userId, includeRevoked, limit, offset))
                 }
@@ -718,13 +773,43 @@ private fun ApplicationCall.pageParams(): Pair<Int, Int> {
     return limit to offset
 }
 
+private sealed interface OptionalQueryId<out T> {
+    data object Absent : OptionalQueryId<Nothing>
+    data class Present<T>(val value: T) : OptionalQueryId<T>
+    data object Invalid : OptionalQueryId<Nothing>
+}
+
+private suspend fun ApplicationCall.optionalTenantIdQuery(param: String): OptionalQueryId<TenantId> {
+    val raw = request.queryParameters[param] ?: return OptionalQueryId.Absent
+    if (raw.isEmpty()) return OptionalQueryId.Absent
+    return runCatching { TenantId(raw) }.fold(
+        onSuccess = { OptionalQueryId.Present(it) },
+        onFailure = {
+            respondInvalid("Invalid $param.")
+            OptionalQueryId.Invalid
+        },
+    )
+}
+
+private suspend fun ApplicationCall.optionalUserIdQuery(param: String): OptionalQueryId<UserId> {
+    val raw = request.queryParameters[param] ?: return OptionalQueryId.Absent
+    if (raw.isEmpty()) return OptionalQueryId.Absent
+    if (!validUserId(raw)) {
+        respondInvalid("Invalid $param.")
+        return OptionalQueryId.Invalid
+    }
+    return OptionalQueryId.Present(UserId(raw))
+}
+
 private suspend fun ApplicationCall.requireTenantId(param: String): TenantId? {
-    val raw = parameters[param]?.trim()
-    if (raw.isNullOrBlank() || '\u0000' in raw) {
+    val raw = parameters[param] ?: run {
         respondInvalid("Invalid $param.")
         return null
     }
-    return TenantId(raw)
+    return runCatching { TenantId(raw) }.getOrElse {
+        respondInvalid("Invalid $param.")
+        null
+    }
 }
 
 private suspend fun ApplicationCall.requireUserId(param: String): UserId? {

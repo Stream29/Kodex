@@ -2,14 +2,15 @@ package io.github.stream29.kodex.cli.server.contract
 
 import io.github.stream29.kodex.cli.usage.contract.CliCommandId
 import io.github.stream29.kodex.cli.usage.contract.CliNamespace
-import io.github.stream29.kodex.cli.usage.contract.cliTopLevelNamespaces
+import io.github.stream29.kodex.cli.usage.contract.cliReservedTopLevelNames
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CommitType
+import io.github.stream29.kodex.identity.ResourceScope
 import kotlin.time.Duration
 
 /** Pure remote CLI syntax owned by the cloud backend. Each parse uses a fresh command tree. */
 public object CliContract {
-    public val reservedTopLevelNames: Set<String> = cliTopLevelNamespaces.keys
+    public val reservedTopLevelNames: Set<String> = cliReservedTopLevelNames
     public val staticCommands: List<CliCommandSummary> = staticCommandSummaries
 
     /**
@@ -65,18 +66,19 @@ internal sealed interface ParsedStaticArgs {
         val to: Long?,
         val first: Int?,
         val last: Int?,
-        val expectedEpoch: Long?,
     ) : ParsedStaticArgs
     data class Name(val value: String) : ParsedStaticArgs
     data class Resume(val value: Boolean) : ParsedStaticArgs
+    data class ConfigSet(
+        val resume: Boolean,
+        val acpOverrides: List<Pair<String, String>>,
+    ) : ParsedStaticArgs
     data class AgentRevert(
         val resume: Boolean,
         val untilExclusive: Long,
-        val expectedEpoch: Long,
     ) : ParsedStaticArgs
     data class Ask(
         val address: CliAskAddress,
-        val expectedRevertClock: Long? = null,
     ) : ParsedStaticArgs
     data class EventAwait(val timeout: Duration?) : ParsedStaticArgs
     data class Image(
@@ -93,6 +95,7 @@ internal sealed interface ParsedStaticArgs {
         val maxOutputTokens: UInt?,
         val ttlSeconds: Long?,
     ) : ParsedStaticArgs
+    data class TargetScope(val value: ResourceScope) : ParsedStaticArgs
 }
 
 public class CliArguments internal constructor(

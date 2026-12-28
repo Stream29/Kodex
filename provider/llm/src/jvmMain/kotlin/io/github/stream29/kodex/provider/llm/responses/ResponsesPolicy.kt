@@ -14,8 +14,8 @@ internal val OpenAiResponsesProtocol.policy: ResponsesPolicy
 internal interface ResponsesPolicy {
     val nativeCompaction: Boolean
     fun supports(runner: AgentRunnerSettings.Responses, tools: List<ToolSpec>): Boolean
-    fun project(commits: List<AgentCommit>, model: OpenAiModelId, agentId: AgentId?, epoch: Long): List<ResponseItem.HistoryItem>
-    fun estimateSuffix(prepared: List<AgentCommit>, agentId: AgentId?, epoch: Long): Long
+    fun project(commits: List<AgentCommit>, model: OpenAiModelId, agentId: AgentId?, revertClock: Long): List<ResponseItem.HistoryItem>
+    fun estimateSuffix(prepared: List<AgentCommit>, agentId: AgentId?, revertClock: Long): Long
     fun canReplayPruned(candidate: CompactionPoint.Pruned, model: OpenAiModelId): Boolean
     fun output(item: ResponseItem.HistoryItem, index: Int, tools: List<ToolSpec>): ResponseItem.HistoryItem
 }

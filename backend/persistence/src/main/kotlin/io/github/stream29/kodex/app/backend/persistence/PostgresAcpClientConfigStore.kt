@@ -8,7 +8,10 @@ import io.github.stream29.kodex.scheduler.postgres.hintCatalogAfterCommit
 import io.github.stream29.kodex.acp.backend.AcpClientConfigConflict
 import io.github.stream29.kodex.acp.backend.AcpClientConfigStore
 import io.github.stream29.kodex.acp.backend.AcpClientScopeTransferResult
+import io.github.stream29.kodex.acp.backend.AcpLaunchKey
 import io.github.stream29.kodex.acp.backend.acpEnvironmentChangeConflict
+import io.github.stream29.kodex.acp.backend.launchKey
+import io.github.stream29.kodex.acp.backend.validateAcpClientDefaults
 import io.github.stream29.kodex.acp.contract.AcpClientConfig
 import io.github.stream29.kodex.acp.contract.AcpConfigOption
 import io.github.stream29.kodex.acp.contract.AcpContractJson
@@ -96,47 +99,24 @@ public class PostgresAcpClientConfigStore(
     ): AcpClientConfig = try {
         require(name.isNotBlank()) { "ACP client name must not be blank." }
         val resolvedId = clientConfigIdOrNew(id)
+        val trimmedName = name.trim()
+        val nextLaunchKey = AcpLaunchKey(environmentId, command, args)
+        val argsJson = AcpContractJson.encodeToString(stringListSerializer, args)
+        val defaultsJson = AcpContractJson.encodeToString(stringMapSerializer, defaults)
         database.suspendTransaction {
             requireResourceWrite(caller, owner)
             requireEnvironmentBinding(owner, environmentId)
             val conn = connection.connection as Connection
-            val saved = conn.prepareStatement(
-                """
-                INSERT INTO acp_client_configs(config_id, name, environment_id, command, args_json, defaults_json, updated_at,
-                                               owner_kind, tenant_id, user_id)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT (config_id) DO UPDATE
-                SET name = EXCLUDED.name,
-                    command = EXCLUDED.command,
-                    args_json = EXCLUDED.args_json,
-                    defaults_json = EXCLUDED.defaults_json,
-                    cached_config_options_json = CASE
-                        WHEN acp_client_configs.command = EXCLUDED.command
-                         AND acp_client_configs.args_json::jsonb = EXCLUDED.args_json::jsonb
-                        THEN acp_client_configs.cached_config_options_json ELSE '[]' END,
-                    updated_at = EXCLUDED.updated_at
-                WHERE acp_client_configs.environment_id = EXCLUDED.environment_id
-                  AND acp_client_configs.owner_kind = EXCLUDED.owner_kind
-                  AND acp_client_configs.tenant_id = EXCLUDED.tenant_id
-                  AND acp_client_configs.user_id IS NOT DISTINCT FROM EXCLUDED.user_id
-                RETURNING *
-                """.trimIndent(),
-            ).use { ps ->
-                ps.setString(1, resolvedId)
-                ps.setString(2, name.trim())
-                ps.setString(3, environmentId)
-                ps.setString(4, command)
-                ps.setString(5, AcpContractJson.encodeToString(stringListSerializer, args))
-                ps.setString(6, AcpContractJson.encodeToString(stringMapSerializer, defaults))
-                ps.setTimestamp(7, Timestamp(Clock.System.now().toEpochMilliseconds()))
-                ps.bindOwner(8, owner)
-                ps.executeQuery().use { rs ->
-                    if (!rs.next()) {
-                        throw acpEnvironmentChangeConflict(resolvedId)
-                    }
-                    readClientConfig(rs)
-                }
-            }
+            val saved = saveClientConfigLocked(
+                conn = conn,
+                owner = owner,
+                resolvedId = resolvedId,
+                trimmedName = trimmedName,
+                nextLaunchKey = nextLaunchKey,
+                argsJson = argsJson,
+                defaults = defaults,
+                defaultsJson = defaultsJson,
+            )
             hintAfterCommit(ConfigHint.Acp)
             hintCatalogAfterCommit(CatalogHintKeys.acpConfig(saved.id))
             saved
@@ -144,6 +124,85 @@ public class PostgresAcpClientConfigStore(
     } catch (failure: PostgresFailure) {
         if (failure.kind != PostgresErrorKind.UniqueViolation) throw failure
         throw AcpClientConfigConflict("ACP client name is already in use.")
+    }
+
+    private fun saveClientConfigLocked(
+        conn: Connection,
+        owner: ResourceOwner,
+        resolvedId: String,
+        trimmedName: String,
+        nextLaunchKey: AcpLaunchKey,
+        argsJson: String,
+        defaults: Map<String, String>,
+        defaultsJson: String,
+    ): AcpClientConfig {
+        repeat(2) {
+            val existing = conn.prepareStatement(
+                "SELECT * FROM acp_client_configs WHERE config_id = ? FOR UPDATE",
+            ).use { ps ->
+                ps.setString(1, resolvedId)
+                ps.executeQuery().use { rs -> if (rs.next()) readClientConfig(rs) else null }
+            }
+            if (existing != null) {
+                if (existing.owner != owner) {
+                    throw AcpClientConfigConflict("ACP client '$resolvedId' cannot be modified in this scope.")
+                }
+                if (existing.environmentId != nextLaunchKey.environmentId) {
+                    throw acpEnvironmentChangeConflict(resolvedId)
+                }
+                validateAcpClientDefaults(existing, nextLaunchKey, defaults)
+                val keepCache = existing.launchKey() == nextLaunchKey
+                return conn.prepareStatement(
+                    """
+                    UPDATE acp_client_configs
+                    SET name = ?,
+                        command = ?,
+                        args_json = ?,
+                        defaults_json = ?,
+                        cached_config_options_json = CASE WHEN ? THEN cached_config_options_json ELSE '[]' END,
+                        updated_at = ?
+                    WHERE config_id = ? AND environment_id = ? AND $OwnedConfig
+                    RETURNING *
+                    """.trimIndent(),
+                ).use { ps ->
+                    ps.setString(1, trimmedName)
+                    ps.setString(2, nextLaunchKey.command)
+                    ps.setString(3, argsJson)
+                    ps.setString(4, defaultsJson)
+                    ps.setBoolean(5, keepCache)
+                    ps.setTimestamp(6, Timestamp(Clock.System.now().toEpochMilliseconds()))
+                    ps.setString(7, resolvedId)
+                    ps.setString(8, nextLaunchKey.environmentId)
+                    ps.bindOwner(9, owner)
+                    ps.executeQuery().use { rs ->
+                        check(rs.next()) { "Locked ACP client '$resolvedId' changed before update." }
+                        readClientConfig(rs)
+                    }
+                }
+            }
+            validateAcpClientDefaults(existing = null, nextLaunchKey = nextLaunchKey, defaults = defaults)
+            val inserted = conn.prepareStatement(
+                """
+                INSERT INTO acp_client_configs(config_id, name, environment_id, command, args_json, defaults_json, updated_at,
+                                               owner_kind, tenant_id, user_id)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT (config_id) DO NOTHING
+                RETURNING *
+                """.trimIndent(),
+            ).use { ps ->
+                ps.setString(1, resolvedId)
+                ps.setString(2, trimmedName)
+                ps.setString(3, nextLaunchKey.environmentId)
+                ps.setString(4, nextLaunchKey.command)
+                ps.setString(5, argsJson)
+                ps.setString(6, defaultsJson)
+                ps.setTimestamp(7, Timestamp(Clock.System.now().toEpochMilliseconds()))
+                ps.bindOwner(8, owner)
+                ps.executeQuery().use { rs -> if (rs.next()) readClientConfig(rs) else null }
+            }
+            if (inserted != null) return inserted
+        }
+        throw AcpClientConfigConflict("ACP client '$resolvedId' changed concurrently.")
     }
 
     override suspend fun deleteClientConfig(caller: UserContext, owner: ResourceOwner, id: String): Boolean = database.suspendTransaction {
@@ -230,6 +289,7 @@ public class PostgresAcpClientConfigStore(
             check(updated == 1)
             hintAfterCommit(ConfigHint.Acp)
             hintCatalogAfterCommit(CatalogHintKeys.acpConfig(id))
+            hintCatalogAfterCommit(CatalogHintKeys.acpScope(caller.tenantId))
             AcpClientScopeTransferResult.Transferred(nextOwner, changed = true)
         }
     } catch (failure: PostgresFailure) {

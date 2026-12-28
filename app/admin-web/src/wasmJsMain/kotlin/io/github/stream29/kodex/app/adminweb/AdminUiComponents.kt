@@ -40,6 +40,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.github.stream29.kodex.admin.contract.AdminIssuedInvitation
 import io.github.stream29.kodex.app.ui.browser.browserMonospaceFontFamily
+import io.github.stream29.kodex.identity.TenantId
+import io.github.stream29.kodex.identity.UserId
 import kotlin.time.Instant
 import kotlinx.coroutines.launch
 
@@ -401,4 +403,16 @@ internal fun formatInstantShort(instant: Instant?): String {
     return instant.toString().replace('T', ' ').substringBefore('.').removeSuffix("Z").let {
         if (instant.toString().endsWith("Z")) "$it UTC" else it
     }
+}
+
+internal fun parseOptionalTenantIdInput(raw: String): Result<TenantId?> {
+    val value = raw.trim()
+    if (value.isEmpty()) return Result.success(null)
+    return runCatching { TenantId(value) }
+}
+
+internal fun parseOptionalUserIdInput(raw: String): Result<UserId?> {
+    val value = raw.trim()
+    if (value.isEmpty()) return Result.success(null)
+    return runCatching { UserId(value) }
 }

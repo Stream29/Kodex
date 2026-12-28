@@ -47,6 +47,7 @@ public data class CloudBackendServerConfig(
     public val workerProbeHost: String = DefaultWorkerProbeHost,
     public val workerProbePort: Int = DefaultWorkerProbePort,
     public val turnDrainTimeoutMs: Long = DefaultTurnDrainTimeoutMs,
+    public val smtpConfigPath: String? = null,
 ) {
     init {
         if (role != CloudBackendRole.All) {
@@ -72,6 +73,14 @@ public data class CloudBackendServerConfig(
             require(ingressClientCertificatePath.isNotBlank()) { "KODEX_INGRESS_CERT must not be blank." }
             require(host == "127.0.0.1" && tls != null && !insecureHttp) {
                 "KODEX_INGRESS_CERT requires HTTPS on 127.0.0.1 with --tls-cert and --tls-key, without --insecure-http."
+            }
+        }
+        if (role.runsApi && smtpConfigPath != null) {
+            require(
+                smtpConfigPath.isNotBlank() &&
+                    smtpConfigPath.none { it <= '\u001F' || it == '\u007F' || it in '\u0080'..'\u009F' },
+            ) {
+                "--smtp-config / KODEX_SMTP_CONFIG must not be blank or contain control characters."
             }
         }
         require(sseMaxPerCredential > 0 && sseMaxPerCredential <= sseMaxPerInstance) {

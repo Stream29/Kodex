@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.rpc.models
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent
 import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
@@ -16,31 +17,31 @@ public typealias AgentTurnError = io.github.stream29.kodex.agentturn.contract.Ag
  * The caller supplies one stable command ID per intent from admission through reconciliation.
  * The same agent and ID with the same operation and semantic payload returns the same admission
  * without re-execution; reuse with a different payload conflicts. Invocation fencing is separate
- * from deduplication. A null target epoch explicitly means no timeline precondition.
+ * from deduplication. A null target revert clock explicitly means no timeline precondition.
  */
 public object TurnControlRequests {
     @Serializable
     public data class Submit(
         public val commandId: String,
         public val content: List<ContentItem>,
-        public val targetEpoch: RevertClock? = null,
+        public val targetRevertClock: RevertClock? = null,
         public val expectedInvocationId: String? = null,
     )
 
     @Serializable
-    public data class AtEpoch(public val commandId: String, public val targetEpoch: RevertClock?)
+    public data class AtRevertClock(public val commandId: String, public val targetRevertClock: RevertClock?)
 
     @Serializable
     public data class Compact(
         public val commandId: String,
-        public val targetEpoch: RevertClock?,
+        public val targetRevertClock: RevertClock?,
         public val resume: Boolean,
     )
 
     @Serializable
     public data class SwitchLlm(
         public val commandId: String,
-        public val targetEpoch: RevertClock?,
+        public val targetRevertClock: RevertClock?,
         public val intent: ExecutionConfigurationIntent,
         public val resume: Boolean,
     )
@@ -48,7 +49,7 @@ public object TurnControlRequests {
     @Serializable
     public data class RevertTo(
         public val commandId: String,
-        public val targetEpoch: RevertClock,
+        public val targetRevertClock: RevertClock,
         /** First commit index excluded from the resulting history. */
         public val untilExclusive: Long,
         public val resume: Boolean,
@@ -57,22 +58,22 @@ public object TurnControlRequests {
 
 /**
  * Target identity supplied to Stop:
- * - Active turn: `expectedLeaseId != null`, `epoch == null`, `pendingSnapshotIndex == null`
- * - Parked AwaitPending: `expectedLeaseId == null`, `epoch != null`, `pendingSnapshotIndex > 0L`
+ * - Active turn: `expectedLeaseId != null`, `revertClock == null`, `pendingSnapshotIndex == null`
+ * - Parked AwaitPending: `expectedLeaseId == null`, `revertClock != null`, `pendingSnapshotIndex > 0L`
  * - Legacy idle observation: all fields `null` (never auto-converted to parked Stop)
  */
 @Serializable
 public data class AgentControlStopRequest(
     public val expectedLeaseId: TurnLeaseId? = null,
-    public val epoch: RevertClock? = null,
+    public val revertClock: RevertClock? = null,
     public val pendingSnapshotIndex: Long? = null,
 ) {
     init {
-        require((epoch == null) == (pendingSnapshotIndex == null)) {
-            "Parked Stop target requires both epoch and pendingSnapshotIndex."
+        require((revertClock == null) == (pendingSnapshotIndex == null)) {
+            "Parked Stop target requires both revertClock and pendingSnapshotIndex."
         }
-        require(expectedLeaseId == null || epoch == null) {
-            "Stop request cannot specify both expectedLeaseId and parked target (epoch, pendingSnapshotIndex)."
+        require(expectedLeaseId == null || revertClock == null) {
+            "Stop request cannot specify both expectedLeaseId and parked target (revertClock, pendingSnapshotIndex)."
         }
         if (pendingSnapshotIndex != null) {
             require(pendingSnapshotIndex > 0L) {
@@ -100,3 +101,32 @@ public enum class AgentControlStopResult {
     TargetChanged,
     NoActiveWork,
 }
+
+/** Read-only query for the durable outcome of a `switchLlm` command under one timeline generation. */
+@Serializable
+public data class SwitchResultQuery(
+    public val commandId: String,
+    public val revertClock: RevertClock,
+)
+
+/** Outcome classification returned by the read-only `switchLlm` result query (`A70`). */
+@Serializable
+public enum class SwitchResultStatus {
+    Unknown,
+    Applied,
+    Unchanged,
+    Rejected,
+}
+
+/** Public wire projection of a `switchLlm` outcome without internal diagnostic evidence. */
+@Serializable
+public data class SwitchResult(
+    public val commandId: String,
+    public val revertClock: RevertClock,
+    public val status: SwitchResultStatus,
+    public val settingsIndex: Long? = null,
+    public val settings: KodexAgentSettings? = null,
+    public val compacted: Boolean = false,
+    public val blocked: Boolean = false,
+    public val rejectionCode: String? = null,
+)

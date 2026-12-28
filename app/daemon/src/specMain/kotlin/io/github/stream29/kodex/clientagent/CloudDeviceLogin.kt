@@ -19,6 +19,7 @@ public class CloudDeviceLoginChallenge internal constructor(
     public val userCode: String,
     public val verificationUri: String,
     internal val backendUrl: String,
+    internal val protocolVersion: String,
     internal val target: CloudDeviceLoginTarget,
     internal val pollingCode: String,
     internal val pollIntervalSeconds: Int,
@@ -29,17 +30,19 @@ public class CloudDeviceLoginChallenge internal constructor(
 public expect suspend fun requestCloudDeviceLogin(
     backendUrl: String,
     target: CloudDeviceLoginTarget,
+    protocolVersion: String,
     allowInsecureLoopback: Boolean = false,
 ): CloudDeviceLoginChallenge
 
 /** Waits for approval respecting the backend's polling cadence; returns the device token once. */
 public expect suspend fun awaitCloudDeviceLogin(challenge: CloudDeviceLoginChallenge): String
 
-/** Exchanges a user ID and password for a token of the requested role and environment. */
+/** Exchanges a username or email login and password for a token of the requested role and environment. */
 public expect suspend fun loginCloudDeviceWithPassword(
     backendUrl: String,
-    userId: String,
+    login: String,
     password: String,
     target: CloudDeviceLoginTarget,
+    protocolVersion: String,
     allowInsecureLoopback: Boolean = false,
 ): String

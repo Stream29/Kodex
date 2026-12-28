@@ -6,6 +6,7 @@ import io.github.stream29.kodex.auth.CloudPasskeyRecord
 import io.github.stream29.kodex.auth.PasskeyChallenge
 import io.github.stream29.kodex.auth.PasskeyInfo
 import io.github.stream29.kodex.auth.PasskeyStore
+import io.github.stream29.kodex.auth.PasskeyUserIdentity
 import io.github.stream29.kodex.identity.UserId
 import java.sql.Connection
 import kotlin.time.Clock
@@ -46,6 +47,19 @@ public class PostgresPasskeyStore(private val database: PostgresDatabase, privat
 
     override fun delete(userId: UserId, id: String): Boolean = database.transaction {
         AuthPasskeys.deleteWhere { (credentialId eq id) and (AuthPasskeys.userId eq userId.value) } == 1
+    }
+
+    override fun userIdentity(transaction: AuthTransaction): PasskeyUserIdentity? = with(transaction.jdbc) {
+        (connection.connection as Connection).prepareStatement(
+            "SELECT username, display_name FROM users WHERE user_id = ? AND tenant_id = ? AND deleting_at IS NULL",
+        ).use {
+            it.setString(1, transaction.user.userId.value)
+            it.setString(2, transaction.user.tenantId.value)
+            it.executeQuery().use { row ->
+                if (!row.next()) return@with null
+                PasskeyUserIdentity(row.getString(1), row.getString(2))
+            }
+        }
     }
 
     override fun insert(
@@ -125,7 +139,7 @@ public class PostgresPasskeyStore(private val database: PostgresDatabase, privat
                 try {
                     WireJson.decodeFromString<PasskeyChallenge>(row.getString(1))
                 } catch (_: SerializationException) {
-                    null // A registration challenge created before migration is not a v22 authorization.
+                    null // A registration challenge created before migration is not a current authorization.
                 }
             }
         }

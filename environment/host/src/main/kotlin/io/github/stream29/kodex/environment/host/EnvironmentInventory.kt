@@ -12,7 +12,9 @@ import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentEnrollmentRedeemRequest
 import io.github.stream29.kodex.env.protocol.EnvironmentEnrollmentRedeemResponse
 import io.github.stream29.kodex.env.protocol.EnvironmentId
+import io.github.stream29.kodex.env.protocol.EnvironmentNameMatch
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
+import io.github.stream29.kodex.env.protocol.matchEnvironmentName
 import io.github.stream29.kodex.env.protocol.normalizeOptionalEnvironmentDisplayName
 import io.github.stream29.kodex.identity.ResourceOwner
 import io.github.stream29.kodex.identity.ResourceScope
@@ -114,10 +116,29 @@ public class EnvironmentInventory internal constructor(
         _environments.value.firstOrNull { it.environmentId == environmentId }?.forCaller(caller)
             ?.withOwner(owners.current(environmentId))
 
+    private suspend fun bindEnvironmentRecord(
+        caller: UserContext,
+        environmentId: EnvironmentId,
+    ): PersistedEnvironmentRecord? =
+        withContext(store.ioDispatcher) { store.bindEnvironment(caller, environmentId) }
+
+    public suspend fun canBindEnvironment(caller: UserContext, environmentId: EnvironmentId): Boolean =
+        bindEnvironmentRecord(caller, environmentId)?.owner.isVisibleEnvironmentOwner(caller)
+
     public suspend fun bindEnvironment(caller: UserContext, environmentId: EnvironmentId): EnvironmentDescriptor? {
-        val record = withContext(store.ioDispatcher) { store.bindEnvironment(caller, environmentId) } ?: return null
+        val record = bindEnvironmentRecord(caller, environmentId) ?: return null
         return record.descriptor().forCaller(caller)?.withOwner(owners.current(environmentId))
     }
+
+    /**
+     * Matches a managed environment name against committed visible records for locating its ID only.
+     * The matched descriptor does not reflect live online status or connection generation;
+     * rename receipts still report post-write state.
+     */
+    public suspend fun matchManagedEnvironment(caller: UserContext, name: String): EnvironmentNameMatch =
+        withContext(store.ioDispatcher) { store.listVisibleEnvironments(caller) }
+            .mapNotNull { it.descriptor().forCaller(caller) }
+            .matchEnvironmentName(name)
 
     private suspend fun projectOwners(inventory: List<EnvironmentDescriptor>): List<EnvironmentDescriptor> {
         val activeIds = inventory.mapNotNull { descriptor ->
@@ -172,10 +193,14 @@ public class EnvironmentInventory internal constructor(
         }
     }
 
-    public suspend fun revoke(caller: UserContext, environmentId: EnvironmentId): Boolean {
+    public suspend fun revoke(
+        caller: UserContext,
+        expectedOwner: ResourceOwner,
+        environmentId: EnvironmentId,
+    ): Boolean {
         val (revokedInDb, revokedIds) = channel.admissionLockFor(environmentId).withLock {
             withContext(store.ioDispatcher) {
-                channel.onRevoked.revoke(caller, environmentId)
+                channel.onRevoked.revoke(caller, expectedOwner, environmentId)
             }
         }
         if (!revokedInDb) return false
@@ -193,11 +218,16 @@ public class EnvironmentInventory internal constructor(
         return true
     }
 
-    public suspend fun rename(caller: UserContext, environmentId: EnvironmentId, displayName: String): EnvironmentDescriptor? {
+    public suspend fun rename(
+        caller: UserContext,
+        expectedOwner: ResourceOwner,
+        environmentId: EnvironmentId,
+        displayName: String,
+    ): EnvironmentDescriptor? {
         val name = requireNotNull(normalizeOptionalEnvironmentDisplayName(displayName))
         return channel.admissionLockFor(environmentId).withLock {
             val matched = withContext(store.ioDispatcher) {
-                store.renameEnvironment(caller, environmentId, name)
+                store.renameEnvironment(caller, expectedOwner, environmentId, name)
             }
             if (!matched) return@withLock null
             owners.signal(owners.changes)
@@ -211,20 +241,21 @@ public class EnvironmentInventory internal constructor(
         environmentId: EnvironmentId,
         targetScope: ResourceScope,
     ): EnvironmentScopeTransferResult {
-        val result = channel.admissionLockFor(environmentId).withLock {
-            withContext(store.ioDispatcher) {
+        val (result, active) = channel.admissionLockFor(environmentId).withLock {
+            val transfer = withContext(store.ioDispatcher) {
                 store.transferEnvironmentScope(caller, environmentId, targetScope)
             }
-        }
-        if (result is EnvironmentScopeTransferResult.Transferred && result.changed) {
-            val active = channel.liveSession(environmentId)
-            if (active != null && active.envOwner != result.owner) {
-                channel.detachSession(active, DisconnectReason.SocketClosed)
+            if (transfer !is EnvironmentScopeTransferResult.Transferred || !transfer.changed) {
+                return transfer
             }
-            owners.signal(owners.takeover(environmentId))
-            owners.signal(owners.changes)
-            refreshEnvironments()
+            transfer to channel.liveSession(environmentId)
         }
+        if (active != null && active.envOwner != result.owner) {
+            channel.detachSession(active, DisconnectReason.SocketClosed)
+        }
+        owners.signal(owners.takeover(environmentId))
+        owners.signal(owners.changes)
+        refreshEnvironments()
         return result
     }
 
@@ -333,8 +364,12 @@ public class EnvironmentInventory internal constructor(
     }
 }
 
+private fun ResourceOwner?.isVisibleEnvironmentOwner(caller: UserContext): Boolean {
+    val resource = this ?: return false
+    return resource != ResourceOwner.Platform && resource.isVisibleTo(caller)
+}
+
 internal fun EnvironmentDescriptor.forCaller(caller: UserContext): EnvironmentDescriptor? {
-    val resource = owner ?: return null
-    if (resource == ResourceOwner.Platform || !resource.isVisibleTo(caller)) return null
+    val resource = owner?.takeIf { it.isVisibleEnvironmentOwner(caller) } ?: return null
     return if (resource.canWriteBy(caller)) this else copy(hostname = "", readOnly = true)
 }

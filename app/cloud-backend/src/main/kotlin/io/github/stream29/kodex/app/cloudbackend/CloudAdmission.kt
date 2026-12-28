@@ -39,11 +39,27 @@ internal class CloudAdmission(private val scope: CoroutineScope, private val che
         return block()
     }
 
-    suspend fun <T> run(cancelWithCaller: Boolean = false, block: suspend () -> T): T {
-        currentCoroutineContext().ensureActive()
-        ensureOperationAdmission()
+    suspend fun <T> run(cancelWithCaller: Boolean = false, block: suspend () -> T): T =
+        runWithContext(cancelWithCaller, includeUser = true, block)
+
+    /** Host-managed execution for anonymous routes (e.g. invitation flows) without reading [currentUser]. */
+    suspend fun <T> runAnonymous(cancelWithCaller: Boolean = false, block: suspend () -> T): T =
+        runWithContext(cancelWithCaller, includeUser = false, block)
+
+    private suspend fun <T> runWithContext(
+        cancelWithCaller: Boolean,
+        includeUser: Boolean,
+        block: suspend () -> T,
+    ): T {
         val callerContext = currentCoroutineContext()
-        val agentCaller = callerContext[AuthenticatedAgentCaller] ?: EmptyCoroutineContext
+        callerContext.ensureActive()
+        ensureOperationAdmission()
+        val principalContext = if (includeUser) {
+            val agentCaller = callerContext[AuthenticatedAgentCaller] ?: EmptyCoroutineContext
+            userContextElement(currentUser()) + agentCaller
+        } else {
+            EmptyCoroutineContext
+        }
         val otelContext = Context.current()
         val otelElement = if (otelContext !== Context.root()) otelContext.asContextElement() else EmptyCoroutineContext
         val diagContext = callerContext[PostgresDiagnosticContext] ?: PostgresDiagnosticContext.create()
@@ -55,7 +71,7 @@ internal class CloudAdmission(private val scope: CoroutineScope, private val che
         val operationOutcome = AtomicReference("not_started")
 
         val operation = operations.async(
-            userContextElement(currentUser()) + agentCaller + otelElement + diagContext,
+            principalContext + otelElement + diagContext,
         ) {
             val startedAt = TimeSource.Monotonic.markNow()
             dispatchWaitMs.set(launchedAt.elapsedNow().inWholeMilliseconds)

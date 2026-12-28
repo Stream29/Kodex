@@ -1,6 +1,8 @@
 package io.github.stream29.kodex.provider
 
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
+import io.github.stream29.kodex.agentstate.contract.GeminiExecutionTarget
+import io.github.stream29.kodex.agentstate.contract.ProviderExecutionTarget
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmConfig
 import io.github.stream29.kodex.app.settings.contract.ProviderCapability
 import io.github.stream29.kodex.app.settings.contract.ProviderProtocol
 import io.github.stream29.kodex.openai.ModelCatalogRowSource
@@ -108,9 +110,21 @@ public suspend fun OpenAiClient.generateImageForCli(
 public class AgentProviderFailed(message: String) : IllegalStateException(message)
 public class AgentImageInputUnsupported(message: String) : IllegalArgumentException(message)
 
-public data class SessionTitleTarget(
-    public val target: ProviderTarget,
-    public val selection: AgentProviderSelection.Responses,
-    public val catalogIdentity: Any? = null,
-    public val rowSource: io.github.stream29.kodex.openai.ModelCatalogRowSource? = null,
-)
+public sealed interface SessionTitleExecutionTarget {
+    public class Responses(public val target: ProviderExecutionTarget) : SessionTitleExecutionTarget {
+        override fun toString(): String = "SessionTitleExecutionTarget.Responses(providerId=${target.providerId})"
+    }
+
+    public class Gemini(public val target: GeminiExecutionTarget) : SessionTitleExecutionTarget {
+        override fun toString(): String = "SessionTitleExecutionTarget.Gemini(providerId=${target.providerId})"
+    }
+}
+
+public class SessionTitleTarget(
+    public val config: LlmConfig.Structured,
+    public val executionTarget: SessionTitleExecutionTarget,
+    public val catalogIdentity: Any,
+    public val rowSource: ModelCatalogRowSource,
+) {
+    override fun toString(): String = "SessionTitleTarget(config=$config, rowSource=$rowSource)"
+}

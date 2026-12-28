@@ -5,22 +5,20 @@ package io.github.stream29.kodex.frontend.component.application.viewmodel.newses
 import io.github.stream29.kodex.acp.contract.AcpClientConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmConfig
 import io.github.stream29.kodex.app.runtimeconfiguration.*
 import io.github.stream29.kodex.app.session.contract.*
 import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.*
 import io.github.stream29.kodex.frontend.component.session.contract.*
 import io.github.stream29.kodex.app.settings.contract.ExecutionUnavailableReason
 import io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry
-import io.github.stream29.kodex.app.settings.contract.chooseResponses
+import io.github.stream29.kodex.app.settings.contract.accepts
 import io.github.stream29.kodex.app.settings.contract.llmProviderFor
-import io.github.stream29.kodex.app.settings.contract.chooseGemini
 import io.github.stream29.kodex.app.settings.contract.responsesProviderFor
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
+import io.github.stream29.kodex.env.protocol.UnknownEnvironmentLabel
 import io.github.stream29.kodex.env.protocol.daemonRegistrationCommand
-import io.github.stream29.kodex.openai.*
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
 
@@ -68,7 +66,8 @@ private class DefaultNewSessionViewModel(
         val args: List<String>,
     ) {
         fun matchesLaunchIdentity(client: AcpClientConfig): Boolean =
-            client.id == clientId &&
+            !client.readOnly &&
+                client.id == clientId &&
                 client.environmentId == cwd.environmentId &&
                 client.command == command &&
                 client.args == args
@@ -124,68 +123,34 @@ private class DefaultNewSessionViewModel(
             override val runner = this@DefaultNewSessionViewModel.runner
             override val providerCatalog = this@DefaultNewSessionViewModel.providerCatalog
             override val effectiveEnvironmentId = environmentId
+            override val canApplyAndResume: Boolean get() = false
             override val acpClients = menuClients.map { it.orEmpty() }
                 .stateIn(local, SharingStarted.Eagerly, menuClients.value.orEmpty())
 
-            private fun rejectResume(resume: Boolean) {
+            override suspend fun select(
+                config: LlmConfig,
+                resume: Boolean,
+            ): RuntimeConfigurationResult {
                 if (resume) {
                     throw UnsupportedOperationException("Continuing is not available for this configuration owner.")
                 }
-            }
-
-            override suspend fun updateModelConfiguration(
-                providerId: String?,
-                model: OpenAiModelId,
-                effort: ReasoningEffort,
-                tier: ServiceTier,
-                resume: Boolean,
-            ): RuntimeConfigurationResult {
-                rejectResume(resume)
-                this@DefaultNewSessionViewModel.updateModelConfiguration(providerId, model, effort, tier)
-                return RuntimeConfigurationResult.Applied
-            }
-
-            override suspend fun selectAcpConfiguration(
-                clientConfigId: String,
-                configOverrides: Map<String, String>,
-                resume: Boolean,
-            ): RuntimeConfigurationResult {
-                rejectResume(resume)
                 val cwd = settings.value.cwd
-                val config = AgentProviderConfig.Acp(clientConfigId, configOverrides)
-                check(cwd != null && canUseAcp(cwd, config)) { "Select an online ACP provider for this workspace." }
-                draft.selectProvider(cwd, config)
-                return RuntimeConfigurationResult.Applied
-            }
-
-            override suspend fun selectGeminiConfiguration(
-                providerId: String,
-                model: OpenAiModelId,
-                reasoningEffort: ReasoningEffort?,
-                resume: Boolean,
-            ): RuntimeConfigurationResult {
-                rejectResume(resume)
-                val cwd = checkNotNull(settings.value.cwd) { "Select a workspace first." }
-                val config = checkNotNull(providerCatalog.value.llmProviderFor(providerId)?.chooseGemini(model, reasoningEffort)) {
-                    "This Gemini provider, model or reasoning effort is unavailable. Refresh the catalog or change the selection."
+                when (config) {
+                    is LlmConfig.Structured -> {
+                        val entry = providerCatalog.value.llmProviderFor(config.providerId)
+                        check(entry?.accepts(config) == true) {
+                            "The selected provider, model or parameters are unavailable. Refresh the catalog or change the selection."
+                        }
+                        draft.selectProvider(cwd, config)
+                    }
+                    is LlmConfig.Acp -> {
+                        check(cwd != null && canUseAcp(cwd, config)) {
+                            "Select an online ACP provider for this workspace."
+                        }
+                        draft.selectProvider(cwd, config)
+                    }
                 }
-                draft.selectProvider(cwd, config)
                 return RuntimeConfigurationResult.Applied
-            }
-
-            override suspend fun applyAcpConfigOption(
-                configId: String,
-                value: String,
-                resume: Boolean,
-            ): RuntimeConfigurationResult {
-                rejectResume(resume)
-                val provider = settings.value.providerConfig as? AgentProviderConfig.Acp
-                    ?: error("Select an ACP provider first.")
-                return selectAcpConfiguration(
-                    provider.clientConfigId,
-                    provider.configOverrides + (configId to value),
-                    resume = false,
-                )
             }
 
             override fun retryAcpProbe() {
@@ -277,7 +242,7 @@ private class DefaultNewSessionViewModel(
         }
     }
 
-    private fun canUseAcp(cwd: AgentCwd, config: AgentProviderConfig.Acp): Boolean =
+    private fun canUseAcp(cwd: AgentCwd, config: LlmConfig.Acp): Boolean =
         clients.value.orEmpty().hasOnlineAcpClient(
             environments.value,
             cwd.environmentId,
@@ -289,44 +254,11 @@ private class DefaultNewSessionViewModel(
 
     override fun refreshAcpClients() = refresh.update { it + 1 }
 
-    private suspend fun editResponses(
-        model: OpenAiModelId? = null,
-        effort: ReasoningEffort? = null,
-        tier: ServiceTier? = null,
-    ) = draft.editResponses({ it }) { current ->
-        val entry = providerCatalog.value.responsesProviderFor(current.providerId)
-        val selected = requireNotNull(entry?.chooseResponses(
-            current.copy(providerId = entry.provider.id), model ?: current.model, effort, tier,
-        )) { "Choose a supported model, reasoning effort and service tier." }
-        selected.copy(providerId = current.providerId)
-    }
-
-    override suspend fun updateModel(model: OpenAiModelId): Unit = editResponses(model = model)
     override suspend fun updateWorkingDirectory(workingDirectory: String): Unit =
         draft.updateWorkingDirectory(workingDirectory)
     override suspend fun updateEnvironmentAndDirectory(environmentId: String, workingDirectory: String): Unit =
         draft.updateEnvironmentAndDirectory(environmentId, workingDirectory)
     override suspend fun selectEnvironment(environmentId: String): Unit = draft.selectEnvironment(environmentId)
-    override suspend fun updateReasoningEffort(reasoningEffort: ReasoningEffort): Unit =
-        editResponses(effort = reasoningEffort)
-    override suspend fun updateServiceTier(serviceTier: ServiceTier): Unit =
-        editResponses(tier = serviceTier)
-    override suspend fun updateModelConfiguration(model: OpenAiModelId, reasoningEffort: ReasoningEffort, serviceTier: ServiceTier): Unit =
-        editResponses(model, reasoningEffort, serviceTier)
-
-    override suspend fun updateModelConfiguration(
-        providerId: String?, model: OpenAiModelId, reasoningEffort: ReasoningEffort, serviceTier: ServiceTier,
-    ) {
-        if (providerId == null) {
-            updateModelConfiguration(model, reasoningEffort, serviceTier)
-        } else {
-            val entry = providerCatalog.value.responsesProviderFor(providerId)
-            val selected = requireNotNull(entry?.chooseResponses(model = model, reasoningEffort = reasoningEffort, serviceTier = serviceTier)) {
-                "The selected model, reasoning effort or service tier is no longer available."
-            }
-            draft.selectProvider(settings.value.cwd, selected.bind(providerId))
-        }
-    }
 
     override suspend fun submit(expectedRevision: Long): AgentTabViewModel? =
         submit(expectedRevision) { id -> sessions.acquire(id, activate = true) }
@@ -351,7 +283,7 @@ private class DefaultNewSessionViewModel(
         configs: List<AcpClientConfig>?,
         envs: List<EnvironmentDescriptor>,
     ): Pair<AgentCwd, AcpClientConfig>? {
-        val provider = settings.providerConfig as? AgentProviderConfig.Acp ?: return null
+        val provider = settings.providerConfig as? LlmConfig.Acp ?: return null
         val cwd = settings.cwd ?: return null
         val client = configs?.firstOrNull {
             it.id == provider.clientConfigId &&
@@ -367,6 +299,7 @@ private class DefaultNewSessionViewModel(
         envs: List<EnvironmentDescriptor>,
     ): ProbeTarget? {
         val (cwd, client) = onlineAcpClientFor(settings, configs, envs) ?: return null
+        if (client.readOnly) return null
         return ProbeTarget(cwd, client.id, client.command, client.args)
     }
 
@@ -374,9 +307,10 @@ private class DefaultNewSessionViewModel(
         settings: NewSessionDraftSettings,
         onlineConfigs: List<AcpClientConfig>?,
     ): ProbeTarget? {
-        val provider = settings.providerConfig as? AgentProviderConfig.Acp ?: return null
+        val provider = settings.providerConfig as? LlmConfig.Acp ?: return null
         val cwd = settings.cwd ?: return null
         val client = onlineConfigs?.findOnlineAcpClient(cwd.environmentId, provider.clientConfigId) ?: return null
+        if (client.readOnly) return null
         return ProbeTarget(cwd, client.id, client.command, client.args)
     }
 
@@ -388,6 +322,8 @@ private class DefaultNewSessionViewModel(
         currentProbe: Probe?,
     ): ProbeRequest? {
         val (cwd, client) = onlineAcpClientFor(settings, configs, envs) ?: return null
+        // Never auto-probe read-only ACP clients; they rely on candidateOptions without write permission.
+        if (client.readOnly) return null
         val target = ProbeTarget(cwd, client.id, client.command, client.args)
         val shouldProbe = client.cachedConfigOptions.isEmpty() ||
             currentProbe?.takeIf { it.target == target }?.result?.isFailure == true
@@ -397,40 +333,48 @@ private class DefaultNewSessionViewModel(
     private fun projectRunner(
         settings: NewSessionDraftSettings, configs: List<AcpClientConfig>?, probe: Probe?,
         catalog: List<ProviderCatalogEntry>,
-    ): RuntimeRunnerConfiguration = when (val provider = settings.providerConfig) {
-        null -> RuntimeRunnerConfiguration.Unselected(settings.cwd?.environmentId.orEmpty())
-        is AgentProviderSelection.Responses -> {
-            val entry = catalog.responsesProviderFor(provider.providerId)
-            val valid = entry?.chooseResponses(
-                model = provider.model,
-                reasoningEffort = provider.reasoningEffort,
-                serviceTier = provider.serviceTier,
-            ) != null
+    ): RuntimeRunnerConfiguration = when (val selection = settings.providerSelection) {
+        DraftProviderSelection.Unselected, is DraftProviderSelection.Unavailable ->
+            RuntimeRunnerConfiguration.Unselected(settings.cwd?.environmentId.orEmpty())
+        is DraftProviderSelection.Following ->
+            projectSelectedRunner(selection.configuration, settings, configs, probe, catalog)
+        is DraftProviderSelection.Selected ->
+            projectSelectedRunner(selection.configuration, settings, configs, probe, catalog)
+    }
+
+    private fun projectSelectedRunner(
+        provider: LlmConfig, settings: NewSessionDraftSettings, configs: List<AcpClientConfig>?, probe: Probe?,
+        catalog: List<ProviderCatalogEntry>,
+    ): RuntimeRunnerConfiguration = when (provider) {
+        is LlmConfig.Responses -> {
+            val valid = catalog.responsesProviderFor(provider.providerId)?.accepts(provider) == true
             RuntimeRunnerConfiguration.Responses(
-                provider.providerId, provider.model, provider.reasoningEffort, provider.serviceTier,
-                unavailableReason = if (valid) null else ExecutionUnavailableReason.ProviderUnavailable(
-                    provider.providerId ?: entry?.provider?.id ?: "automatic",
-                ),
+                config = provider,
+                unavailableReason = if (valid) null else ExecutionUnavailableReason.ProviderUnavailable(provider.providerId),
             )
         }
-        is AgentProviderConfig.Gemini -> RuntimeRunnerConfiguration.Gemini(
-            provider.providerId, provider.model, reasoningEffort = provider.reasoningEffort,
-            unavailableReason = if (catalog.llmProviderFor(provider.providerId)?.chooseGemini(provider.model, provider.reasoningEffort) == null)
-                ExecutionUnavailableReason.ProviderUnavailable(provider.providerId) else null,
-        )
-        is AgentProviderConfig.Acp -> {
-            val client = configs?.firstOrNull { it.id == provider.clientConfigId && it.environmentId == settings.cwd?.environmentId }
+        is LlmConfig.Gemini -> {
+            val valid = catalog.llmProviderFor(provider.providerId)?.accepts(provider) == true
+            RuntimeRunnerConfiguration.Gemini(
+                config = provider,
+                unavailableReason = if (valid) null else ExecutionUnavailableReason.ProviderUnavailable(provider.providerId),
+            )
+        }
+        is LlmConfig.Acp -> {
+            val matchingById = configs?.firstOrNull { it.id == provider.clientConfigId }
+            val client = matchingById?.takeIf { it.environmentId == settings.cwd?.environmentId }
             val activeTarget = onlineProbeTarget(settings, configs)
             val currentProbe = probe?.takeIf { activeTarget != null && it.target == activeTarget }
             RuntimeRunnerConfiguration.Acp(
-                clientConfigId = provider.clientConfigId,
-                clientName = client?.name,
-                configOverrides = provider.configOverrides,
-                configOptions = client?.let { config ->
-                    config.cachedConfigOptions.map { option ->
-                        config.defaults[option.id]?.let { option.copy(currentValue = it) } ?: option
+                config = provider,
+                clientName = matchingById?.name,
+                configOptions = if (client == null || client.readOnly) {
+                    emptyList()
+                } else {
+                    client.cachedConfigOptions.map { option ->
+                        client.defaults[option.id]?.let { option.copy(currentValue = it) } ?: option
                     }
-                }.orEmpty(),
+                },
                 unavailableReason = if (client == null && configs != null)
                     ExecutionUnavailableReason.AcpClientUnavailable(provider.clientConfigId) else null,
                 probingOptions = currentProbe != null && currentProbe.result == null,
@@ -444,33 +388,96 @@ private class DefaultNewSessionViewModel(
 private fun List<EnvironmentDescriptor>.isOnline(id: String) =
     any { it.environmentId.value == id && it.status == EnvironmentStatus.Online }
 
+private fun formatEnvironmentDisplayName(
+    environments: List<EnvironmentDescriptor>,
+    environmentId: String,
+): String = environments.firstOrNull { it.environmentId.value == environmentId }
+    ?.displayName
+    ?.takeIf(String::isNotBlank)
+    ?: UnknownEnvironmentLabel
+
+private fun formatAcpMismatchMessage(
+    clientName: String?,
+    clientConfigId: String,
+    clientEnvironmentId: String,
+    workspaceEnvironmentId: String,
+    environments: List<EnvironmentDescriptor>,
+): String {
+    val providerLabel = clientName?.takeIf(String::isNotBlank) ?: clientConfigId
+    val clientEnv = formatEnvironmentDisplayName(environments, clientEnvironmentId)
+    val workspaceEnv = formatEnvironmentDisplayName(environments, workspaceEnvironmentId)
+    return "The ACP provider \"$providerLabel\" belongs to environment \"$clientEnv\", " +
+        "but the selected workspace is on \"$workspaceEnv\". Change the provider or workspace to send."
+}
+
 private fun submissionBlock(
     settings: NewSessionDraftSettings, clients: List<AcpClientConfig>?, environments: List<EnvironmentDescriptor>,
     catalog: List<ProviderCatalogEntry>,
 ): String? {
-    val provider = settings.providerConfig ?: return SelectProviderToSend
-    val cwd = settings.cwd
-    if (cwd == null) return "Select an online workspace to send."
-    if (provider is AgentProviderSelection.Responses) {
-        val entry = catalog.responsesProviderFor(provider.providerId)
-        if (entry == null) {
-            return "No matching Responses provider is available. $SelectProviderToSend"
+    val provider = when (val selection = settings.providerSelection) {
+        DraftProviderSelection.Unselected -> return SelectProviderToSend
+        is DraftProviderSelection.Unavailable -> return when (val conflict = selection.conflict) {
+            is DraftProviderConflict.AcpEnvironmentMismatch -> {
+                val clientName = clients?.firstOrNull { it.id == conflict.clientConfigId }?.name ?: conflict.clientName
+                formatAcpMismatchMessage(
+                    clientName = clientName,
+                    clientConfigId = conflict.clientConfigId,
+                    clientEnvironmentId = conflict.clientEnvironmentId,
+                    workspaceEnvironmentId = conflict.workspaceEnvironmentId,
+                    environments = environments,
+                )
+            }
+            null -> when (val reason = selection.reason) {
+                is ExecutionUnavailableReason.AcpClientUnavailable ->
+                    "The selected ACP provider (${reason.clientConfigId}) is unavailable for this workspace. $SelectProviderToSend"
+                is ExecutionUnavailableReason.ProviderUnavailable ->
+                    "The saved provider (${reason.providerId}) is unavailable or could not be resolved. $SelectProviderToSend"
+                null -> "The saved provider selection is unavailable or must be selected again. $SelectProviderToSend"
+            }
         }
-        if (entry.chooseResponses(
-                model = provider.model,
-                reasoningEffort = provider.reasoningEffort,
-                serviceTier = provider.serviceTier,
-            ) == null
-        ) {
-            return "The selected Responses model, reasoning effort or service tier is unavailable. Refresh the catalog or change the selection. $SelectProviderToSend"
+        is DraftProviderSelection.Following -> selection.configuration
+        is DraftProviderSelection.Selected -> selection.configuration
+    }
+    val cwd = settings.cwd ?: return "Select an online workspace to send."
+    when (provider) {
+        is LlmConfig.Responses -> {
+            val entry = catalog.responsesProviderFor(provider.providerId)
+                ?: return "No matching Responses provider is available. $SelectProviderToSend"
+            if (!entry.accepts(provider)) {
+                return "The selected Responses model, reasoning effort or service tier is unavailable. Refresh the catalog or change the selection. $SelectProviderToSend"
+            }
+        }
+        is LlmConfig.Gemini -> {
+            if (catalog.llmProviderFor(provider.providerId)?.accepts(provider) != true) {
+                return "The selected Gemini provider, model or reasoning effort is unavailable. Refresh the catalog or change the selection. $SelectProviderToSend"
+            }
+        }
+        is LlmConfig.Acp -> {
+            val catalogClients = clients ?: return "Loading ACP providers..."
+            val matchingById = catalogClients.firstOrNull { it.id == provider.clientConfigId }
+                ?: return "The selected ACP provider (${provider.clientConfigId}) is unavailable. $SelectProviderToSend"
+            if (matchingById.environmentId != cwd.environmentId) {
+                return formatAcpMismatchMessage(
+                    clientName = matchingById.name,
+                    clientConfigId = provider.clientConfigId,
+                    clientEnvironmentId = matchingById.environmentId,
+                    workspaceEnvironmentId = cwd.environmentId,
+                    environments = environments,
+                )
+            }
+            if (!environments.isOnline(cwd.environmentId)) {
+                val envName = formatEnvironmentDisplayName(environments, cwd.environmentId)
+                return "Workspace environment \"$envName\" is offline or unavailable. Select an online workspace to send."
+            }
+            if (!matchingById.isWorkspaceOnline(environments)) {
+                val providerLabel = matchingById.name.ifBlank { provider.clientConfigId }
+                return "The selected ACP provider \"$providerLabel\" is offline. $SelectProviderToSend"
+            }
         }
     }
-    if (provider is AgentProviderConfig.Gemini && catalog.llmProviderFor(provider.providerId)?.chooseGemini(provider.model, provider.reasoningEffort) == null) {
-        return "The selected Gemini provider, model or reasoning effort is unavailable. Refresh the catalog or change the selection. $SelectProviderToSend"
+    if (!environments.isOnline(cwd.environmentId)) {
+        val envName = formatEnvironmentDisplayName(environments, cwd.environmentId)
+        return "Workspace environment \"$envName\" is offline or unavailable. Select an online workspace to send."
     }
-    if (provider is AgentProviderConfig.Acp &&
-        !clients.orEmpty().hasOnlineAcpClient(environments, cwd.environmentId, provider.clientConfigId)
-    ) return "The selected ACP provider is offline or unavailable. $SelectProviderToSend"
-    if (!environments.isOnline(cwd.environmentId)) return "Select an online workspace to send."
     return null
 }

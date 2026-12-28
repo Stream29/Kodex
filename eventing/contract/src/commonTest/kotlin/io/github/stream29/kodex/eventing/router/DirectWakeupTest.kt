@@ -5,7 +5,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAskUserEvent
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTerminalExitedEvent
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableScriptRunExitedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Work
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentturn.contract.TurnControl
@@ -15,7 +15,7 @@ import io.github.stream29.kodex.eventbus.contract.PendingEvent
 import io.github.stream29.kodex.eventbus.contract.decodeBody
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
-import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
+import io.github.stream29.kodex.tool.spawnterminal.ScriptRunRef
 import kotlin.test.assertEquals
 import kotlin.test.assertIs
 import kotlin.test.assertNotNull
@@ -29,7 +29,7 @@ val directWakeupTest by testSuite {
     val time = Instant.fromEpochSeconds(10, 123_456_000)
     val deadline = time + 24.hours
 
-    test("emission takes the sorted union and only the answer owner targets the resolved epoch") {
+    test("emission takes the sorted union and only the answer owner targets the resolved revert clock") {
         val id = "agent:3:ask:7:2:resolved"
         val body = DynamicEventBody.AskAnswered(
             owner, RevertClock(7), AskId(2), RequestUserInputArgs(emptyList()),
@@ -50,10 +50,10 @@ val directWakeupTest by testSuite {
             assertEquals(owner, occurred.ownerAgentId)
             assertEquals(body, occurred.decodeBody())
             if (wakeup.agentId == owner) {
-                assertEquals(RevertClock(7), steer.targetEpoch)
+                assertEquals(RevertClock(7), steer.targetRevertClock)
                 assertIs<StableAskUserEvent>(steer.events.single())
             } else {
-                assertNull(steer.targetEpoch)
+                assertNull(steer.targetRevertClock)
                 assertEquals(id, assertIs<Work.Event.DynamicEventObserved>(steer.events.single()).eventId)
             }
         }
@@ -76,8 +76,8 @@ val directWakeupTest by testSuite {
     }
 
     test("late terminal registration reuses the frozen command only for the new listener") {
-        val ref = EnvironmentTerminalRef.fromSequence(42L)
-        val body = DynamicEventBody.TerminalExited(ref, "build", "make", StableTerminalExitedEvent.Status.Exited, 0)
+        val ref = ScriptRunRef.fromSequence(42L)
+        val body = DynamicEventBody.ScriptRunExited(ref, "build", "make", StableScriptRunExitedEvent.Status.Exited, 0)
         val id = "terminal:${ref.value}:exited"
         val fact = PendingEvent(id, payload = DynamicEventRecordPayload(owner, body), deadline = deadline)
         val unowned = fact.copy(payload = DynamicEventRecordPayload(body = body))
@@ -85,8 +85,8 @@ val directWakeupTest by testSuite {
         val wakeups = fact.emissionWakeups(listOf(observer))
         assertEquals(listOf(owner, observer), wakeups.map { it.agentId })
         val ownerCommand = assertIs<TurnControl.Steer>(wakeups.first().command)
-        assertIs<StableTerminalExitedEvent>(ownerCommand.events.single())
-        assertNull(ownerCommand.targetEpoch)
+        assertIs<StableScriptRunExitedEvent>(ownerCommand.events.single())
+        assertNull(ownerCommand.targetRevertClock)
         val late = fact.lateTerminalWakeup(observer)
         assertEquals(observer, late.agentId)
         assertNull(late.createdAt)

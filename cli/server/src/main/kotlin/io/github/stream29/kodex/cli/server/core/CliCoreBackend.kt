@@ -2,7 +2,7 @@
 
 package io.github.stream29.kodex.cli.server.core
 
-import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
+import io.github.stream29.kodex.tool.spawnterminal.ScriptRunRef
 
 import io.github.stream29.kodex.acp.contract.AcpClientConfig
 import io.github.stream29.kodex.acp.contract.AcpEnvironmentSummary
@@ -24,16 +24,20 @@ import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentturn.contract.StopResult
 import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
 import io.github.stream29.kodex.app.settings.contract.*
-import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
 import io.github.stream29.kodex.identity.ResourceOwner
 import io.github.stream29.kodex.identity.ResourceScope
 import io.github.stream29.kodex.rpc.contract.http.ResourceRef
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentId
+import io.github.stream29.kodex.env.protocol.EnvironmentNameMatch
 import io.github.stream29.kodex.mcp.contract.McpCatalogTool
 import io.github.stream29.kodex.mcp.contract.McpClient
 import io.github.stream29.kodex.mcp.contract.McpManagedServerState
-import io.github.stream29.kodex.openai.*
+import io.github.stream29.kodex.openai.CallToolResult
+import io.github.stream29.kodex.openai.ContentItem
+import io.github.stream29.kodex.openai.ModelCatalogRefreshResult
+import io.github.stream29.kodex.openai.SearchCommands
+import io.github.stream29.kodex.openai.SearchResponse
 import io.github.stream29.kodex.rpc.models.*
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
@@ -44,7 +48,6 @@ import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.flow.Flow
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
-import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 
 /** Snapshot of an Agent's current durable/live status used by `kodex agent status`. */
@@ -76,15 +79,6 @@ public data class CliCompactionStatus(public val receipt: IndexedAgentCommit? = 
  * upstream provider credentials are deliberately absent from this contract.
  */
 public interface CliCoreBackend : CliResourceBackend {
-    /** Fixed backend semantics for an unbound Responses creation default: automatic selection vs unavailable. */
-    public val unboundResponsesMeansAutomatic: Boolean get() = true
-
-    /**
-     * Returns the registered environment inventory for working-directory name display only,
-     * without refreshing live online leases.
-     */
-    public suspend fun getEnvironmentsForCwdDisplay(): List<EnvironmentDescriptor>
-
     // --- Environment Shells ---
     public suspend fun listEnvironmentShells(environmentId: EnvironmentId): EnvironmentShellCatalog
     public suspend fun upsertEnvironmentShell(
@@ -105,14 +99,14 @@ public interface CliCoreBackend : CliResourceBackend {
         request: EnvironmentTerminalSpawnRequest,
     ): EnvironmentTerminalOutputResult
     public suspend fun listEnvironmentTerminals(environmentName: String?): List<EnvironmentTerminalSummary>
-    public suspend fun getEnvironmentTerminalDetails(ref: EnvironmentTerminalRef): EnvironmentTerminalDetails
-    public suspend fun readEnvironmentTerminalOutput(ref: EnvironmentTerminalRef, offset: ULong, limit: UInt): StdoutSlice
+    public suspend fun getEnvironmentTerminalDetails(ref: ScriptRunRef): EnvironmentTerminalDetails
+    public suspend fun readEnvironmentTerminalOutput(ref: ScriptRunRef, offset: ULong, limit: UInt): StdoutSlice
     public suspend fun writeEnvironmentTerminal(
         host: AgentCliHostKey?,
-        ref: EnvironmentTerminalRef,
+        ref: ScriptRunRef,
         request: EnvironmentTerminalWriteRequest,
     ): EnvironmentTerminalOutputResult
-    public suspend fun killEnvironmentTerminal(host: AgentCliHostKey?, ref: EnvironmentTerminalRef): Unit
+    public suspend fun killEnvironmentTerminal(host: AgentCliHostKey?, ref: ScriptRunRef): Unit
 
     // --- AskUser ---
     public suspend fun createAskUserWithRevertClock(
@@ -125,7 +119,6 @@ public interface CliCoreBackend : CliResourceBackend {
     public suspend fun submitAskUserAnswer(
         agentId: AgentId,
         askId: AskId,
-        expectedRevertClock: RevertClock?,
         response: RequestUserInputResponse,
     ): AskUserEntry
 
@@ -157,7 +150,7 @@ public interface CliCoreBackend : CliResourceBackend {
     public suspend fun renameAgent(agentId: AgentId, name: String): String
     public suspend fun readAgentCommits(
         agentId: AgentId, types: Set<CommitType>, from: Long, to: Long?,
-        first: Int?, last: Int?, expectedEpoch: RevertClock?,
+        first: Int?, last: Int?,
     ): AgentCommitPage
     public suspend fun readAgentSnapshot(agentId: AgentId): CliAgentSnapshot
 
@@ -174,7 +167,13 @@ public interface CliCoreBackend : CliResourceBackend {
      */
     public suspend fun requireMediaAgent(agentId: AgentId): Unit
     public suspend fun readAgentCwd(agentId: AgentId): AgentCwd? = readAgentSnapshot(agentId).settings.cwd
-    public suspend fun setAgentConfig(agentId: AgentId, commandId: String, change: CliAgentConfigChange, resume: Boolean): TurnControlAccepted
+    public suspend fun setAgentConfig(
+        agentId: AgentId,
+        commandId: String,
+        cwd: String?,
+        providerConfig: LlmConfig?,
+        resume: Boolean,
+    ): TurnControlAccepted
     public suspend fun commitProgress(agentId: AgentId, commandId: String, message: String): TurnControlAccepted
     public suspend fun spawnSubagent(request: SubagentSpawnRequest, conditions: CreationConditions?): SubagentSpawnResult
     public suspend fun submitAgentMessage(
@@ -186,7 +185,8 @@ public interface CliCoreBackend : CliResourceBackend {
     public suspend fun resumeAgent(agentId: AgentId, commandId: String): TurnControlAccepted
     public suspend fun compactAgent(agentId: AgentId, commandId: String, resume: Boolean): TurnControlAccepted
     public suspend fun readCompactionStatus(agentId: AgentId, commandId: String): CliCompactionStatus
-    public suspend fun revertAgent(agentId: AgentId, commandId: String, expectedEpoch: RevertClock, untilExclusive: Long, resume: Boolean): TurnControlAccepted
+    public suspend fun readAgentSwitchResult(agentId: AgentId, commandId: String): SwitchResult
+    public suspend fun revertAgent(agentId: AgentId, commandId: String, untilExclusive: Long, resume: Boolean): TurnControlAccepted
     public suspend fun getActiveTurnLeaseId(agentId: AgentId): TurnLeaseId?
     public suspend fun stopAgentTurn(agentId: AgentId, request: AgentControlStopRequest): StopResult
     public suspend fun throwAgentTurn(agentId: AgentId, expectedLeaseId: TurnLeaseId, message: String): StopResult
@@ -204,6 +204,17 @@ public interface CliResourceBackend {
 
     // --- Environments ---
     public suspend fun getEnvironments(): List<EnvironmentDescriptor>
+    /**
+     * Returns the registered environment inventory for working-directory name display only,
+     * without refreshing live online leases.
+     */
+    public suspend fun getEnvironmentsForCwdDisplay(): List<EnvironmentDescriptor>
+    /**
+     * Matches a managed environment name against committed visible records for locating its ID only.
+     * The matched descriptor does not reflect live online status or connection generation;
+     * rename receipts still report post-write state.
+     */
+    public suspend fun matchManagedEnvironment(name: String): EnvironmentNameMatch
     public suspend fun createEnvironmentConnectCommand(request: EnvironmentConnectRequest): EnvironmentConnectCommand
     public suspend fun renameEnvironment(environmentId: EnvironmentId, displayName: String, scope: ResourceScope): EnvironmentDescriptor
     public suspend fun revokeEnvironment(environmentId: EnvironmentId, scope: ResourceScope): Boolean
@@ -253,52 +264,13 @@ public interface CliResourceBackend {
     public suspend fun transferResourceScope(resource: ResourceRef, targetScope: ResourceScope): ResourceOwner
 
     // --- Settings & Hooks ---
-    public suspend fun getNewSessionSettings(): KodexNewSessionSettings
-    public suspend fun getCreationDefaults(): CreationDefaults = CreationDefaults(getNewSessionSettings())
+    public suspend fun getCreationDefaults(): CreationDefaults
     public suspend fun getSharedSettings(): SharedSettingsSnapshot
     public suspend fun compareAndSetUserSettings(request: CompareAndSetUserSettingsRequest): SharedSettingsSnapshot?
     public suspend fun compareAndSetTenantSettings(request: CompareAndSetTenantSettingsRequest): SharedSettingsSnapshot?
     public suspend fun listUserNotificationHooks(kind: UserNotificationHookKind): List<UserNotificationHook>
     public suspend fun saveUserNotificationHook(request: SaveUserNotificationHookRequest): UserNotificationHook
     public suspend fun deleteUserNotificationHook(hookId: String): Boolean
-}
-
-public data class CliAgentConfigChange(
-    public val cwd: String?,
-    public val providerId: String?,
-    public val model: OpenAiModelId?,
-    public val reasoningEffort: io.github.stream29.kodex.agentturn.contract.GeminiReasoningEffortChange?,
-    public val serviceTier: ServiceTier?,
-    public val acpClientId: String?,
-    public val acpOverrides: Map<String, String?>,
-) {
-    public val hasProviderOptions: Boolean get() = providerId != null || model != null || reasoningEffort != null || serviceTier != null
-    public val hasAcpOptions: Boolean get() = acpClientId != null || acpOverrides.isNotEmpty()
-}
-
-@Serializable
-internal data class CliOperationEnvelope(
-    val ok: Boolean,
-    val result: JsonElement? = null,
-    val error: CliOperationFailure? = null,
-)
-
-@Serializable
-internal data class CliOperationFailure(
-    val code: String,
-    val message: String,
-    val phase: String,
-    val outcome: CliOperationOutcome,
-    @SerialName("root_agent_id") val rootAgentId: AgentId? = null,
-    @SerialName("agent_id") val agentId: AgentId? = null,
-    @SerialName("parent_agent_id") val parentAgentId: AgentId? = null,
-)
-
-@Serializable
-internal enum class CliOperationOutcome {
-    @SerialName("rejected") Rejected,
-    @SerialName("failed") Failed,
-    @SerialName("unknown") Unknown,
 }
 
 @Serializable
@@ -335,7 +307,7 @@ internal data class CliEnvironmentRemoveOutput(
 
 @Serializable
 internal data class CliEnvironmentTerminalKillOutput(
-    val ref: EnvironmentTerminalRef,
+    val ref: ScriptRunRef,
     val terminated: Boolean,
 )
 
@@ -355,7 +327,7 @@ internal data class CliManagedScheduleEntry(
 )
 
 @Serializable
-internal data class CliSessionCatalogOutput(val sessions: List<CliSessionCatalogRow>)
+internal data class CliSessionCatalogOutput(val items: List<CliSessionCatalogRow>)
 
 @Serializable
 internal data class CliSessionCatalogRow(
@@ -375,12 +347,8 @@ internal data class CliAgentStatusOutput(
     @SerialName("session_type") val sessionType: String,
     val name: String,
     val cwd: String,
-    @SerialName("runner_kind") val runnerKind: String = "responses",
-    @SerialName("provider_id") val providerId: String? = null,
-    @SerialName("client_config_id") val clientConfigId: String? = null,
-    val model: OpenAiModelId? = null,
-    @SerialName("reasoning_effort") val reasoningEffort: ReasoningEffort? = null,
-    @SerialName("service_tier") val serviceTier: ServiceTier? = null,
+    @SerialName("runner_kind") val runnerKind: String,
+    @SerialName("llm_config") val llmConfig: RecordedLlmConfig,
     val state: AgentStateValue,
     @SerialName("turn_clock") val turnClock: Long = 0L,
     @SerialName("current_stop_event_id") val currentStopEventId: String? = null,
@@ -405,14 +373,14 @@ internal data class CliContextWindowSummary(
 @Serializable
 internal data class CliMcpServerSummary(
     val state: McpManagedServerState,
-    val owner: String = state.owner.cliOwner(),
+    val owner: String,
     @SerialName("reserved_name_conflict") val reservedNameConflict: Boolean,
 )
 
 @Serializable
 internal data class CliMcpServerDetail(
     val state: McpManagedServerState,
-    val owner: String = state.owner.cliOwner(),
+    val owner: String,
     @SerialName("reserved_name_conflict") val reservedNameConflict: Boolean,
     val tools: List<McpCatalogTool>,
 )
@@ -442,7 +410,7 @@ internal data class CliMcpLogoutOutput(
 internal data class CliProviderListOutput(
     @SerialName("tool_routing") val toolRouting: ToolRoutingSettings,
     @SerialName("default_provider_id") val defaultProviderId: String? = null,
-    val providers: List<JsonObject>,
+    val items: List<JsonObject>,
 )
 
 @Serializable

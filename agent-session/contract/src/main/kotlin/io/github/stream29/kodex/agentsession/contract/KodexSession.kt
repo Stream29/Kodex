@@ -6,7 +6,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.eventbus.contract.DynamicEventId
 import io.github.stream29.kodex.eventbus.contract.encode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.RecordedLlmConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
 import io.github.stream29.kodex.agentturn.contract.TurnStore
@@ -37,7 +37,7 @@ public interface KodexSessionEntry {
     public val running: Boolean
 
     public val cwd: AgentCwd
-    public val providerConfig: AgentProviderConfig
+    public val providerConfig: RecordedLlmConfig
 
     /** Creates the idempotent archive marker for this root Session. */
     public suspend fun archive()

@@ -78,42 +78,12 @@ val modelCatalogResolutionTest by testSuite {
         assertNull(exactModelOrNull(baseCatalog, OpenAiModelId("custom-unlisted"), rules))
     }
 
-    test("compactionThreshold handles pct < 90, session > model.auto, and auto > 0.9W consistently") {
-        // pct < 90: effectiveContextWindow = 80% * 200k = 160k < 90% * 200k = 180k
-        val lowPctModel = ModelInfo(
-            slug = OpenAiModelId("low-pct"),
-            displayName = "Low Pct",
-            contextWindow = 200_000L,
-            effectiveContextWindowPercent = 80L,
-            autoCompactionTokenLimit = 180_000L,
-        )
-        assertEquals(180_000L, lowPctModel.resolvedAutoCompactionTokenLimit(null))
-        assertEquals(160_000L, lowPctModel.effectiveContextWindow())
-        assertEquals(160_000L, lowPctModel.compactionThreshold(null))
-        assertEquals(60_000L, lowPctModel.contextWindowTokenStatus(100_000L, null).tokensUntilCompaction)
-
-        // sessionLimit replaces model.autoCompactionTokenLimit (even when higher than model.auto), still capped at 90%W
-        val modelWithAuto = ModelInfo(
-            slug = OpenAiModelId("auto-model"),
-            displayName = "Auto Model",
-            contextWindow = 500_000L,
-            effectiveContextWindowPercent = 95L,
-            autoCompactionTokenLimit = 100_000L,
-        )
-        assertEquals(100_000L, modelWithAuto.compactionThreshold(null))
-        assertEquals(300_000L, modelWithAuto.compactionThreshold(300_000L))
-        assertEquals(450_000L, modelWithAuto.compactionThreshold(480_000L)) // capped at 90% of 500k
-        assertEquals(150_000L, modelWithAuto.contextWindowTokenStatus(300_000L, 480_000L).tokensUntilCompaction)
-
-        // model.auto > 0.9W is capped at 0.9W
-        val cappedAutoModel = ModelInfo(
-            slug = OpenAiModelId("capped"),
-            displayName = "Capped",
-            contextWindow = 200_000L,
-            effectiveContextWindowPercent = 95L,
-            autoCompactionTokenLimit = 195_000L,
-        )
-        assertEquals(180_000L, cappedAutoModel.compactionThreshold(null))
+    test("threshold uses the smallest known bound without changing hard capacity") {
+        val row = testModelInfo("budget-model", 1_000L).copy(autoCompactionTokenLimit = 850L)
+        assertEquals(950L, row.effectiveContextWindow())
+        assertEquals(850L, row.compactionThreshold())
+        assertEquals(800L, row.copy(effectiveContextWindowPercent = 80L).compactionThreshold())
+        assertEquals(900L, row.copy(autoCompactionTokenLimit = 975L).compactionThreshold())
     }
 
     test("catalog windows constrain compaction independently of explicit limits and output tokens") {
@@ -127,10 +97,8 @@ val modelCatalogResolutionTest by testSuite {
             val projection = projectEffectiveModel(row, emptyList())
             assertNull(projection.effective.autoCompactionTokenLimit)
             assertEquals(996_147L, projection.effectiveContextWindow)
-            assertEquals(943_718L, projection.defaultCompaction.threshold)
-            assertEquals(CompactionRequestSource.Window, projection.defaultCompaction.source)
-            assertEquals(projection.defaultCompaction, projection.currentCompaction)
-            assertEquals(581_398L, row.contextWindowTokenStatus(362_320L, null).tokensUntilCompaction)
+            assertEquals(943_718L, projection.compaction.threshold)
+            assertEquals(CompactionRequestSource.Window, projection.compaction.source)
         }
         val maxOnly = projectCatalogModel(sparse.copy(maxContextWindow = 128_000L), protocol, false, reference)
         assertNull(maxOnly.contribution?.contextWindow)
@@ -140,20 +108,18 @@ val modelCatalogResolutionTest by testSuite {
         assertEquals(943_718L, explicit.model.compactionThreshold())
     }
 
-    test("session replaces the last matching limit without changing the provider default") {
+    test("only the last matching limit overrides the model request") {
         val base = testModelInfo("relay", 1_048_576L).copy(autoCompactionTokenLimit = 700_000L)
         val rules = listOf(
             ProviderModelOverrideRule("*", autoCompactionTokenLimit = 500_000L),
             ProviderModelOverrideRule("rel*", autoCompactionTokenLimit = 600_000L),
             ProviderModelOverrideRule("relay", effectiveContextWindowPercent = 95L),
         )
-        val projection = projectEffectiveModel(base, rules, 800_000L)
-        assertEquals(ModelFieldSource.Rule(1), projection.defaultCompaction.source)
-        assertEquals(600_000L, projection.defaultCompaction.threshold)
-        assertEquals(CompactionRequestSource.Session, projection.currentCompaction.source)
-        assertEquals(800_000L, projection.compactionThreshold)
-        assertEquals(projection.defaultCompaction, projectEffectiveModel(base, rules).currentCompaction)
-        val restored = projectEffectiveModel(base, emptyList()).currentCompaction
+        val projection = projectEffectiveModel(base, rules)
+        assertEquals(ModelFieldSource.Rule(1), projection.compaction.source)
+        assertEquals(600_000L, projection.compaction.requestedLimit)
+        assertEquals(600_000L, projection.compactionThreshold)
+        val restored = projectEffectiveModel(base, emptyList()).compaction
         assertEquals(CompactionRequestSource.Model, restored.source)
         assertEquals(700_000L, restored.threshold)
     }
@@ -162,43 +128,38 @@ val modelCatalogResolutionTest by testSuite {
         val base = testModelInfo("relay", 200_000L).copy(effectiveContextWindowPercent = 90L)
         val raised = ProviderModelOverrideRule("*", contextWindow = 500_000L)
         val limit = ProviderModelOverrideRule("relay", autoCompactionTokenLimit = 180_000L)
-        val before = projectEffectiveModel(base, emptyList(), 180_000L)
-        assertEquals(180_000L, before.defaultCompaction.threshold)
-        assertNull(before.defaultCompaction.requestedLimit)
-        assertEquals(CompactionRequestSource.Window, before.defaultCompaction.source)
-        assertEquals(CompactionRequestSource.Session, before.currentCompaction.source)
         val tied = setOf(CompactionConstraint.NinetyPercentOfContext, CompactionConstraint.EffectiveWindow)
-        assertEquals(tied, before.defaultCompaction.constraints)
-        assertEquals(tied + CompactionConstraint.RequestedLimit, before.currentCompaction.constraints)
-        assertTrue(before.warnings.isEmpty())
-        val after = projectEffectiveModel(base, listOf(raised), 180_000L)
-        assertEquals(450_000L, after.defaultCompaction.threshold)
-        assertEquals(180_000L, after.currentCompaction.threshold)
-        assertEquals(setOf(CompactionConstraint.RequestedLimit), after.currentCompaction.constraints)
+        assertEquals(
+            CompactionBudget(CompactionRequestSource.Window, null, 180_000L, tied),
+            projectEffectiveModel(base, emptyList()).compaction,
+        )
         val explicit = base.copy(autoCompactionTokenLimit = 180_000L)
+        val before = projectEffectiveModel(explicit, emptyList())
+        assertEquals(tied + CompactionConstraint.RequestedLimit, before.compaction.constraints)
+        assertTrue(before.warnings.isEmpty())
+        assertEquals(450_000L, projectEffectiveModel(base, listOf(raised)).compactionThreshold)
+        val after = projectEffectiveModel(explicit, listOf(raised))
+        assertEquals(180_000L, after.compactionThreshold)
+        assertEquals(setOf(CompactionConstraint.RequestedLimit), after.compaction.constraints)
         val sameValue = projectEffectiveModel(explicit, listOf(raised, limit))
-        assertEquals(ModelFieldSource.Rule(1), sameValue.defaultCompaction.source)
-        assertEquals(180_000L, sameValue.defaultCompaction.threshold)
-        assertEquals(180_000L, projectEffectiveModel(explicit, listOf(raised)).defaultCompaction.threshold)
+        assertEquals(ModelFieldSource.Rule(1), sameValue.compaction.source)
+        assertEquals(180_000L, sameValue.compactionThreshold)
     }
 
-    test("usable capacity clips the session request while unknown windows preserve only explicit limits") {
-        val base = testModelInfo("relay", 200_000L).copy(effectiveContextWindowPercent = 80L)
-        val clipped = projectEffectiveModel(base, emptyList(), 195_000L)
+    test("usable capacity clips the model request while unknown windows preserve only explicit limits") {
+        val base = testModelInfo("relay", 200_000L).copy(effectiveContextWindowPercent = 80L, autoCompactionTokenLimit = 195_000L)
+        val clipped = projectEffectiveModel(base, emptyList())
         assertEquals(180_000L, clipped.autoCompactionTokenLimit)
         assertEquals(160_000L, clipped.effectiveContextWindow)
-        assertEquals(195_000L, clipped.currentCompaction.requestedLimit)
-        assertEquals(160_000L, clipped.currentCompaction.threshold)
-        assertEquals(setOf(CompactionConstraint.EffectiveWindow), clipped.currentCompaction.constraints)
+        assertEquals(195_000L, clipped.compaction.requestedLimit)
+        assertEquals(160_000L, clipped.compaction.threshold)
+        assertEquals(setOf(CompactionConstraint.EffectiveWindow), clipped.compaction.constraints)
         val sparse = testModelInfo("relay", contextWindow = null)
         val independent = projectEffectiveModel(sparse.copy(autoCompactionTokenLimit = 50_000L), emptyList())
         assertNull(independent.effectiveContextWindow)
         assertEquals(50_000L, independent.compactionThreshold)
-        val unknown = projectEffectiveModel(sparse, emptyList()).currentCompaction
+        val unknown = projectEffectiveModel(sparse, emptyList()).compaction
         assertEquals(CompactionBudget(CompactionRequestSource.Unknown, null, null, emptySet()), unknown)
-        val session = projectEffectiveModel(sparse, emptyList(), 60_000L)
-        assertEquals(unknown, session.defaultCompaction)
-        assertEquals(60_000L, session.compactionThreshold)
     }
 
     test("floored compaction bounds and warnings remain exact across the positive Long range") {
@@ -207,12 +168,14 @@ val modelCatalogResolutionTest by testSuite {
         assertEquals(8_762_203_435_012_037_016L, base.effectiveContextWindow())
         assertEquals(Long.MAX_VALUE, base.copy(effectiveContextWindowPercent = 100L).effectiveContextWindow())
         assertEquals(92_233_720_368_547_758L, base.copy(effectiveContextWindowPercent = 1L).compactionThreshold())
-        val projection = projectEffectiveModel(base, emptyList(), cap + 1L)
+        val projection = projectEffectiveModel(base.copy(autoCompactionTokenLimit = cap + 1L), emptyList())
         assertEquals(cap, projection.compactionThreshold)
-        assertEquals(setOf(CompactionConstraint.NinetyPercentOfContext), projection.currentCompaction.constraints)
+        assertEquals(setOf(CompactionConstraint.NinetyPercentOfContext), projection.compaction.constraints)
         assertEquals(setOf(ModelOverrideWarning.AutoLimitCappedAtNinetyPercent), projection.warnings)
-        assertTrue(projectEffectiveModel(base, emptyList(), cap).warnings.isEmpty())
-        assertEquals(0L, testModelInfo("tiny", 1L).compactionThreshold())
+        assertTrue(projectEffectiveModel(base.copy(autoCompactionTokenLimit = cap), emptyList()).warnings.isEmpty())
+        val tiny = projectEffectiveModel(testModelInfo("tiny", 1L), emptyList())
+        assertEquals(0L, tiny.effectiveContextWindow)
+        assertEquals(0L, tiny.compactionThreshold)
     }
 
     test("projectEffectiveModel reports field provenance and all three warning types accurately") {
@@ -251,6 +214,8 @@ val modelCatalogResolutionTest by testSuite {
         )
 
         val untouched = projectEffectiveModel(base, emptyList())
+        assertEquals(258_400L, untouched.effectiveContextWindow)
+        assertEquals(244_800L, untouched.compactionThreshold)
         assertFalse(untouched.hasOverrideChange)
         assertEquals(ModelFieldSource.Base, untouched.contextWindowSource)
         assertEquals(ModelFieldSource.Base, untouched.effectiveContextWindowPercentSource)

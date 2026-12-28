@@ -5,23 +5,43 @@ import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlin.jvm.JvmInline
 
-/** @throws IllegalArgumentException if the tenant identifier is blank. */
+private fun isCanonicalLowercaseUuid(value: String): Boolean {
+    if (value.length != 36) return false
+    for (index in 0 until 36) {
+        val ch = value[index]
+        val valid = if (index == 8 || index == 13 || index == 18 || index == 23) {
+            ch == '-'
+        } else {
+            ch in '0'..'9' || ch in 'a'..'f'
+        }
+        if (!valid) return false
+    }
+    return true
+}
+
+/**
+ * Canonical 36-character lowercase UUID identifying a tenant (not trimmed, case-folded,
+ * or restricted by UUID version or variant).
+ * @throws IllegalArgumentException if [value] is not a canonical lowercase UUID.
+ */
 @JvmInline
 @Serializable
 public value class TenantId(public val value: String) {
-    init { require(value.isNotBlank()) }
+    init { require(isCanonicalLowercaseUuid(value)) { "TenantId must be a canonical lowercase UUID." } }
     override fun toString(): String = value
 }
 
-/** Login identifiers are not trimmed or case-folded. */
-public fun validUserId(value: String): Boolean =
-    value.length in 1..128 && value.none { it.isWhitespace() || it.isISOControl() }
+/**
+ * Validates internal user ID references only (not login inputs): accepts only a canonical
+ * 36-character lowercase UUID without trimming, case-folding, or version/variant checks.
+ */
+public fun validUserId(value: String): Boolean = isCanonicalLowercaseUuid(value)
 
 /** @throws IllegalArgumentException if [value] does not satisfy [validUserId]. */
 @JvmInline
 @Serializable
 public value class UserId(public val value: String) {
-    init { require(validUserId(value)) }
+    init { require(validUserId(value)) { "UserId must be a canonical lowercase UUID." } }
     override fun toString(): String = value
 }
 

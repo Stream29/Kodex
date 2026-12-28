@@ -43,7 +43,9 @@ import io.github.stream29.kodex.admin.contract.AdminUserStatus
 import io.github.stream29.kodex.admin.contract.canIssueAdminOwnerInvite
 import io.github.stream29.kodex.identity.TenantId
 import io.github.stream29.kodex.identity.TenantRole
-import io.github.stream29.kodex.identity.UserId
+import io.github.stream29.kodex.rpc.models.LoginIdentity
+import io.github.stream29.kodex.rpc.models.normalizeDisplayName
+import io.github.stream29.kodex.rpc.models.parseLoginIdentity
 import kotlinx.coroutines.launch
 
 @Composable
@@ -172,9 +174,19 @@ internal fun TenantsView(
                                     StatusBadge("无活跃 Owner", BadgeTone.Warning)
                                 }
                             }
+                            val ownerDisplay = tenant.ownerDisplayName
+                            val ownerUsername = tenant.ownerUsername
+                            val ownerUserId = tenant.ownerUserId
+                            val ownerLabel = when {
+                                ownerDisplay != null && ownerUsername != null -> "$ownerDisplay (@$ownerUsername)"
+                                ownerUsername != null -> "@$ownerUsername"
+                                ownerDisplay != null -> ownerDisplay
+                                ownerUserId != null -> ownerUserId.value
+                                else -> "无"
+                            }
                             Text(
                                 text = "活跃成员 ${tenant.activeMemberCount} · 删除中 ${tenant.deletingMemberCount}" +
-                                    " · Owner：${tenant.ownerUserId?.value ?: "无"}" +
+                                    " · Owner：$ownerLabel" +
                                     (tenant.deletingAt?.let { " · 围栏时间：${formatInstantShort(it)}" } ?: ""),
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -235,8 +247,8 @@ internal fun TenantsView(
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
                                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                                    MonoText(member.userId.value)
                                     Text(member.displayName, style = MaterialTheme.typography.bodySmall)
+                                    MonoText("@${member.username}", color = MaterialTheme.colorScheme.onSurfaceVariant)
                                     StatusBadge(member.role.name, if (member.role == TenantRole.Owner) BadgeTone.Info else BadgeTone.Neutral)
                                     if (member.status == AdminUserStatus.Deleting) {
                                         StatusBadge("删除中", BadgeTone.Error)
@@ -305,7 +317,10 @@ internal fun TenantsView(
                         if (issued != null) {
                             oneTimeInvitation = "租户已创建（一次性 Owner 邀请）" to issued
                         } else {
-                            onFeedback("租户 ${response.tenant.tenantId.value} 与首任 Owner ${response.ownerUserId?.value ?: ""} 已创建。", false)
+                            val ownerLabel = response.tenant.ownerUsername?.let { "@$it" }
+                                ?: response.ownerUserId?.value
+                                ?: ""
+                            onFeedback("租户「${response.tenant.name}」（${response.tenant.tenantId.value}）与首任 Owner $ownerLabel 已创建。", false)
                         }
                     } catch (failure: AdminApiException) {
                         if (!failure.isUnauthenticated) onFeedback(failure.message, true)
@@ -436,10 +451,9 @@ private fun CreateTenantDialog(
     onDismiss: () -> Unit,
     onSubmit: (AdminCreateTenantRequest) -> Unit,
 ) {
-    var tenantId by remember { mutableStateOf("") }
     var name by remember { mutableStateOf("") }
     var mode by remember { mutableStateOf("direct_owner") }
-    var ownerUserId by remember { mutableStateOf("") }
+    var ownerUsername by remember { mutableStateOf("") }
     var ownerDisplayName by remember { mutableStateOf("") }
     var ownerPassword by remember { mutableStateOf("") }
     var expiresInHours by remember { mutableStateOf("24") }
@@ -459,13 +473,6 @@ private fun CreateTenantDialog(
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 OutlinedTextField(
-                    value = tenantId,
-                    onValueChange = { tenantId = it },
-                    label = { Text("租户 ID") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                OutlinedTextField(
                     value = name,
                     onValueChange = { name = it },
                     label = { Text("租户名称") },
@@ -482,9 +489,9 @@ private fun CreateTenantDialog(
                 )
                 if (mode == "direct_owner") {
                     OutlinedTextField(
-                        value = ownerUserId,
-                        onValueChange = { ownerUserId = it },
-                        label = { Text("首任 Owner 用户 ID") },
+                        value = ownerUsername,
+                        onValueChange = { ownerUsername = it },
+                        label = { Text("首任 Owner 用户名") },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth(),
                     )
@@ -503,6 +510,11 @@ private fun CreateTenantDialog(
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth(),
                     )
+                    Text(
+                        "租户 ID 与首任 Owner 用户 ID 由数据库自动生成；此处不收集邮箱，可由本人在登录后自行绑定。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                 } else {
                     OutlinedTextField(
                         value = expiresInHours,
@@ -512,7 +524,7 @@ private fun CreateTenantDialog(
                         modifier = Modifier.fillMaxWidth(),
                     )
                     Text(
-                        "创建后将返回一次性 invitePath，关闭弹窗后无法再次查看。",
+                        "租户 ID 由数据库自动生成；创建后将返回一次性 invitePath，关闭弹窗后无法再次查看。",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -526,17 +538,20 @@ private fun CreateTenantDialog(
             Button(
                 enabled = !busy,
                 onClick = {
-                    val tid = tenantId.trim()
                     val tname = name.trim()
-                    if (tid.isEmpty() || tname.isEmpty()) {
-                        localError = "租户 ID 与租户名称均不能为空。"
+                    if (tname.isEmpty() || '\u0000' in name) {
+                        localError = "租户名称不能为空，且不能包含 NUL 字符。"
                         return@Button
                     }
                     if (mode == "direct_owner") {
-                        val uid = ownerUserId.trim()
-                        val display = ownerDisplayName.trim().ifEmpty { uid }
-                        if (uid.isEmpty()) {
-                            localError = "首任 Owner 用户 ID 不能为空。"
+                        val canonicalUsername = (parseLoginIdentity(ownerUsername) as? LoginIdentity.Username)?.value
+                        if (canonicalUsername == null) {
+                            localError = "用户名须为 1–64 位小写 ASCII（字母或数字开头，可含 . _ -，且不能为 UUID 格式）。"
+                            return@Button
+                        }
+                        val normalizedDisplay = normalizeDisplayName(ownerDisplayName)
+                        if (normalizedDisplay == null) {
+                            localError = "展示名不能为空，且不能包含控制字符。"
                             return@Button
                         }
                         if (ownerPassword.length !in 12..1024 || ownerPassword.isBlank()) {
@@ -548,9 +563,8 @@ private fun CreateTenantDialog(
                         localError = null
                         onSubmit(
                             AdminCreateTenantRequest(
-                                tenantId = TenantId(tid),
                                 name = tname,
-                                mode = AdminCreateTenantMode.DirectOwner(UserId(uid), display, pwd),
+                                mode = AdminCreateTenantMode.DirectOwner(canonicalUsername, normalizedDisplay, pwd),
                             ),
                         )
                     } else {
@@ -562,7 +576,6 @@ private fun CreateTenantDialog(
                         localError = null
                         onSubmit(
                             AdminCreateTenantRequest(
-                                tenantId = TenantId(tid),
                                 name = tname,
                                 mode = AdminCreateTenantMode.OwnerInvite(hours),
                             ),

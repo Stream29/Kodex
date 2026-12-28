@@ -16,7 +16,7 @@ internal fun CloudAuthFacade.installCloudPasswordRoutes() {
         var sessionId: String? = null
         try {
             withContext(database.ioDispatcher) {
-                auth.loginPassword(ip, input.userId.value, password, config.sessionTtlSeconds) { sessionId = it }
+                auth.loginPassword(ip, input.login, password, config.sessionTtlSeconds) { sessionId = it }
             }.requireLoginAllowed()
         } finally {
             password.fill('\u0000')
@@ -33,7 +33,7 @@ internal fun CloudAuthFacade.installCloudPasswordRoutes() {
         var issued: IssuedDeviceToken? = null
         try {
             withContext(database.ioDispatcher) {
-                auth.loginDevice(ip, input.userId.value, password, target, input.scope) { issued = it }
+                auth.loginDevice(ip, input.login, password, target, input.scope) { issued = it }
             }.requireLoginAllowed()
         } finally {
             password.fill('\u0000')

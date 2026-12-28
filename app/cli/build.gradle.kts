@@ -37,6 +37,7 @@ kotlin {
             implementation(libs.kotlinx.serialization.json)
             implementation(libs.ktor.client.core)
             implementation(project(":app-daemon"))
+            implementation(project(":auth-contract"))
             implementation(project(":frontend-rpc"))
             implementation(project(":rpc-protocol"))
             implementation(project(":app-tui-host"))

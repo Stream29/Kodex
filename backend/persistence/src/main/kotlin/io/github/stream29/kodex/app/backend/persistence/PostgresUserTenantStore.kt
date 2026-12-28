@@ -6,10 +6,12 @@ import io.github.stream29.kodex.agentstorage.postgres.acquireSessionTreeExclusiv
 import io.github.stream29.kodex.auth.AuthReason
 import io.github.stream29.kodex.auth.AuthRejected
 import io.github.stream29.kodex.auth.AuthTransaction
+import io.github.stream29.kodex.auth.BusinessCredentialKey
 import io.github.stream29.kodex.auth.RemovalFence
 import io.github.stream29.kodex.auth.TenantMembership
 import io.github.stream29.kodex.auth.TenantStore
 import io.github.stream29.kodex.auth.UserPasswordRecord
+import io.github.stream29.kodex.auth.UserSessionProfile
 import io.github.stream29.kodex.auth.UserStore
 import io.github.stream29.kodex.auth.requireMemberTransition
 import io.github.stream29.kodex.auth.requireOwnershipTransfer
@@ -21,47 +23,116 @@ import io.github.stream29.kodex.identity.TenantId
 import io.github.stream29.kodex.identity.TenantRole
 import io.github.stream29.kodex.identity.UserContext
 import io.github.stream29.kodex.identity.UserId
+import io.github.stream29.kodex.rpc.models.LoginIdentity
 import io.github.stream29.kodex.rpc.models.TenantInfo
 import io.github.stream29.kodex.rpc.models.TenantMemberInfo
+import io.github.stream29.kodex.rpc.models.normalizeDisplayName
 import io.github.stream29.kodex.scheduler.contract.JobKind
 import java.sql.Connection
+import java.sql.SQLException
+import java.sql.Types
 import kotlin.time.Clock
 import org.jetbrains.exposed.v1.core.ResultRow
+import org.jetbrains.exposed.v1.core.SortOrder
 import org.jetbrains.exposed.v1.core.and
 import org.jetbrains.exposed.v1.core.eq
+import org.jetbrains.exposed.v1.core.innerJoin
 import org.jetbrains.exposed.v1.core.isNotNull
 import org.jetbrains.exposed.v1.core.isNull
 import org.jetbrains.exposed.v1.jdbc.JdbcTransaction
 import org.jetbrains.exposed.v1.jdbc.deleteWhere
-import org.jetbrains.exposed.v1.jdbc.insert
 import org.jetbrains.exposed.v1.jdbc.select
 import org.jetbrains.exposed.v1.jdbc.selectAll
 import org.jetbrains.exposed.v1.jdbc.update
 import org.jetbrains.exposed.v1.jdbc.updateReturning
+import org.postgresql.util.PSQLException
 
 internal class PostgresAuthTransaction(val transaction: JdbcTransaction, override val user: UserContext) : AuthTransaction
 internal val AuthTransaction.jdbc: JdbcTransaction get() = (this as PostgresAuthTransaction).transaction
 
-/** Local operations only. The two inserts either provision a new tenant together or both roll back. */
-public fun PostgresDatabase.provisionTenantOwner(
-    tenant: TenantId, name: String, owner: UserId, passwordHash: String,
-): Unit = transaction {
-    require(name.isNotBlank() && passwordHash.isNotBlank())
-    val now = Clock.System.now()
-    AuthTenants.insert {
-        it[tenantId] = tenant.value
-        it[AuthTenants.name] = name.trim()
-        it[createdAt] = now
-        it[updatedAt] = now
+internal fun JdbcTransaction.insertTenant(name: String): TenantId =
+    (connection.connection as Connection).prepareStatement(
+        """INSERT INTO tenants (name, created_at, updated_at)
+           VALUES (?, statement_timestamp(), statement_timestamp())
+           RETURNING tenant_id""",
+    ).use { stmt ->
+        stmt.setString(1, name)
+        stmt.executeQuery().use { rows ->
+            check(rows.next()) { "Inserting tenant did not return tenant_id." }
+            TenantId(rows.getString(1))
+        }
     }
-    AuthUsers.insert {
-        it[userId] = owner.value
-        it[tenantId] = tenant.value
-        it[displayName] = owner.value
-        it[AuthUsers.passwordHash] = passwordHash
-        it[passwordUpdatedAt] = now
-        it[role] = "owner"
-        it[createdAt] = now
+
+internal fun JdbcTransaction.insertUser(
+    tenantId: TenantId,
+    username: LoginIdentity.Username,
+    email: LoginIdentity.Email?,
+    displayName: String,
+    passwordHash: String,
+    role: TenantRole,
+): UserId {
+    val normalizedDisplayName = normalizeDisplayName(displayName)
+        ?: throw AuthRejected(AuthReason.INVALID_INPUT)
+    require(passwordHash.isNotBlank()) { "Password hash must not be blank." }
+    return try {
+        (connection.connection as Connection).prepareStatement(
+            """INSERT INTO users (tenant_id, username, email, display_name, password_hash, password_updated_at, tenant_role, created_at)
+               VALUES (?, ?, ?, ?, ?, statement_timestamp(), ?, statement_timestamp())
+               RETURNING user_id""",
+        ).use { stmt ->
+            stmt.setString(1, tenantId.value)
+            stmt.setString(2, username.value)
+            if (email != null) stmt.setString(3, email.value) else stmt.setNull(3, Types.VARCHAR)
+            stmt.setString(4, normalizedDisplayName)
+            stmt.setString(5, passwordHash)
+            stmt.setString(6, role.name.lowercase())
+            stmt.executeQuery().use { rows ->
+                check(rows.next()) { "Inserting user did not return user_id." }
+                UserId(rows.getString(1))
+            }
+        }
+    } catch (failure: SQLException) {
+        if (isLoginIdentityConflict(failure)) throw AuthRejected(AuthReason.LOGIN_IDENTITY_UNAVAILABLE)
+        throw failure
+    }
+}
+
+private fun isLoginIdentityConflict(failure: SQLException): Boolean {
+    val psql = generateSequence<Throwable>(failure) { it.cause }
+        .filterIsInstance<PSQLException>()
+        .firstOrNull()
+        ?: return false
+    if (psql.sqlState != "23505") return false
+    val server = psql.serverErrorMessage ?: return false
+    if (server.table != "users") return false
+    val constraint = server.constraint ?: return false
+    return constraint == "users_username_key" || constraint == "users_email_key"
+}
+
+/** Local operations only. The two inserts either provision a new tenant together or both roll back. [email] must be null; bind and verify it after sign-in. */
+public fun PostgresDatabase.provisionTenantOwner(
+    name: String,
+    username: LoginIdentity.Username,
+    email: LoginIdentity.Email?,
+    displayName: String,
+    passwordHash: String,
+): UserContext {
+    require(email == null) { "Provisioning a tenant owner must not set an email; bind and verify it after sign-in." }
+    return transaction {
+        val trimmedName = name.trim()
+        require(trimmedName.isNotEmpty() && '\u0000' !in name) { "Tenant name must not be blank or contain NUL." }
+        val normalizedDisplayName = requireNotNull(normalizeDisplayName(displayName)) { "Invalid display name." }
+        require(passwordHash.isNotBlank()) { "Password hash must not be blank." }
+        val tenantId = insertTenant(trimmedName)
+        val userId = insertUser(
+            tenantId = tenantId,
+            username = username,
+            email = null,
+            displayName = normalizedDisplayName,
+            passwordHash = passwordHash,
+            role = TenantRole.Owner,
+        )
+        UserContext(userId, tenantId, TenantRole.Owner)
     }
 }
 
@@ -112,21 +183,46 @@ public class PostgresUserTenantStore(
         (if (lock) query.forUpdate() else query).singleOrNull()?.let { UserPasswordRecord(it.userContext(), it[passwordHash]) }
     }
 
+    private fun accountByLogin(login: LoginIdentity, lock: Boolean): UserPasswordRecord? = with(AuthUsers) {
+        val match = when (login) {
+            is LoginIdentity.Username -> username eq login.value
+            is LoginIdentity.Email -> email eq login.value
+        }
+        val query = select(userId, tenantId, role, passwordHash).where { match and deletingAt.isNull() }
+        (if (lock) query.forUpdate() else query).singleOrNull()?.let { UserPasswordRecord(it.userContext(), it[passwordHash]) }
+    }
+
     override fun read(userId: UserId): UserPasswordRecord? = database.transaction { account(userId, false) }
+
+    override fun readByLogin(login: LoginIdentity): UserPasswordRecord? = database.transaction { accountByLogin(login, false) }
 
     override fun <T> issueIfUnchanged(previous: UserPasswordRecord, issue: AuthTransaction.() -> T): T? =
         database.transaction {
             if (account(previous.user.userId, true) != previous) null else issue(PostgresAuthTransaction(this, previous.user))
         }
 
-    override fun resetPassword(expected: UserPasswordRecord, passwordHash: String): Boolean = database.transaction {
+    override fun resetPassword(
+        expected: UserPasswordRecord,
+        passwordHash: String,
+        browser: BusinessCredentialKey.Browser?,
+    ): Boolean = database.transaction {
         val id = expected.user.userId
-        if (account(id, true) != expected) return@transaction false
+        val current = account(id, true)
+        if (browser == null) {
+            if (current != expected) return@transaction false
+        } else {
+            if (current == null || current.user != expected.user) throw AuthRejected(AuthReason.UNAUTHENTICATED)
+            if (!AuthSessions.consumeActive(this, id, browser.sessionHash, delete = current == expected)) {
+                throw AuthRejected(AuthReason.UNAUTHENTICATED)
+            }
+            if (current != expected) return@transaction false
+        }
         AuthUsers.update({ AuthUsers.userId eq id.value }) {
             it[AuthUsers.passwordHash] = passwordHash
             it[passwordUpdatedAt] = Clock.System.now()
         }
         AuthSessions.deleteWhere { userId eq id.value }
+        deleteEmailChallengesForUser(id)
         true
     }.also { if (it) onRevoked(expected.user.userId) }
 
@@ -142,13 +238,53 @@ public class PostgresUserTenantStore(
         if (activeUser(caller.userId) != caller) throw AuthRejected(AuthReason.FORBIDDEN)
         val tenant = AuthTenants.selectAll().where { AuthTenants.tenantId eq caller.tenantId.value }.single()
         val members = with(AuthUsers) {
-            select(userId, displayName, role, createdAt).where { (tenantId eq caller.tenantId.value) and deletingAt.isNull() }
-                .orderBy(userId).map { TenantMemberInfo(UserId(it[userId]), it[displayName], tenantRole(it[role]), it[createdAt]) }
+            select(userId, username, displayName, role, createdAt)
+                .where { (tenantId eq caller.tenantId.value) and deletingAt.isNull() }
+                .orderBy(username to SortOrder.ASC)
+                .map {
+                    TenantMemberInfo(
+                        userId = UserId(it[userId]),
+                        username = it[username],
+                        displayName = it[displayName],
+                        role = tenantRole(it[role]),
+                        createdAt = it[createdAt],
+                    )
+                }
         }
         TenantMembership(
             TenantInfo(caller.tenantId, tenant[AuthTenants.name], tenant[AuthTenants.createdAt], tenant[AuthTenants.updatedAt]),
             members,
         )
+    }
+
+    override suspend fun sessionProfile(caller: UserContext): UserSessionProfile? = database.suspendTransaction {
+        AuthUsers.innerJoin(AuthTenants, { AuthUsers.tenantId }, { AuthTenants.tenantId })
+            .select(
+                AuthUsers.userId,
+                AuthUsers.tenantId,
+                AuthUsers.role,
+                AuthUsers.username,
+                AuthUsers.email,
+                AuthUsers.displayName,
+                AuthTenants.name,
+            )
+            .where {
+                (AuthUsers.userId eq caller.userId.value) and
+                    (AuthUsers.tenantId eq caller.tenantId.value) and
+                    (AuthUsers.role eq caller.role.name.lowercase()) and
+                    AuthUsers.isActive() and
+                    AuthTenants.deletingAt.isNull()
+            }
+            .singleOrNull()
+            ?.let {
+                UserSessionProfile(
+                    user = it.userContext(),
+                    username = it[AuthUsers.username],
+                    email = it[AuthUsers.email],
+                    displayName = it[AuthUsers.displayName],
+                    tenantName = it[AuthTenants.name],
+                )
+            }
     }
 
     override suspend fun rename(caller: UserContext, name: String) {
@@ -223,6 +359,7 @@ public class PostgresUserTenantStore(
                 it[deletingAt] = Clock.System.now()
             }.single()[AuthUsers.deletingAt]!!
         }
+        deleteEmailChallengesForUser(target)
         RemovalFence(ResourceOwner.User(target, caller.tenantId), timestamp)
     }.also { onRevoked(target) }
 

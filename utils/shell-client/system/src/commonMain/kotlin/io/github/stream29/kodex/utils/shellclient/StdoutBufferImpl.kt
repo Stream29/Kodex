@@ -316,7 +316,13 @@ internal class InteractiveStdoutBuffer : MutableStdoutBuffer, InteractiveStdout 
         if (cursor < headEnd) {
             val first = if (align) skipContinuation(cursor.toInt(), headEnd.toInt()) { prefix[it] } else cursor.toInt()
             val bound = minOf(headEnd.toInt(), first + limit)
-            val end = if (align) completeEnd(first, bound) { prefix[it] } else bound
+            // Trust the first-overflow trim once a slice reaches the fixed head end so a
+            // malformed trailing byte there cannot stall subsequent reads before the gap.
+            val end = if (align && (headEnd == total || bound.toULong() < headEnd)) {
+                completeEnd(first, bound) { prefix[it] }
+            } else {
+                bound
+            }
             start = first.toULong()
             head = prefix.copyOfRange(first, end)
             cursor = end.toULong()
@@ -360,18 +366,32 @@ internal class InteractiveStdoutBuffer : MutableStdoutBuffer, InteractiveStdout 
         return i
     }
 
-    /** Only a short trailing sequence needs deferral. Leave malformed bytes for text projection. */
+    /** Only a valid incomplete trailing UTF-8 prefix needs deferral. Leave malformed bytes for text projection. */
     private inline fun completeEnd(start: Int, end: Int, byteAt: (Int) -> Byte): Int {
         var i = end - 1
         while (i >= start && end - i <= 4 && byteAt(i).isContinuation()) i--
         if (i < start || end - i > 4) return end
-        val width = when (byteAt(i).toInt() and 0xff) {
+        val lead = byteAt(i).toInt() and 0xff
+        val width = when (lead) {
             in 0xc2..0xdf -> 2
             in 0xe0..0xef -> 3
             in 0xf0..0xf4 -> 4
             else -> 1
         }
-        return if (end - i < width) i else end
+        val available = end - i
+        if (available >= width) return end
+        if (available >= 2) {
+            val second = byteAt(i + 1).toInt() and 0xff
+            val validSecond = when (lead) {
+                0xe0 -> second in 0xa0..0xbf
+                0xed -> second in 0x80..0x9f
+                0xf0 -> second in 0x90..0xbf
+                0xf4 -> second in 0x80..0x8f
+                else -> true
+            }
+            if (!validSecond) return end
+        }
+        return i
     }
 
     private fun Byte.isContinuation(): Boolean = (toInt() and 0xc0) == 0x80

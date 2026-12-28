@@ -22,8 +22,8 @@ public sealed interface SubagentHistoryCommit {
 public data class StableSubagentAskEvent(
     @SerialName("child_agent_id") override val childAgentId: AgentId,
     @SerialName("ask_id") public val askId: AskId,
-    @SerialName("expected_epoch") public val childRevertClock: RevertClock,
-) : IndexEvent.Steer, SubagentHistoryCommit {
+    @SerialName("child_revert_clock") public val childRevertClock: RevertClock,
+) : IndexEvent.Steer, SubagentHistoryCommit, CompactionRetainedItem {
     public val askAddress: String get() = "$childAgentId:$askId"
 
     public val notice: String get() =
@@ -46,7 +46,7 @@ public data class StableSubagentCompletedEvent(
     @EncodeDefault(EncodeDefault.Mode.NEVER)
     @SerialName("completion_event_id")
     public val completionEventId: String? = null,
-) : IndexEvent.Steer, SubagentHistoryCommit {
+) : IndexEvent.Steer, SubagentHistoryCommit, CompactionRetainedItem {
     public val notice: String get() = when (outcome) {
         AgentCompletionOutcome.Success -> "Subagent #$childAgentId completed (success)"
         AgentCompletionOutcome.Failure -> buildString {

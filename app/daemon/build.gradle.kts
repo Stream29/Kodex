@@ -46,7 +46,9 @@ kotlin {
         }
         commonMain.dependencies {
             implementation(project(":agent-core-context-settings"))
+            implementation(project(":auth-contract"))
             implementation(project(":mcp-backend"))
+            implementation(project(":rpc-protocol"))
             implementation(project(":tool-apply-patch"))
             implementation(project(":tool-spawn-terminal"))
             implementation(project(":tool-spawn-terminal-contract"))

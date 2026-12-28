@@ -12,7 +12,7 @@ import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 
 private fun sqlFields(wire: String) = AgentSqlResultJson.parseToJsonElement(wire).jsonObject.also {
-    assertEquals(JsonPrimitive(3), it["query_model_version"])
+    assertEquals(JsonPrimitive(4), it["query_model_version"])
     assertEquals(JsonPrimitive("postgresql"), it["engine"])
     assertEquals(JsonPrimitive("postgresql"), it["dialect"])
 }

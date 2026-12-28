@@ -17,7 +17,7 @@ import io.github.stream29.kodex.eventbus.postgres.*
 import io.github.stream29.kodex.identity.AgentAction
 import io.github.stream29.kodex.identity.UserContext
 import io.github.stream29.kodex.identity.originalAgentCaller
-import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
+import io.github.stream29.kodex.tool.spawnterminal.ScriptRunRef
 import java.sql.Connection
 import kotlin.time.Clock
 import kotlin.time.Duration
@@ -36,7 +36,7 @@ import org.jetbrains.exposed.v1.jdbc.JdbcTransaction
 public class PostgresEventWaits(
     private val database: PostgresDatabase,
     private val hub: CloudCommitHints,
-    private val terminalPending: suspend (Set<EnvironmentTerminalRef>) -> Set<EnvironmentTerminalRef>,
+    private val terminalPending: suspend (Set<ScriptRunRef>) -> Set<ScriptRunRef>,
 ) {
     public suspend fun isAcpRunner(agent: AgentId): Boolean? =
         database.suspendTransaction {
@@ -111,7 +111,7 @@ public class PostgresEventWaits(
     private suspend fun observeManaged(
         agent: AgentId,
         ids: List<String>,
-        refs: Set<EnvironmentTerminalRef>,
+        refs: Set<ScriptRunRef>,
         timeout: Duration,
         message: String?,
         caller: UserContext,
@@ -157,13 +157,13 @@ public class PostgresEventWaits(
 
     // Redis drops provenance only after PG commit. A missing or inaccessible pending ref
     // can be satisfied only by an independently authorized retained exit.
-    private suspend fun missingExits(refs: Set<EnvironmentTerminalRef>): Set<EnvironmentTerminalRef> =
+    private suspend fun missingExits(refs: Set<ScriptRunRef>): Set<ScriptRunRef> =
         if (refs.isEmpty()) emptySet() else refs - terminalPending(refs)
 
     private suspend fun inspect(
         encoded: List<Pair<DynamicEventId, String>>,
         ids: List<String>,
-        refs: Set<EnvironmentTerminalRef>,
+        refs: Set<ScriptRunRef>,
         caller: UserContext,
     ): EventOutcome? {
         val missing = missingExits(refs)
@@ -235,7 +235,7 @@ public class PostgresEventWaits(
 
 private fun PostgresEventLedger.inspectEvents(
     ids: List<String>,
-    missing: Set<EnvironmentTerminalRef>,
+    missing: Set<ScriptRunRef>,
 ): Pair<EventOutcome.Retired?, PendingEvent?> {
     val rows = readOccurred(ids)
     for (ref in missing) {

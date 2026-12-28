@@ -1,16 +1,16 @@
 package io.github.stream29.kodex.mcp.contract
 
-import io.github.stream29.kodex.cli.usage.contract.cliTopLevelNamespaces
+import io.github.stream29.kodex.cli.usage.contract.cliReservedTopLevelNames
 
 /**
- * Built-in top-level `kodex` CLI domain names reserved by the host.
+ * Active and retired built-in top-level `kodex` CLI domain names reserved by the host.
  *
  * New or renamed MCP servers cannot use these names ([validatedName], [resolveMcpServerName]);
  * legacy persisted configurations sharing a reserved name remain loadable so users can inspect,
  * rename, or delete them, while the CLI skips mounting them as top-level domains and flags the
- * conflict in `kodex mcp list`.
+ * conflict in `kodex mcp list` and `kodex mcp status`.
  */
-public val ReservedMcpServerNames: Set<String> = cliTopLevelNamespaces.keys
+public val ReservedMcpServerNames: Set<String> = cliReservedTopLevelNames
 
 /**
  * Returns whether a raw persisted MCP server key can be mounted as a single top-level

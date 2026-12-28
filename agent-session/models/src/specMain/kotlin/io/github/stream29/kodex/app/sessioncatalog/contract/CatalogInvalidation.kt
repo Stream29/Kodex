@@ -3,6 +3,8 @@ package io.github.stream29.kodex.app.sessioncatalog.contract
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycleKind
 import kotlinx.coroutines.flow.Flow
+import kotlinx.serialization.EncodeDefault
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
@@ -29,10 +31,16 @@ public sealed interface CatalogInvalidation {
         public val schedulesChanged: Boolean = false,
         public val parentAgentIds: Set<AgentId> = emptySet(),
         public val tabAgentIds: Set<AgentId> = emptySet(),
+        @OptIn(ExperimentalSerializationApi::class)
+        @EncodeDefault(EncodeDefault.Mode.NEVER)
+        public val acpClientsChanged: Boolean = false,
     ) : CatalogInvalidation {
+        public val hasCatalogChange: Boolean
+            get() = catalogChanged || taskLifecycles.isNotEmpty() || schedulesChanged ||
+                parentAgentIds.isNotEmpty() || tabAgentIds.isNotEmpty()
+
         public val isEmpty: Boolean
-            get() = !catalogChanged && taskLifecycles.isEmpty() && !schedulesChanged &&
-                parentAgentIds.isEmpty() && tabAgentIds.isEmpty()
+            get() = !hasCatalogChange && !acpClientsChanged
     }
 
     /** Independent periodic calibration pulse; consumers revalidate without flashing Loading. */
@@ -67,6 +75,7 @@ public fun CatalogInvalidation.Changed.merge(
         schedulesChanged = schedulesChanged || other.schedulesChanged,
         parentAgentIds = parents,
         tabAgentIds = tabs,
+        acpClientsChanged = acpClientsChanged || other.acpClientsChanged,
     )
 }
 
@@ -98,6 +107,8 @@ public fun CatalogInvalidation.Changed.affectsTasks(
 
 public fun CatalogInvalidation.Changed.affectsSchedules(): Boolean = schedulesChanged
 
+public fun CatalogInvalidation.Changed.affectsAcpClients(): Boolean = acpClientsChanged
+
 public fun CatalogInvalidation.Changed.affectsSubagents(parentAgentId: AgentId): Boolean =
     parentAgentId in parentAgentIds
 
@@ -119,6 +130,7 @@ public sealed interface CatalogScope {
     ) : CatalogScope
     public data object Schedules : CatalogScope
     public data class Subagents(public val parentAgentId: AgentId) : CatalogScope
+    public data object AcpClients : CatalogScope
 }
 
 public fun CatalogScope.matches(change: CatalogInvalidation.Changed): Boolean = when (this) {
@@ -126,6 +138,7 @@ public fun CatalogScope.matches(change: CatalogInvalidation.Changed): Boolean = 
     is CatalogScope.Tasks -> change.affectsTasks(includeArchived, includeScheduled)
     CatalogScope.Schedules -> change.affectsSchedules()
     is CatalogScope.Subagents -> change.affectsSubagents(parentAgentId)
+    CatalogScope.AcpClients -> change.affectsAcpClients()
 }
 
 /** Per-scope signal delivered after filtering the workspace invalidation stream. */

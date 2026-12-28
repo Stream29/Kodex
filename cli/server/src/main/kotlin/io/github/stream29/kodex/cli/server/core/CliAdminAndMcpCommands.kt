@@ -6,20 +6,28 @@ import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.acp.contract.AcpAccountUsageState
 import io.github.stream29.kodex.acp.contract.AcpClientConfig
 import io.github.stream29.kodex.acp.contract.AcpEnvironmentSummary
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Recorded
 import io.github.stream29.kodex.agentstorage.contract.AgentAccessReviewer
 import io.github.stream29.kodex.app.settings.contract.*
+import io.github.stream29.kodex.backend.http.BusinessEffect
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.BusinessRejected
+import io.github.stream29.kodex.backend.http.CliOperationErrorDetail
+import io.github.stream29.kodex.backend.http.CliOperationOutcome
 import io.github.stream29.kodex.backend.http.rejectBusiness
 import io.github.stream29.kodex.cli.usage.contract.CliCommandId
 import io.github.stream29.kodex.cli.usage.contract.CliScope
 import io.github.stream29.kodex.cli.server.contract.CliContract
+import io.github.stream29.kodex.cli.server.contract.ParsedStaticArgs
 import io.github.stream29.kodex.cli.server.contract.formatCliArg
 import io.github.stream29.kodex.cli.server.contract.formatMcpManagementCommand
+import io.github.stream29.kodex.cli.server.contract.isDynamicCandidate
 import io.github.stream29.kodex.cli.server.contract.singleLineCliSummary
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.identity.ResourceOwner
 import io.github.stream29.kodex.identity.ResourceScope
+import io.github.stream29.kodex.identity.canWriteBy
 import io.github.stream29.kodex.rpc.contract.http.ResourceRef
 import io.github.stream29.kodex.mcp.contract.*
 import io.github.stream29.kodex.openai.*
@@ -66,7 +74,7 @@ private fun CliHandlers.registerAcpCommands(backend: CliResourceBackend) {
 
     command(CliCommandId.AcpEnvs) {
         val owners = backend.getEnvironments().associateBy { it.displayName }
-        cliJson(JsonArray(backend.listAcpEnvironments().mapNotNull { env ->
+        cliOperationItems(JsonArray(backend.listAcpEnvironments().mapNotNull { env ->
             val target = owners[env.environmentName] ?: return@mapNotNull null
             AcpCliJson.encodeToJsonElement(AcpEnvironmentSummary.serializer(), env).withOwner(target.owner.cliOwner())
         }))
@@ -74,7 +82,7 @@ private fun CliHandlers.registerAcpCommands(backend: CliResourceBackend) {
 
     command(CliCommandId.AcpClientList) {
         val configs = backend.listAcpClientConfigs()
-        cliJson(JsonArray(configs.map { config ->
+        cliOperationItems(JsonArray(configs.map { config ->
             AcpCliJson.encodeToJsonElement(AcpClientConfig.serializer(), config).withOwner(config.owner.cliOwner())
         }))
     }
@@ -93,7 +101,7 @@ private fun CliHandlers.registerAcpCommands(backend: CliResourceBackend) {
         val envId = try {
             resolveEnvironmentByName(backend.getEnvironments(), envSelector).environmentId.value
         } catch (rejected: CliOperationRejected) {
-            cliUsage(rejected.diagnostic)
+            return@command operationFailure(rejected.code, rejected.diagnostic, "resolve_environment", CliOperationOutcome.Rejected)
         }
         val created = backend.upsertAcpClientConfig(
             id = id,
@@ -105,6 +113,15 @@ private fun CliHandlers.registerAcpCommands(backend: CliResourceBackend) {
             scope = args.writeScope,
         )
         val profile = if (args.flag("--probe")) {
+            val probeDetails = listOf(
+                CliOperationErrorDetail(
+                    type = "acp_probe",
+                    data = buildJsonObject {
+                        put("client_id", created.id)
+                        put("saved", true)
+                    },
+                ),
+            )
             try {
                 withCliRejections { backend.probeAcpClientConfigOptions(created.id, scope = args.writeScope) }
             } catch (cancelled: CancellationException) {
@@ -112,9 +129,17 @@ private fun CliHandlers.registerAcpCommands(backend: CliResourceBackend) {
             } catch (failure: BusinessRejected) {
                 val detail = formatCliBusinessDiagnostic(failure, describe = describe)
                 val suffix = detail?.let { ": $it" }.orEmpty()
-                return@command CliResult.Text(
-                    body = "${failure.code.name} (HTTP ${failure.code.status}): ACP client '${created.id}' was saved, but probing failed$suffix\n",
-                    exitCode = 1,
+                val outcome = if (failure.effect == BusinessEffect.NotApplied || failure.effect == BusinessEffect.Partial) {
+                    CliOperationOutcome.Failed
+                } else {
+                    CliOperationOutcome.Unknown
+                }
+                return@command operationFailure(
+                    code = failure.code.cliOperationErrorCode(),
+                    message = "ACP client '${created.id}' was saved, but probing failed$suffix",
+                    phase = "probe",
+                    outcome = outcome,
+                    details = probeDetails,
                     status = HttpStatusCode.fromValue(failure.code.status),
                 )
             } catch (file: CliMediaFailure) {
@@ -125,14 +150,17 @@ private fun CliHandlers.registerAcpCommands(backend: CliResourceBackend) {
                 acpCliCommandLogger.error(forLog(failure)) {
                     "Unexpected ACP client probe failure after saving client '${created.id}'."
                 }
-                return@command CliResult.Text(
-                    body = "${BusinessErrorCode.INTERNAL.name} (HTTP ${BusinessErrorCode.INTERNAL.status}): ACP client '${created.id}' was saved, but probing failed: ${describe(failure)}\n",
-                    exitCode = 1,
+                return@command operationFailure(
+                    code = "internal",
+                    message = "ACP client '${created.id}' was saved, but probing failed: ${describe(failure)}",
+                    phase = "probe",
+                    outcome = CliOperationOutcome.Unknown,
+                    details = probeDetails,
                     status = HttpStatusCode.InternalServerError,
                 )
             }
         } else created
-        CliResult.Text(AcpCliJson.encodeToString(AcpClientConfig.serializer(), profile) + "\n")
+        cliOperationSuccess(AcpCliJson.encodeToJsonElement(AcpClientConfig.serializer(), profile).withOwner(profile.owner.cliOwner()))
     }
 
     command(CliCommandId.AcpClientProbe) { args ->
@@ -141,7 +169,7 @@ private fun CliHandlers.registerAcpCommands(backend: CliResourceBackend) {
             if (it.isBlank() || '\u0000' in it) cliUsage("Working directory must not be blank or contain NUL bytes.")
         }
         val probed = backend.probeAcpClientConfigOptions(id, cwd, args.writeScope)
-        CliResult.Text(AcpCliJson.encodeToString(AcpClientConfig.serializer(), probed) + "\n")
+        cliOperationSuccess(AcpCliJson.encodeToJsonElement(AcpClientConfig.serializer(), probed).withOwner(probed.owner.cliOwner()))
     }
 
     command(CliCommandId.AcpClientUsage) { args ->
@@ -161,28 +189,55 @@ private fun CliHandlers.registerAcpCommands(backend: CliResourceBackend) {
             }
         } catch (failure: BusinessRejected) {
             if (failure.code != BusinessErrorCode.ACP_CLIENT_NOT_FOUND) throw failure
-            return@command cliBusinessFailure(failure, describe = describe, fallbackDiagnostic = "ACP client profile '$id' was not found.")
+            return@command cliOperationBusinessFailure(
+                failure,
+                phase = "usage",
+                fallbackDiagnostic = "ACP client profile '$id' was not found.",
+                describe = describe,
+            )
         }
         val ok = state is AcpAccountUsageState.Available || (cached && state == AcpAccountUsageState.Idle)
         val output = CliJson.encodeToJsonElement(AcpAccountUsageState.serializer(), state).withOwner(config.owner.cliOwner())
-        cliJson(output, exitCode = if (ok) 0 else 1)
+        if (ok) {
+            cliOperationSuccess(output)
+        } else {
+            val (code, message) = when (state) {
+                is AcpAccountUsageState.Loading ->
+                    "acp_usage_loading" to "ACP client '$id' account usage is still loading."
+                is AcpAccountUsageState.Unavailable ->
+                    "acp_usage_unavailable" to (state.message ?: "ACP client '$id' account usage is unavailable (${state.reason}).")
+                is AcpAccountUsageState.Failed ->
+                    "acp_usage_failed" to state.message
+                AcpAccountUsageState.Idle ->
+                    "acp_usage_idle" to "ACP client '$id' account usage has not been fetched yet."
+                is AcpAccountUsageState.Available -> error("Handled above.")
+            }
+            operationFailure(
+                code = code,
+                message = message,
+                phase = "usage",
+                outcome = CliOperationOutcome.Failed,
+                details = listOf(CliOperationErrorDetail("acp_usage", output)),
+                status = HttpStatusCode.OK,
+            )
+        }
     }
 
     command(CliCommandId.AcpClientDelete) { args ->
         val id = args.option("--id")!!.also { if (it.isBlank()) cliUsage("ACP client profile ID must not be blank.") }
         val deleted = backend.deleteAcpClientConfig(id, args.writeScope)
-        cliJson(buildJsonObject {
+        cliOperationSuccess(buildJsonObject {
             put("id", id)
             put("deleted", deleted)
         })
     }
 
     command(CliCommandId.AcpClientTransferScope) { args ->
-        val id = args.option("--id")!!.trim().also { if (it.isEmpty()) cliUsage("ACP client profile ID must not be blank.") }
-        val targetScope = args.requiredTargetScope()
+        val id = args.option("--id")!!.also { if (it.isBlank()) cliUsage("ACP client profile ID must not be blank.") }
+        val targetScope = args.requireParsed<ParsedStaticArgs.TargetScope>().value
         val ref = ResourceRef.AcpClient(id)
         val owner = backend.transferResourceScope(ref, targetScope)
-        cliJson(CliResourceScopeTransferOutput.serializer(), CliResourceScopeTransferOutput(ref, owner))
+        cliOperationSuccess(CliResourceScopeTransferOutput.serializer(), CliResourceScopeTransferOutput(ref, owner))
     }
 }
 
@@ -192,9 +247,14 @@ private fun CliHandlers.registerMcpCommands(backend: CliResourceBackend) {
 
     command(CliCommandId.McpList) {
         val summaries = backend.getMcpServers().map { state ->
-            CliMcpServerSummary(state = state, reservedNameConflict = state.serverName in CliContract.reservedTopLevelNames)
+            val owner = state.owner.cliOwner()
+            CliMcpServerSummary(
+                state = state.copy(owner = null),
+                owner = owner,
+                reservedNameConflict = state.serverName in CliContract.reservedTopLevelNames,
+            )
         }
-        cliJson(ListSerializer(CliMcpServerSummary.serializer()), summaries)
+        cliOperationItems(CliMcpServerSummary.serializer(), summaries)
     }
 
     command(CliCommandId.McpStatus) { args ->
@@ -211,10 +271,12 @@ private fun CliHandlers.registerMcpCommands(backend: CliResourceBackend) {
                 outputSchema = tool.outputSchema,
             )
         }
-        cliJson(
+        val owner = state.owner.cliOwner()
+        cliOperationSuccess(
             CliMcpServerDetail.serializer(),
             CliMcpServerDetail(
-                state = state,
+                state = state.copy(owner = null),
+                owner = owner,
                 reservedNameConflict = state.serverName in CliContract.reservedTopLevelNames,
                 tools = tools,
             ),
@@ -236,7 +298,7 @@ private fun CliHandlers.registerMcpCommands(backend: CliResourceBackend) {
             val target = try {
                 resolveEnvironmentByName(backend.getEnvironments(), envName!!)
             } catch (rejected: CliOperationRejected) {
-                return@command CliResult.Text("${rejected.diagnostic}\n", exitCode = 1)
+                return@command operationFailure(rejected.code, rejected.diagnostic, "resolve_environment", CliOperationOutcome.Rejected)
             }
             resolvedEnvName = target.displayName
             McpServerDraft.Stdio(
@@ -256,7 +318,7 @@ private fun CliHandlers.registerMcpCommands(backend: CliResourceBackend) {
             is McpServerDraft.StreamableHttp -> "streamable_http"
             is McpServerDraft.Stdio -> "stdio"
         }
-        cliJson(
+        cliOperationSuccess(
             CliMcpAddOutput.serializer(),
             CliMcpAddOutput(
                 name = name,
@@ -271,7 +333,7 @@ private fun CliHandlers.registerMcpCommands(backend: CliResourceBackend) {
     command(CliCommandId.McpRemove) { args ->
         val name = args.mcpServerNameOperand()
         backend.deleteMcpServer(name, args.writeScope)
-        cliJson(CliMcpRemoveOutput.serializer(), CliMcpRemoveOutput(name = name, removed = true))
+        cliOperationSuccess(CliMcpRemoveOutput.serializer(), CliMcpRemoveOutput(name = name, removed = true))
     }
 
     command(CliCommandId.McpReconnect) { args ->
@@ -279,33 +341,33 @@ private fun CliHandlers.registerMcpCommands(backend: CliResourceBackend) {
         backend.reconnectMcpServer(name, args.writeScope)
         val state = backend.getMcpServers().firstOrNull { it.serverName == name }
             ?: rejectBusiness(BusinessErrorCode.MCP_SERVER_NOT_FOUND)
-        cliJson(McpManagedServerState.serializer(), state)
+        cliOperationSuccess(CliJson.encodeToJsonElement(McpManagedServerState.serializer(), state).withOwner(state.owner.cliOwner()))
     }
 
     command(CliCommandId.McpEnable) { args ->
         val name = args.mcpServerNameOperand()
         val state = backend.setMcpServerEnabled(name, enabled = true, scope = args.writeScope)
-        cliJson(McpManagedServerState.serializer(), state)
+        cliOperationSuccess(CliJson.encodeToJsonElement(McpManagedServerState.serializer(), state).withOwner(state.owner.cliOwner()))
     }
 
     command(CliCommandId.McpDisable) { args ->
         val name = args.mcpServerNameOperand()
         val state = backend.setMcpServerEnabled(name, enabled = false, scope = args.writeScope)
-        cliJson(McpManagedServerState.serializer(), state)
+        cliOperationSuccess(CliJson.encodeToJsonElement(McpManagedServerState.serializer(), state).withOwner(state.owner.cliOwner()))
     }
 
     command(CliCommandId.McpLogout) { args ->
         val name = args.mcpServerNameOperand()
         backend.logoutMcpServer(name, args.writeScope)
-        cliJson(CliMcpLogoutOutput.serializer(), CliMcpLogoutOutput(name = name, loggedOut = true))
+        cliOperationSuccess(CliMcpLogoutOutput.serializer(), CliMcpLogoutOutput(name = name, loggedOut = true))
     }
 
     command(CliCommandId.McpTransferScope) { args ->
         val name = args.mcpServerNameOperand()
-        val targetScope = args.requiredTargetScope()
+        val targetScope = args.requireParsed<ParsedStaticArgs.TargetScope>().value
         val ref = ResourceRef.McpServer(name)
         val owner = backend.transferResourceScope(ref, targetScope)
-        cliJson(CliResourceScopeTransferOutput.serializer(), CliResourceScopeTransferOutput(ref, owner))
+        cliOperationSuccess(CliResourceScopeTransferOutput.serializer(), CliResourceScopeTransferOutput(ref, owner))
     }
 }
 
@@ -356,13 +418,17 @@ private fun CliHandlers.registerProviderCommands(backend: CliResourceBackend) {
 
     command(CliCommandId.ProviderList) {
         val settings = backend.getSharedSettings().effective
-        val runner = (settings.defaultRunner as? SettingChoice.Set)?.value
-        cliJson(
+        val defaultProviderId = when (val runner = (settings.defaultRunner as? SettingChoice.Set)?.value) {
+            is Recorded.Current -> (runner.value as? LlmConfig.Structured)?.providerId
+            is Recorded.Legacy -> runner.value.providerId
+            null -> null
+        }
+        cliOperationSuccess(
             CliProviderListOutput.serializer(),
             CliProviderListOutput(
                 toolRouting = settings.routing(),
-                defaultProviderId = (runner as? SharedRunnerDefault.Responses)?.providerId,
-                providers = backend.listProviders().map { provider ->
+                defaultProviderId = defaultProviderId,
+                items = backend.listProviders().map { provider ->
                     CliJson.encodeToJsonElement(ProviderSummary.serializer(), provider).withOwner(provider.owner.cliOwner())
                 },
             ),
@@ -421,7 +487,8 @@ private fun CliHandlers.registerProviderCommands(backend: CliResourceBackend) {
         } catch (invalid: IllegalArgumentException) {
             cliUsage(invalid.message ?: "Invalid provider configuration.")
         }
-        cliJson(ProviderSummary.serializer(), backend.upsertApiKeyProvider(request))
+        val created = backend.upsertApiKeyProvider(request)
+        cliOperationSuccess(CliJson.encodeToJsonElement(ProviderSummary.serializer(), created).withOwner(created.owner.cliOwner()))
     }
     command(CliCommandId.ProviderAddCodexApi, addApiKeyProvider(ProviderProtocol.CodexApi))
     command(CliCommandId.ProviderAddDeepSeekResponses, addApiKeyProvider(ProviderProtocol.DeepSeekResponses))
@@ -448,7 +515,8 @@ private fun CliHandlers.registerProviderCommands(backend: CliResourceBackend) {
         } catch (invalid: IllegalArgumentException) {
             cliUsage(invalid.message ?: "Invalid provider configuration.")
         }
-        cliJson(ProviderSummary.serializer(), backend.upsertApiKeyProvider(request))
+        val created = backend.upsertApiKeyProvider(request)
+        cliOperationSuccess(CliJson.encodeToJsonElement(ProviderSummary.serializer(), created).withOwner(created.owner.cliOwner()))
     }
 
     command(CliCommandId.ProviderUpdate) { args ->
@@ -515,27 +583,39 @@ private fun CliHandlers.registerProviderCommands(backend: CliResourceBackend) {
                 geminiStore = geminiStore,
             ),
         )
-        cliJson(ProviderSummary.serializer(), updated)
+        cliOperationSuccess(CliJson.encodeToJsonElement(ProviderSummary.serializer(), updated).withOwner(updated.owner.cliOwner()))
     }
 
     command(CliCommandId.ProviderDelete) { args ->
         val providerId = args.positionals.single().trim().also { if (it.isEmpty()) cliUsage("Provider ID must not be blank.") }
         val deleted = backend.deleteProvider(providerId, args.writeScope)
-        cliJson(CliProviderDeleteOutput.serializer(), CliProviderDeleteOutput(providerId = providerId, deleted = deleted))
+        cliOperationSuccess(CliProviderDeleteOutput.serializer(), CliProviderDeleteOutput(providerId = providerId, deleted = deleted))
     }
 
     command(CliCommandId.ProviderTransferScope) { args ->
         val providerId = args.positionals.single().trim().also { if (it.isEmpty()) cliUsage("Provider ID must not be blank.") }
-        val targetScope = args.requiredTargetScope()
+        val targetScope = args.requireParsed<ParsedStaticArgs.TargetScope>().value
         val ref = ResourceRef.Provider(providerId)
         val owner = backend.transferResourceScope(ref, targetScope)
-        cliJson(CliResourceScopeTransferOutput.serializer(), CliResourceScopeTransferOutput(ref, owner))
+        cliOperationSuccess(CliResourceScopeTransferOutput.serializer(), CliResourceScopeTransferOutput(ref, owner))
     }
 
     command(CliCommandId.ProviderTest) { args ->
         val providerId = args.positionals.single().trim().also { if (it.isEmpty()) cliUsage("Provider ID must not be blank.") }
         val result = backend.testProviderConnection(providerId, args.writeScope)
-        cliJson(TestProviderConnectionResult.serializer(), result, exitCode = if (result.ok) 0 else 1)
+        val data = JsonObject(CliJson.encodeToJsonElement(TestProviderConnectionResult.serializer(), result).jsonObject - "ok")
+        if (result.ok) {
+            cliOperationSuccess(data)
+        } else {
+            operationFailure(
+                code = "provider_test_failed",
+                message = result.message?.trim()?.takeIf(String::isNotEmpty) ?: "Provider connection test failed.",
+                phase = "test",
+                outcome = CliOperationOutcome.Failed,
+                details = listOf(CliOperationErrorDetail("provider_test", data)),
+                status = HttpStatusCode.OK,
+            )
+        }
     }
 
     command(CliCommandId.ProviderRouting) { args ->
@@ -543,7 +623,7 @@ private fun CliHandlers.registerProviderCommands(backend: CliResourceBackend) {
         val image = args.option("--image")
         val current = backend.getSharedSettings()
         if (webSearch == null && image == null && !args.flag("--scope")) {
-            return@command cliJson(ToolRoutingSettings.serializer(), current.effective.routing())
+            return@command cliOperationSuccess(ToolRoutingSettings.serializer(), current.effective.routing())
         }
         val scope = args.writeScope
         val patch = if (scope == ResourceScope.User) current.userPatch else current.tenantPatch
@@ -564,7 +644,7 @@ private fun CliHandlers.registerProviderCommands(backend: CliResourceBackend) {
                 ResourceScope.Tenant -> backend.compareAndSetTenantSettings(current.tenantRequest().copy(patch = next))
             } ?: return@command settingsConflict()
         }
-        cliJson(buildJsonObject {
+        cliOperationSuccess(buildJsonObject {
             put("webSearchProvider", CliJson.encodeToJsonElement(next.webSearchProvider))
             put("imageProvider", CliJson.encodeToJsonElement(next.imageProvider))
         })
@@ -574,18 +654,17 @@ private fun CliHandlers.registerProviderCommands(backend: CliResourceBackend) {
         val providerId = args.positionals.single().trim().also { if (it.isEmpty()) cliUsage("Provider ID must not be blank.") }
         val entry = backend.getProviderCatalogs().firstOrNull { it.provider.id == providerId }
             ?: rejectBusiness(BusinessErrorCode.CREDENTIAL_NOT_FOUND)
-        cliJson(CliJson.encodeToJsonElement(ProviderCatalogEntry.serializer(), entry).withOwner(entry.provider.owner.cliOwner()))
+        val owner = entry.provider.owner.cliOwner()
+        val encoded = CliJson.encodeToJsonElement(ProviderCatalogEntry.serializer(), entry).jsonObject
+        val projectedProvider = encoded.getValue("provider").withOwner(owner)
+        cliOperationSuccess(JsonObject(encoded + ("provider" to projectedProvider)).withOwner(owner))
     }
 
     command(CliCommandId.ProviderModelsRefresh) { args ->
         val providerId = args.positionals.single().trim().also { if (it.isEmpty()) cliUsage("Provider ID must not be blank.") }
-        cliJson(ModelCatalogRefreshResult.serializer(), backend.refreshProviderModelCatalog(providerId, args.writeScope))
+        cliOperationSuccess(ModelCatalogRefreshResult.serializer(), backend.refreshProviderModelCatalog(providerId, args.writeScope))
     }
 }
-
-private fun CliArguments.requiredTargetScope(): ResourceScope =
-    CliScope.parse(option("--target-scope"), settingsRead = false)?.owner
-        ?: cliUsage("--target-scope must be user or tenant.")
 
 private fun parseProviderCapability(raw: String): ProviderCapability = when (raw.trim().lowercase()) {
     "llm" -> ProviderCapability.Llm
@@ -727,35 +806,85 @@ private fun SharedSettingsSnapshot.tenantRequest() = CompareAndSetTenantSettings
     tenantRevision, tenantPatch, tenantContextDirs,
 )
 
-private fun settingsConflict() = CliResult.Text(
-    "Settings changed. Read the layer again before retrying.\n", exitCode = 1, status = HttpStatusCode.Conflict,
+private fun settingsConflict() = operationFailure(
+    code = "settings_conflict",
+    message = "Settings changed. Read the layer again before retrying.",
+    phase = "settings",
+    outcome = CliOperationOutcome.Rejected,
+    status = HttpStatusCode.Conflict,
 )
 
 private fun CliHandlers.registerSettingsCommands(backend: CliResourceBackend) {
 
     command(CliCommandId.SettingsGet) { args ->
         val snapshot = backend.getSharedSettings()
+        val environments = backend.getEnvironmentsForCwdDisplay()
         when (checkNotNull(CliScope.parse(args.option("--scope"), settingsRead = true))) {
-            CliScope.User -> cliJson(CompareAndSetUserSettingsRequest.serializer(), snapshot.userRequest())
-            CliScope.Tenant -> cliJson(CompareAndSetTenantSettingsRequest.serializer(), snapshot.tenantRequest())
-            CliScope.Effective -> cliJson(buildJsonObject {
-                put("effective", CliJson.encodeToJsonElement(snapshot.effective))
-                put("effectiveContextDirs", CliJson.encodeToJsonElement(snapshot.effectiveContextDirs))
-            })
+            CliScope.User -> cliOperationSuccess(
+                CliUserSettingsDocument.serializer(),
+                projectUserSettings(snapshot, environments),
+            )
+            CliScope.Tenant -> cliOperationSuccess(
+                CliTenantSettingsDocument.serializer(),
+                projectTenantSettings(snapshot, environments),
+            )
+            CliScope.Effective -> cliOperationSuccess(
+                CliEffectiveSettingsDocument.serializer(),
+                projectEffectiveSettings(snapshot, environments),
+            )
         }
     }
 
     command(CliCommandId.SettingsSet) { args ->
+        val scope = args.writeScope
+        if (scope == ResourceScope.Tenant &&
+            !ResourceOwner.Tenant(identity.user.tenantId).canWriteBy(identity.user)
+        ) {
+            rejectBusiness(BusinessErrorCode.FORBIDDEN_SCOPE)
+        }
         val raw = checkNotNull(args.textInput("--json"))
-        when (args.writeScope) {
-            ResourceScope.User -> backend.compareAndSetUserSettings(
-                decodeStrictJson(CompareAndSetUserSettingsRequest.serializer(), raw, "Invalid user settings JSON."),
+        val saved = try {
+            when (scope) {
+                ResourceScope.User -> {
+                    val request = decodeSettingsRequest(
+                        CliUserSettingsDocument.serializer(),
+                        raw,
+                        "Invalid user settings JSON.",
+                    )
+                    if (request.expectedRevision < 0L) cliUsage("expectedRevision must be non-negative.")
+                    val current = backend.getSharedSettings()
+                    if (request.expectedRevision != current.userRevision) return@command settingsConflict()
+                    val environments = backend.getEnvironmentsForCwdDisplay()
+                    val resolved = resolveUserSettingsUpdate(request, current, environments)
+                        ?: return@command settingsConflict()
+                    backend.compareAndSetUserSettings(resolved)
+                }
+                ResourceScope.Tenant -> {
+                    val request = decodeSettingsRequest(
+                        CliTenantSettingsDocument.serializer(),
+                        raw,
+                        "Invalid tenant settings JSON.",
+                    )
+                    if (request.expectedRevision < 0L) cliUsage("expectedRevision must be non-negative.")
+                    val current = backend.getSharedSettings()
+                    if (request.expectedRevision != current.tenantRevision) return@command settingsConflict()
+                    val environments = backend.getEnvironmentsForCwdDisplay()
+                    val resolved = resolveTenantSettingsUpdate(request, current, environments)
+                        ?: return@command settingsConflict()
+                    backend.compareAndSetTenantSettings(resolved)
+                }
+            }
+        } catch (rejected: CliSettingsEditRejected) {
+            return@command operationFailure(
+                code = rejected.code,
+                message = rejected.message,
+                phase = "settings",
+                outcome = CliOperationOutcome.Rejected,
+                status = rejected.status,
             )
-            ResourceScope.Tenant -> backend.compareAndSetTenantSettings(
-                decodeStrictJson(CompareAndSetTenantSettingsRequest.serializer(), raw, "Invalid tenant settings JSON."),
-            )
-        } ?: return@command settingsConflict()
-        CliResult.Text("")
+        }
+        saved ?: return@command settingsConflict()
+        cliOperationSuccess()
     }
 }
 
@@ -774,7 +903,7 @@ private fun CliHandlers.registerHookCommands(backend: CliResourceBackend) {
                 backend.listUserNotificationHooks(UserNotificationHookKind.TuiLocalError).forEach { add(it.toCliRow("frontend", envsById)) }
             }
         }
-        cliJson(ListSerializer(CliHookRow.serializer()), rows)
+        cliOperationItems(CliHookRow.serializer(), rows)
     }
 
     command(CliCommandId.HookAdd) { args ->
@@ -786,12 +915,12 @@ private fun CliHandlers.registerHookCommands(backend: CliResourceBackend) {
         val target = try {
             resolveEnvironmentByName(backend.getEnvironments(), envName)
         } catch (rejected: CliOperationRejected) {
-            return@command CliResult.Text("${rejected.diagnostic}\n", exitCode = 1)
+            return@command operationFailure(rejected.code, rejected.diagnostic, "resolve_environment", CliOperationOutcome.Rejected)
         }
         backend.saveUserNotificationHook(
             SaveUserNotificationHookRequest(kind, trimmedName, target.environmentId.value, command, enabled = true),
         )
-        cliJson(
+        cliOperationSuccess(
             CliHookMutationResult.serializer(),
             CliHookMutationResult(scope = scope, name = trimmedName, envName = target.displayName),
         )
@@ -802,9 +931,14 @@ private fun CliHandlers.registerHookCommands(backend: CliResourceBackend) {
         val scope = args.option("--scope") ?: "backend"
         val hook = backend.listUserNotificationHooks(hookKind(scope)).singleOrNull { it.name == trimmedName }
         if (hook == null || !backend.deleteUserNotificationHook(hook.hookId)) {
-            return@command CliResult.Text("No $scope hook named '$trimmedName' was found.\n", exitCode = 1)
+            return@command operationFailure(
+                code = "hook_not_found",
+                message = "No $scope hook named '$trimmedName' was found.",
+                phase = "remove",
+                outcome = CliOperationOutcome.Rejected,
+            )
         }
-        cliJson(
+        cliOperationSuccess(
             CliHookMutationResult.serializer(),
             CliHookMutationResult(scope = scope, name = trimmedName, removed = true),
         )
@@ -879,7 +1013,7 @@ internal fun formatUnavailableMcpServerDiagnostic(
 ): String {
     val formattedName = formatCliArg(serverName)
     if (state == null) {
-        val available = allServers.map { it.serverName }.filter(::isMountableMcpServerName)
+        val available = allServers.map { it.serverName }.filter(::isDynamicCandidate)
         return if (available.isNotEmpty()) {
             "MCP server $formattedName is not configured. Mountable MCP servers: " +
                 "${available.joinToString(", ", transform = ::formatCliArg)}. " +

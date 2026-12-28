@@ -2,8 +2,11 @@ package io.github.stream29.kodex.cli.settings
 
 import androidx.compose.runtime.*
 import io.github.stream29.kodex.app.environmentsettings.EnvironmentSettingsRoute
+import io.github.stream29.kodex.app.environmentsettings.EnvironmentSettingsState
 import io.github.stream29.kodex.app.mcpsettings.McpSettingsRoute
+import io.github.stream29.kodex.app.mcpsettings.McpSettingsState
 import io.github.stream29.kodex.app.providerssettings.ProvidersRoute
+import io.github.stream29.kodex.app.providerssettings.ProvidersSettingsState
 import io.github.stream29.kodex.app.settings.contract.*
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentId
@@ -12,6 +15,7 @@ import io.github.stream29.kodex.frontend.component.widgets.ui.*
 import io.github.stream29.kodex.identity.ResourceOwner
 import io.github.stream29.kodex.identity.ResourceScope
 import io.github.stream29.kodex.identity.UserContext
+import io.github.stream29.kodex.rpc.contract.http.ResourceRef
 import io.github.stream29.kodex.rpc.models.UserNotificationHookKind
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
@@ -43,30 +47,18 @@ public actual fun SettingsContent(
     val entries = remember(nav.scope) {
         SettingsNavRegistry.sections(nav.scope).map { SettingsNavigationEntry(it, it.settingsLabel()) }
     }
-    val detail: Pair<Any, String>? = when (tab) {
+    val detail = when (tab) {
         ResourcesTab.Providers, ResourcesTab.Acp -> {
             val state = global.providersSettings.state.collectAsState().value
-            when (val route = state.route) {
-                ProvidersRoute.Overview -> null
-                is ProvidersRoute.ProviderDetail -> route to (state.providerCatalogs
-                    .firstOrNull { it.provider.id == route.providerId }?.provider?.label?.takeIf(String::isNotBlank) ?: "Provider")
-                is ProvidersRoute.AcpClientDetail -> route to (state.acpClients
-                    .firstOrNull { it.id == route.clientId }?.name?.takeIf(String::isNotBlank) ?: "ACP client")
-            }
+            projectResourceDetail(nav, global, providersState = state)
         }
         ResourcesTab.Environments -> {
             val state = global.environmentSettings.state.collectAsState().value
-            (state.route as? EnvironmentSettingsRoute.Detail)?.let { route ->
-                route.environmentId to (state.environments.firstOrNull { it.environmentId == route.environmentId }
-                    ?.displayName?.takeIf(String::isNotBlank) ?: "Environment")
-            }
+            projectResourceDetail(nav, global, environmentState = state)
         }
         ResourcesTab.Mcp -> {
             val state = global.mcpSettings.state.collectAsState().value
-            (state.route as? McpSettingsRoute.Detail)?.let { route ->
-                route.serverName to (state.servers.firstOrNull { it.serverName == route.serverName }
-                    ?.serverName?.takeIf(String::isNotBlank) ?: "MCP server")
-            }
+            projectResourceDetail(nav, global, mcpState = state)
         }
         null -> null
     }
@@ -84,53 +76,69 @@ public actual fun SettingsContent(
     val signOut = if (profile) LocalClientSignOutAction.current else null
     val signOutState = signOut?.state?.collectAsState()?.value
     var confirmingSignOut by remember(viewModel, caller, signOut) { mutableStateOf(false) }
-    var pendingTransfer by remember(viewModel, caller) { mutableStateOf<PendingScopeTransfer?>(null) }
-    LaunchedEffect(nav) {
-        if (pendingTransfer?.busy != true) pendingTransfer = null
-    }
+    val pendingTransferState = remember(viewModel, caller) { mutableStateOf<ScopeTransferSlot?>(null) }
     val transferScope = rememberCoroutineScope()
-    val transferAction = remember(viewModel, caller) {
-        if (!identity.role.canManageTenant) null
-        else {
-            ResourceScopeTransferAction(caller) { label, target, targetScope ->
-                if (pendingTransfer == null) pendingTransfer = PendingScopeTransfer(label, target, targetScope)
-            }
+    val transferKey = detail?.transferKey
+    val transferSource = if (transferKey != null) {
+        remember(viewModel, caller, nav, transferKey) {
+            ScopeTransferSource(viewModel, caller, nav, transferKey, pendingTransferState)
+        }
+    } else null
+    if (transferSource != null) {
+        DisposableEffect(transferSource) {
+            onDispose(transferSource::dispose)
         }
     }
+    val transferAction = transferSource?.action
     val access = viewModel.access
     val environmentPage = tab == ResourcesTab.Environments && editable
     val owner = when (nav.scope) {
         SettingsScope.User -> ResourceOwner.User(identity.userId, identity.tenantId)
         SettingsScope.Tenant -> ResourceOwner.Tenant(identity.tenantId)
     }
+    val allEnvironments = if (environmentPage) {
+        global.environmentSettings.allEnvironments.collectAsState().value
+    } else emptyList()
     val environments = if (environmentPage) {
-        val all by global.environmentSettings.allEnvironments.collectAsState()
-        remember(all) { all.associateBy { it.environmentId.value } }
+        remember(allEnvironments) { allEnvironments.associateBy { it.environmentId.value } }
     } else emptyMap()
-    val environmentId = detail?.first as? EnvironmentId
+    val environmentProjection = if (environmentPage) {
+        remember(allEnvironments) { managedEnvironmentProjection(allEnvironments) }
+    } else null
+    val environmentId = detail?.routeKey as? EnvironmentId
     val target = environmentId?.let { environments[it.value] }?.takeIf {
         it.owner == owner && it.status != EnvironmentStatus.Revoked && !it.readOnly
     }
     val accessState = if (profile || environmentPage) {
         access.state.collectAsState().value.takeIf { it.caller == caller && it.mountKey === access.state.value.mountKey }
     } else null
-    if (environmentPage && accessState != null) key(accessState.mountKey, owner) {
-        val revoked = remember(environments) {
-            environments.values.filter { it.showsTokenHistoryFor(owner) }
-                .mapTo(mutableSetOf()) { it.environmentId }
-        }
-        var previous by remember { mutableStateOf(revoked) }
-        LaunchedEffect(revoked) {
-            if (access.state.value.mountKey === accessState.mountKey && revoked.any { it !in previous }) access.refresh()
-            previous = revoked
-        }
-    }
+    val observedEnvironments = if (environmentPage) accessState?.observedEnvironments else null
+    val environmentsChanged = environmentPage &&
+        environmentProjection != null &&
+        observedEnvironments != null &&
+        environmentProjection != observedEnvironments
+    val accessRefreshPending = accessState?.refreshPending == true || environmentsChanged
     val presentation = if (accessState != null && (profile || target != null)) {
         remember(viewModel, caller, accessState.mountKey, nav, target?.environmentId) {
             AccessPagePresentation(viewModel, caller, accessState.mountKey, nav, resourceScope, target?.environmentId)
         }
     } else null
     if (presentation != null) DisposableEffect(presentation) { onDispose { presentation.dispose() } }
+    if (environmentsChanged && accessState != null) {
+        val mountKey = accessState.mountKey
+        SideEffect {
+            if (viewModel.navigation.value == nav &&
+                access.state.value.mountKey === mountKey &&
+                managedEnvironmentProjection(global.environmentSettings.allEnvironments.value) == environmentProjection
+            ) {
+                access.onEnvironmentsChanged(
+                    mountKey = mountKey,
+                    observedEnvironments = environmentProjection,
+                    deferRefresh = presentation?.dialog != null,
+                )
+            }
+        }
+    }
     val clear = if (profile) LocalBrowserDataClear.current?.let { action ->
         remember(viewModel, caller, action) { BrowserClearPresentation(viewModel, action) }
     } else null
@@ -141,16 +149,18 @@ public actual fun SettingsContent(
     val switch = { viewModel.navigate(switchScope(nav, if (nav.scope == SettingsScope.User) SettingsScope.Tenant else SettingsScope.User)) }
     renderer.PreparePage(nav)
     renderer.Frame(
-        selectedPage = nav, routeKey = detail?.first ?: Unit,
-        userLabel = identity.displayName.ifBlank { identity.userId.value },
-        tenantLabel = identity.tenantName.ifBlank { identity.tenantId.value },
-        detailTitle = detail?.second, navigation = entries, onSelect = viewModel::navigate, onDismiss = onDismissRequest,
+        selectedPage = nav, routeKey = detail?.routeKey ?: Unit,
+        userLabel = identity.displayName.ifBlank { identity.username.ifBlank { UnavailableAccountLabel } },
+        tenantLabel = identity.tenantName.ifBlank { UnavailableTenantLabel },
+        detailTitle = detail?.title, navigation = entries, onSelect = viewModel::navigate, onDismiss = onDismissRequest,
         onEscape = {
             val handled = when (tab) {
                 ResourcesTab.Providers, ResourcesTab.Acp -> global.providersSettings.handleEscape()
                 ResourcesTab.Environments -> global.environmentSettings.handleEscape()
                 ResourcesTab.Mcp -> global.mcpSettings.handleEscape()
-                null -> false
+                null -> if (nav.section == SettingsSectionId.SharedSettings) {
+                    viewModel.shared.dismissActiveDirectoryPicker()
+                } else false
             }
             if (!handled) onDismissRequest()
         },
@@ -196,7 +206,9 @@ public actual fun SettingsContent(
                     chrome.PageHeader(nav.section.settingsLabel(), null, null)
                     TenantMembersContent(governance.members, checkNotNull(membersState), identity, renderer)
                 }
-                SettingsSectionId.SharedSettings -> SharedPreferencesContent(viewModel.shared, nav.scope, editable, renderer, switch)
+                SettingsSectionId.SharedSettings -> SharedPreferencesContent(
+                    viewModel.shared, nav.scope, editable, renderer, switch, caller, capabilities.directoryBrowsing,
+                )
                 SettingsSectionId.Resources -> {
                     if (detail == null) {
                         chrome.PageHeader(nav.section.settingsLabel(), null) {
@@ -211,7 +223,7 @@ public actual fun SettingsContent(
                             ResourcesTab.Environments -> global.environmentSettings::navigateToOverview
                             ResourcesTab.Mcp -> global.mcpSettings::navigateToOverview
                         }
-                        chrome.PageHeader(detail.second, back = { UiAction("← ${nav.resourcesTab.tabLabel}", overview) }, actions = null)
+                        chrome.PageHeader(detail.title, back = { UiAction("← ${nav.resourcesTab.tabLabel}", overview) }, actions = null)
                     }
                     when (nav.resourcesTab) {
                         ResourcesTab.Providers, ResourcesTab.Acp -> ProvidersSettingsPage(
@@ -224,10 +236,13 @@ public actual fun SettingsContent(
                                     "Only tenant owners or admins can view or manage tenant daemon agent tokens.", true, null,
                                 )
                                 accessState != null && detail == null -> EnvironmentTokenHistory(
-                                    access, renderer, accessState, owner, environments,
+                                    access, renderer, accessState, owner, environments, accessRefreshPending,
                                 )
                                 accessState != null && presentation != null && target != null ->
-                                    DeviceTokens(access, renderer.access.fields, presentation, accessState, target)
+                                    DeviceTokens(
+                                        access, renderer.access.fields, presentation, accessState, target,
+                                        accessRefreshPending,
+                                    )
                                 else -> Unit
                             }
                         }
@@ -284,66 +299,139 @@ public actual fun SettingsContent(
     clear?.Confirmation(renderer)
     if (tab == ResourcesTab.Environments) EnvironmentSettingsDialogHost(global.environmentSettings, renderer.environments)
     if (tab == ResourcesTab.Mcp) McpSettingsDialogHost(global.mcpSettings, renderer.mcp, global.environmentSettings.allEnvironments)
-    pendingTransfer?.let { pending ->
-        val toTenant = pending.targetScope == ResourceScope.Tenant
-        val actionLabel = if (toTenant) "Share to tenant" else "Move to private"
-        val busyLabel = if (toTenant) "Sharing…" else "Moving…"
-        val warning = if (toTenant) {
-            "Share '${pending.label}' with this tenant? Ownership moves from your private scope to tenant shared. " +
-                "Other tenant members will see it, and owners or admins can edit it. Existing references and settings " +
-                "routes are not updated automatically and may fail on next use."
+    val sharedDirectoryPicker = if (nav.section == SettingsSectionId.SharedSettings) {
+        viewModel.shared.state.collectAsState().value.activeDirectoryPicker
+    } else null
+    if (sharedDirectoryPicker != null) {
+        if (nav.section == SettingsSectionId.SharedSettings &&
+            sharedDirectoryPicker.scope == nav.scope &&
+            editable &&
+            capabilities.directoryBrowsing
+        ) {
+            key(viewModel.shared, sharedDirectoryPicker) {
+                renderer.DirectoryPicker(
+                    viewModel = sharedDirectoryPicker.viewModel,
+                    onDismissRequest = { viewModel.shared.dismissDirectoryPicker(sharedDirectoryPicker) },
+                    onSelected = { viewModel.shared.dismissDirectoryPicker(sharedDirectoryPicker) },
+                )
+            }
         } else {
-            "Move '${pending.label}' to your private scope? Ownership moves from tenant shared to your account. " +
-                "Other tenant members will no longer see it. Existing references, bound resources, and tenant settings " +
-                "routes are not updated automatically and may fail on next use."
+            SideEffect { viewModel.shared.dismissDirectoryPicker(sharedDirectoryPicker) }
         }
-        val dismiss = { if (pendingTransfer?.busy != true) pendingTransfer = null }
-        renderer.Modal(
-            SettingsModalFrame.Access, actionLabel, dismiss,
-            footer = {
-                UiActions {
-                    UiAction("Cancel", onClick = dismiss, enabled = !pending.busy, autoFocus = true)
-                    UiAction(
-                        label = if (pending.busy) busyLabel else actionLabel,
-                        onClick = {
-                            val current = pendingTransfer ?: return@UiAction
-                            if (current.busy) return@UiAction
-                            pendingTransfer = current.copy(busy = true, error = null)
-                            transferScope.launch {
-                                try {
-                                    global.transferResourceScope(current.target, current.targetScope)
-                                    pendingTransfer = null
-                                    when (current.target) {
-                                        is SettingsTransferTarget.Provider -> global.providersSettings.navigateToOverview()
-                                        is SettingsTransferTarget.AcpClient -> {
-                                            global.providersSettings.refreshAcpClients()
-                                            global.providersSettings.navigateToOverview()
-                                        }
-                                        is SettingsTransferTarget.Environment -> global.environmentSettings.navigateToOverview()
-                                        is SettingsTransferTarget.McpServer -> global.mcpSettings.navigateToOverview()
-                                    }
-                                } catch (cancelled: CancellationException) {
-                                    throw cancelled
-                                } catch (failure: Throwable) {
-                                    if (pendingTransfer?.target == current.target &&
-                                        pendingTransfer?.targetScope == current.targetScope
-                                    ) {
-                                        pendingTransfer = current.copy(
-                                            busy = false,
-                                            error = failure.settingsDiagnostic(actionLabel),
+    }
+    val modalSlot = pendingTransferState.value
+    if (modalSlot != null) {
+        val activeConfirm = when (modalSlot) {
+            is ScopeTransferSlot.Confirm -> modalSlot.takeIf { it.source === transferSource && it.source.isValid() }
+            is ScopeTransferSlot.Busy -> modalSlot.confirmation
+            is ScopeTransferSlot.DetachedError -> null
+        }
+        if (modalSlot !is ScopeTransferSlot.Confirm || activeConfirm != null) {
+            key(modalSlot.modalId) {
+                val title = when (modalSlot) {
+                    is ScopeTransferSlot.Confirm, is ScopeTransferSlot.Busy ->
+                        if (checkNotNull(activeConfirm).targetScope == ResourceScope.Tenant) "Share to tenant" else "Move to private"
+                    is ScopeTransferSlot.DetachedError -> modalSlot.title
+                }
+                val dismiss: () -> Unit = {
+                    if (modalSlot !is ScopeTransferSlot.Busy && pendingTransferState.value === modalSlot) {
+                        pendingTransferState.value = null
+                    }
+                }
+                val actionKey: Any = activeConfirm ?: modalSlot
+                renderer.Modal(
+                    SettingsModalFrame.Access, title, dismiss,
+                    footer = {
+                        key(actionKey) {
+                            UiActions {
+                                when (modalSlot) {
+                                    is ScopeTransferSlot.Confirm, is ScopeTransferSlot.Busy -> {
+                                        val confirm = checkNotNull(activeConfirm)
+                                        val busy = modalSlot is ScopeTransferSlot.Busy
+                                        val toTenant = confirm.targetScope == ResourceScope.Tenant
+                                        val busyLabel = if (toTenant) "Sharing…" else "Moving…"
+                                        UiAction("Cancel", onClick = dismiss, enabled = !busy, autoFocus = true)
+                                        UiAction(
+                                            label = if (busy) busyLabel else title,
+                                            onClick = {
+                                                if (busy || pendingTransferState.value !== confirm) return@UiAction
+                                                if (!confirm.source.isValid()) {
+                                                    pendingTransferState.value = null
+                                                    return@UiAction
+                                                }
+                                                val inFlight = ScopeTransferSlot.Busy(confirm)
+                                                pendingTransferState.value = inFlight
+                                                transferScope.launch {
+                                                    try {
+                                                        global.transferResourceScope(confirm.target, confirm.targetScope)
+                                                        if (pendingTransferState.value === inFlight) {
+                                                            pendingTransferState.value = null
+                                                            when (confirm.target) {
+                                                                is ResourceRef.Provider -> global.providersSettings.navigateToOverview()
+                                                                is ResourceRef.AcpClient -> Unit
+                                                                is ResourceRef.Environment -> global.environmentSettings.navigateToOverview()
+                                                                is ResourceRef.McpServerById -> global.mcpSettings.navigateToOverview()
+                                                            }
+                                                        }
+                                                    } catch (cancelled: CancellationException) {
+                                                        throw cancelled
+                                                    } catch (failure: Throwable) {
+                                                        if (pendingTransferState.value === inFlight) {
+                                                            val diagnostic = failure.settingsDiagnostic(title)
+                                                            pendingTransferState.value = if (confirm.source.isValid()) {
+                                                                ScopeTransferSlot.Confirm(
+                                                                    source = confirm.source,
+                                                                    label = confirm.label,
+                                                                    target = confirm.target,
+                                                                    targetScope = confirm.targetScope,
+                                                                    error = diagnostic,
+                                                                    modalId = confirm.modalId,
+                                                                )
+                                                            } else {
+                                                                ScopeTransferSlot.DetachedError(
+                                                                    modalId = confirm.modalId,
+                                                                    title = title,
+                                                                    diagnostic = diagnostic,
+                                                                )
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            },
+                                            enabled = !busy,
+                                            role = UiActionRole.Primary,
                                         )
+                                    }
+                                    is ScopeTransferSlot.DetachedError -> {
+                                        UiAction("Close", onClick = dismiss, enabled = true, autoFocus = true)
                                     }
                                 }
                             }
-                        },
-                        enabled = !pending.busy,
-                        role = UiActionRole.Primary,
-                    )
+                        }
+                    },
+                ) {
+                    when (modalSlot) {
+                        is ScopeTransferSlot.Confirm, is ScopeTransferSlot.Busy -> {
+                            val confirm = checkNotNull(activeConfirm)
+                            val busy = modalSlot is ScopeTransferSlot.Busy
+                            val warning = if (confirm.targetScope == ResourceScope.Tenant) {
+                                "Share '${confirm.label}' with this tenant? Ownership moves from your private scope to tenant shared. " +
+                                    "Other tenant members will see it, and owners or admins can edit it. Existing references and settings " +
+                                    "routes are not updated automatically and may fail on next use."
+                            } else {
+                                "Move '${confirm.label}' to your private scope? Ownership moves from tenant shared to your account. " +
+                                    "Other tenant members will no longer see it. Existing references, bound resources, and tenant settings " +
+                                    "routes are not updated automatically and may fail on next use."
+                            }
+                            UiProse(warning, UiTextRole.Supporting)
+                            if (!busy) confirm.error?.let { UiProse(it, UiTextRole.Error) }
+                        }
+                        is ScopeTransferSlot.DetachedError -> {
+                            UiProse(modalSlot.diagnostic, UiTextRole.Error)
+                        }
+                    }
                 }
-            },
-        ) {
-            UiProse(warning, UiTextRole.Supporting)
-            pending.error?.let { UiProse(it, UiTextRole.Error) }
+            }
         }
     }
     renderer.Menus(if (providerTab) SettingsFieldGroup.Providers else SettingsFieldGroup.Preferences)
@@ -366,13 +454,175 @@ private fun SettingsRenderer.SessionSection(
     }
 }
 
-private data class PendingScopeTransfer(
-    val label: String,
-    val target: SettingsTransferTarget,
-    val targetScope: ResourceScope,
-    val busy: Boolean = false,
-    val error: String? = null,
-)
+private sealed interface ResourceTransferKey {
+    data class Provider(val route: ProvidersRoute.ProviderDetail) : ResourceTransferKey
+    data class AcpClient(val route: ProvidersRoute.AcpClientDetail) : ResourceTransferKey
+    data class Environment(val environmentId: EnvironmentId) : ResourceTransferKey
+    data class McpServer(val serverId: String) : ResourceTransferKey
+}
+
+private class ResourceDetailProjection(
+    val routeKey: Any,
+    val title: String,
+    val transferKey: ResourceTransferKey?,
+) {
+    fun matchesTransferTarget(target: ResourceRef.Selected): Boolean = when (val key = transferKey) {
+        is ResourceTransferKey.Provider -> target is ResourceRef.Provider && target.providerId == key.route.providerId
+        is ResourceTransferKey.AcpClient -> target is ResourceRef.AcpClient && target.clientId == key.route.clientId
+        is ResourceTransferKey.Environment -> target is ResourceRef.Environment && target.environmentId == key.environmentId
+        is ResourceTransferKey.McpServer -> target is ResourceRef.McpServerById && target.serverId == key.serverId
+        null -> false
+    }
+}
+
+private fun projectResourceDetail(
+    nav: SettingsNavState,
+    global: GlobalSettingsViewModel,
+    providersState: ProvidersSettingsState? = null,
+    environmentState: EnvironmentSettingsState? = null,
+    mcpState: McpSettingsState? = null,
+): ResourceDetailProjection? {
+    if (nav.section != SettingsSectionId.Resources) return null
+    return when (nav.resourcesTab) {
+        ResourcesTab.Providers, ResourcesTab.Acp -> projectProvidersDetail(
+            nav.resourcesTab,
+            providersState ?: global.providersSettings.state.value,
+        )
+        ResourcesTab.Environments -> projectEnvironmentDetail(
+            environmentState ?: global.environmentSettings.state.value,
+        )
+        ResourcesTab.Mcp -> projectMcpDetail(
+            mcpState ?: global.mcpSettings.state.value,
+        )
+    }
+}
+
+private fun projectProvidersDetail(
+    tab: ResourcesTab,
+    state: ProvidersSettingsState,
+): ResourceDetailProjection? = when (val route = state.route) {
+    ProvidersRoute.Overview -> null
+    is ProvidersRoute.ProviderDetail -> {
+        val provider = state.providerCatalogs.firstOrNull { it.provider.id == route.providerId }?.provider
+        val transferKey = if (!state.closed && tab == ResourcesTab.Providers && state.tab == ResourcesTab.Providers && provider != null) {
+            ResourceTransferKey.Provider(route)
+        } else null
+        ResourceDetailProjection(
+            routeKey = route,
+            title = provider?.label?.takeIf(String::isNotBlank) ?: "Provider",
+            transferKey = transferKey,
+        )
+    }
+    is ProvidersRoute.AcpClientDetail -> {
+        val client = state.acpClients.firstOrNull { it.id == route.clientId }
+        val transferKey = if (!state.closed && tab == ResourcesTab.Acp && state.tab == ResourcesTab.Acp && client != null) {
+            ResourceTransferKey.AcpClient(route)
+        } else null
+        ResourceDetailProjection(
+            routeKey = route,
+            title = client?.name?.takeIf(String::isNotBlank) ?: "ACP client",
+            transferKey = transferKey,
+        )
+    }
+}
+
+private fun projectEnvironmentDetail(
+    state: EnvironmentSettingsState,
+): ResourceDetailProjection? {
+    val route = state.route as? EnvironmentSettingsRoute.Detail ?: return null
+    val environment = state.environments.firstOrNull { it.environmentId == route.environmentId }
+    val transferKey = if (!state.closed && environment != null) {
+        ResourceTransferKey.Environment(route.environmentId)
+    } else null
+    return ResourceDetailProjection(
+        routeKey = route.environmentId,
+        title = environment?.displayName?.takeIf(String::isNotBlank) ?: "Environment",
+        transferKey = transferKey,
+    )
+}
+
+private fun projectMcpDetail(
+    state: McpSettingsState,
+): ResourceDetailProjection? {
+    val route = state.route as? McpSettingsRoute.Detail ?: return null
+    val server = state.servers.firstOrNull { it.serverName == route.serverName }
+    val serverId = route.serverId?.takeIf(String::isNotBlank)
+    val transferKey = if (!state.closed && serverId != null && server?.serverId == serverId) {
+        ResourceTransferKey.McpServer(serverId)
+    } else null
+    return ResourceDetailProjection(
+        routeKey = route.serverName,
+        title = server?.serverName?.takeIf(String::isNotBlank) ?: "MCP server",
+        transferKey = transferKey,
+    )
+}
+
+private class ScopeTransferSource(
+    private val viewModel: SettingsViewModel,
+    private val caller: UserContext,
+    private val nav: SettingsNavState,
+    private val transferKey: ResourceTransferKey,
+    private val slot: MutableState<ScopeTransferSlot?>,
+) {
+    private var mounted = true
+
+    val action: ResourceScopeTransferAction = ResourceScopeTransferAction(caller) { label, target, targetScope ->
+        if (slot.value != null) return@ResourceScopeTransferAction
+        val live = liveProjection() ?: return@ResourceScopeTransferAction
+        if (!live.matchesTransferTarget(target)) return@ResourceScopeTransferAction
+        slot.value = ScopeTransferSlot.Confirm(
+            source = this,
+            label = label,
+            target = target,
+            targetScope = targetScope,
+            error = null,
+            modalId = Any(),
+        )
+    }
+
+    fun liveProjection(): ResourceDetailProjection? {
+        if (!mounted) return null
+        val liveNav = viewModel.navigation.value
+        val identity = viewModel.identity.value
+        if (liveNav != nav || UserContext(identity.userId, identity.tenantId, identity.role) != caller) return null
+        return projectResourceDetail(liveNav, viewModel.global)?.takeIf { it.transferKey == transferKey }
+    }
+
+    fun isValid(): Boolean = liveProjection() != null
+
+    fun dispose() {
+        mounted = false
+        val current = slot.value
+        if (current is ScopeTransferSlot.Confirm && current.source === this) {
+            slot.value = null
+        }
+    }
+}
+
+private sealed interface ScopeTransferSlot {
+    val modalId: Any
+
+    class Confirm(
+        val source: ScopeTransferSource,
+        val label: String,
+        val target: ResourceRef.Selected,
+        val targetScope: ResourceScope,
+        val error: String? = null,
+        override val modalId: Any,
+    ) : ScopeTransferSlot
+
+    class Busy(
+        val confirmation: Confirm,
+    ) : ScopeTransferSlot {
+        override val modalId: Any get() = confirmation.modalId
+    }
+
+    class DetachedError(
+        override val modalId: Any,
+        val title: String,
+        val diagnostic: String,
+    ) : ScopeTransferSlot
+}
 
 private const val ClearListedData = "Clear local browser data"
 

@@ -107,7 +107,7 @@ public data class PasskeyRegistrationOptions(
     public val authenticatorSelection: Selection = Selection(),
 ) {
     @Serializable public data class Rp(public val id: String, public val name: String = "Kodex")
-    @Serializable public data class User(public val id: String, public val name: String, public val displayName: String = name)
+    @Serializable public data class User(public val id: String, public val name: String, public val displayName: String)
     @Serializable public data class Algorithm(public val alg: Long, public val type: String = "public-key")
     @Serializable public data class Descriptor(public val id: String, public val type: String = "public-key")
     @Serializable public data class Selection(
@@ -120,10 +120,13 @@ public data class PasskeyRegistrationOptions(
 @Serializable
 public class PasskeyVerifyRequest(public val challenge: String, public val credential: JsonObject)
 
+public data class PasskeyUserIdentity(public val username: String, public val displayName: String)
+
 public interface PasskeyStore {
     public fun get(id: String): CloudPasskeyRecord?
     public fun list(userId: UserId): List<PasskeyInfo>
     public fun delete(userId: UserId, id: String): Boolean
+    public fun userIdentity(transaction: AuthTransaction): PasskeyUserIdentity?
     public fun insert(
         transaction: AuthTransaction, id: String, label: String, cose: ByteArray, count: Long,
         transports: List<String>, aaguid: String?, userHandle: ByteArray,
@@ -181,13 +184,20 @@ internal class PasskeyVerifier(
 
     public fun registerOptions(rp: PasskeyRelyingParty, caller: UserContext, label: String): PasskeyRegistrationOptions? {
         val account = users.read(caller.userId)?.takeIf { it.user == caller } ?: return null
-        val challenge = users.issueIfUnchanged(account) {
-            issue(this, rp, PasskeyRegistration(caller.userId, label, sha256Hex(account.passwordHash)))
+        val (challenge, identity) = users.issueIfUnchanged(account) {
+            val identity = store.userIdentity(this) ?: return@issueIfUnchanged null
+            val challenge = issue(this, rp, PasskeyRegistration(caller.userId, label, sha256Hex(account.passwordHash)))
+                ?: return@issueIfUnchanged null
+            challenge to identity
         } ?: return null
         return PasskeyRegistrationOptions(
             challenge,
             PasskeyRegistrationOptions.Rp(rp.id),
-            PasskeyRegistrationOptions.User(WebAuthnB64.encodeToString(userHandle(caller.userId)), caller.userId.value),
+            PasskeyRegistrationOptions.User(
+                WebAuthnB64.encodeToString(userHandle(caller.userId)),
+                identity.username,
+                identity.displayName,
+            ),
             WebAuthnAlgorithms.map { PasskeyRegistrationOptions.Algorithm(it.value) },
             store.list(caller.userId).map { PasskeyRegistrationOptions.Descriptor(it.id) },
         )

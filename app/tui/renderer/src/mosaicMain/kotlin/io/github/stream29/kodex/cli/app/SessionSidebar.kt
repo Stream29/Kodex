@@ -756,8 +756,12 @@ private class MosaicSessionSidebarRenderer(
                         Text("View output")
                     }
                 }
+                TuiPopupMenuItem(key = "copy-exited-event-id", onClick = {
+                    // OSC 52 is sent only in response to a direct user copy action.
+                    print(terminalClipboardControlSequence(preview.exitedEventId))
+                }) { Text("Copy exit event ID") }
                 if (onKill != null) {
-                    TuiPopupMenuItem(key = "kill-terminal", onClick = onKill, dismissOnClick = false) { Text("Kill terminal") }
+                    TuiPopupMenuItem(key = "kill-terminal", onClick = onKill, dismissOnClick = false) { Text("Kill script run") }
                 }
                 TuiPopupMenuItem(key = "terminal-command", onClick = {}, enabled = false) {
                     // Keep actions above the command so even a multiline command cannot push them out of view.

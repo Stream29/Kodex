@@ -4,8 +4,6 @@ package io.github.stream29.kodex.app.backend.persistence
 
 import io.github.stream29.kodex.agentruntime.contract.AcpBridgeRegistry
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
-import io.github.stream29.kodex.agentstorage.postgres.AgentsTable
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentturn.contract.TurnStore
 import io.github.stream29.kodex.auth.AuthRevocationScope
@@ -22,7 +20,7 @@ import io.github.stream29.kodex.identity.UserContext
 import io.github.stream29.kodex.identity.UserId
 import java.sql.Connection
 import io.github.stream29.kodex.rpc.models.AgentCliHostKey
-import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
+import io.github.stream29.kodex.tool.spawnterminal.ScriptRunRef
 import io.github.stream29.kodex.terminal.TerminalStore
 import io.github.stream29.kodex.utils.redis.RedisLuaScript
 import io.github.stream29.kodex.utils.redis.RedisPubSubBus
@@ -31,8 +29,6 @@ import io.github.stream29.kodex.utils.redis.evalLuaScript
 import io.lettuce.core.ScriptOutputType
 import kotlin.time.Duration
 import kotlin.time.Instant
-import org.jetbrains.exposed.v1.core.eq
-import org.jetbrains.exposed.v1.jdbc.select
 
 /** One shared listener per API. A dropped Pub/Sub hint must not extend the CLI check interval. */
 public suspend fun monitorCloudCredentialRevocations(
@@ -73,20 +69,22 @@ public class CloudAgentCliHostLiveness internal constructor(
     ) : this(
         readAgent = { agentId ->
             database.suspendTransaction {
-                AgentsTable.select(
-                    AgentsTable.cwdEnvironment,
-                    AgentsTable.providerConfig,
-                    AgentsTable.terminalAuthFloor,
-                )
-                    .where { AgentsTable.agentId eq agentId.value }
-                    .singleOrNull()
-                    ?.let {
-                        AgentCliHostAgent(
-                            environmentId = it[AgentsTable.cwdEnvironment],
-                            acp = it[AgentsTable.providerConfig] is AgentProviderConfig.Acp,
-                            terminalAuthFloor = it[AgentsTable.terminalAuthFloor],
+                (connection.connection as Connection).prepareStatement(
+                    """
+                    SELECT cwd_environment, provider_config->>'type' = 'acp', terminal_auth_floor
+                    FROM agents
+                    WHERE agent_id = ?
+                    """.trimIndent(),
+                ).use { stmt ->
+                    stmt.setInt(1, agentId.value)
+                    stmt.executeQuery().use { rows ->
+                        if (!rows.next()) null else AgentCliHostAgent(
+                            environmentId = rows.getString(1),
+                            acp = rows.getBoolean(2),
+                            terminalAuthFloor = rows.getLong(3),
                         )
                     }
+                }
             }
         },
         activeGeneration = generation,
@@ -129,7 +127,7 @@ public class RedisAgentCliCredentialStore(
     namespace: String,
     private val database: PostgresDatabase,
 ) : AgentCliCredentialStore {
-    private val root = "${namespace.trimEnd(':')}:agent-cli:v22:"
+    private val root = "${namespace.trimEnd(':')}:agent-cli:v30:"
     private val revocations = authRevocationChannel(namespace)
     init { require(namespace.trimEnd(':').isNotBlank()) }
 
@@ -179,7 +177,7 @@ public class RedisAgentCliCredentialStore(
         hostKey = AgentCliHostKey(
             AgentId(row[1].toInt()), row[2], EnvironmentId(row[3]),
             row[4].takeIf(String::isNotEmpty)?.let { ConnectionGeneration(it.toLong()) },
-            row[5].takeIf(String::isNotEmpty)?.let(::EnvironmentTerminalRef),
+            row[5].takeIf(String::isNotEmpty)?.let(::ScriptRunRef),
         ),
         expiresAt = Instant.fromEpochMilliseconds(row[6].toLong()),
         user = UserContext(UserId(row[7]), TenantId(row[8]), TenantRole.valueOf(row[9])),

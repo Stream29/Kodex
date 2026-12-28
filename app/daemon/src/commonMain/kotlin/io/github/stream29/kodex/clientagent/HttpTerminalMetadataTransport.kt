@@ -4,7 +4,7 @@ import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.env.protocol.AgentTerminalReportPathPrefix
 import io.github.stream29.kodex.env.protocol.TerminalMetadataReport
 import io.github.stream29.kodex.env.protocol.TerminalMetadataReportSuffix
-import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
+import io.github.stream29.kodex.tool.spawnterminal.ScriptRunRef
 import io.ktor.client.HttpClient
 import io.ktor.client.plugins.expectSuccess
 import io.ktor.client.request.header
@@ -30,7 +30,7 @@ internal class HttpTerminalMetadataTransport(
 
     override suspend fun report(
         dispatch: TerminalDispatch,
-        terminalId: EnvironmentTerminalRef,
+        terminalId: ScriptRunRef,
         totalByteCount: ULong,
         exitCode: Int?,
     ): TerminalMetadataOutcome {

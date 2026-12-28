@@ -18,7 +18,7 @@ import io.github.stream29.kodex.env.protocol.matchEnvironmentName
 import io.github.stream29.kodex.environment.host.EnvironmentFileSystem
 import io.github.stream29.kodex.environment.host.RemoteExecutionResult
 import io.github.stream29.kodex.identity.currentUser
-import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
+import io.github.stream29.kodex.tool.spawnterminal.ScriptRunRef
 import io.github.stream29.kodex.terminal.*
 import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.CancellationException
@@ -53,7 +53,7 @@ internal class HubTerminalEnvironment(private val hub: EnvironmentConnectionHub)
         if (result is RemoteExecutionResult.Failure) throw TerminalRejected.Remote(TerminalOperation.Write, result.state)
     }
 
-    override suspend fun kill(environmentId: EnvironmentId, ref: EnvironmentTerminalRef, agentId: AgentId?, invocationId: String?) {
+    override suspend fun kill(environmentId: EnvironmentId, ref: ScriptRunRef, agentId: AgentId?, invocationId: String?) {
         hub.dispatchTerminalKill(environmentId, ref, agentId, invocationId)
     }
 
@@ -61,7 +61,7 @@ internal class HubTerminalEnvironment(private val hub: EnvironmentConnectionHub)
 
 internal suspend fun EnvironmentConnectionHub.dispatchTerminalKill(
     environmentId: EnvironmentId,
-    ref: EnvironmentTerminalRef,
+    ref: ScriptRunRef,
     agentId: AgentId? = null,
     invocationId: String? = null,
 ) {

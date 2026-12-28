@@ -2,33 +2,40 @@
 
 package io.github.stream29.kodex.cli.server.core
 
-import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
+import io.github.stream29.kodex.tool.spawnterminal.ScriptRunRef
+import io.github.stream29.kodex.tool.spawnterminal.publicScriptEventId
 
 import io.github.stream29.kodex.agentschedule.contract.*
 import io.github.stream29.kodex.agentsession.AgentOperationRejected
 import io.github.stream29.kodex.agentsession.CreationConditions
+import io.github.stream29.kodex.agentsession.CreationDefaultWorkspace
 import io.github.stream29.kodex.agentsession.CreationDefaults
 import io.github.stream29.kodex.agentsession.CreationFacts
-import io.github.stream29.kodex.agentsession.CreationRunner
+import io.github.stream29.kodex.agentsession.isAbsoluteOrHome
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
 import io.github.stream29.kodex.agentstorage.contract.*
-import io.github.stream29.kodex.agentturn.contract.GeminiReasoningEffortChange
 import io.github.stream29.kodex.app.settings.contract.*
+import io.github.stream29.kodex.backend.http.BusinessEffect
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.BusinessRejected
+import io.github.stream29.kodex.backend.http.CliOperationErrorDetail
+import io.github.stream29.kodex.backend.http.CliOperationOutcome
 import io.github.stream29.kodex.backend.http.normalizeRejection
 import io.github.stream29.kodex.backend.http.toBusinessRejected
 import io.github.stream29.kodex.backend.http.rejectBusiness
 import io.github.stream29.kodex.cli.server.contract.CliAskAddress
+import io.github.stream29.kodex.cli.server.contract.CliLlmKind
 import io.github.stream29.kodex.cli.usage.contract.CliCommandId
-import io.github.stream29.kodex.cli.usage.contract.CliScope
 import io.github.stream29.kodex.cli.server.contract.CliContract
 import io.github.stream29.kodex.rpc.contract.http.ResourceRef
 import io.github.stream29.kodex.cli.server.contract.ParsedStaticArgs
 import io.github.stream29.kodex.cli.server.contract.formatCliArg
+import io.github.stream29.kodex.cli.server.contract.parseCliLlmKind
+import io.github.stream29.kodex.cli.server.contract.parseCliServiceTier
 import io.github.stream29.kodex.cli.server.contract.parseKeyValuePair
+import io.github.stream29.kodex.cli.server.contract.parseKnownReasoningEffort
 import io.github.stream29.kodex.cli.server.contract.singleLineCliSummary
 import io.github.stream29.kodex.env.protocol.*
 import io.github.stream29.kodex.eventbus.contract.*
@@ -37,11 +44,10 @@ import io.github.stream29.kodex.rpc.models.*
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import io.github.stream29.kodex.utils.rpcexception.*
-import io.github.stream29.kodex.utils.shellclient.renderedBytes
+import io.github.stream29.kodex.utils.shellclient.renderedText
 import io.ktor.http.HttpStatusCode
 import kotlin.time.Instant
 import kotlinx.coroutines.CancellationException
-import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.*
 
 public fun CliHandlers.registerCoreSessionAndAgentCommands(backend: CliCoreBackend): Unit {
@@ -73,7 +79,7 @@ private fun CliHandlers.registerEnvironmentCommands(backend: CliResourceBackend)
 
     command(CliCommandId.EnvironmentList) {
         val rows = projectCliEnvironments(backend.getEnvironments())
-        cliJson(ListSerializer(CliEnvironmentListRow.serializer()), rows)
+        cliOperationItems(CliEnvironmentListRow.serializer(), rows)
     }
 
     command(CliCommandId.EnvironmentConnect) { args ->
@@ -87,7 +93,7 @@ private fun CliHandlers.registerEnvironmentCommands(backend: CliResourceBackend)
         val issued = backend.createEnvironmentConnectCommand(
             EnvironmentConnectRequest(displayName = displayName, foreground = args.flag("--foreground"), scope = args.writeScope),
         )
-        cliJson(
+        cliOperationSuccess(
             CliEnvironmentConnectOutput.serializer(),
             CliEnvironmentConnectOutput(
                 unixCommand = issued.unixCommand,
@@ -107,12 +113,12 @@ private fun CliHandlers.registerEnvironmentCommands(backend: CliResourceBackend)
             cliUsage(invalid.message ?: "Invalid environment name.")
         }
         val target = try {
-            resolveEnvironmentByName(backend.getEnvironments(), currentName)
+            resolveEnvironmentMatch(backend.matchManagedEnvironment(currentName), currentName)
         } catch (rejected: CliOperationRejected) {
             return@command operationFailure(rejected.code, rejected.diagnostic, "resolve_environment", CliOperationOutcome.Rejected)
         }
         val updated = backend.renameEnvironment(target.environmentId, newName, args.writeScope)
-        cliJson(
+        cliOperationSuccess(
             CliEnvironmentRenameOutput.serializer(),
             CliEnvironmentRenameOutput(envName = updated.displayName, status = updated.status.wireName()),
         )
@@ -121,12 +127,12 @@ private fun CliHandlers.registerEnvironmentCommands(backend: CliResourceBackend)
     command(CliCommandId.EnvironmentRemove) { args ->
         val targetName = args.positionals.single().also { if (it.isBlank()) cliUsage("Environment name must not be blank.") }
         val target = try {
-            resolveEnvironmentByName(backend.getEnvironments(), targetName)
+            resolveEnvironmentMatch(backend.matchManagedEnvironment(targetName), targetName)
         } catch (rejected: CliOperationRejected) {
             return@command operationFailure(rejected.code, rejected.diagnostic, "resolve_environment", CliOperationOutcome.Rejected)
         }
         val removed = backend.revokeEnvironment(target.environmentId, args.writeScope)
-        cliJson(
+        cliOperationSuccess(
             CliEnvironmentRemoveOutput.serializer(),
             CliEnvironmentRemoveOutput(envName = target.displayName, removed = removed),
         )
@@ -134,32 +140,35 @@ private fun CliHandlers.registerEnvironmentCommands(backend: CliResourceBackend)
 
     command(CliCommandId.EnvironmentTransferScope) { args ->
         val targetName = args.positionals.single().also { if (it.isBlank()) cliUsage("Environment name must not be blank.") }
-        val targetScope = CliScope.parse(args.option("--target-scope"), settingsRead = false)?.owner
-            ?: cliUsage("--target-scope must be user or tenant.")
+        val targetScope = args.requireParsed<ParsedStaticArgs.TargetScope>().value
         val target = try {
-            resolveEnvironmentByName(backend.getEnvironments(), targetName)
+            resolveEnvironmentMatch(backend.matchManagedEnvironment(targetName), targetName)
         } catch (rejected: CliOperationRejected) {
             return@command operationFailure(rejected.code, rejected.diagnostic, "resolve_environment", CliOperationOutcome.Rejected)
         }
         val ref = ResourceRef.Environment(target.environmentId)
         val owner = backend.transferResourceScope(ref, targetScope)
-        cliJson(CliResourceScopeTransferOutput.serializer(), CliResourceScopeTransferOutput(ref, owner))
+        val encoded = CliJson.encodeToJsonElement(
+            CliResourceScopeTransferOutput.serializer(),
+            CliResourceScopeTransferOutput(ref, owner),
+        ).jsonObject
+        cliOperationSuccess(JsonObject(encoded + ("env_name" to JsonPrimitive(target.displayName))))
     }
 }
 
 private fun CliHandlers.registerTerminalCommands(backend: CliCoreBackend) {
 
-    command(CliCommandId.TerminalSpawn) { args ->
+    command(CliCommandId.ScriptSpawn) { args ->
         val parsed = args.requireParsed<ParsedStaticArgs.TerminalSpawn>()
-        val command = args.positionals.firstOrNull() ?: checkNotNull(args.readFile())
-        if (command.isBlank()) cliUsage("Command must not be blank.")
+        val script = args.positionals.firstOrNull() ?: checkNotNull(args.readFile())
+        if (script.isBlank()) cliUsage("Script must not be blank.")
         val result = backend.spawnEnvironmentTerminal(
             host,
             EnvironmentTerminalSpawnRequest(
                 environmentName = args.option("--env"),
-                command = command,
+                command = script,
                 cwd = args.option("--cwd") ?: "~",
-                shell = args.option("--shell"),
+                shell = args.option("--interpreter"),
                 timeoutSeconds = parsed.timeoutSeconds,
                 maxOutputTokens = parsed.maxOutputTokens,
                 tty = !args.flag("--no-tty"),
@@ -168,30 +177,30 @@ private fun CliHandlers.registerTerminalCommands(backend: CliCoreBackend) {
                 notifyOnExit = !args.flag("--no-notify"),
             ),
         )
-        cliJson(EnvironmentTerminalOutputResult.serializer(), result)
+        cliOperationSuccess(result.toCliJson())
     }
 
-    command(CliCommandId.TerminalList) { args ->
-        val terminals = backend.listEnvironmentTerminals(args.option("--env"))
-        cliJson(ListSerializer(EnvironmentTerminalSummary.serializer()), terminals)
+    command(CliCommandId.ScriptRuns) { args ->
+        val runs = backend.listEnvironmentTerminals(args.option("--env"))
+        cliOperationItems(JsonArray(runs.map { it.toCliJson() }))
     }
 
-    command(CliCommandId.TerminalDetails) { args ->
+    command(CliCommandId.ScriptDetails) { args ->
         val ref = parseTerminalRef(args.positionals.single())
-        cliJson(EnvironmentTerminalDetails.serializer(), backend.getEnvironmentTerminalDetails(ref))
+        cliOperationSuccess(backend.getEnvironmentTerminalDetails(ref).toCliJson())
     }
 
-    command(CliCommandId.TerminalRead) { args ->
+    command(CliCommandId.ScriptRead) { args ->
         val ref = parseTerminalRef(args.positionals.single())
         val offset = args.parseTerminalOffset()
         val limit = args.option("--limit")?.let {
             it.toUIntOrNull() ?: cliUsage("Invalid --limit value.")
         } ?: UInt.MAX_VALUE
         val slice = backend.readEnvironmentTerminalOutput(ref, offset, limit)
-        CliResult.Text(slice.renderedBytes().decodeToString())
+        CliResult.Text(slice.renderedText())
     }
 
-    command(CliCommandId.TerminalWrite) { args ->
+    command(CliCommandId.ScriptWrite) { args ->
         val ref = parseTerminalRef(args.positionals[0])
         val chars = args.positionals.getOrNull(1)
         val closeInput = args.flag("--eof")
@@ -205,13 +214,36 @@ private fun CliHandlers.registerTerminalCommands(backend: CliCoreBackend) {
                 closeInput = closeInput,
             ),
         )
-        cliJson(EnvironmentTerminalOutputResult.serializer(), result)
+        cliOperationSuccess(result.toCliJson())
     }
 
-    command(CliCommandId.TerminalKill) { args ->
+    command(CliCommandId.ScriptKill) { args ->
         val ref = parseTerminalRef(args.positionals.single())
         backend.killEnvironmentTerminal(host, ref)
-        cliJson(CliEnvironmentTerminalKillOutput.serializer(), CliEnvironmentTerminalKillOutput(ref = ref, terminated = true))
+        cliOperationSuccess(CliEnvironmentTerminalKillOutput.serializer(), CliEnvironmentTerminalKillOutput(ref = ref, terminated = true))
+    }
+}
+
+private fun EnvironmentTerminalOutputResult.toCliJson(): JsonObject =
+    CliJson.encodeToJsonElement(EnvironmentTerminalOutputResult.serializer(), this).jsonObject
+        .projectScriptRunFields(exitedEventId)
+
+private fun EnvironmentTerminalSummary.toCliJson(): JsonObject =
+    CliJson.encodeToJsonElement(EnvironmentTerminalSummary.serializer(), this).jsonObject
+        .projectScriptRunFields(exitedEventId)
+
+private fun EnvironmentTerminalDetails.toCliJson(): JsonObject =
+    CliJson.encodeToJsonElement(EnvironmentTerminalDetails.serializer(), this).jsonObject
+        .projectScriptRunFields(exitedEventId)
+
+private fun JsonObject.projectScriptRunFields(exitedEventId: String): JsonObject = buildJsonObject {
+    for ((key, value) in this@projectScriptRunFields) {
+        when (key) {
+            "command" -> put("script", value)
+            "shell" -> put("interpreter", value)
+            "exited_event_id" -> put("exited_event_id", JsonPrimitive(publicScriptEventId(exitedEventId)))
+            else -> put(key, value)
+        }
     }
 }
 
@@ -222,12 +254,12 @@ private fun CliHandlers.registerAskCommands(backend: CliCoreBackend) {
         val payload = requireJsonObject(args)
         val parsed = decodeStrictJson(RequestUserInputArgs.serializer(), payload, "Invalid AskUser question JSON.")
         val (created, revertClock) = backend.createAskUserWithRevertClock(target, parsed, AskUserDeliveryMode.SteerTurn)
-        cliJson(projectAskUserEntryJson(target, created, revertClock))
+        cliOperationSuccess(projectAskUserEntryJson(target, created, revertClock))
     }
 
     command(CliCommandId.AskList) { args ->
         val entries = backend.listAskUsers(args.target)
-        cliJson(JsonArray(entries.map { projectAskUserEntryJson(it.agentId, it.entry, it.revertClock) }))
+        cliOperationItems(JsonArray(entries.map { projectAskUserEntryJson(it.agentId, it.entry, it.revertClock) }))
     }
 
     command(CliCommandId.AskGet) { args ->
@@ -236,21 +268,20 @@ private fun CliHandlers.registerAskCommands(backend: CliCoreBackend) {
         val askId = AskId(address.local)
         val (entry, revertClock) = backend.readAskUserAtCurrentRevertClock(target, askId)
             ?: rejectBusiness(BusinessErrorCode.ASK_UNAVAILABLE)
-        cliJson(projectAskUserEntryJson(target, entry, revertClock))
+        cliOperationSuccess(projectAskUserEntryJson(target, entry, revertClock))
     }
 
     command(CliCommandId.AskAnswer) { args ->
-        val parsed = args.requireParsed<ParsedStaticArgs.Ask>()
+        val address = args.requireParsed<ParsedStaticArgs.Ask>().address
         val target = args.requiredAgentId()
-        val askId = AskId(parsed.address.local)
-        val expectedRevertClock = parsed.expectedRevertClock?.let(::RevertClock)
+        val askId = AskId(address.local)
         if (host != null && target == host.agentId) {
             rejectBusiness(BusinessErrorCode.FORBIDDEN, "An Agent cannot answer its own question.")
         }
         val payload = requireJsonObject(args)
         val response = decodeStrictJson(RequestUserInputResponse.serializer(), payload, "Invalid AskUser answer JSON.")
         executeSessionAgentEnvelope(agentId = target, initialPhase = "answer") {
-            val answered = backend.submitAskUserAnswer(target, askId, expectedRevertClock, response)
+            val answered = backend.submitAskUserAnswer(target, askId, response)
             val resolvedRevertClock = checkNotNull(answered.answer?.resolvedRevertClock)
             val entry = projectAskUserEntryJson(target, answered, resolvedRevertClock)
             buildJsonObject {
@@ -276,10 +307,6 @@ private fun projectAskUserEntryJson(
     }
     return buildJsonObject {
         for ((key, value) in base) put(key, value)
-        val answer = base["answer"] as? JsonObject
-        answer?.get("resolved_epoch")?.let { clock ->
-            put("answer", JsonObject(answer - "resolved_epoch" + ("resolved_revert_clock" to clock)))
-        }
         put("ask_id", CliAskAddress(agentId.value, entry.askId.value).toString())
         put("revert_clock", currentRevertClock.value)
         if (resolvedEventId != null) put("resolved_event_id", resolvedEventId) else put("resolved_event_id", JsonNull)
@@ -294,18 +321,18 @@ private fun CliHandlers.registerScheduleCommands(backend: CliCoreBackend) {
         val target = agentOrDefaultTarget(args)
         val message = checkNotNull(args.scheduleMessage())
         val created = backend.createSchedule(target, trigger, description, message)
-        cliJson(ScheduleRecord.serializer(), created)
+        cliOperationSuccess(ScheduleRecord.serializer(), created)
     }
 
     allSchedules.register {
         val entries = backend.listAllSchedules().map {
             CliManagedScheduleEntry(it.record, it.record.agentId, it.sessionName, it.cwd, it.environmentId)
         }
-        cliJson(ListSerializer(CliManagedScheduleEntry.serializer()), entries)
+        cliOperationItems(CliManagedScheduleEntry.serializer(), entries)
     }
     command(CliCommandId.ScheduleList) { args ->
         val records = backend.listSchedules(agentOrDefaultTarget(args))
-        cliJson(ListSerializer(ScheduleRecord.serializer()), records)
+        cliOperationItems(ScheduleRecord.serializer(), records)
     }
 
     command(CliCommandId.ScheduleUpdate) { args ->
@@ -315,14 +342,14 @@ private fun CliHandlers.registerScheduleCommands(backend: CliCoreBackend) {
         val enabled = parsed.enabled
         val trigger = parseScheduleTrigger(args, parsed.cron)
         val message = args.scheduleMessage()
-        cliJson(ScheduleRecord.serializer(), backend.updateSchedule(scheduleId, trigger, description, message, enabled))
+        cliOperationSuccess(ScheduleRecord.serializer(), backend.updateSchedule(scheduleId, trigger, description, message, enabled))
     }
 
     command(CliCommandId.ScheduleDelete) { args ->
         val scheduleId = args.positionals.single().toLongOrNull() ?: cliUsage("Invalid schedule-id.")
         val deleted = backend.deleteSchedule(scheduleId)
         if (!deleted) rejectBusiness(BusinessErrorCode.SCHEDULE_NOT_FOUND)
-        cliJson(CliScheduleDeleteOutput.serializer(), CliScheduleDeleteOutput(scheduleId = scheduleId, deleted = true))
+        cliOperationSuccess(CliScheduleDeleteOutput.serializer(), CliScheduleDeleteOutput(scheduleId = scheduleId, deleted = true))
     }
 }
 
@@ -357,14 +384,15 @@ private fun CliHandlers.registerSearchCommands(backend: CliCoreBackend) {
 internal data class ParsedSpawnArgs(
     val cwd: String?,
     val providerId: String?,
+    val llmKind: CliLlmKind?,
     val acpClientConfigId: String?,
-    val acpConfigOverrides: List<Pair<String, String>>,
+    val acpConfigOverrides: Map<String, String>,
     val model: OpenAiModelId?,
-    val reasoningEffort: GeminiReasoningEffortChange?,
+    val reasoningEffort: ReasoningEffort.Known?,
     val serviceTier: ServiceTier?,
 ) {
     val hasProviderOptions: Boolean
-        get() = providerId != null || model != null || reasoningEffort != null || serviceTier != null
+        get() = providerId != null || llmKind != null || model != null || reasoningEffort != null || serviceTier != null
     val hasAcpOptions: Boolean
         get() = acpClientConfigId != null || acpConfigOverrides.isNotEmpty()
 }
@@ -381,37 +409,104 @@ internal fun parseSpawnArguments(
     val providerId = args.option("--provider")?.trim()?.also {
         if (it.isEmpty()) cliUsage("Provider ID must not be blank.")
     }
+    val llmKind = args.option("--llm-kind")?.let { raw ->
+        parseCliLlmKind(raw) ?: cliUsage("Invalid --llm-kind '$raw'; expected codex, deepseek, or gemini.")
+    }
     val acpClientId = args.option("--acp-client")?.trim()?.also {
         if (it.isEmpty()) cliUsage("ACP client profile ID must not be blank.")
     }
-    val acpOverrides = validatedAcpOverrides ?: args.values("--acp-config").map(::parseKeyValueOption)
+    val acpPairs = validatedAcpOverrides ?: args.values("--acp-config").map(::parseKeyValueOption)
+    val acpOverrides = buildMap {
+        for ((key, value) in acpPairs) {
+            if (key in this) cliUsage("Duplicate --acp-config key '$key'.")
+            put(key, value)
+        }
+    }
     val model = args.option("--model")?.let { raw ->
         if (raw.isBlank()) cliUsage("Model must not be blank.")
         OpenAiModelId(raw)
     }
     val effort = args.option("--reasoning-effort")?.let { raw ->
-        if (raw == "default") return@let GeminiReasoningEffortChange.Clear
+        if (raw == "default") cliUsage("--reasoning-effort default is not allowed; omit it only for Gemini server default.")
         if (raw.isBlank()) cliUsage("Reasoning effort must not be blank.")
-        val decoded = try {
-            CliJson.decodeFromJsonElement(ReasoningEffortSerializer, JsonPrimitive(raw))
-        } catch (_: IllegalArgumentException) {
-            cliUsage("Invalid --reasoning-effort '$raw'.")
-        }
-        // Reject values unknown to every protocol, retaining the original spelling until selection.
-        if (OpenAiResponsesProtocol.entries.none { it.normalizeEffort(decoded) is ReasoningEffort.Known }) {
-            cliUsage("Invalid --reasoning-effort '$raw'.")
-        }
-        GeminiReasoningEffortChange.Set(decoded)
+        parseKnownReasoningEffort(raw)
+            ?: cliUsage("Invalid --reasoning-effort '$raw'; expected one of none, minimal, low, medium, high, xhigh, max, auto.")
     }
     val tier = args.option("--service-tier")?.let { raw ->
-        ServiceTier.entries.firstOrNull { it.requestValue == raw } ?: cliUsage("Invalid --service-tier '$raw'.")
+        if (raw == "default") cliUsage("--service-tier default is not allowed; omit --service-tier for standard routing.")
+        parseCliServiceTier(raw) ?: cliUsage("Invalid --service-tier '$raw'; expected priority, flex, or ultrafast.")
     }
-    return ParsedSpawnArgs(cwd, providerId, acpClientId, acpOverrides, model, effort, tier)
+    val parsed = ParsedSpawnArgs(cwd, providerId, llmKind, acpClientId, acpOverrides, model, effort, tier)
+    if (parsed.hasProviderOptions && parsed.hasAcpOptions) {
+        cliUsage("Provider and model options cannot be used with ACP options.")
+    }
+    if (parsed.hasAcpOptions && parsed.acpClientConfigId == null) {
+        cliUsage("--acp-client is required when specifying --acp-config.")
+    }
+    if (parsed.hasProviderOptions) {
+        if (parsed.providerId == null) cliUsage("--provider is required when specifying model options.")
+        if (parsed.model == null) cliUsage("--model is required when specifying --provider.")
+    }
+    return parsed
+}
+
+internal fun buildStructuredConfig(
+    protocol: ProviderProtocol,
+    providerId: String,
+    model: OpenAiModelId,
+    effort: ReasoningEffort.Known?,
+    tier: ServiceTier?,
+): LlmConfig.Structured = when (protocol) {
+    ProviderProtocol.ChatGptOAuth, ProviderProtocol.CodexApi -> {
+        val resolvedEffort = effort ?: throw CliOperationRejected(
+            "invalid_configuration",
+            "Provider '$providerId' (${protocol.displayLabel()}) requires --reasoning-effort.",
+        )
+        LlmConfig.Codex(providerId, model, resolvedEffort, tier)
+    }
+    ProviderProtocol.DeepSeekResponses -> {
+        if (tier != null) {
+            throw CliOperationRejected("invalid_configuration", "DeepSeek Responses does not support --service-tier.")
+        }
+        val resolvedEffort = effort ?: throw CliOperationRejected(
+            "invalid_configuration",
+            "DeepSeek Responses provider '$providerId' requires --reasoning-effort.",
+        )
+        LlmConfig.DeepSeek(providerId, model, resolvedEffort)
+    }
+    ProviderProtocol.GeminiInteractions -> {
+        if (tier != null) {
+            throw CliOperationRejected("invalid_configuration", "Gemini Interactions does not support --service-tier.")
+        }
+        LlmConfig.Gemini(providerId, model, thinkingLevel = effort)
+    }
+}
+
+internal fun buildStructuredConfigForKind(
+    kind: CliLlmKind,
+    providerId: String,
+    model: OpenAiModelId,
+    effort: ReasoningEffort.Known?,
+    tier: ServiceTier?,
+): LlmConfig.Structured = when (kind) {
+    CliLlmKind.Codex -> {
+        val resolvedEffort = effort ?: cliUsage("--reasoning-effort is required for --llm-kind codex.")
+        LlmConfig.Codex(providerId, model, resolvedEffort, tier)
+    }
+    CliLlmKind.DeepSeek -> {
+        if (tier != null) cliUsage("--service-tier is not supported for --llm-kind deepseek.")
+        val resolvedEffort = effort ?: cliUsage("--reasoning-effort is required for --llm-kind deepseek.")
+        LlmConfig.DeepSeek(providerId, model, resolvedEffort)
+    }
+    CliLlmKind.Gemini -> {
+        if (tier != null) cliUsage("--service-tier is not supported for --llm-kind gemini.")
+        LlmConfig.Gemini(providerId, model, thinkingLevel = effort)
+    }
 }
 
 internal data class FoldedSpawnOptions(
     val cwd: AgentCwd?,
-    val provider: AgentProviderSelection?,
+    val provider: LlmConfig?,
     val conditions: CreationConditions?,
 )
 
@@ -434,6 +529,9 @@ internal suspend fun foldSpawnOptions(
     suspend fun loadCaller(src: SessionSpawnSource): CreationFacts =
         caller ?: backend.readCreationFacts(src.agentId).also { caller = it }
 
+    var borrowedEnvironment: String? = null
+    var borrowedWorkspace: AgentCwd? = null
+    var usedOnlineFallback = false
     val cwd = spawn.cwd?.let { raw ->
         setPhase("resolve_environment")
         when (val resolved = resolveCliCwd(raw, ::loadEnvironments)) {
@@ -441,105 +539,80 @@ internal suspend fun foldSpawnOptions(
             is CliCwd.Collision -> throw CliOperationRejected("ambiguous_cwd", resolved.message)
             is CliCwd.Named -> resolveNamedSpawnCwd(resolved.cwd, resolved.match)
             is CliCwd.Path -> {
+                val relative = !isAbsoluteOrHome(resolved.path)
                 val environmentId = if (source != null) {
-                    loadCaller(source).cwd.environmentId
+                    val base = loadCaller(source).cwd
+                    if (relative) borrowedWorkspace = base
+                    base.environmentId
                 } else {
-                    loadDefaults().defaultEnvironmentId
-                        ?: loadEnvironments().onlyOnlineId()
-                        ?: throw CliOperationRejected(
-                            "environment_required",
-                            "An online Kodex daemon is required. Run `kodex environment list` and specify `--cwd :env:<env_name>:<path>`.",
+                    when (val workspace = loadDefaults().defaultWorkspace) {
+                        is CreationDefaultWorkspace.Available -> {
+                            if (relative) borrowedWorkspace = workspace.cwd
+                            workspace.cwd.environmentId
+                        }
+                        CreationDefaultWorkspace.Unavailable -> throw CliOperationRejected(
+                            "unknown_environment",
+                            "The configured default workspace is unavailable. Update it in Settings or specify `--cwd :env:<env_name>:<path>`.",
                         )
+                        CreationDefaultWorkspace.Unset -> {
+                            if (relative) {
+                                throw CliOperationRejected(
+                                    "invalid_directory",
+                                    "Relative path '${resolved.path}' requires a default workspace or an explicit `--cwd :env:<env_name>:<path>`.",
+                                )
+                            }
+                            usedOnlineFallback = true
+                            loadEnvironments().onlyOnlineId()
+                                ?: throw CliOperationRejected(
+                                    "environment_required",
+                                    "An online Kodex daemon is required. Run `kodex environment list` and specify `--cwd :env:<env_name>:<path>`.",
+                                )
+                        }
+                    }
                 }
+                borrowedEnvironment = environmentId
                 AgentCwd(environmentId, resolved.path)
             }
         }
     }
     // Only a bare path could have loaded the caller or defaults before runner selection.
-    val borrowedEnvironment = if (caller != null || defaults != null) cwd?.environmentId else null
-    val usedOnlineFallback = borrowedEnvironment != null && defaults?.defaultEnvironmentId == null
-    fun externalConditions(matches: ((CreationRunner) -> Boolean)? = null): CreationConditions =
-        CreationConditions.forExternalRoot { current, visible ->
-            if (borrowedEnvironment != null) {
-                val expected = current.defaultEnvironmentId
-                    ?: if (usedOnlineFallback) borrowedEnvironment else visible.onlyOnlineId()
-                if (expected != borrowedEnvironment) return@forExternalRoot SessionSpawnRejection.InvalidDirectory
+    val expectedEnvironment = borrowedEnvironment
+    val expectedWorkspace = borrowedWorkspace
+    val expectedOnlineFallback = usedOnlineFallback
+    val conditions = when {
+        expectedEnvironment == null -> null
+        source == null -> CreationConditions.forExternalRoot { current, _ ->
+            when (val currentWorkspace = current.defaultWorkspace) {
+                is CreationDefaultWorkspace.Available ->
+                    if (currentWorkspace.cwd.environmentId == expectedEnvironment &&
+                        (expectedWorkspace == null || currentWorkspace.cwd == expectedWorkspace)
+                    ) null else SessionSpawnRejection.InvalidDirectory
+                CreationDefaultWorkspace.Unavailable -> SessionSpawnRejection.InvalidDirectory
+                CreationDefaultWorkspace.Unset ->
+                    if (expectedOnlineFallback) null else SessionSpawnRejection.InvalidDirectory
             }
-            if (matches?.invoke(current.runner) == false) SessionSpawnRejection.InvalidConfiguration else null
         }
+        else -> CreationConditions(expectedEnvironment, expectedWorkspace)
+    }
     if (!spawn.hasProviderOptions && !spawn.hasAcpOptions) {
-        val conditions = when {
-            borrowedEnvironment == null -> null
-            source == null -> externalConditions()
-            else -> CreationConditions(borrowedEnvironment)
-        }
         return FoldedSpawnOptions(cwd, null, conditions)
     }
 
     setPhase("resolve_configuration")
-    val original = source?.let { loadCaller(it).provider }
-    val inherited = original?.asSpawnSelection() ?: loadDefaults().runner
-    val fallback = if (!spawn.hasAcpOptions && inherited is CreationRunner.Selected && inherited.selection is AgentProviderConfig.Acp) {
-        loadDefaults().runner
-    } else null
-    val catalogs = if (spawn.hasAcpOptions) emptyList() else backend.getProviderCatalogs()
-    val automatic = backend.unboundResponsesMeansAutomatic
-    val selected = selectSpawnProvider(spawn, inherited, fallback, catalogs, automatic)
-    fun matchesSelection(current: CreationRunner, default: CreationRunner): Boolean = try {
-        selectSpawnProvider(spawn, current, default, catalogs, automatic) == selected
-    } catch (_: CliOperationRejected) {
-        false
-    }
-    val conditions = if (original == null) {
-        externalConditions { current -> matchesSelection(current, current) }
+    val selected: LlmConfig = if (spawn.hasAcpOptions) {
+        val clientId = spawn.acpClientConfigId ?: cliUsage("--acp-client is required when specifying --acp-config.")
+        LlmConfig.Acp(clientId, spawn.acpConfigOverrides)
     } else {
-        CreationConditions.forSource(borrowedEnvironment) { current, default ->
-            current == original || matchesSelection(current.asSpawnSelection(), fallback ?: default)
+        if (spawn.llmKind != null) {
+            cliUsage("--llm-kind is only supported by 'kodex agent config set'.")
         }
-    }
-    return FoldedSpawnOptions(cwd, selected, conditions)
-}
-
-private fun AgentProviderConfig.asSpawnSelection(): CreationRunner.Selected = CreationRunner.Selected(
-    when (this) {
-        is AgentProviderConfig.Responses -> toSelection()
-        is AgentProviderConfig.Gemini -> this
-        is AgentProviderConfig.Acp -> this
-    },
-)
-
-private fun selectSpawnProvider(
-    spawn: ParsedSpawnArgs,
-    inherited: CreationRunner,
-    fallback: CreationRunner?,
-    catalogs: List<ProviderCatalogEntry>,
-    unboundResponsesMeansAutomatic: Boolean,
-): AgentProviderSelection {
-    val inheritedAcp = (inherited as? CreationRunner.Selected)?.selection as? AgentProviderConfig.Acp
-    return if (spawn.hasAcpOptions) {
-        val base = inheritedAcp
-        val clientId = spawn.acpClientConfigId ?: base?.clientConfigId ?: throw CliOperationRejected(
-            "invalid_configuration",
-            "--acp-config requires an inherited ACP profile or --acp-client.",
-        )
-        val overrides = base?.takeIf { it.clientConfigId == clientId }?.configOverrides.orEmpty()
-        AgentProviderConfig.Acp(clientId, overrides + spawn.acpConfigOverrides.toMap())
-    } else {
-        val input = if (inheritedAcp != null) checkNotNull(fallback) else inherited
-        val base = (input as? CreationRunner.Selected)?.selection
-        val providerId = spawn.providerId ?: input.providerId
-        val entry = catalogs.firstOrNull {
-            val matches = when {
-                providerId != null -> it.provider.id == providerId
-                base is AgentProviderSelection.Responses ->
-                    unboundResponsesMeansAutomatic && it.provider.protocol.responsesProtocol != null
-                else -> true
-            }
-            matches && ProviderCapability.Llm in it.provider.capabilities
+        val providerId = spawn.providerId ?: cliUsage("--provider is required when specifying model options.")
+        val model = spawn.model ?: cliUsage("--model is required when specifying --provider.")
+        val entry = backend.getProviderCatalogs().firstOrNull {
+            it.provider.id == providerId && ProviderCapability.Llm in it.provider.capabilities
         } ?: throw CliOperationRejected(
             "provider_unavailable",
-            providerId?.let { "Provider '$it' is unavailable or has LLM disabled." }
-                ?: "No matching LLM provider is available.",
+            "Provider '$providerId' is unavailable or has LLM disabled.",
         )
         if (!entry.isLlmCatalogConnected) {
             throw CliOperationRejected(
@@ -547,53 +620,24 @@ private fun selectSpawnProvider(
                 "Provider '${entry.provider.id}' has no connected LLM catalog.",
             )
         }
-        if (entry.provider.protocol == ProviderProtocol.GeminiInteractions &&
-            (input !is CreationRunner.SharedResponses || spawn.providerId != null)
-        ) {
-            if (spawn.serviceTier != null) {
-                throw CliOperationRejected(
-                    "invalid_configuration",
-                    "Gemini Interactions does not support --service-tier.",
-                )
-            }
-            val inheritedGemini = (base as? AgentProviderConfig.Gemini)?.takeIf { it.providerId == entry.provider.id }
-            val model = spawn.model ?: inheritedGemini?.model
-            val effort = when (val option = spawn.reasoningEffort) {
-                null -> inheritedGemini?.takeIf { it.model == model }?.reasoningEffort
-                GeminiReasoningEffortChange.Clear -> null
-                is GeminiReasoningEffortChange.Set -> option.value
-            }
-            entry.chooseGemini(model, effort) ?: throw CliOperationRejected(
+        val config = buildStructuredConfig(entry.provider.protocol, entry.provider.id, model, spawn.reasoningEffort, spawn.serviceTier)
+        if (!entry.accepts(config)) {
+            throw CliOperationRejected(
                 "invalid_configuration",
-                "No matching Gemini model and reasoning effort. Check `kodex provider models list ${entry.provider.id}` and specify --model and a supported --reasoning-effort or default.",
+                "Ineligible or unsupported model, reasoning effort, or service tier for '${entry.provider.id}'. Check `kodex provider models list ${entry.provider.id}` for API/text capability and supported options (configured extra IDs are unverified; DeepSeek configured models also require --reasoning-effort).",
             )
-        } else {
-            if (spawn.reasoningEffort == GeminiReasoningEffortChange.Clear) {
-                throw CliOperationRejected("invalid_configuration", "--reasoning-effort default is only supported by Gemini Interactions.")
-            }
-            val old = (base as? AgentProviderSelection.Responses)?.let {
-                if (providerId == null) it.copy(providerId = entry.provider.id) else it
-            }
-            val effort = (spawn.reasoningEffort as? GeminiReasoningEffortChange.Set)?.value
-            val selected = when (input) {
-                is CreationRunner.SharedResponses -> input.choose(entry, spawn.model, effort, spawn.serviceTier)
-                is CreationRunner.Selected -> entry.chooseResponses(old, spawn.model, effort, spawn.serviceTier)
-            }
-            selected
-                ?: throw CliOperationRejected(
-                    "invalid_configuration",
-                    "Ineligible or unsupported model, reasoning effort, or service tier for '${entry.provider.id}'. Check `kodex provider models list ${entry.provider.id}` for API/text capability and supported options (configured extra IDs are unverified; DeepSeek configured models also require --reasoning-effort).",
-                )
         }
+        config
     }
+    return FoldedSpawnOptions(cwd, selected, conditions)
 }
 
 internal fun CliContext.callerSourceOrNull(args: CliArguments): SessionSpawnSource? =
     args.target?.let { SessionSpawnSource(it, checkNotNull(invocationId)) }
 
-internal fun parseTerminalRef(raw: String): EnvironmentTerminalRef =
-    runCatching { EnvironmentTerminalRef(raw) }
-        .getOrElse { cliUsage("Invalid terminal-id '$raw': expected AGENT:LOCAL, cli:LOCAL, or an existing opaque reference.") }
+internal fun parseTerminalRef(raw: String): ScriptRunRef =
+    runCatching { ScriptRunRef(raw) }
+        .getOrElse { cliUsage("Invalid run-id '$raw': expected AGENT:LOCAL, cli:LOCAL, or an existing opaque reference.") }
 
 internal fun CliArguments.parseTerminalOffset(): ULong = option("--offset")?.let {
     it.toULongOrNull() ?: cliUsage("Invalid --offset value.")
@@ -662,13 +706,13 @@ internal suspend fun CliContext.executeSessionAgentEnvelope(
     initialRootAgentId: AgentId? = null,
     initialPhase: String,
     successStatus: HttpStatusCode = HttpStatusCode.OK,
-    block: suspend SessionAgentOperation.() -> JsonElement,
+    block: suspend SessionAgentOperation.() -> JsonObject,
 ): CliResult.Text = with(SessionAgentOperation(initialPhase, initialRootAgentId)) {
     fun submittingToCreatedRoot(): Boolean = initialPhase == "spawn" && phase == "submit" && rootAgentId != null
 
     try {
         val result = block()
-        cliJson(CliOperationEnvelope.serializer(), CliOperationEnvelope(ok = true, result = result), status = successStatus)
+        cliOperationSuccess(result, status = successStatus)
     } catch (cancelled: CancellationException) {
         throw cancelled
     } catch (file: CliMediaFailure) {
@@ -697,11 +741,20 @@ internal suspend fun CliContext.executeSessionAgentEnvelope(
         operationFailure("target_not_found", "The target Session does not exist.", phase, CliOperationOutcome.Rejected, agentId, rootAgentId)
     } catch (failure: AgentOperationRejected) {
         val rejected = failure.toBusinessRejected()
+        val outcome = if (submittingToCreatedRoot()) {
+            if (rejected.effect == BusinessEffect.NotApplied || rejected.effect == BusinessEffect.Partial) {
+                CliOperationOutcome.Failed
+            } else {
+                CliOperationOutcome.Unknown
+            }
+        } else {
+            rejected.effect.toCliOperationOutcome()
+        }
         operationFailure(
-            rejected.code.name.lowercase(),
+            rejected.code.cliOperationErrorCode(),
             rejected.message ?: "Operation rejected (${rejected.code.name}).",
             phase,
-            CliOperationOutcome.Rejected,
+            outcome,
             agentId,
             rootAgentId,
             status = HttpStatusCode.fromValue(rejected.code.status),
@@ -755,22 +808,26 @@ internal suspend fun CliContext.executeSessionAgentEnvelope(
                 "internal",
                 "The Session was created, but submission could not be confirmed. Do not replay spawn.",
                 phase,
-                CliOperationOutcome.Failed,
+                CliOperationOutcome.Unknown,
                 agentId,
                 rootAgentId,
                 status = HttpStatusCode.InternalServerError,
             )
         }
-        if (!submittingToCreatedRoot() &&
-            (business.code == BusinessErrorCode.FORBIDDEN || business.code == BusinessErrorCode.UNAUTHENTICATED)
-        ) {
-            throw business
+        val outcome = if (submittingToCreatedRoot()) {
+            if (business.effect == BusinessEffect.NotApplied || business.effect == BusinessEffect.Partial) {
+                CliOperationOutcome.Failed
+            } else {
+                CliOperationOutcome.Unknown
+            }
+        } else {
+            business.effect.toCliOperationOutcome()
         }
         operationFailure(
-            business.code.name.lowercase(),
+            business.code.cliOperationErrorCode(),
             formatCliBusinessDiagnostic(business, describe = describe) ?: "Operation rejected (${business.code.name}).",
             phase,
-            CliOperationOutcome.Rejected,
+            outcome,
             agentId,
             rootAgentId,
             status = HttpStatusCode.fromValue(business.code.status),
@@ -786,23 +843,18 @@ internal fun operationFailure(
     agentId: AgentId? = null,
     rootAgentId: AgentId? = null,
     parentAgentId: AgentId? = null,
+    details: List<CliOperationErrorDetail>? = null,
     status: HttpStatusCode = HttpStatusCode.OK,
-): CliResult.Text = cliJson(
-    CliOperationEnvelope.serializer(),
-    CliOperationEnvelope(
-        ok = false,
-        error = CliOperationFailure(
-            code = code,
-            message = message,
-            phase = phase,
-            outcome = outcome,
-            rootAgentId = rootAgentId,
-            agentId = agentId,
-            parentAgentId = parentAgentId,
-        ),
-    ),
+): CliResult.Text = cliOperationFailure(
+    code = code,
+    message = message,
+    phase = phase,
+    outcome = outcome,
+    agentId = agentId,
+    rootAgentId = rootAgentId,
+    parentAgentId = parentAgentId,
+    details = details,
     status = status,
-    exitCode = 1,
 )
 
 internal fun mapSessionSpawnRejection(reason: SessionSpawnRejection): CliOperationRejected = when (reason) {
@@ -912,7 +964,12 @@ internal fun projectCliEnvironments(environments: List<EnvironmentDescriptor>): 
 internal fun resolveEnvironmentByName(
     environments: List<EnvironmentDescriptor>,
     requestedName: String,
-): EnvironmentDescriptor = when (val match = environments.matchEnvironmentName(requestedName)) {
+): EnvironmentDescriptor = resolveEnvironmentMatch(environments.matchEnvironmentName(requestedName), requestedName)
+
+private fun resolveEnvironmentMatch(
+    match: EnvironmentNameMatch,
+    requestedName: String,
+): EnvironmentDescriptor = when (match) {
     is EnvironmentNameMatch.Unique -> match.environment
     EnvironmentNameMatch.Unknown -> throw CliOperationRejected(
         "unknown_environment",

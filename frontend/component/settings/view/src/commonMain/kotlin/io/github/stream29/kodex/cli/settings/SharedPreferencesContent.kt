@@ -1,25 +1,32 @@
 package io.github.stream29.kodex.cli.settings
 
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
+import androidx.compose.runtime.rememberUpdatedState
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmConfig
+import io.github.stream29.kodex.app.settings.contract.SharedDirectoryTarget
+import io.github.stream29.kodex.app.settings.contract.SharedPreferenceCascadeField
+import io.github.stream29.kodex.app.settings.contract.SharedPreferenceEntry
+import io.github.stream29.kodex.app.settings.contract.SharedPreferenceWorkspaceField
 import io.github.stream29.kodex.app.settings.contract.SharedPreferencesPage
 import io.github.stream29.kodex.app.settings.contract.SharedPreferencesState
 import io.github.stream29.kodex.app.settings.contract.SharedPreferencesViewModel
 import io.github.stream29.kodex.app.settings.contract.activeFailureBannerScope
-import io.github.stream29.kodex.app.settings.contract.directoryError
+import io.github.stream29.kodex.app.settings.contract.toMenuEntries
 import io.github.stream29.kodex.frontend.component.widgets.ui.UiActionRole
-import io.github.stream29.kodex.frontend.component.widgets.ui.UiActions
 import io.github.stream29.kodex.frontend.component.widgets.ui.UiColumn
 import io.github.stream29.kodex.frontend.component.widgets.ui.UiProse
 import io.github.stream29.kodex.frontend.component.widgets.ui.UiText
 import io.github.stream29.kodex.frontend.component.widgets.ui.UiTextRole
+import io.github.stream29.kodex.identity.UserContext
+import io.github.stream29.kodex.rpc.models.SettingChoice
 import io.github.stream29.kodex.rpc.models.SharedSettingsPatch
+
+private const val DefaultRunnerFieldKey: String = "defaultRunner"
+private const val SessionTitleFieldKey: String = "sessionTitle"
 
 @Composable
 public actual fun SharedPreferencesContent(
@@ -28,10 +35,12 @@ public actual fun SharedPreferencesContent(
     editable: Boolean,
     root: SettingsRootRenderer,
     switchScope: () -> Unit,
+    caller: UserContext,
+    directoryBrowsing: Boolean,
 ) {
     val renderer = root.fields.preferences
     val personal = scope == SettingsScope.User
-    key(viewModel, scope, editable) {
+    key(viewModel, scope, editable, caller) {
         val state by viewModel.state.collectAsState()
         val bannerScope = viewModel.activeFailureBannerScope?.collectAsState()?.value
         val page = state.pages[scope]
@@ -55,20 +64,142 @@ public actual fun SharedPreferencesContent(
                 renderer.Action("Refresh", viewModel::refresh, !state.saving, false, UiActionRole.Secondary)
             }
             if (page == null) return@UiColumn
-            for ((title, fields) in page.sections) {
+            for ((title, entries) in page.sections) {
                 renderer.Section(title) {
-                    for (field in fields) {
-                        val dotIndex = field.key.indexOf('.')
-                        val parentSelectedKey = if (dotIndex < 0) null else {
-                            val parentKey = field.key.substring(0, dotIndex)
-                            fields.firstOrNull { it.key == parentKey }?.selectedKey
-                        }
-                        key(field.key, parentSelectedKey) {
-                            root.chrome.SharedChoice(scope, field, enabled) { if (enabled) viewModel.select(page, field.key, it) }
+                    if (title == "Sessions & input") {
+                        page.workspaceRunnerConflict?.let { conflict ->
+                            UiProse(
+                                "Conflict: Default workspace ${conflict.workspaceLabel} (${conflict.workspaceSource}) " +
+                                    "does not match default ACP model ${conflict.runnerLabel} on ${conflict.runnerEnvironmentLabel} " +
+                                    "(${conflict.runnerSource}). Update either setting to match.",
+                                UiTextRole.Error,
+                            )
                         }
                     }
-                    if (title == "Context") SharedDirectories(viewModel, page, state, editable, root)
+                    for (entry in entries) {
+                        key(entry.key) {
+                            when (entry) {
+                                is SharedPreferenceEntry.Choice -> {
+                                    val field = entry.field
+                                    root.chrome.SharedChoice(scope, field, enabled) {
+                                        if (enabled) viewModel.select(page, field.key, it)
+                                    }
+                                }
+                                is SharedPreferenceEntry.Cascade -> {
+                                    SharedCascadeEntry(viewModel, page, scope, entry.field, enabled, root.chrome)
+                                }
+                                is SharedPreferenceEntry.Workspace -> {
+                                    SharedWorkspaceEntry(
+                                        viewModel = viewModel,
+                                        page = page,
+                                        scope = scope,
+                                        caller = caller,
+                                        field = entry.field,
+                                        enabled = enabled,
+                                        canBrowse = enabled && directoryBrowsing,
+                                        chrome = root.chrome,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    if (title == "Context") {
+                        SharedDirectories(viewModel, page, state, editable, directoryBrowsing, caller, root)
+                    }
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SharedWorkspaceEntry(
+    viewModel: SharedPreferencesViewModel,
+    page: SharedPreferencesPage,
+    scope: SettingsScope,
+    caller: UserContext,
+    field: SharedPreferenceWorkspaceField,
+    enabled: Boolean,
+    canBrowse: Boolean,
+    chrome: SettingsChrome,
+) {
+    val currentEnabled by rememberUpdatedState(enabled)
+    val currentCanBrowse by rememberUpdatedState(canBrowse)
+    val onSelectDefault = remember(viewModel, page) {
+        {
+            if (currentEnabled) viewModel.selectDefaultWorkspace(page, SettingChoice.Default)
+        }
+    }
+    val onSelectUnset = remember(viewModel, page) {
+        {
+            if (currentEnabled) viewModel.selectDefaultWorkspace(page, SettingChoice.Unset)
+        }
+    }
+    val onBrowse = remember(viewModel, page, caller) {
+        {
+            if (currentCanBrowse) {
+                viewModel.openDirectoryPicker(page, SharedDirectoryTarget.DefaultWorkspace, caller)
+            }
+        }
+    }
+    chrome.SharedWorkspace(
+        scope = scope,
+        field = field,
+        enabled = enabled,
+        canBrowse = canBrowse,
+        onSelectDefault = onSelectDefault,
+        onSelectUnset = onSelectUnset,
+        onBrowse = onBrowse,
+        onReset = onSelectDefault,
+    )
+}
+
+@Composable
+private fun SharedCascadeEntry(
+    viewModel: SharedPreferencesViewModel,
+    page: SharedPreferencesPage,
+    scope: SettingsScope,
+    field: SharedPreferenceCascadeField,
+    enabled: Boolean,
+    chrome: SettingsChrome,
+) {
+    if (field.key != DefaultRunnerFieldKey && field.key != SessionTitleFieldKey) return
+    val currentEnabled by rememberUpdatedState(enabled)
+    val entries = remember(viewModel, page, field) {
+        field.toMenuEntries(
+            onSelectDefault = {
+                if (currentEnabled) submitCascadeChoice(viewModel, page, field.key, SettingChoice.Default)
+            },
+            onSelectUnset = {
+                if (currentEnabled) submitCascadeChoice(viewModel, page, field.key, SettingChoice.Unset)
+            },
+            onSelectConfig = { config ->
+                if (currentEnabled) submitCascadeChoice(viewModel, page, field.key, SettingChoice.Set(config))
+            },
+        )
+    }
+    val onReset = remember(viewModel, page, field.key) {
+        {
+            if (currentEnabled) submitCascadeChoice(viewModel, page, field.key, SettingChoice.Default)
+        }
+    }
+    chrome.SharedCascade(scope, field, entries, enabled, onReset)
+}
+
+private fun submitCascadeChoice(
+    viewModel: SharedPreferencesViewModel,
+    page: SharedPreferencesPage,
+    fieldKey: String,
+    choice: SettingChoice<LlmConfig>,
+) {
+    when (fieldKey) {
+        DefaultRunnerFieldKey -> viewModel.selectDefaultRunner(page, choice)
+        SessionTitleFieldKey -> when (choice) {
+            SettingChoice.Default -> viewModel.selectSessionTitle(page, SettingChoice.Default)
+            SettingChoice.Unset -> viewModel.selectSessionTitle(page, SettingChoice.Unset)
+            is SettingChoice.Set -> {
+                val config = choice.value as? LlmConfig.Structured ?: return
+                viewModel.selectSessionTitle(page, SettingChoice.Set(config))
             }
         }
     }
@@ -80,6 +211,8 @@ private fun SharedDirectories(
     page: SharedPreferencesPage,
     state: SharedPreferencesState,
     editable: Boolean,
+    directoryBrowsing: Boolean,
+    caller: UserContext,
     root: SettingsRootRenderer,
 ) {
     val renderer = root.fields.preferences
@@ -88,62 +221,36 @@ private fun SharedDirectories(
     val enabled = editable && !state.saving
     if (personal) {
         renderer.SectionHeader("Inherited context directories") {}
-        if (page.inheritedDirectories.isEmpty()) UiText("None", UiTextRole.Supporting)
-        root.chrome.DirectoryList(page.inheritedDirectories, layer.rejected) { path ->
-            val accepted = path !in layer.rejected
-            renderer.Action(if (accepted) "Reject" else "Accept", { viewModel.acceptDirectory(page, path, !accepted) },
-                enabled, false, UiActionRole.Normal)
+        if (page.inheritedDirectoryItems.isEmpty()) UiText("None", UiTextRole.Supporting)
+        root.chrome.DirectoryList(page.inheritedDirectoryItems) { item ->
+            val accepted = !item.rejected
+            renderer.Action(
+                if (accepted) "Reject" else "Accept",
+                { viewModel.acceptDirectory(page, item.value, !accepted) },
+                enabled,
+                false,
+                UiActionRole.Normal,
+            )
         }
     }
-    val draft = state.drafts[layer.scope]
     renderer.SectionHeader(if (personal) "Custom context directories" else "Context directories") {
-        if (editable && draft == null) renderer.Action(
-            "Add directory", { viewModel.editDirectory(layer.scope, "") }, enabled, false, UiActionRole.Secondary,
+        if (editable) renderer.Action(
+            "Add directory",
+            { viewModel.openDirectoryPicker(page, SharedDirectoryTarget.ContextDirectory, caller) },
+            enabled && directoryBrowsing,
+            false,
+            UiActionRole.Secondary,
         )
     }
-    if (layer.directories.isEmpty() && draft == null) UiText("None", UiTextRole.Supporting)
-    root.chrome.DirectoryList(layer.directories, emptyList()) { path ->
-        if (editable) root.chrome.Action("Remove $path", SettingsActionPresentation.Icon.Remove, UiActionRole.Destructive, enabled) {
-            viewModel.removeDirectory(page, path)
-        }
-    }
-    if (editable && draft != null) {
-        var attemptedDraft by remember(layer.directories) { mutableStateOf<String?>(null) }
-        if (attemptedDraft != null && attemptedDraft != draft) {
-            SideEffect {
-                if (viewModel.state.value.drafts[layer.scope] != attemptedDraft) {
-                    attemptedDraft = null
-                }
-            }
-        }
-        val localError = if (attemptedDraft == draft) {
-            remember(draft, layer.directories) { layer.directoryError(draft) }
-        } else null
-        val add = {
-            if (enabled) {
-                val current = viewModel.state.value
-                val currentDraft = current.drafts[layer.scope]
-                if (!current.closed && !current.saving && current.pages[layer.scope] == page && !currentDraft.isNullOrBlank()) {
-                    attemptedDraft = currentDraft
-                }
-                viewModel.addDirectory(page)
-            }
-        }
-        val updateDraft: (String?) -> Unit = { next ->
-            val before = viewModel.state.value.drafts[layer.scope]
-            viewModel.editDirectory(layer.scope, next)
-            if (viewModel.state.value.drafts[layer.scope] != before) {
-                attemptedDraft = null
-            }
-        }
-        renderer.TextField(
-            token = layer.scope, label = "Directory path", value = draft, autoFocus = true, enabled = enabled,
-            onSubmit = add, onChange = { updateDraft(it) },
-        )
-        localError?.let { UiProse(it, UiTextRole.Error) }
-        UiActions {
-            renderer.Action("Cancel", { updateDraft(null) }, enabled, false, UiActionRole.Normal)
-            renderer.Action("Add", add, enabled && draft.isNotBlank(), false, UiActionRole.Primary)
+    if (page.directoryItems.isEmpty()) UiText("None", UiTextRole.Supporting)
+    root.chrome.DirectoryList(page.directoryItems) { item ->
+        if (editable) root.chrome.Action(
+            "Remove ${item.displayLabel}",
+            SettingsActionPresentation.Icon.Remove,
+            UiActionRole.Destructive,
+            enabled,
+        ) {
+            viewModel.removeDirectory(page, item.value)
         }
     }
 }

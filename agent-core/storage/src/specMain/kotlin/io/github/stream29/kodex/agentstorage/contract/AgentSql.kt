@@ -11,7 +11,7 @@ import kotlinx.serialization.json.JsonElement
 public val AgentSqlResultJson: Json = Json { encodeDefaults = true; explicitNulls = false }
 
 /** Result encoding version, independent of the database schema version. */
-public const val AgentSqlQueryModelVersion: Int = 3
+public const val AgentSqlQueryModelVersion: Int = 4
 public const val AgentSqlInputBytes: Int = 64 * 1024
 public const val AgentSqlResultBytes: Int = 1024 * 1024
 public const val AgentSqlResultRows: Int = 1000

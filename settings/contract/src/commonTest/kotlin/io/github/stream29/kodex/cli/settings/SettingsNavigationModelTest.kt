@@ -58,12 +58,26 @@ val settingsNavigationModelTest by testSuite {
         assertEquals(listOf(Compact, Medium, Medium, Expanded), widths.map { classifySettingsWindow(it, 480) })
     }
 
-    test("partition keys separate both coordinates including ambiguous delimiters and case") {
-        val ids = listOf("a", "A", "b-c", "a-b", "c", "a/b", "..", "张".repeat(128), "a:b", "b:c", "aa")
-        val keys = ids.flatMap { backend -> ids.map { opfsUserPartitionKey(backend, UserId(it)) } }
-        assertEquals(ids.size * ids.size, keys.map { it.lowercase() }.distinct().size)
+    test("partition keys are deterministic, backend-safe, and separate sampled coordinates") {
+        val userIds = listOf(
+            UserId("00000000-0000-0000-0000-000000000001"),
+            UserId("00000000-0000-0000-0000-000000000002"),
+            UserId("00000000-0000-4000-8000-000000000003"),
+            UserId("ffffffff-ffff-ffff-ffff-ffffffffffff"),
+        )
+        val backendIds = listOf(
+            "a", "A", "b-c", "a-b", "c", "a/b", "..", "张".repeat(128), "a:b", "b:c", "aa",
+            "a:${userIds.first().value}",
+        )
+        val pairs = backendIds.flatMap { backend -> userIds.map { user -> backend to user } }
+        val framed = pairs.map { (backend, user) -> "${backend.length}:$backend${user.value}" }
+        assertEquals(pairs.size, framed.distinct().size)
+        val keys = pairs.map { (backend, user) -> opfsUserPartitionKey(backend, user) }
+        assertEquals(pairs.size, keys.map { it.lowercase() }.distinct().size)
         val backendKey = Regex("[a-zA-Z0-9._-]{1,128}")
         assertTrue(keys.all { backendKey.matches(it) && it != ".." })
-        assertEquals(keys.first(), opfsUserPartitionKey("a", UserId("a")))
+        for ((index, pair) in pairs.withIndex()) {
+            assertEquals(keys[index], opfsUserPartitionKey(pair.first, pair.second))
+        }
     }
 }

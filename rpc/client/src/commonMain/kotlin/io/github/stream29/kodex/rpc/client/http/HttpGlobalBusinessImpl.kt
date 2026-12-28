@@ -1,6 +1,6 @@
 package io.github.stream29.kodex.rpc.client.http
 
-import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
+import io.github.stream29.kodex.tool.spawnterminal.ScriptRunRef
 
 import io.github.stream29.kodex.acp.contract.AcpAccountUsageState
 import io.github.stream29.kodex.acp.contract.AcpClientConfig
@@ -64,6 +64,11 @@ private class HttpGlobalBusiness(
     override suspend fun listPasskeys() = call(G.listPasskeys)
     override suspend fun deletePasskey(id: String) = call(G.deletePasskey, B.AccessId(id))
     override suspend fun changeAccessPassword(request: ChangeAccessPassword) = call(G.changeAccessPassword, request)
+    override suspend fun accountEmail() = withContext(subject) { call(G.accountEmail) }
+    override suspend fun sendAccountEmailCode(request: AccountEmailCodeRequest) =
+        withContext(subject) { call(G.sendAccountEmailCode, request) }
+    override suspend fun confirmAccountEmail(request: ConfirmEmailRequest) =
+        withContext(subject) { call(G.confirmAccountEmail, request) }
     override suspend fun logoutAllBrowserSessions() = call(G.logoutAllBrowserSessions)
     override suspend fun updateProfile(request: UpdateProfileRequest) = call(G.updateProfile, request)
     override suspend fun getTenant() = call(G.getTenant)
@@ -190,8 +195,8 @@ private class HttpGlobalBusiness(
         enabled: Boolean?,
     ) = call(G.updateSchedule, B.UpdateSchedule(scheduleId, trigger, description, message, enabled))
 
-    override suspend fun forkAgentHistory(agentId: AgentId, untilExclusive: Long, expectedCacheNonce: Long) =
-        http.unary(G.forkAgentHistory, P.Agent(agentId), B.HistoryBoundary(untilExclusive, expectedCacheNonce))
+    override suspend fun forkAgentHistory(agentId: AgentId, untilExclusive: Long, expectedRevertClock: Long) =
+        http.unary(G.forkAgentHistory, P.Agent(agentId), B.HistoryBoundary(untilExclusive, expectedRevertClock))
     override suspend fun deleteSession(rootAgentId: AgentId) = http.unary(G.deleteSession, P.Root(rootAgentId), Unit)
     override suspend fun archiveSession(rootAgentId: AgentId): SessionArchiveReceipt =
         http.unary(G.archiveSession, P.Root(rootAgentId), Unit)
@@ -201,13 +206,13 @@ private class HttpGlobalBusiness(
     override fun listEnvironmentTerminalsFlow(environmentName: String?, agentId: AgentId?) =
         http.snapshots(G.listEnvironmentTerminalsFlow, Unit, B.EnvironmentTerminalList(environmentName, agentId))
     override fun followEnvironmentTerminalOutput(
-        ref: EnvironmentTerminalRef,
+        ref: ScriptRunRef,
         offset: ULong,
     ): Flow<EnvironmentTerminalOutputFrame> = http.snapshots(
         G.followEnvironmentTerminalOutput,
         P.TerminalFollow(ref, offset),
         Unit,
     )
-    override suspend fun killEnvironmentTerminal(ref: EnvironmentTerminalRef) =
+    override suspend fun killEnvironmentTerminal(ref: ScriptRunRef) =
         http.unary(G.killEnvironmentTerminal, P.Terminal(ref), Unit)
 }

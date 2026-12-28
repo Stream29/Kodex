@@ -16,7 +16,7 @@ import io.github.stream29.kodex.agentsession.contract.StoredAgent
 import io.github.stream29.kodex.agentsession.contract.StoredAgentSummary
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.RecordedLlmConfigSerializer
 import io.github.stream29.kodex.openai.jsoncodec.OpenAiJsonCodec
 import org.jetbrains.exposed.v1.jdbc.JdbcTransaction
 import java.sql.Connection
@@ -200,7 +200,7 @@ internal fun JdbcTransaction.readAgentNeighborhood(
                         ),
                         name = rows.getString(7)?.takeIf(String::isNotBlank),
                         cwd = AgentCwd(rows.getString(4), rows.getString(5)),
-                        providerConfig = OpenAiJsonCodec.decodeFromString(AgentProviderConfig.serializer(), rows.getString(6)),
+                        providerConfig = OpenAiJsonCodec.decodeFromString(RecordedLlmConfigSerializer, rows.getString(6)),
                         updatedAt = updatedAt,
                         createdAt = createdAt,
                         state = rows.agentState(),

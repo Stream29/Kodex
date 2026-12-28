@@ -4,13 +4,14 @@ package io.github.stream29.kodex.cli.rpc
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.acp.contract.AcpClientConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.contract.ChildKind
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.frontend.component.agent.contract.AgentCoreSyncState
 import io.github.stream29.kodex.frontend.component.agent.contract.AgentViewModel
 import io.github.stream29.kodex.frontend.component.agent.contract.defaultAgentProviderCatalogState
+import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.FrontendToastHost
 import io.github.stream29.kodex.frontend.component.sessioncatalog.viewmodel.contract.TrailingRefreshScheduler
 import io.github.stream29.kodex.frontend.component.sessioncatalog.viewmodel.contract.createTrailingRefreshScheduler
 import io.github.stream29.kodex.app.sessioncatalog.contract.*
@@ -114,9 +115,10 @@ internal fun openHttpSessionViews(
     catalogChanges: SharedFlow<Long>? = null,
     tabInvalidations: Flow<Pair<CatalogInvalidation, Long?>>? = null,
     tabReadiness: (() -> Pair<Long, Boolean>)? = null,
+    toastHost: FrontendToastHost? = null,
 ): RpcSessionViews = RpcSessionViews.createHttp(
     scope, global, agent, client, liveErrors, reportUnhandledError, environments, providerCatalogs, acpClients,
-    reconnectNotifications, catalogChanges, tabInvalidations, tabReadiness,
+    reconnectNotifications, catalogChanges, tabInvalidations, tabReadiness, toastHost,
 )
 
 internal class RpcSessionViews private constructor(
@@ -130,6 +132,7 @@ internal class RpcSessionViews private constructor(
     catalogSource: (CoroutineScope) -> SharedFlow<Long>,
     private val tabInvalidations: Flow<Pair<CatalogInvalidation, Long?>>? = null,
     private val tabReadiness: (() -> Pair<Long, Boolean>)? = null,
+    private val toastHost: FrontendToastHost? = null,
 ) : AgentTabRegistry, AutoCloseable {
     internal val draftBackend: SessionDraftBackend get() = backend
 
@@ -163,6 +166,7 @@ internal class RpcSessionViews private constructor(
             catalogChanges: SharedFlow<Long>?,
             tabInvalidations: Flow<Pair<CatalogInvalidation, Long?>>? = null,
             tabReadiness: (() -> Pair<Long, Boolean>)? = null,
+            toastHost: FrontendToastHost? = null,
         ): RpcSessionViews = RpcSessionViews(
             scope = scope,
             backend = object : SessionViewsBackend {
@@ -171,7 +175,7 @@ internal class RpcSessionViews private constructor(
                 @OptIn(kotlin.uuid.ExperimentalUuidApi::class)
                 override suspend fun resumeAgent(agentId: AgentId) {
                     val head = agent.observeHead(agentId).first()
-                    agent.resume(agentId, TurnControlRequests.AtEpoch(kotlin.uuid.Uuid.random().toString(), head.revertClock))
+                    agent.resume(agentId, TurnControlRequests.AtRevertClock(kotlin.uuid.Uuid.random().toString(), head.revertClock))
                 }
                 override suspend fun renameAgent(agentId: AgentId, name: String) { agent.renameAgent(agentId, name) }
                 override suspend fun readTabs(query: TabsQuery) = global.readTabs(query)
@@ -208,6 +212,7 @@ internal class RpcSessionViews private constructor(
             },
             tabInvalidations = tabInvalidations,
             tabReadiness = tabReadiness,
+            toastHost = toastHost,
         )
 
         internal fun createForTest(
@@ -219,6 +224,7 @@ internal class RpcSessionViews private constructor(
             environments: StateFlow<List<EnvironmentDescriptor>> = MutableStateFlow(emptyList()),
             providerCatalogs: StateFlow<List<ProviderCatalogEntry>> = defaultAgentProviderCatalogState(),
             acpClients: StateFlow<List<AcpClientConfig>?> = defaultUnloadedAcpClients,
+            toastHost: FrontendToastHost? = null,
         ): RpcSessionViews = RpcSessionViews(
             scope = scope,
             backend = backend,
@@ -228,6 +234,7 @@ internal class RpcSessionViews private constructor(
             providerCatalogs = providerCatalogs,
             acpClients = acpClients,
             catalogSource = { catalogChanges },
+            toastHost = toastHost,
         )
     }
     private val owner = SupervisorJob(scope.coroutineContext[Job])
@@ -682,6 +689,7 @@ internal class RpcSessionViews private constructor(
             agentId, backend, localScope, environments, providerCatalogs, acpClients,
             reportUnhandledError, reconnectNotifications, summaries, registry = this, restored = restored,
             handledRevision = latestRevisionLocked(),
+            toastHost = toastHost,
         ).also { created += it }
     }
 
@@ -914,6 +922,7 @@ internal class RpcAgentTab internal constructor(
     private val registry: RpcSessionViews,
     private val restored: Boolean,
     internal var handledRevision: Long?,
+    private val toastHost: FrontendToastHost? = null,
 ) : AgentTabViewModel {
     internal var dirtySeq: Long = 0L
     internal var coveredSeq: Long = 0L
@@ -1039,12 +1048,12 @@ internal class RpcAgentTab internal constructor(
                     next.observedRunning,
                     next.publishedCore.map { snapshot ->
                         val core = checkNotNull(snapshot).core
-                        val provider = core.settings.runner.providerConfig
+                        val runner = core.settings.runner
                         AgentSummary(
                             agentId,
                             cwd = Known(core.settings.cwd),
-                            runnerKind = provider.runnerKind(),
-                            clientConfigId = Known((provider as? AgentProviderConfig.Acp)?.clientConfigId),
+                            runnerKind = runner.providerConfig.runnerKind(),
+                            clientConfigId = Known((runner as? AgentRunnerSettings.Acp)?.providerConfig?.value?.clientConfigId),
                             durablePosition = core.state.value.durablePosition,
                             // Open already committed its timestamp on the original read ticket.
                             updatedAt = if (snapshot is AgentSnapshotResult.Core) Known(core.updatedAt) else null,
@@ -1093,6 +1102,7 @@ internal class RpcAgentTab internal constructor(
                     environments,
                     providerCatalog = providerCatalog,
                     acpClients = acpClients,
+                    toastHost = toastHost,
                 )
                 owner.ensureActive()
                 mutableAgent.value = nextAgent

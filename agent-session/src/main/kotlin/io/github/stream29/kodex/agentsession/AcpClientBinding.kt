@@ -3,11 +3,11 @@ package io.github.stream29.kodex.agentsession
 import io.github.stream29.kodex.acp.contract.AcpClientConfig
 import io.github.stream29.kodex.agentruntime.contract.AcpBridgeKey
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 
 public fun KodexAgentSettings.acpBridgeKey(agentId: AgentId): AcpBridgeKey? =
-    (runner.providerConfig as? AgentProviderConfig.Acp)?.let { AcpBridgeKey(agentId, cwd, it.clientConfigId) }
+    (runner as? AgentRunnerSettings.Acp)?.providerConfig?.value?.let { AcpBridgeKey(agentId, cwd, it.clientConfigId) }
 
 public sealed interface AcpClientBinding {
     public data class Valid(public val config: AcpClientConfig) : AcpClientBinding

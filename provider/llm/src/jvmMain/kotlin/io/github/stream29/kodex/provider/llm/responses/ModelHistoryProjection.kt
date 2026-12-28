@@ -8,6 +8,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionRetain
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Resume
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableReasoning
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.estimateHistoryItemsTokens
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.expandWindow
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.toCompactionRetainedResponseHistoryItems
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.toResponseHistoryItems
 import io.github.stream29.kodex.openai.OpenAiResponsesProtocol
@@ -20,6 +21,7 @@ import io.github.stream29.kodex.provider.llm.ReplayProjectionFailure
  * Projects the semantic state track into Responses history. Continuation, pending
  * records and observations are not model input.
  *
+ * - Projects historical [CompactionRetainedItem] leaves separately from active commits.
  * - Filters `StableReasoning` items that lack valid encrypted content (e.g., ACP thought blocks).
  * - Projects `StableAcpToolCall` as readable title + summary text only (no raw protocol payloads).
  */
@@ -31,33 +33,60 @@ internal class ModelHistoryProjection(
         for (commit in commits) appendCommit(commit)
     }
 
-    private fun MutableList<ResponseItem.HistoryItem>.appendCommit(
-        commit: AgentCommit,
-        retained: Boolean = false,
-    ) {
-        if (retained && commit is CompactionRetainedItem) {
-            addAll(commit.toCompactionRetainedResponseHistoryItems())
-            return
+    fun project(
+        history: List<CompactionRetainedItem>,
+        artifact: CompactionPoint?,
+        active: List<AgentCommit>,
+    ): List<ResponseItem.HistoryItem> {
+        require(artifact == null || (artifact !is CompactionPoint.Pruned && artifact !is CompactionPoint.Repaired)) {
+            "Checkpoint artifact must already be expanded."
         }
-        if (commit.commitType !in (CommitType.IndexCommitTypes + CommitType.WorkCommitTypes) || commit is Resume) return
-        when (commit) {
-            is CompactionPoint.Native -> {
-                for (item in commit.retainedItems) addAll(item.toCompactionRetainedResponseHistoryItems())
-                add(ResponseItem.Compaction(id = commit.id, encryptedContent = commit.encryptedContent))
-            }
+        require(artifact == null || artifact.retainedItems.isEmpty()) {
+            "Checkpoint artifact must not carry retainedItems separately from history."
+        }
+        require(active.none { it is CompactionPoint }) {
+            "Active suffix cannot contain checkpoints."
+        }
+        return buildList {
+            appendExpanded(history, artifact, active)
+        }
+    }
+
+    private fun MutableList<ResponseItem.HistoryItem>.appendExpanded(
+        history: List<CompactionRetainedItem>,
+        artifact: CompactionPoint?,
+        active: List<AgentCommit>,
+    ) {
+        for (item in history) addAll(item.toCompactionRetainedResponseHistoryItems())
+        if (artifact != null) appendArtifact(artifact)
+        for (item in active) appendCommit(item)
+    }
+
+    private fun MutableList<ResponseItem.HistoryItem>.appendArtifact(artifact: CompactionPoint) {
+        when (artifact) {
+            is CompactionPoint.Native ->
+                add(ResponseItem.Compaction(id = artifact.id, encryptedContent = artifact.encryptedContent))
             is CompactionPoint.Handoff -> {
                 val resolvedAgentId = agentId
                     ?: throw ReplayProjectionFailure(-1, "Handoff projection requires current agentId and revertClock.")
-                addAll(commit.toResponseHistoryItems(resolvedAgentId, revertClock))
+                addAll(artifact.copy(retainedItems = emptyList(), windowState = null).toResponseHistoryItems(resolvedAgentId, revertClock))
             }
-            is CompactionPoint.Summary -> addAll(commit.toResponseHistoryItems())
-            is CompactionPoint.Pruned -> {
-                for (item in commit.retainedItems) addAll(item.toCompactionRetainedResponseHistoryItems())
-                for (item in commit.items) appendCommit(item, retained = true)
-            }
-            is CompactionPoint.Repaired -> {
-                for (item in commit.retainedItems) addAll(item.toCompactionRetainedResponseHistoryItems())
-                for (item in commit.items) appendCommit(item, retained = true)
+            is CompactionPoint.Summary ->
+                addAll(artifact.copy(retainedItems = emptyList(), windowState = null).toResponseHistoryItems())
+            is CompactionPoint.Pruned, is CompactionPoint.Repaired ->
+                error("Unexpected unexpanded container")
+        }
+    }
+
+    private fun MutableList<ResponseItem.HistoryItem>.appendCommit(commit: AgentCommit) {
+        if (commit.commitType !in (CommitType.IndexCommitTypes + CommitType.WorkCommitTypes) || commit is Resume) return
+        when (commit) {
+            is CompactionPoint -> {
+                val window = commit.expandWindow()
+                if (window.ambiguous) {
+                    throw ReplayProjectionFailure(0, "Ambiguous legacy checkpoint boundaries.")
+                }
+                appendExpanded(window.history, window.artifact, window.active)
             }
             is StableReasoning -> {
                 // Filter out reasoning items without encrypted content (e.g., ACP thoughts or cross-provider reasoning).
@@ -86,8 +115,14 @@ internal fun List<AgentCommit>.withoutHandoffs(): List<AgentCommit> = mapNotNull
     when (commit) {
         is CompactionPoint.Handoff -> commit.retainedItems.takeIf { it.isNotEmpty() }
             ?.let { CompactionPoint.Summary("", it) }
-        is CompactionPoint.Repaired -> commit.copy(items = commit.items.withoutHandoffs())
-        is CompactionPoint.Pruned -> commit.copy(items = commit.items.withoutHandoffs())
+        is CompactionPoint.Repaired -> {
+            val filtered = commit.items.withoutHandoffs()
+            if (filtered == commit.items) commit else CompactionPoint.Repaired(filtered)
+        }
+        is CompactionPoint.Pruned -> {
+            val filtered = commit.items.withoutHandoffs()
+            if (filtered == commit.items) commit else CompactionPoint.Pruned(filtered)
+        }
         else -> commit
     }
 }

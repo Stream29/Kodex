@@ -521,7 +521,7 @@ public class InMemoryTurnStore(
         val deliveryId = Uuid.random().toString()
         val wire = JsonObject(encoded.mapValues { (name, value) ->
             when (name) {
-                "targetEpoch" -> JsonPrimitive(value.jsonPrimitive.content)
+                "targetRevertClock" -> JsonPrimitive(value.jsonPrimitive.content)
                 else -> value
             }
         } + ("delivery_id" to JsonPrimitive(deliveryId))).toString()
@@ -597,7 +597,7 @@ public class InMemoryTurnStore(
         val iterator = slot.controls.iterator()
         while (iterator.hasNext()) {
             val control = iterator.next().control ?: continue
-            if (control.targetEpoch?.value?.let { it <= oldRevertClock.value } == true) {
+            if (control.targetRevertClock?.value?.let { it <= oldRevertClock.value } == true) {
                 iterator.remove()
                 removed.add(control)
             }
@@ -735,7 +735,7 @@ public class InMemoryTurnStore(
             if (stopped && recovery != null) return false
             val covered = recovery != null && slot.controls.any { item ->
                     val it = item.control
-                    it is TurnControl.Resume && (it.targetEpoch == null || it.targetEpoch == recovery.targetEpoch)
+                    it is TurnControl.Resume && (it.targetRevertClock == null || it.targetRevertClock == recovery.targetRevertClock)
             }
             val added = recovery != null && !covered &&
                 appendUnseen(

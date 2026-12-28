@@ -26,7 +26,10 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
 
 internal suspend fun EnvironmentInventory.renameChecked(
-    caller: UserContext, environmentId: EnvironmentId, displayName: String,
+    caller: UserContext,
+    expectedOwner: ResourceOwner,
+    environmentId: EnvironmentId,
+    displayName: String,
 ): EnvironmentDescriptor {
     val normalized = try {
         requireNotNull(normalizeOptionalEnvironmentDisplayName(displayName))
@@ -37,16 +40,20 @@ internal suspend fun EnvironmentInventory.renameChecked(
             cause = invalid,
         )
     }
-    return rename(caller, environmentId, normalized)
+    return rename(caller, expectedOwner, environmentId, normalized)
         ?: throw globalRejection(
             BusinessErrorCode.INVALID_ENVIRONMENT_OR_DIRECTORY,
             "Environment '${environmentId.value}' does not exist or has been revoked.",
         )
 }
 
-internal suspend fun ShellCatalogService.upsert(request: UpsertEnvironmentShellRequest): EnvironmentShellCatalog =
+internal suspend fun ShellCatalogService.upsert(
+    expectedOwner: ResourceOwner,
+    request: UpsertEnvironmentShellRequest,
+): EnvironmentShellCatalog =
     upsert(
         environmentId = request.environmentId,
+        expectedOwner = expectedOwner,
         name = request.name,
         mode = request.mode,
         base = request.base,

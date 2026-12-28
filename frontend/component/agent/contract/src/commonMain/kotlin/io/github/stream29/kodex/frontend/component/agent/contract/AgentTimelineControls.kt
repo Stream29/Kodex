@@ -8,7 +8,6 @@ import io.github.stream29.kodex.agentturn.contract.TurnError
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.rpc.models.AgentSnapshotResult
 import io.github.stream29.kodex.rpc.models.TurnControlAccepted
-import io.github.stream29.kodex.utils.rpcexception.CacheNonceMismatch
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -93,8 +92,6 @@ public actual suspend fun <T> observeAgentCommand(
                         evaluate(observation)
                     } catch (_: RevertClockMismatchException) {
                         AgentCommandSettlement.Pending
-                    } catch (_: CacheNonceMismatch) {
-                        AgentCommandSettlement.Pending
                     } catch (cancelled: CancellationException) {
                         throw cancelled
                     } catch (failure: Throwable) {
@@ -145,17 +142,17 @@ private class ObservedTimelineControls(
     private val busy = MutableStateFlow(false)
     override val inProgress: StateFlow<Boolean> = busy.asStateFlow()
 
-    override suspend fun revert(untilExclusive: Long, expectedEpoch: RevertClock, resume: Boolean) {
+    override suspend fun revert(untilExclusive: Long, expectedRevertClock: RevertClock, resume: Boolean) {
         run(ignoreBusy = false) {
             observeAgentCommand(
                 observations = observations,
                 publishedCore = publishedCore,
                 admit = { id, head ->
-                    if (head.revertClock != expectedEpoch) throw RevertClockMismatchException(expectedEpoch, head.revertClock)
+                    if (head.revertClock != expectedRevertClock) throw RevertClockMismatchException(expectedRevertClock, head.revertClock)
                     require(untilExclusive > 1L && untilExclusive - 1 <= head.headIndex) {
                         "Invalid history boundary: $untilExclusive."
                     }
-                    submit(TurnControl.Revert(id, expectedEpoch, untilExclusive, resume))
+                    submit(TurnControl.Revert(id, expectedRevertClock, untilExclusive, resume))
                 },
             ) { obs ->
                 if (obs.leftQueue &&

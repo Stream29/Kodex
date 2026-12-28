@@ -9,7 +9,6 @@ import io.github.stream29.kodex.agentruntime.contract.TurnStreamSink
 import io.github.stream29.kodex.agentruntime.impl.TurnRunner
 import io.github.stream29.kodex.agentstate.contract.AgentState
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
 import io.github.stream29.kodex.agentstorage.contract.MutableKodexAgentStorage
 import io.github.stream29.kodex.agentturn.contract.TurnStore
 import io.github.stream29.kodex.identity.UserContext
@@ -29,15 +28,14 @@ public fun ownerBoundAgentRuntimeFactory(
         isSubagent: Boolean,
         loadAgentPath: suspend (AgentId) -> List<AgentId>,
         readAgentState: suspend (AgentId) -> AgentState?,
-        readAcpHistoryBound: suspend (AgentId, MainTrackFrontier) -> Long,
     ) -> AgentRuntime,
-): AgentRuntimeFactory = AgentRuntimeFactory { storage, isSubagent, loadAgentPath, readAgentState, readAcpHistoryBound ->
+): AgentRuntimeFactory = AgentRuntimeFactory { storage, isSubagent, loadAgentPath, readAgentState ->
     val agentId = checkNotNull(storage.agentId)
     object : AgentRuntime {
         override suspend fun drainControls(onLeaseAcquired: () -> Unit) {
             val owner = activeOwner(agentId) ?: return
             withContext(userContextElement(owner)) {
-                val runtime = build(owner, storage, isSubagent, loadAgentPath, readAgentState, readAcpHistoryBound)
+                val runtime = build(owner, storage, isSubagent, loadAgentPath, readAgentState)
                 // Building the effective settings and tools can suspend across a removal or role change.
                 val current = activeOwner(agentId) ?: return@withContext
                 if (current != owner) throw RecoverableTurnInterruptionException("Turn owner changed during admission.")

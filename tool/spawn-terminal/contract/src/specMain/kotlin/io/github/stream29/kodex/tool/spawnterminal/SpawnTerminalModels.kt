@@ -12,6 +12,7 @@ import kotlinx.serialization.json.JsonIgnoreUnknownKeys
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.jsonObject
 
 /** Starts a PTY; [timeout] is the wait budget in seconds, with zero meaning no wait. */
 @Serializable
@@ -41,29 +42,112 @@ public fun decodeSpawnTerminalArguments(input: String): SpawnTerminalArguments {
     require(fields["timeout"].isJsonLong()) {
         "`timeout` must be a nonnegative JSON integer in seconds."
     }
-    require(fields["notify_on_exit"]?.let {
-        it is JsonPrimitive && !it.isString && (it.content == "true" || it.content == "false")
-    } != false) {
+    require(fields["notify_on_exit"]?.isJsonBoolean() != false) {
         "`notify_on_exit` must be a JSON boolean."
     }
     require(fields["max_output_tokens"]?.isJsonLong() != false) {
         "`max_output_tokens` must be a positive JSON integer."
     }
     // Model ingress must reject non-string JSON values.
-    for (name in listOf("cmd", "name", "workdir", "shell")) {
-        val value = fields[name]
-        val optional = name == "workdir" || name == "shell"
-        require((optional && (value == null || value == JsonNull)) || (value is JsonPrimitive && value.isString)) {
-            "`$name` must be a JSON string."
-        }
+    for (name in listOf("cmd", "name")) {
+        requireSpawnString(fields, name)
+    }
+    for (name in listOf("workdir", "shell")) {
+        optionalSpawnString(fields, name)
     }
     return Json.decodeFromJsonElement(SpawnTerminalArguments.serializer(), fields)
+}
+
+private val SpawnScriptArgumentKeys: Set<String> = setOf(
+    "script",
+    "name",
+    "timeout",
+    "notify_on_exit",
+    "workdir",
+    "interpreter",
+    "max_output_tokens",
+)
+
+/**
+ * Parses a new `spawn_script` model call into [SpawnTerminalArguments] without coercing
+ * quoted numbers or booleans, accepting unknown or legacy (`cmd`/`shell`) keys, or mixing key sets.
+ */
+public fun decodeSpawnScriptArguments(input: String): SpawnTerminalArguments {
+    val fields = Json.parseToJsonElement(input) as? JsonObject
+        ?: throw IllegalArgumentException("spawn_script requires an arguments object.")
+    val unexpectedKeys = fields.keys - SpawnScriptArgumentKeys
+    require(unexpectedKeys.isEmpty()) {
+        "spawn_script accepts only `script`, `name`, `timeout`, `notify_on_exit`, `workdir`, `interpreter`, and `max_output_tokens`."
+    }
+    val timeout = parseSpawnLong(fields["timeout"], "`timeout` must be a nonnegative JSON integer in seconds.")
+    val notifyOnExit = fields["notify_on_exit"]?.let(::parseSpawnBoolean) ?: true
+    val maxOutputTokens = if ("max_output_tokens" in fields) {
+        parseSpawnLong(fields["max_output_tokens"], "`max_output_tokens` must be a positive JSON integer.")
+    } else {
+        SpawnTerminalDefaultMaxOutputTokens
+    }
+    val script = requireSpawnString(fields, "script")
+    val name = requireSpawnString(fields, "name")
+    val workdir = optionalSpawnString(fields, "workdir")
+    val interpreter = optionalSpawnString(fields, "interpreter")
+    require(script.isNotBlank()) { "`script` must not be blank." }
+    return SpawnTerminalArguments(
+        cmd = script,
+        name = name,
+        timeout = timeout,
+        notifyOnExit = notifyOnExit,
+        workdir = workdir,
+        shell = interpreter,
+        maxOutputTokens = maxOutputTokens,
+    )
+}
+
+/** Encodes [arguments] as JSON using the model-facing `spawn_script` keys (`script`, `interpreter`). */
+public fun encodeSpawnScriptArguments(arguments: SpawnTerminalArguments): String {
+    val stored = Json.encodeToJsonElement(SpawnTerminalArguments.serializer(), arguments).jsonObject
+    val model = JsonObject(
+        stored.entries.associate { (key, value) ->
+            val modelKey = when (key) {
+                "cmd" -> "script"
+                "shell" -> "interpreter"
+                else -> key
+            }
+            modelKey to value
+        },
+    )
+    return Json.encodeToString(JsonObject.serializer(), model)
 }
 
 private val JsonIntegerPattern = Regex("-?(0|[1-9][0-9]*)")
 
 private fun JsonElement?.isJsonLong(): Boolean =
     this is JsonPrimitive && !isString && JsonIntegerPattern.matches(content) && content.toLongOrNull() != null
+
+private fun JsonElement?.isJsonBoolean(): Boolean =
+    this is JsonPrimitive && !isString && (content == "true" || content == "false")
+
+private fun parseSpawnLong(element: JsonElement?, message: String): Long {
+    require(element.isJsonLong()) { message }
+    return (element as JsonPrimitive).content.toLong()
+}
+
+private fun parseSpawnBoolean(element: JsonElement): Boolean {
+    require(element.isJsonBoolean()) { "`notify_on_exit` must be a JSON boolean." }
+    return (element as JsonPrimitive).content == "true"
+}
+
+private fun requireSpawnString(fields: JsonObject, name: String): String {
+    val value = fields[name]
+    require(value is JsonPrimitive && value.isString) { "`$name` must be a JSON string." }
+    return value.content
+}
+
+private fun optionalSpawnString(fields: JsonObject, name: String): String? {
+    val value = fields[name]
+    if (value == null || value == JsonNull) return null
+    require(value is JsonPrimitive && value.isString) { "`$name` must be a JSON string." }
+    return value.content
+}
 
 @Serializable
 public enum class TerminalExecutionStatus {
@@ -75,7 +159,7 @@ public enum class TerminalExecutionStatus {
 
 /** A registered terminal and its immediate result, or `null` when the caller should await it. */
 public data class SpawnTerminalStart(
-    public val terminalId: EnvironmentTerminalRef,
+    public val terminalId: ScriptRunRef,
     public val immediateResult: SpawnTerminalOutput?,
 )
 
@@ -105,7 +189,7 @@ public data class SpawnTerminalOutput(
     public val originalTokenCount: Long,
     public val output: String,
     @SerialName("terminal_id")
-    public val terminalId: EnvironmentTerminalRef? = null,
+    public val terminalId: ScriptRunRef? = null,
     @EncodeDefault(EncodeDefault.Mode.NEVER)
     public val status: TerminalExecutionStatus? = null,
     @EncodeDefault(EncodeDefault.Mode.NEVER)

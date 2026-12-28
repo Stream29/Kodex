@@ -12,7 +12,7 @@ import io.github.stream29.kodex.identity.UserContext
 import io.github.stream29.kodex.identity.currentUser
 import io.github.stream29.kodex.scheduler.postgres.hintCatalogAfterCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.RecordedLlmConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.postgres.AgentsTable
@@ -74,9 +74,9 @@ internal object PostgresAgentRecords {
     }
 
     fun JdbcTransaction.lockAgent(agentId: AgentId): Boolean =
-        lockAgentCacheNonce(agentId) != null
+        lockAgentRevertClock(agentId) != null
 
-    fun JdbcTransaction.lockAgentCacheNonce(agentId: AgentId): Long? =
+    fun JdbcTransaction.lockAgentRevertClock(agentId: AgentId): Long? =
         AgentsTable
             .select(AgentsTable.revertClock)
             .where { tenantAgent(agentId) }
@@ -96,7 +96,7 @@ internal object PostgresAgentRecords {
 
     fun JdbcTransaction.createRoot(
         cwd: AgentCwd,
-        providerConfig: AgentProviderConfig,
+        providerConfig: RecordedLlmConfig,
         sessionName: String? = null,
         owner: UserContext,
     ): AgentId {
@@ -250,7 +250,7 @@ internal object PostgresAgentRecords {
         parentAgentId: AgentId,
         parentRootId: AgentId,
         cwd: AgentCwd,
-        providerConfig: AgentProviderConfig,
+        providerConfig: RecordedLlmConfig,
         agentName: String?,
         owner: UserContext,
     ): Pair<StoredAgent, RevertClock> {

@@ -4,7 +4,10 @@ package io.github.stream29.kodex.app.web
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.FixedLegacyResponses
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmConfig
+import io.github.stream29.kodex.app.settings.contract.resolveLegacyResponses
+import io.github.stream29.kodex.app.settings.contract.responsesProviderFor
 import io.github.stream29.kodex.frontend.component.composer.viewmodel.contract.ComposerLifecycle
 import io.github.stream29.kodex.frontend.component.composer.viewmodel.contract.ComposerState
 import io.github.stream29.kodex.frontend.component.composer.viewmodel.contract.ComposerSubmissionState
@@ -29,6 +32,8 @@ import io.github.stream29.kodex.app.pathpicker.contract.boundRecentDirectories
 import io.github.stream29.kodex.app.pathpicker.contract.isValidRecentDirectoryPath
 import io.github.stream29.kodex.app.schedules.SchedulesCatalogManualFolds
 import io.github.stream29.kodex.frontend.component.session.contract.AgentTabViewModel
+import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.DraftLocationOverride
+import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.DraftProviderOverride
 import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.NewSessionLocalOverrides
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionCatalogManualFolds
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupKey
@@ -73,6 +78,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -81,6 +87,7 @@ import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonArray
@@ -115,7 +122,16 @@ internal const val MaxPersistedOpenTabs: Int = 32
 private const val TabsSnapshotVersion: Int = 1
 private const val SidebarsSnapshotVersion: Int = 1
 private const val PreviewModeSnapshotVersion: Int = 1
-private const val NewSessionOverrideSnapshotVersion: Int = 1
+private const val NewSessionOverrideSnapshotVersion: Int = 3
+private const val LegacyV2NewSessionOverrideSnapshotVersion: Int = 2
+private const val LegacyNewSessionOverrideSnapshotVersion: Int = 1
+private const val PendingReselectionOverrideType: String = "pending_reselection"
+private const val PathOnlyLocationOverrideKind: String = "path_only"
+private const val EnvironmentLocationOverrideKind: String = "environment"
+private val NewSessionOverrideV3Keys: Set<String> = setOf("v", "locationOverride", "providerOverride")
+private val NewSessionOverrideV2Keys: Set<String> = setOf("v", "explicitLocation", "providerOverride")
+private val LocationOverridePathOnlyKeys: Set<String> = setOf("kind", "cwd")
+private val LocationOverrideEnvironmentKeys: Set<String> = setOf("kind", "environmentId", "path")
 private const val CatalogFoldsSnapshotVersion: Int = 1
 private const val RecentDirsSnapshotVersion: Int = 1
 private const val EnvFileFoldsSnapshotVersion: Int = 1
@@ -487,31 +503,236 @@ internal fun decodeDocumentPreviewModeSnapshot(raw: String): VersionedSnapshotDe
         DocumentPreviewMode.entries.firstOrNull { it.name == primitive.content }
     }
 
+private fun encodeProviderOverride(override: DraftProviderOverride): JsonObject = when (override) {
+    DraftProviderOverride.PendingReselection -> buildJsonObject {
+        put("type", PendingReselectionOverrideType)
+    }
+    is DraftProviderOverride.Selected -> {
+        val encoded = PersistenceJson.encodeToJsonElement(LlmConfig.serializer(), override.configuration).jsonObject
+        when (override.configuration) {
+            is LlmConfig.Codex -> if (encoded["tier"] == JsonNull) JsonObject(encoded - "tier") else encoded
+            is LlmConfig.Gemini -> if (encoded["thinkingLevel"] == JsonNull) JsonObject(encoded - "thinkingLevel") else encoded
+            is LlmConfig.DeepSeek, is LlmConfig.Acp -> encoded
+        }
+    }
+}
+
+private fun encodeLocationOverride(override: DraftLocationOverride): JsonObject = when (override) {
+    is DraftLocationOverride.PathOnly -> buildJsonObject {
+        put("kind", PathOnlyLocationOverrideKind)
+        put("cwd", PersistenceJson.encodeToJsonElement(AgentCwd.serializer(), override.cwd))
+    }
+    is DraftLocationOverride.Environment -> buildJsonObject {
+        put("kind", EnvironmentLocationOverrideKind)
+        put("environmentId", override.environmentId)
+        override.path?.let { put("path", it) }
+    }
+}
+
+private fun decodeLocationOverrideV3(element: JsonElement): Pair<Boolean, DraftLocationOverride?> {
+    if (element is JsonNull) return true to null
+    val obj = element as? JsonObject ?: return false to null
+    val kind = (obj["kind"] as? JsonPrimitive)?.takeIf { it.isString }?.content ?: return false to null
+    return try {
+        when (kind) {
+            PathOnlyLocationOverrideKind -> {
+                if (obj.keys != LocationOverridePathOnlyKeys) return false to null
+                val cwd = PersistenceJson.decodeFromJsonElement(AgentCwd.serializer(), obj.getValue("cwd"))
+                true to DraftLocationOverride.PathOnly(cwd)
+            }
+            EnvironmentLocationOverrideKind -> {
+                if (!LocationOverrideEnvironmentKeys.containsAll(obj.keys) || "environmentId" !in obj) {
+                    return false to null
+                }
+                val envPrimitive = obj["environmentId"] as? JsonPrimitive ?: return false to null
+                if (!envPrimitive.isString) return false to null
+                val path = when (val pathElement = obj["path"]) {
+                    null, JsonNull -> null
+                    is JsonPrimitive -> {
+                        if (!pathElement.isString) return false to null
+                        pathElement.content
+                    }
+                    else -> return false to null
+                }
+                true to DraftLocationOverride.Environment(envPrimitive.content, path)
+            }
+            else -> false to null
+        }
+    } catch (_: Exception) {
+        false to null
+    }
+}
+
+private fun decodeProviderOverrideElement(element: JsonElement?): Pair<Boolean, DraftProviderOverride?> = when (element) {
+    null, JsonNull -> true to null
+    is JsonObject -> {
+        val type = element["type"]
+        if (type is JsonPrimitive && type.isString && type.content == PendingReselectionOverrideType) {
+            if (element.keys != setOf("type")) false to null
+            else true to DraftProviderOverride.PendingReselection
+        } else {
+            true to DraftProviderOverride.Selected(
+                PersistenceJson.decodeFromJsonElement(LlmConfig.serializer(), element),
+            )
+        }
+    }
+    else -> false to null
+}
+
 internal fun encodeNewSessionOverridesSnapshot(overrides: NewSessionLocalOverrides): String = buildJsonObject {
     put("v", NewSessionOverrideSnapshotVersion)
-    overrides.explicitLocation?.let { location ->
-        put("explicitLocation", PersistenceJson.encodeToJsonElement(AgentCwd.serializer(), location))
+    overrides.locationOverride?.let { location ->
+        put("locationOverride", encodeLocationOverride(location))
     }
     overrides.providerOverride?.let { provider ->
-        put("providerOverride", PersistenceJson.encodeToJsonElement(AgentProviderSelection.serializer(), provider))
+        put("providerOverride", encodeProviderOverride(provider))
     }
 }.toString()
 
-internal fun decodeNewSessionOverridesSnapshot(raw: String): VersionedSnapshotDecodeResult<NewSessionLocalOverrides> =
-    decodeVersionedJsonSnapshot(raw, NewSessionOverrideSnapshotVersion) { obj ->
+internal fun decodeNewSessionOverridesSnapshot(
+    raw: String,
+    resolveLegacyResponses: (FixedLegacyResponses) -> LlmConfig.Responses? = { null },
+): VersionedSnapshotDecodeResult<NewSessionLocalOverrides> {
+    val parsed = try {
+        Json.parseToJsonElement(raw)
+    } catch (_: Exception) {
+        return VersionedSnapshotDecodeResult.Corrupted
+    }
+    val obj = parsed as? JsonObject ?: return VersionedSnapshotDecodeResult.Corrupted
+    val versionPrimitive = obj["v"] as? JsonPrimitive ?: return VersionedSnapshotDecodeResult.Corrupted
+    if (versionPrimitive.isString) return VersionedSnapshotDecodeResult.Corrupted
+    val version = versionPrimitive.intOrNull ?: return VersionedSnapshotDecodeResult.Corrupted
+    return when {
+        version > NewSessionOverrideSnapshotVersion -> VersionedSnapshotDecodeResult.UnsupportedVersion(version)
+        version == NewSessionOverrideSnapshotVersion -> decodeNewSessionOverridesV3(obj)
+        version == LegacyV2NewSessionOverrideSnapshotVersion -> decodeNewSessionOverridesV2(obj)
+        version == LegacyNewSessionOverrideSnapshotVersion -> decodeNewSessionOverridesV1(obj, resolveLegacyResponses)
+        else -> VersionedSnapshotDecodeResult.Corrupted
+    }
+}
+
+private fun decodeNewSessionOverridesV3(
+    obj: JsonObject,
+): VersionedSnapshotDecodeResult<NewSessionLocalOverrides> = try {
+    if (!NewSessionOverrideV3Keys.containsAll(obj.keys)) {
+        VersionedSnapshotDecodeResult.Corrupted
+    } else {
+        val locationResult = obj["locationOverride"]?.let(::decodeLocationOverrideV3) ?: (true to null)
+        val providerResult = decodeProviderOverrideElement(obj["providerOverride"])
+        if (!locationResult.first || !providerResult.first) {
+            VersionedSnapshotDecodeResult.Corrupted
+        } else {
+            VersionedSnapshotDecodeResult.Valid(
+                NewSessionLocalOverrides(
+                    locationOverride = locationResult.second,
+                    providerOverride = providerResult.second,
+                ),
+            )
+        }
+    }
+} catch (_: Exception) {
+    VersionedSnapshotDecodeResult.Corrupted
+}
+
+private fun decodeNewSessionOverridesV2(
+    obj: JsonObject,
+): VersionedSnapshotDecodeResult<NewSessionLocalOverrides> = try {
+    if (!NewSessionOverrideV2Keys.containsAll(obj.keys)) {
+        VersionedSnapshotDecodeResult.Corrupted
+    } else {
         val explicitLocation = when (val element = obj["explicitLocation"]) {
             null, JsonNull -> null
             else -> PersistenceJson.decodeFromJsonElement(AgentCwd.serializer(), element)
+                .let { DraftLocationOverride.Environment(it.environmentId, it.path) }
         }
-        val providerOverride = when (val element = obj["providerOverride"]) {
-            null, JsonNull -> null
-            else -> PersistenceJson.decodeFromJsonElement(AgentProviderSelection.serializer(), element)
+        val providerResult = decodeProviderOverrideElement(obj["providerOverride"])
+        if (!providerResult.first) {
+            VersionedSnapshotDecodeResult.Corrupted
+        } else {
+            VersionedSnapshotDecodeResult.Valid(
+                NewSessionLocalOverrides(
+                    locationOverride = explicitLocation,
+                    providerOverride = providerResult.second,
+                ),
+            )
         }
-        NewSessionLocalOverrides(
-            explicitLocation = explicitLocation,
-            providerOverride = providerOverride,
-        )
     }
+} catch (_: Exception) {
+    VersionedSnapshotDecodeResult.Corrupted
+}
+
+private fun decodeNewSessionOverridesV1(
+    obj: JsonObject,
+    resolveLegacyResponses: (FixedLegacyResponses) -> LlmConfig.Responses?,
+): VersionedSnapshotDecodeResult<NewSessionLocalOverrides> {
+    val explicitLocation = try {
+        when (val element = obj["explicitLocation"]) {
+            null, JsonNull -> null
+            else -> PersistenceJson.decodeFromJsonElement(AgentCwd.serializer(), element)
+                .let { DraftLocationOverride.Environment(it.environmentId, it.path) }
+        }
+    } catch (_: Exception) {
+        return VersionedSnapshotDecodeResult.Corrupted
+    }
+    val providerOverride = when (val element = obj["providerOverride"]) {
+        null, JsonNull -> null
+        else -> decodeLegacyProviderOverrideV1(element, resolveLegacyResponses)
+            ?: DraftProviderOverride.PendingReselection
+    }
+    return VersionedSnapshotDecodeResult.Valid(
+        NewSessionLocalOverrides(
+            locationOverride = explicitLocation,
+            providerOverride = providerOverride,
+        ),
+    )
+}
+
+private fun decodeLegacyProviderOverrideV1(
+    element: JsonElement,
+    resolveLegacyResponses: (FixedLegacyResponses) -> LlmConfig.Responses?,
+): DraftProviderOverride.Selected? {
+    val obj = element as? JsonObject ?: return null
+    val type = (obj["type"] as? JsonPrimitive)?.takeIf { it.isString }?.content ?: return null
+    val fields = JsonObject(obj - "type")
+    return try {
+        when (type) {
+            "responses" -> {
+                val normalized = if (fields["serviceTier"] == JsonPrimitive("default")) {
+                    JsonObject(fields - "serviceTier")
+                } else {
+                    fields
+                }
+                val legacy = PersistenceJson.decodeFromJsonElement(FixedLegacyResponses.serializer(), normalized)
+                resolveLegacyResponses(legacy)?.let(DraftProviderOverride::Selected)
+            }
+            "gemini_interactions" -> {
+                if ("thinkingLevel" in fields) return null
+                val normalized = if ("reasoningEffort" in fields) {
+                    JsonObject(fields - "reasoningEffort" + ("thinkingLevel" to fields.getValue("reasoningEffort")))
+                } else {
+                    fields
+                }
+                DraftProviderOverride.Selected(
+                    PersistenceJson.decodeFromJsonElement(LlmConfig.Gemini.serializer(), normalized),
+                )
+            }
+            "acp" -> {
+                if ("overrides" in fields) return null
+                val normalized = if ("configOverrides" in fields) {
+                    JsonObject(fields - "configOverrides" + ("overrides" to fields.getValue("configOverrides")))
+                } else {
+                    JsonObject(fields + ("overrides" to JsonObject(emptyMap())))
+                }
+                DraftProviderOverride.Selected(
+                    PersistenceJson.decodeFromJsonElement(LlmConfig.Acp.serializer(), normalized),
+                )
+            }
+            else -> null
+        }
+    } catch (_: Exception) {
+        null
+    }
+}
 
 internal fun encodeSessionCatalogFoldsSnapshot(folds: SessionCatalogManualFolds): String = buildJsonObject {
     put("v", CatalogFoldsSnapshotVersion)
@@ -1655,12 +1876,20 @@ internal class BrowserLocalPersistenceController(
             NewSessionOverrideStorageKey,
         )
         if (raw != null && !closed) {
+            val catalog = viewModel.newSession.providerCatalog.value
             val overrides = versionedSnapshotValueOrNull(
-                decoded = decodeNewSessionOverridesSnapshot(raw),
+                decoded = decodeNewSessionOverridesSnapshot(raw) { legacy ->
+                    catalog.responsesProviderFor(legacy.providerId)?.resolveLegacyResponses(legacy)
+                },
                 diagnosticLabel = "new-session overrides",
                 logWarning = logWarning,
             )
             if (overrides != null && !overrides.isEmpty) {
+                if (overrides.providerOverride == DraftProviderOverride.PendingReselection) {
+                    logWarning(
+                        "New-session provider override is awaiting reselection; preserving workspace location without falling back to defaults.",
+                    )
+                }
                 viewModel.newSession.restoreLocalOverrides(overrides, onlyIfUntouched = true)
             }
         }
@@ -1672,7 +1901,7 @@ internal class BrowserLocalPersistenceController(
                 namespace = NewSessionOverrideStorageNamespace,
                 key = NewSessionOverrideStorageKey,
                 debounceMs = preferenceDebounceMs,
-                decode = ::decodeNewSessionOverridesSnapshot,
+                decode = { decodeNewSessionOverridesSnapshot(it) },
             ) {
                 if (overrides.isEmpty) null else encodeNewSessionOverridesSnapshot(overrides)
             }

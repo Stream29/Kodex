@@ -15,9 +15,9 @@ import kotlin.test.assertEquals
 import kotlin.test.assertNull
 
 class EnvironmentVisibilityTest {
-    private val tenant = TenantId("team")
-    private val member = UserContext(UserId("member"), tenant, TenantRole.Member)
-    private val admin = UserContext(UserId("admin"), tenant, TenantRole.Owner)
+    private val tenant = TenantId("00000000-0000-4000-8000-000000000011")
+    private val member = UserContext(UserId("00000000-0000-4000-8000-000000000001"), tenant, TenantRole.Member)
+    private val admin = UserContext(UserId("00000000-0000-4000-8000-000000000002"), tenant, TenantRole.Owner)
     private val shared = EnvironmentDescriptor(
         EnvironmentId("env"), "Builder", OsPlatform.Linux, "build.internal", EnvironmentStatus.Online,
         connectionGeneration = ConnectionGeneration(1), owner = ResourceOwner.Tenant(tenant),
@@ -34,13 +34,13 @@ class EnvironmentVisibilityTest {
         val personal = shared.copy(owner = ResourceOwner.User(member.userId, tenant))
         assertEquals(personal, personal.forCaller(member))
         assertNull(personal.forCaller(admin))
-        assertNull(personal.forCaller(member.copy(tenantId = TenantId("elsewhere"))))
+        assertNull(personal.forCaller(member.copy(tenantId = TenantId("00000000-0000-4000-8000-000000000012"))))
     }
 
     @Test
     fun foreignAndInvalidRegistrationsAreAbsentEvenForOwners() {
         assertNull(shared.copy(owner = null).forCaller(admin))
         assertNull(shared.copy(owner = ResourceOwner.Platform).forCaller(admin))
-        assertNull(shared.copy(owner = ResourceOwner.Tenant(TenantId("other"))).forCaller(admin))
+        assertNull(shared.copy(owner = ResourceOwner.Tenant(TenantId("00000000-0000-4000-8000-000000000013"))).forCaller(admin))
     }
 }

@@ -147,6 +147,7 @@ internal class GeminiInteractionsClient(
         stream: Boolean = false,
         attempt: GeminiStreamAttempt = GeminiStreamAttempt(),
         beforeSend: (suspend () -> Unit)? = null,
+        responseFormat: JsonObject? = null,
         onTextDelta: suspend (String) -> Unit = {},
     ): GeminiInteractionsResponse = try {
         require(store || previousInteractionId == null) { "Gemini store=false cannot use a previous interaction" }
@@ -160,6 +161,7 @@ internal class GeminiInteractionsClient(
             systemInstruction?.let { put("system_instruction", it) }
             if (tools.isNotEmpty()) put("tools", JsonArray(tools))
             put("generation_config", generationConfig)
+            responseFormat?.let { put("response_format", it) }
         }
         val request = HttpRequest.newBuilder(ENDPOINT)
             .header("x-goog-api-key", apiKey)
@@ -237,8 +239,27 @@ internal class GeminiInteractionsClient(
                         val completedAt = timeSource.markNow()
                         val result = geminiParseObject(rawBody)
                             ?: geminiOutcomeUnknown("response is not a JSON object")
-                        (result["error"] as? JsonObject)?.let {
-                            throw geminiRejected(it, httpStatus = null, hasPrevious = hasPrevious)
+                        if (responseFormat != null) {
+                            val rawError = result["error"]
+                            if (rawError != null && rawError != JsonNull) {
+                                throw geminiRejected(rawError as? JsonObject, httpStatus = null, hasPrevious = hasPrevious, stream = false)
+                            }
+                            val rawErrors = result["errors"]
+                            if (rawErrors != null && rawErrors != JsonNull) {
+                                val errors = rawErrors as? JsonArray
+                                    ?: geminiOutcomeUnknown("invalid errors array")
+                                if (errors.isNotEmpty()) {
+                                    val rejections = errors.map {
+                                        geminiRejected(it as? JsonObject, httpStatus = null, hasPrevious = hasPrevious, stream = false)
+                                    }
+                                    throw rejections.firstOrNull { it.kind == GeminiInteractionsErrorKind.OUTCOME_UNKNOWN }
+                                        ?: rejections.first()
+                                }
+                            }
+                        } else {
+                            (result["error"] as? JsonObject)?.let {
+                                throw geminiRejected(it, httpStatus = null, hasPrevious = hasPrevious)
+                            }
                         }
                         val steps = result.geminiObjects("steps") ?: emptyList()
                         geminiInteractionResult(

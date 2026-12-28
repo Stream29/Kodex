@@ -483,8 +483,8 @@ internal class RedisTurnStoreImpl(
             val keep = buildString(entries.size) {
                 for (entry in entries) {
                     val control = entry.control
-                    val epoch = control.targetEpoch
-                    if (epoch != null && epoch.value <= oldRevertClock.value) {
+                    val targetRevertClock = control.targetRevertClock
+                    if (targetRevertClock != null && targetRevertClock.value <= oldRevertClock.value) {
                         removed += control
                         append('0')
                     } else {

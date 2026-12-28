@@ -98,7 +98,7 @@ public sealed interface RequestUserInputState {
         public val askId: AskId,
         public val arguments: RequestUserInputArgs,
         public val answers: Map<String, RequestUserInputDraftAnswer> = emptyMap(),
-        public val expectedEpoch: RevertClock = RevertClock(0),
+        public val expectedRevertClock: RevertClock = RevertClock(0),
         public val revision: Long = 0,
         public val submission: RequestUserInputSubmissionState =
             RequestUserInputSubmissionState.Editing,
@@ -200,7 +200,7 @@ public interface RequestUserInputViewModel : AutoCloseable {
     /**
      * Checks [askId], revision, active submission, and completeness before freezing an answer snapshot.
      * Executes [RequestUserInputDependencies.submitAnswer] in the supplied owner scope with the
-     * [RequestUserInputState.Pending.expectedEpoch] captured from the displayed snapshot.
+     * [RequestUserInputState.Pending.expectedRevertClock] captured from the displayed snapshot.
      * Declared options pass unchanged in `answers`. Active free-form or Other text is trimmed and
      * written to `user_note` (leaving `answers` empty when no options are selected). Skipped
      * questions emit an empty `answers` list with `skipped = true`.
@@ -239,14 +239,14 @@ public interface RequestUserInputDependencies {
     public val askUserUpdates: Flow<AskUserTrackSnapshot>
 
     /**
-     * Persists the answer for [askId] under write-lock CAS against [expectedEpoch], returning the
+     * Persists the answer for [askId] under write-lock CAS against [expectedRevertClock], returning the
      * persisted [AskUserEntry] without requiring an active Turn or online ACP peer.
      * @throws CancellationException if the bound wait/operation is cancelled.
      * @throws Exception if submission fails.
      */
     public suspend fun submitAnswer(
         askId: AskId,
-        expectedEpoch: RevertClock,
+        expectedRevertClock: RevertClock,
         response: RequestUserInputResponse,
     ): AskUserEntry
 }

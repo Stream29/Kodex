@@ -4,15 +4,23 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
 import io.github.stream29.kodex.agentstorage.cleanmodels.toFailedToolEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.*
 import io.github.stream29.kodex.agentstorage.contract.*
+import io.github.stream29.kodex.agentstorage.contract.ext.ModelWindow
+import io.github.stream29.kodex.agentstorage.contract.ext.modelWindowAt
 import io.github.stream29.kodex.openai.ResponseItem
-import io.github.stream29.kodex.provider.llm.checkpointItem
+import io.github.stream29.kodex.provider.llm.CompactionPrefix
+import io.github.stream29.kodex.provider.llm.CompactionSplit
 import io.github.stream29.kodex.provider.llm.gemini.GEMINI_PURE_DISPATCH
 import io.github.stream29.kodex.provider.llm.gemini.GEMINI_STORED_DISPATCH
+import io.github.stream29.kodex.provider.llm.selectCompactionPrefix
+import io.github.stream29.kodex.provider.llm.splitCompaction
 
 private val DeepSeekEmptyThinkingCallId = Regex("call_[0-9]+_ET_\\S+")
 
 internal fun String.isDeepSeekEmptyThinkingCallId(): Boolean =
     DeepSeekEmptyThinkingCallId.matches(this)
+
+internal val ResponsesWindowTypes: Set<CommitType> =
+    CommitType.IndexCommitTypes + CommitType.WorkCommitTypes + ResponsesReceiptTypes + CommitType.SnapshotPendingTools
 
 /** Only a closed settlement set inherits the binding of its generating Success. */
 internal data class ReplayToolGroup(
@@ -21,7 +29,11 @@ internal data class ReplayToolGroup(
     val requestedModel: String?,
 )
 
-/** Positions belong to the visible timeline, never to a handoff's read-back range. */
+/**
+ * Active-window slot only (W ++ D ++ Δ). Historical items belong exclusively in
+ * [ResponsesEvidence.history]. [origin] is set only for real strict-suffix rows in D;
+ * checkpoint-internal W items and settlement Δ items always keep [origin] null.
+ */
 internal data class ReplaySlot(
     val item: AgentCommit,
     val origin: HistoryPosition? = null,
@@ -31,216 +43,301 @@ internal data class ReplaySlot(
     val group: ReplayToolGroup? = null,
 )
 
-private fun AgentCommit.expandInto(out: MutableList<AgentCommit>, retained: Boolean) {
-    if (this is CompactionPoint) retainedItems.forEach { it.expandInto(out, true) }
-    when (this) {
-        is CompactionPoint.Repaired -> items.forEach { it.expandInto(out, true) }
-        is CompactionPoint.Pruned -> items.forEach { it.expandInto(out, true) }
-        is CompactionPoint.Summary -> out += copy(retainedItems = emptyList())
-        is CompactionPoint.Native -> out += copy(retainedItems = emptyList())
-        is CompactionPoint.Handoff -> out += copy(retainedItems = emptyList())
-        is IndexEvent.NoSteer.SubagentCreated -> out += checkpointItem()
-        is IndexEvent.NoSteer.ProgressNote -> if (retained) out += this
-        is IndexEvent.NoSteer.CompactionRejected, is IndexEvent.NoSteer.FailureNotice, is Resume -> Unit
-        else -> if (commitType in CommitType.IndexCommitTypes || commitType in CommitType.WorkCommitTypes) out += this
+/**
+ * Single-window Responses evidence built strictly from one checkpoint and its strict suffix.
+ * [history] and [artifact] are never mixed into [work].
+ */
+internal data class ResponsesEvidence(
+    val history: List<CompactionRetainedItem>,
+    val artifact: CompactionPoint?,
+    val work: List<ReplaySlot>,
+    val groups: List<CompactionGroup>,
+    val windowState: CompactionWindowState?,
+    val ambiguous: Boolean,
+) {
+    fun split(spans: List<IntRange> = emptyList()): CompactionSplit {
+        check(!ambiguous) { "Cannot split an ambiguous legacy checkpoint." }
+        val firstProtected = work.indexOfFirst { slot ->
+            slot.item is UnknownWork ||
+                (!slot.delivered && (slot.item is AgentCommit.Steerable ||
+                    slot.item is AgentCommit.CompletedTool ||
+                    slot.item is CompactionPoint.Summary))
+        }.takeIf { it >= 0 } ?: work.size
+        return splitCompaction(
+            work = work.map { it.item },
+            firstProtected = firstProtected,
+            groups = groups,
+            spans = work.generationSpans() + spans,
+        )
     }
-}
 
-private fun AgentCommit.expanded(): List<AgentCommit> = buildList { this@expanded.expandInto(this, false) }
-
-private fun AgentCommit.canBecome(new: AgentCommit): Boolean = when {
-    this == new -> true
-    this is StableReasoning && new is StableReasoning -> item.copy(encryptedContent = null) == new.item
-    new is CompactionPoint.Summary -> this is AgentCommit.CompletedTool || this is UnknownWork
-    else -> false
-}
-
-/** Match a writer's ordered subsequence, retaining only provenance forced by both extrema. */
-internal fun List<ReplaySlot>.recoverSlots(items: List<AgentCommit>): List<ReplaySlot> {
-    // Ordinary progress is absent from the source projection even when a writer retained it.
-    val targets = items.indices.filter {
-        items[it] !is CompactionPoint.Handoff && items[it] !is IndexEvent.NoSteer.ProgressNote
-    }
-    fun match(reverse: Boolean): IntArray {
-        val result = IntArray(items.size) { -1 }
-        val step = if (reverse) -1 else 1
-        var cursor = if (reverse) lastIndex else 0
-        for (i in if (reverse) targets.asReversed() else targets) {
-            var j = cursor
-            while (j in indices && !get(j).item.canBecome(items[i])) j += step
-            if (j !in indices) return IntArray(items.size) { -1 }
-            result[i] = j
-            cursor = j + step
+    fun prefix(split: CompactionSplit): CompactionPrefix {
+        check(!ambiguous) { "Cannot re-cut an ambiguous legacy checkpoint." }
+        val cut = split.closed.size
+        require(cut in 0..work.size && cut + split.active.size == work.size) {
+            "CompactionSplit does not match this evidence window."
         }
-        return result
-    }
-    val left = match(false)
-    val right = match(true)
-    return items.mapIndexed { i, item ->
-        val first = left[i]
-        val last = right[i]
-        if (first < 0 || last < first) return@mapIndexed ReplaySlot(item)
-        // Each matching occurrence between the two complete embeddings is feasible.
-        // Never give a replacement summary the delivery status of its source pair.
-        var common: ReplaySlot? = null
-        for (j in first..last) {
-            val source = get(j)
-            if (!source.item.canBecome(item)) continue
-            if (item is CompactionPoint.Summary && source.item !is CompactionPoint.Summary) {
-                return@mapIndexed ReplaySlot(item)
-            }
-            val previous = common
-            common = if (previous == null) source.copy(item = item) else ReplaySlot(
-                item, previous.origin.takeIf { it == source.origin },
-                delivered = previous.delivered && source.delivered,
-                inbound = previous.inbound && source.inbound,
-                generation = previous.generation.takeIf { it == source.generation },
-                group = previous.group.takeIf { previous.generation == source.generation && it == source.group },
-            )
+        require((0 until cut).all { work[it].item == split.closed[it] }) {
+            "CompactionSplit closed items do not match this evidence window."
         }
-        common ?: ReplaySlot(item)
+        require((0 until split.active.size).all { work[cut + it].item == split.active[it] }) {
+            "CompactionSplit active items do not match this evidence window."
+        }
+        val latestInbound = work.indexOfLast { it.inbound }.takeIf { it >= 0 }
+        val trustedSpawnNames = (0 until cut).filterTo(mutableSetOf()) { i ->
+            val slot = work[i]
+            slot.item is StableSpawnTerminal && slot.group != null
+        }
+        return selectCompactionPrefix(
+            oldP = history,
+            oldAnchor = windowState?.anchor,
+            closed = split.closed,
+            latestInbound = latestInbound,
+            trustedSpawnNames = trustedSpawnNames,
+        )
     }
-}
-
-private suspend fun KodexAgentStorage.beforePoint(at: HistoryPosition, epoch: RevertClock): List<IndexedAgentCommit> {
-    val types = CommitType.IndexCommitTypes + CommitType.WorkCommitTypes
-    val pages = mutableListOf<List<IndexedAgentCommit>>()
-    var end = at.commitIndex
-    while (end > 0) {
-        // Both stores limit distinct commit groups and return their parts in ascending order.
-        val page = getLastCommitsIn(1L..end, types, 64, epoch)
-        if (page.isEmpty()) break
-        val visible = page.filter { it.position < at }
-        val start = visible.indexOfLast { it.commit is CompactionPoint }
-        pages += visible.drop(start.coerceAtLeast(0))
-        if (start >= 0) break
-        end = page.first().commitIndex - 1
-    }
-    return pages.asReversed().flatten()
 }
 
 internal suspend fun KodexAgentStorage.responsesSlots(
-    rows: List<IndexedAgentCommit>, epoch: RevertClock, through: HistoryPosition,
-    settled: List<AgentCommit.CompletedTool>, deepSeek: Boolean, selecting: Boolean,
-): List<ReplaySlot> {
-    val layers = mutableListOf<List<IndexedAgentCommit>>()
-    var window = rows
-    val needPending = deepSeek && (settled.isNotEmpty() || rows.any { row ->
-        row.commit.expanded().any { it is AgentCommit.CompletedTool }
-    })
-    if (!selecting && !needPending) return buildList {
-        for (row in rows) for (item in row.commit.expanded()) {
-            add(ReplaySlot(item, row.position.takeUnless { row.commit is CompactionPoint }))
+    head: TimelineHead,
+    settled: List<AgentCommit.CompletedTool> = emptyList(),
+    throughPartIndex: Int = Int.MAX_VALUE,
+): ResponsesEvidence = modelWindowAt(head, ResponsesWindowTypes, throughPartIndex).responsesSlots(settled)
+
+internal fun ModelWindow.responsesSlots(
+    settled: List<AgentCommit.CompletedTool> = emptyList(),
+): ResponsesEvidence {
+    val checkpointRow = checkpoint
+    val checkpoint = checkpointRow?.commit as? CompactionPoint
+    require(checkpointRow == null || checkpoint != null) { "ModelWindow checkpoint must be a CompactionPoint." }
+    if (checkpointRow != null) {
+        require(suffix.all { it.position > checkpointRow.position && it.commit !is CompactionPoint }) {
+            "ModelWindow suffix must contain only non-checkpoint parts strictly after checkpoint."
         }
-        settled.forEach { add(ReplaySlot(it)) }
+    } else {
+        require(suffix.none { it.commit is CompactionPoint }) {
+            "ModelWindow suffix must not contain a CompactionPoint."
+        }
     }
-    while (true) {
-        layers += window
-        val first = window.firstOrNull() ?: break
-        val point = first.commit as? CompactionPoint ?: break
-        if (point.expanded().none {
-                it is StableUserMessage || it is AgentCommit.CompletedTool || it is StableReasoning ||
-                    selecting && (it is AgentCommit.Steerable || it is CompactionPoint.Summary)
-            }) break
-        window = beforePoint(first.position, epoch)
-    }
-    val history = layers.asReversed().flatten()
-    // A tool-only generation has no visible row before its first settlement.
-    val first = history.firstOrNull()
-    val lower = if (needPending && first?.commit !is CompactionPoint) 1L else first?.commitIndex ?: through.commitIndex
-    val types = if (needPending) ResponsesReceiptTypes + CommitType.SnapshotPendingTools else ResponsesReceiptTypes
-    val evidence = getCommitsIn(lower..through.commitIndex, types, epoch)
-        .filter { it.position <= through }
-    val receipts = evidence.filter { it.commit.responsesReceipt()?.responses?.outcome == "Success" }
-    val steps = evidence.filter { it.commit is StableGeminiModelSteps }.groupBy { it.commitIndex }
+
+    val expanded = checkpoint?.expandWindow()
+    val history = expanded?.history.orEmpty()
+    val artifact = expanded?.artifact
+    val activeItems = expanded?.active.orEmpty()
+    val windowState = expanded?.windowState
+    val ambiguous = expanded?.ambiguous == true
+
+    val receipts = suffix.filter { it.commit.responsesReceipt()?.responses?.outcome == "Success" }
+    val steps = suffix.filter { it.commit is StableGeminiModelSteps }.groupBy { it.commitIndex }
     val geminiSteps = steps.keys
-    val gemini = evidence.filter { it.commit.responsesReceipt()?.responses?.outcome == "Gemini:Success" }
-    val ordinary = receipts.groupBy { it.commitIndex }.filterValues { it.size == 1 }
+    val gemini = suffix.filter { it.commit.responsesReceipt()?.responses?.outcome == "Gemini:Success" }
+    val ordinary = receipts.groupBy { it.commitIndex }
+        .filterValues { it.size == 1 }
         .mapValues { it.value.single() } - (geminiSteps + gemini.map { it.commitIndex })
+
     // Await settlement writes [remaining, local results..., steerables...]. Neither
     // the reduced snapshot nor a local result is model output. Hosted calls are.
-    val generated = history.filter { it.commit is StableReasoning || it.commit is AssistantMessage ||
-        it.commit is StableServerToolSearch || it.commit is StableWebSearchCall ||
-        it.commit is StableImageGenerationCall }.mapTo(mutableSetOf()) { it.commitIndex }
-    generated += evidence.filter { it.commit is LlmRequestMeta || it.commit is StableResponsesObservation ||
-        it.commit is StableGeminiModelSteps }.map { it.commitIndex }
+    val generated = suffix.filter {
+        it.commit is StableReasoning || it.commit is AssistantMessage ||
+            it.commit is StableServerToolSearch || it.commit is StableWebSearchCall ||
+            it.commit is StableImageGenerationCall ||
+            it.commit is LlmRequestMeta || it.commit is StableResponsesObservation ||
+            it.commit is StableGeminiModelSteps
+    }.mapTo(mutableSetOf()) { it.commitIndex }
     val modelGroups = (receipts + gemini).mapTo(mutableSetOf()) { it.commitIndex } + geminiSteps
-    val owners = if (needPending) settlementOwners(history, evidence, ordinary, modelGroups, settled) else emptyMap()
-    // A receipt can only cover occurrences in its own visible window. Carry delivery
-    // across a cut only through the surviving slots, never through the pointer range.
-    val dispatches = evidence.filter { it.commit.responsesReceipt()?.responses?.outcome == "Gemini:DispatchPending" }
+    val hasTools = settled.isNotEmpty() || suffix.any { it.commit is AgentCommit.CompletedTool }
+    val owners = if (hasTools) settlementOwners(suffix, ordinary, modelGroups, settled) else emptyMap()
+
+    val dispatches = suffix.filter { it.commit.responsesReceipt()?.responses?.outcome == "Gemini:DispatchPending" }
         .groupBy { it.commit.responsesReceipt()?.responses?.logicalRequestId }
     val stepGroups = geminiSteps.sorted()
-    val covered = gemini.mapNotNull { success ->
+    val geminiInputs = gemini.mapNotNull { success ->
         val output = steps[success.commitIndex]?.singleOrNull() ?: return@mapNotNull null
         val end = success.commit.responsesReceipt()?.responses ?: return@mapNotNull null
         val dispatch = dispatches[end.logicalRequestId]?.singleOrNull() ?: return@mapNotNull null
         val start = dispatch.commit.responsesReceipt()?.responses ?: return@mapNotNull null
         if (end.logicalRequestId.isBlank() || start.providerId != end.providerId || start.startedAt != end.startedAt ||
-            dispatch.commitIndex >= output.commitIndex || output.position >= success.position) return@mapNotNull null
-        // Stored requests may send only a suffix. Any usable cursor requires a
-        // preceding model step, so only rows beyond every possible cursor are certain.
+            dispatch.commitIndex >= output.commitIndex || output.position >= success.position
+        ) return@mapNotNull null
+        // Stored requests may send only a suffix; without an earlier step in this window,
+        // coverage before the dispatch cannot be proven.
         val after = when (start.reason) {
             GEMINI_PURE_DISPATCH -> 0L
-            GEMINI_STORED_DISPATCH -> stepGroups.getOrNull(stepGroups.binarySearch(output.commitIndex) - 1) ?: 0L
+            GEMINI_STORED_DISPATCH -> {
+                val prevIndex = stepGroups.binarySearch(output.commitIndex) - 1
+                stepGroups.getOrNull(prevIndex) ?: return@mapNotNull null
+            }
             else -> return@mapNotNull null
         }
-        dispatch.commitIndex to (after + 1 until dispatch.commitIndex)
+        (after + 1) until dispatch.commitIndex
     }
-    var lastSuccess: HistoryPosition? = null
-    val geminiInputs = mutableListOf<LongRange>()
-    fun delivered(item: AgentCommit, at: HistoryPosition): Boolean {
-        if (item is UnknownWork) return false
-        fun beforeInputEnd(receipt: HistoryPosition?): Boolean =
-            receipt != null && at < receipt && at.commitIndex != receipt.commitIndex
-        if (beforeInputEnd(lastSuccess)) return true
-        return (item is AgentCommit.Steerable || item is CompactionPoint.Summary ||
-            item is AgentCommit.CompletedTool) && geminiInputs.any { at.commitIndex in it }
+
+    val lastSuccess = receipts.lastOrNull()?.position
+    fun beforeInputEnd(at: HistoryPosition, receipt: HistoryPosition?): Boolean =
+        receipt != null && at < receipt && at.commitIndex != receipt.commitIndex
+
+    fun isGeminiCoverable(item: AgentCommit): Boolean =
+        item is AgentCommit.Steerable || item is CompactionPoint.Summary || item is AgentCommit.CompletedTool
+
+    val responsesCoversCheckpoint = checkpointRow != null && beforeInputEnd(checkpointRow.position, lastSuccess)
+    val geminiCoversCheckpoint = checkpointRow != null && geminiInputs.any { checkpointRow.commitIndex in it }
+    fun coveredBySuffixReceipt(item: AgentCommit): Boolean =
+        item !is UnknownWork && (responsesCoversCheckpoint || (isGeminiCoverable(item) && geminiCoversCheckpoint))
+
+    fun deliveredInSuffix(item: AgentCommit, at: HistoryPosition): Boolean =
+        item !is UnknownWork && (beforeInputEnd(at, lastSuccess) ||
+            (isGeminiCoverable(item) && geminiInputs.any { at.commitIndex in it }))
+
+    val rawGroups = if (ambiguous) emptyList() else windowState?.groups.orEmpty()
+    val groupIndexAt = IntArray(activeItems.size) { -1 }
+    for ((groupIndex, g) in rawGroups.withIndex()) {
+        for (i in g.first until g.end) groupIndexAt[i] = groupIndex
     }
-    var slots = emptyList<ReplaySlot>()
-    var generation: Long? = null
-    val starts = modelGroups.sorted()
-    var cursor = 0
-    val ordered = layers.asReversed()
-    var responsesIndex = 0
-    var geminiIndex = 0
-    for ((index, layer) in ordered.withIndex()) {
-        val cut = ordered.getOrNull(index + 1)?.firstOrNull()?.position
-        lastSuccess = null
-        geminiInputs.clear()
-        while (responsesIndex < receipts.size && (cut == null || receipts[responsesIndex].position < cut)) {
-            lastSuccess = receipts[responsesIndex++].position
-        }
-        while (geminiIndex < covered.size && (cut == null || covered[geminiIndex].first < cut.commitIndex)) {
-            geminiInputs += covered[geminiIndex++].second
-        }
-        slots = buildList {
-            for (row in layer) {
-                while (cursor < starts.size && starts[cursor] <= row.commitIndex) generation = starts[cursor++]
-                val point = row.commit as? CompactionPoint
-                val items = row.commit.expanded()
-                if (point != null) {
-                    // Summary/Native/Handoff own their last slot; only retained inputs come from the old window.
-                    val local = point is CompactionPoint.Repaired || point is CompactionPoint.Pruned
-                    val retained = if (local) items else items.dropLast(1)
-                    for (slot in slots.recoverSlots(retained)) {
-                        add(slot.copy(delivered = slot.delivered || delivered(slot.item, row.position)))
-                    }
-                    if (!local) add(ReplaySlot(items.last(), row.position, delivered(items.last(), row.position)))
-                } else for (item in items) {
-                    val tool = item is AgentCommit.CompletedTool
-                    val owner = if (tool) generation else row.commitIndex.takeIf {
-                        it in modelGroups && (item !is StableReasoning || ordinary[it]?.let { end -> row.position < end.position } == true)
-                    }
-                    add(ReplaySlot(item, row.position, delivered(item, row.position),
-                        inbound = item is StableUserMessage && row.commitIndex !in generated,
-                        generation = owner, group = if (tool) owners[owner] else null))
-                }
+
+    val workSlots = buildList<ReplaySlot> {
+        for ((index, item) in activeItems.withIndex()) {
+            if (ambiguous) {
+                add(ReplaySlot(item))
+                continue
             }
+            val gi = groupIndexAt[index]
+            val g = if (gi >= 0) rawGroups[gi] else null
+            val delivered = when {
+                item is UnknownWork -> false
+                g == null -> coveredBySuffixReceipt(item)
+                g.status == CompactionDelivery.Covered -> true
+                g.status == CompactionDelivery.Unknown -> false
+                else -> coveredBySuffixReceipt(item)
+            }
+            val inbound = item is StableUserMessage && g?.role == CompactionRole.Inbound
+            val genGroup = g?.takeIf {
+                it.role == CompactionRole.Generation || (it.role == CompactionRole.Result && it.callIds.isNotEmpty())
+            }
+            // Negative IDs distinguish checkpoint-local generations from positive suffix commitIndex values.
+            val generation = if (genGroup != null) -(gi + 1L) else null
+            val toolGroup = if (genGroup != null && item is AgentCommit.CompletedTool && genGroup.callIds.isNotEmpty()) {
+                ReplayToolGroup(genGroup.callIds.toSet(), genGroup.providerId, genGroup.requestedModel)
+            } else null
+            add(ReplaySlot(item, origin = null, delivered = delivered, inbound = inbound, generation = generation, group = toolGroup))
+        }
+
+        var generation: Long? = null
+        val starts = modelGroups.sorted()
+        var cursor = 0
+        for (row in suffix) {
+            while (cursor < starts.size && starts[cursor] <= row.commitIndex) generation = starts[cursor++]
+            val item = row.commit
+            if (!item.isResponsesWorkCommit()) continue
+            val tool = item is AgentCommit.CompletedTool
+            val owner = if (tool) generation else row.commitIndex.takeIf {
+                it in modelGroups && (item !is StableReasoning || ordinary[it]?.let { end -> row.position < end.position } == true)
+            }
+            add(
+                ReplaySlot(
+                    item = item,
+                    origin = row.position,
+                    delivered = deliveredInSuffix(item, row.position),
+                    inbound = item is StableUserMessage && row.commitIndex !in generated,
+                    generation = owner,
+                    group = if (tool) owners[owner] else null,
+                ),
+            )
+        }
+
+        val frozenOwner = modelGroups.maxOrNull()
+        for (tool in settled) {
+            add(ReplaySlot(tool, origin = null, generation = frozenOwner, group = owners[frozenOwner]))
         }
     }
-    val frozenOwner = modelGroups.maxOrNull()
-    return slots + settled.map { ReplaySlot(it, generation = frozenOwner, group = owners[frozenOwner]) }
+
+    val resolvedGroups = if (ambiguous) {
+        windowState?.groups.orEmpty()
+    } else {
+        val checkpointGroups = rawGroups.map { g ->
+            if (g.status == CompactionDelivery.Pending &&
+                (g.first until g.end).all { workSlots[it].delivered }
+            ) g.copy(status = CompactionDelivery.Covered) else g
+        }
+        checkpointGroups + buildSuffixGroups(workSlots, activeItems.size)
+    }
+
+    return ResponsesEvidence(
+        history = history,
+        artifact = artifact,
+        work = workSlots,
+        groups = resolvedGroups,
+        windowState = windowState,
+        ambiguous = ambiguous,
+    )
+}
+
+private fun AgentCommit.isResponsesWorkCommit(): Boolean =
+    (commitType in CommitType.IndexCommitTypes || commitType in CommitType.WorkCommitTypes) &&
+        this !is CompactionPoint &&
+        this !is IndexEvent.NoSteer.FailureNotice &&
+        this !is IndexEvent.NoSteer.CompactionRejected
+
+private fun List<ReplaySlot>.generationSpans(): List<IntRange> {
+    val ranges = mutableMapOf<Long, IntRange>()
+    for ((index, slot) in withIndex()) {
+        val gen = slot.generation ?: continue
+        ranges[gen] = ranges[gen]?.let { it.first..index } ?: (index..index)
+    }
+    return ranges.values.filter { it.first < it.last }
+}
+
+private fun buildSuffixGroups(work: List<ReplaySlot>, startIndex: Int): List<CompactionGroup> {
+    if (startIndex >= work.size) return emptyList()
+    val result = mutableListOf<CompactionGroup>()
+    val byGeneration = linkedMapOf<Long, MutableList<Int>>()
+    for (index in startIndex until work.size) {
+        val slot = work[index]
+        if (slot.inbound) {
+            result += CompactionGroup(
+                first = index,
+                end = index + 1,
+                role = CompactionRole.Inbound,
+                status = if (slot.delivered) CompactionDelivery.Covered else CompactionDelivery.Pending,
+            )
+        }
+        slot.generation?.let { gen -> byGeneration.getOrPut(gen) { mutableListOf() }.add(index) }
+    }
+    for ((gen, indices) in byGeneration) {
+        val first = indices.first()
+        val last = indices.last()
+        val hasForeignSlot = (first..last).any { idx ->
+            val slot = work[idx]
+            slot.generation != gen && (slot.generation != null || slot.inbound || slot.item is AgentCommit.Steerable)
+        }
+        // Keep interrupted generations protected via generationSpans without mislabeling foreign steers.
+        if (hasForeignSlot) continue
+        val toolIndices = indices.filter { work[it].item is AgentCommit.CompletedTool }
+        if (toolIndices.isEmpty()) continue
+        val toolGroup = work[toolIndices.first()].group
+            ?.takeIf { expected -> toolIndices.all { work[it].group == expected } }
+        val safeCallIds = toolGroup?.callIds?.toList()
+            ?.takeIf { ids -> ids.isNotEmpty() && ids.none(String::isBlank) && ids.toSet().size == ids.size }
+        val allDelivered = (first..last).all { work[it].delivered }
+        if (safeCallIds != null) {
+            result += CompactionGroup(
+                first = first,
+                end = last + 1,
+                role = CompactionRole.Generation,
+                status = if (allDelivered) CompactionDelivery.Covered else CompactionDelivery.Pending,
+                callIds = safeCallIds,
+                providerId = toolGroup?.providerId?.takeIf(String::isNotBlank),
+                requestedModel = toolGroup?.requestedModel?.takeIf(String::isNotBlank),
+            )
+        } else if (!allDelivered) {
+            result += CompactionGroup(
+                first = first,
+                end = last + 1,
+                role = CompactionRole.Generation,
+                status = CompactionDelivery.Pending,
+            )
+        }
+    }
+    return result.sortedBy { it.first }
 }
 
 private fun PendingToolCall.canTransitionTo(next: PendingToolCall): Boolean = when {
@@ -262,13 +359,15 @@ private fun PendingToolCall.settles(result: AgentCommit.CompletedTool): Boolean 
     is PendingInvalidToolCall -> result is StableInvalidToolCall && toFailedToolEvent(result.message) == result
 }
 
-/** Validate original groups, including results omitted by a later checkpoint. Publish only closed sets. */
+/** Validate original groups strictly within the current window's suffix. Publish only closed sets. */
 private fun settlementOwners(
-    history: List<IndexedAgentCommit>, evidence: List<IndexedAgentCommit>, ordinary: Map<Long, IndexedAgentCommit>,
-    generations: Set<Long>, settled: List<AgentCommit.CompletedTool>,
+    suffix: List<IndexedAgentCommit>,
+    ordinary: Map<Long, IndexedAgentCommit>,
+    generations: Set<Long>,
+    settled: List<AgentCommit.CompletedTool>,
 ): Map<Long, ReplayToolGroup> {
-    val snapshots = evidence.filter { it.commit is Snapshot.PendingTools }.groupBy { it.commitIndex }
-    val results = history.filter { it.commit is AgentCommit.CompletedTool }.groupBy { it.commitIndex }
+    val snapshots = suffix.filter { it.commit is Snapshot.PendingTools }.groupBy { it.commitIndex }
+    val results = suffix.filter { it.commit is AgentCommit.CompletedTool }.groupBy { it.commitIndex }
     val valid = mutableMapOf<Long, ReplayToolGroup>()
     var owner: Long? = null
     var initial = emptySet<String>()
@@ -294,14 +393,17 @@ private fun settlementOwners(
         if (group in generations) {
             close()
             val receipt = ordinary[group]
-            owner = group.takeIf { receipt != null && complete && records.single().position > receipt.position &&
-                calls.isNotEmpty() && completed.isEmpty() }
+            owner = group.takeIf {
+                receipt != null && complete && records.single().position > receipt.position &&
+                    calls.isNotEmpty() && completed.isEmpty()
+            }
             initial = ids
             remaining.clear()
             calls.associateByTo(remaining) { it.callId }
         } else if (owner != null) {
             if (!complete || completed.any { !consume(it.commit as AgentCommit.CompletedTool) } ||
-                calls.size != remaining.size || calls.any { remaining[it.callId]?.canTransitionTo(it) != true }) {
+                calls.size != remaining.size || calls.any { remaining[it.callId]?.canTransitionTo(it) != true }
+            ) {
                 owner = null
             } else calls.associateByTo(remaining) { it.callId }
         }

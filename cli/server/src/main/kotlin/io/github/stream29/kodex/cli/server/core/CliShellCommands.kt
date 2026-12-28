@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.cli.server.core
 
 import io.github.stream29.kodex.backend.http.BusinessRejected
+import io.github.stream29.kodex.backend.http.CliOperationOutcome
 import io.github.stream29.kodex.backend.http.GlobalOperationRejected
 import io.github.stream29.kodex.cli.usage.contract.CliCommandId
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
@@ -10,25 +11,30 @@ import io.github.stream29.kodex.env.protocol.isTombstoneEnvironment
 import io.github.stream29.kodex.rpc.models.*
 import io.github.stream29.kodex.utils.shellclient.ShellName
 import io.ktor.http.HttpStatusCode
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonObject
 
 internal fun CliHandlers.registerShellCommands(backend: CliCoreBackend) {
-    command(CliCommandId.ShellList) { args ->
-        args.runShellCommand(backend, "list_shells", backend::listEnvironmentShells)
+    command(CliCommandId.ScriptList) { args ->
+        args.runShellCommand(backend, "script_list", backend::listEnvironmentShells)
     }
-    command(CliCommandId.ShellRefresh) { args ->
-        args.runShellCommand(backend, "refresh_shells") { envId ->
+    command(CliCommandId.ScriptRefresh) { args ->
+        args.runShellCommand(backend, "script_refresh") { envId ->
             backend.refreshEnvironmentShells(envId, args.writeScope)
         }
     }
-    command(CliCommandId.ShellAdd) { args ->
-        handleShellUpsert(backend, args, UpsertEnvironmentShellMode.CreateOnly, "add_shell")
+    command(CliCommandId.ScriptAdd) { args ->
+        handleShellUpsert(backend, args, UpsertEnvironmentShellMode.CreateOnly, "script_add")
     }
-    command(CliCommandId.ShellUpdate) { args ->
-        handleShellUpsert(backend, args, UpsertEnvironmentShellMode.UpdateOnly, "update_shell")
+    command(CliCommandId.ScriptUpdate) { args ->
+        handleShellUpsert(backend, args, UpsertEnvironmentShellMode.UpdateOnly, "script_update")
     }
-    command(CliCommandId.ShellRemove) { args ->
+    command(CliCommandId.ScriptRemove) { args ->
         val name = parseShellNameArg(args.positionals.single())
-        args.runShellCommand(backend, "remove_shell") { envId ->
+        args.runShellCommand(backend, "script_remove") { envId ->
             backend.deleteEnvironmentShell(DeleteEnvironmentShellRequest(envId, name, args.writeScope))
         }
     }
@@ -50,7 +56,7 @@ private suspend fun handleShellUpsert(
         args.textInput("--script")
     }
     if (script != null && (script.isBlank() || '\u0000' in script)) {
-        cliUsage("Derived shell script must not be blank or contain NUL bytes.")
+        cliUsage("Custom script must not be blank or contain NUL bytes.")
     }
     return args.runShellCommand(backend, phase) { envId ->
         backend.upsertEnvironmentShell(
@@ -73,7 +79,7 @@ private suspend fun CliArguments.runShellCommand(
     withCliRejections {
         val target = resolveTargetEnvironment(backend)
         val catalog = block(target.environmentId)
-        cliJson(CliJson.encodeToJsonElement(EnvironmentShellCatalog.serializer(), catalog).withOwner(target.owner.cliOwner()))
+        cliOperationSuccess(catalog.toCliJson(target.owner.cliOwner()))
     }
 } catch (rejected: CliOperationRejected) {
     operationFailure(
@@ -84,16 +90,16 @@ private suspend fun CliArguments.runShellCommand(
     )
 } catch (rejected: BusinessRejected) {
     operationFailure(
-        code = rejected.code.name.lowercase(),
+        code = rejected.code.cliOperationErrorCode(),
         message = rejected.message ?: rejected.code.name,
         phase = phase,
-        outcome = CliOperationOutcome.Rejected,
+        outcome = rejected.effect.toCliOperationOutcome(),
         status = HttpStatusCode.fromValue(rejected.code.status),
     )
 } catch (failure: IllegalArgumentException) {
     val global = failure.cause as? GlobalOperationRejected ?: throw failure
     operationFailure(
-        code = global.code.name.lowercase(),
+        code = global.code.cliOperationErrorCode(),
         message = failure.message ?: global.code.name,
         phase = phase,
         outcome = CliOperationOutcome.Rejected,
@@ -141,11 +147,46 @@ private suspend fun CliArguments.resolveTargetEnvironment(backend: CliCoreBacken
     )
 }
 
+private fun EnvironmentShellCatalog.toCliJson(owner: String): JsonObject {
+    val encoded = CliJson.encodeToJsonElement(EnvironmentShellCatalog.serializer(), this).jsonObject
+    return buildJsonObject {
+        for ((key, value) in encoded) {
+            when (key) {
+                "defaultShell" -> put("defaultInterpreter", value)
+                "shells" -> put("interpreters", JsonArray(shells.map { it.toCliJson() }))
+                else -> put(key, value)
+            }
+        }
+    }.withOwner(owner)
+}
+
+private fun EnvironmentShellDescriptor.toCliJson(): JsonObject {
+    val encoded = CliJson.encodeToJsonElement(EnvironmentShellDescriptor.serializer(), this).jsonObject
+    return buildJsonObject {
+        for ((key, value) in encoded) {
+            if (key == "spec") put("spec", spec.toCliJson()) else put(key, value)
+        }
+    }
+}
+
+private fun EnvironmentShellSpec.toCliJson(): JsonObject {
+    val encoded = CliJson.encodeToJsonElement(EnvironmentShellSpec.serializer(), this).jsonObject
+    val projectedType = when (this) {
+        is EnvironmentShellSpec.Direct -> "built_in"
+        is EnvironmentShellSpec.Derived -> "custom_script"
+    }
+    return buildJsonObject {
+        for ((key, value) in encoded) {
+            if (key == "type") put("type", JsonPrimitive(projectedType)) else put(key, value)
+        }
+    }
+}
+
 private fun parseShellNameArg(raw: String): String {
     val trimmed = raw.trim()
     return try {
         ShellName(trimmed).value
     } catch (_: IllegalArgumentException) {
-        cliUsage("Invalid shell name '$raw': must match [A-Za-z0-9][A-Za-z0-9._-]{0,63}.")
+        cliUsage("Invalid script name '$raw': must match [A-Za-z0-9][A-Za-z0-9._-]{0,63}.")
     }
 }

@@ -46,7 +46,7 @@ public class CloudEnvironmentAuth(
     private val tokenStore: PostgresAuthTokenStore,
     namespace: String,
 ) : EnvironmentAuthPort {
-    private val keyPrefix = "kodex:env-connect:$namespace"
+    private val keyPrefix = "kodex:env-connect:$namespace:v30"
     public val rateLimiter: RedisIpAttemptLimiter = RedisIpAttemptLimiter(redis, namespace, "enrollment", 20, 1.minutes)
 
     override val backendInstanceId: BackendInstanceId = tokenStore.getBackendInstanceId()

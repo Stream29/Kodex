@@ -1,7 +1,8 @@
 package io.github.stream29.kodex.agentstorage.postgres
 
 import io.github.stream29.kodex.eventbus.postgres.instantWithTimeZone
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.RecordedLlmConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.RecordedLlmConfigSerializer
 import io.github.stream29.kodex.openai.jsoncodec.OpenAiJsonCodec
 import org.jetbrains.exposed.v1.core.Column
 import org.jetbrains.exposed.v1.core.ColumnType
@@ -10,15 +11,15 @@ import org.jetbrains.exposed.v1.core.Table
 import org.postgresql.util.PGobject
 import kotlin.time.Instant
 
-private class AgentProviderConfigColumnType : ColumnType<AgentProviderConfig>() {
+private class RecordedLlmConfigColumnType : ColumnType<RecordedLlmConfig>() {
     override fun sqlType(): String = "JSONB"
 
-    override fun valueFromDB(value: Any): AgentProviderConfig =
-        OpenAiJsonCodec.decodeFromString(AgentProviderConfig.serializer(), value.toString())
+    override fun valueFromDB(value: Any): RecordedLlmConfig =
+        OpenAiJsonCodec.decodeFromString(RecordedLlmConfigSerializer, value.toString())
 
-    override fun notNullValueToDB(value: AgentProviderConfig): Any = PGobject().apply {
+    override fun notNullValueToDB(value: RecordedLlmConfig): Any = PGobject().apply {
         type = "jsonb"
-        this.value = OpenAiJsonCodec.encodeToString(AgentProviderConfig.serializer(), value)
+        this.value = OpenAiJsonCodec.encodeToString(RecordedLlmConfigSerializer, value)
     }
 }
 
@@ -42,7 +43,7 @@ public object AgentsTable : Table("agents") {
     public val turnOpen: Column<Boolean> = bool("turn_open").default(false)
     public val cwdEnvironment: Column<String> = text("cwd_environment")
     public val cwdPath: Column<String> = text("cwd_path")
-    public val providerConfig: Column<AgentProviderConfig> = registerColumn("provider_config", AgentProviderConfigColumnType())
+    public val providerConfig: Column<RecordedLlmConfig> = registerColumn("provider_config", RecordedLlmConfigColumnType())
     public val catalogFrontier: Column<String?> = text("catalog_frontier").nullable()
 
     override val primaryKey: PrimaryKey = PrimaryKey(agentId)
@@ -70,7 +71,7 @@ public object SessionCatalogViewTable : Table("session_catalog_view") {
     public val ownerUserId: Column<String> = text("owner_user_id")
     public val cwdEnvironment: Column<String> = text("cwd_environment")
     public val cwdPath: Column<String> = text("cwd_path")
-    public val providerConfig: Column<AgentProviderConfig> = registerColumn("provider_config", AgentProviderConfigColumnType())
+    public val providerConfig: Column<RecordedLlmConfig> = registerColumn("provider_config", RecordedLlmConfigColumnType())
     public val name: Column<String?> = text("name").nullable()
     public val archivedAt: Column<Instant?> = instantWithTimeZone("archived_at").nullable()
     public val sessionLifecycle: Column<String> = text("session_lifecycle")

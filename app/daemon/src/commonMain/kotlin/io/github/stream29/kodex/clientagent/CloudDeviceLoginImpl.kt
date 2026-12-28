@@ -1,15 +1,19 @@
 package io.github.stream29.kodex.clientagent
 
+import io.github.stream29.kodex.backend.http.BusinessProtocolHeader
+import io.github.stream29.kodex.env.protocol.BackendPreflightProtocolMismatch
 import io.github.stream29.kodex.env.protocol.OsPlatform
 import io.github.stream29.kodex.env.protocol.TokenRole
 import io.github.stream29.kodex.env.protocol.validateBackendEndpoint
 import io.github.stream29.kodex.identity.ResourceScope
-import io.github.stream29.kodex.identity.validUserId
+import io.github.stream29.kodex.rpc.models.CliPasswordLoginRequest
+import io.github.stream29.kodex.rpc.models.parseLoginIdentity
 import io.github.stream29.kodex.utils.ktorclientext.useOwned
 import io.ktor.client.HttpClient
 import io.ktor.client.plugins.HttpTimeout
 import io.ktor.client.plugins.expectSuccess
 import io.ktor.client.request.accept
+import io.ktor.client.request.header
 import io.ktor.client.request.preparePost
 import io.ktor.client.request.setBody
 import io.ktor.client.statement.bodyAsChannel
@@ -56,24 +60,26 @@ private class CloudLoginTransportFailure(
 public actual suspend fun requestCloudDeviceLogin(
     backendUrl: String,
     target: CloudDeviceLoginTarget,
+    protocolVersion: String,
     allowInsecureLoopback: Boolean,
 ): CloudDeviceLoginChallenge {
     val endpoint = validateBackendEndpoint(backendUrl, allowInsecureLoopback, stripAgentConnectSuffix = true).httpBaseUrl
-    return withCloudAuthHttp { CloudDeviceLoginTransport(endpoint, it).start(target) }
+    return withCloudAuthHttp { CloudDeviceLoginTransport(endpoint, it, protocolVersion).start(target) }
 }
 
 public actual suspend fun awaitCloudDeviceLogin(challenge: CloudDeviceLoginChallenge): String =
-    withCloudAuthHttp { CloudDeviceLoginTransport(challenge.backendUrl, it).awaitApproval(challenge) }
+    withCloudAuthHttp { CloudDeviceLoginTransport(challenge.backendUrl, it, challenge.protocolVersion).awaitApproval(challenge) }
 
 public actual suspend fun loginCloudDeviceWithPassword(
     backendUrl: String,
-    userId: String,
+    login: String,
     password: String,
     target: CloudDeviceLoginTarget,
+    protocolVersion: String,
     allowInsecureLoopback: Boolean,
 ): String {
     val endpoint = validateBackendEndpoint(backendUrl, allowInsecureLoopback, stripAgentConnectSuffix = true).httpBaseUrl
-    return withCloudAuthHttp { CloudDeviceLoginTransport(endpoint, it).password(userId, password, target) }
+    return withCloudAuthHttp { CloudDeviceLoginTransport(endpoint, it, protocolVersion).password(login, password, target) }
 }
 
 internal suspend fun <T> withCloudAuthHttp(
@@ -91,13 +97,39 @@ internal suspend fun <T> withCloudAuthHttp(
     }.useOwned(block)
 }
 
+private fun validateCloudAuthProtocolVersion(protocolVersion: String): String {
+    require(protocolVersion.isNotBlank() && protocolVersion.none { it <= ' ' || it == '\u007f' }) {
+        "Protocol version must be non-blank and must not contain whitespace or control characters."
+    }
+    return protocolVersion
+}
+
+private fun protocolUpgradeRequired(
+    endpoint: String,
+    operation: String,
+    status: Int,
+    protocolVersion: String,
+    requestId: String?,
+    secrets: List<String>,
+): BackendPreflightProtocolMismatch {
+    val correlation = requestId
+        ?.takeIf { it.isNotBlank() && it.length <= 128 && it.none(Char::isISOControl) }
+        ?.let { "; requestId=$it" }
+        .orEmpty()
+    val message = "$operation at $endpoint (HTTP $status$correlation): " +
+        "Backend does not accept protocol $protocolVersion. Update Kodex to match this backend and try again."
+    return BackendPreflightProtocolMismatch(message.redactClientAgentCredentials(secrets))
+}
+
 internal suspend fun <T : Any> HttpClient.postCloudAuthJson(
     endpoint: String,
     operation: String,
+    protocolVersion: String,
     serializer: SerializationStrategy<T>,
     payload: T,
     secrets: List<String> = emptyList(),
 ): CloudAuthReply {
+    val validatedProtocol = validateCloudAuthProtocolVersion(protocolVersion)
     val encodedBody = CloudAuthJson.encodeToString(serializer, payload)
     var status: Int? = null
     var readingTransport = true
@@ -106,9 +138,22 @@ internal suspend fun <T : Any> HttpClient.postCloudAuthJson(
             expectSuccess = false
             accept(ContentType.Application.Json)
             contentType(ContentType.Application.Json)
+            header(BusinessProtocolHeader, validatedProtocol)
             setBody(encodedBody)
         }.execute { response ->
-            status = response.status.value
+            val statusCode = response.status.value
+            status = statusCode
+            // Convert HTTP 426 before reading the body, decoding errors, or retrying polls.
+            if (statusCode == 426) {
+                throw protocolUpgradeRequired(
+                    endpoint = endpoint,
+                    operation = operation,
+                    status = statusCode,
+                    protocolVersion = validatedProtocol,
+                    requestId = response.headers["X-Request-Id"],
+                    secrets = secrets,
+                )
+            }
             val channel = response.bodyAsChannel()
             val bytes = try {
                 channel.readBuffer(CloudAuthResponseLimit + 1).readByteArray()
@@ -122,7 +167,7 @@ internal suspend fun <T : Any> HttpClient.postCloudAuthJson(
             CloudAuthReply(
                 endpoint = endpoint,
                 operation = operation,
-                status = response.status.value,
+                status = statusCode,
                 retryAfter = response.headers[HttpHeaders.RetryAfter]?.toIntOrNull(),
                 body = bytes.decodeToString(throwOnInvalidSequence = true),
                 secrets = secrets,
@@ -130,6 +175,8 @@ internal suspend fun <T : Any> HttpClient.postCloudAuthJson(
         }
     } catch (cancelled: CancellationException) {
         throw cancelled
+    } catch (upgrade: BackendPreflightProtocolMismatch) {
+        throw upgrade
     } catch (failure: Exception) {
         val stage = if (status == null) "request failed" else "could not read response (HTTP $status)"
         val diagnostic = failure.safeClientAgentCause(secrets, authTransport = true)
@@ -144,6 +191,7 @@ internal suspend fun <T : Any> HttpClient.postCloudAuthJson(
 internal class CloudDeviceLoginTransport(
     private val backendUrl: String,
     private val http: HttpClient,
+    private val protocolVersion: String,
     private val sleep: suspend (Duration) -> Unit = { delay(it) },
 ) {
     suspend fun start(target: CloudDeviceLoginTarget): CloudDeviceLoginChallenge {
@@ -171,7 +219,7 @@ internal class CloudDeviceLoginTransport(
             reply.fail("Device approval URL does not match this backend. Connect using its public backend URL.")
         }
         return CloudDeviceLoginChallenge(
-            grant.userCode, expectedUri, backendUrl, validated, grant.deviceCode, grant.intervalSeconds, started,
+            grant.userCode, expectedUri, backendUrl, protocolVersion, validated, grant.deviceCode, grant.intervalSeconds, started,
         )
     }
 
@@ -242,13 +290,21 @@ internal class CloudDeviceLoginTransport(
         }
     }
 
-    suspend fun password(userId: String, password: String, target: CloudDeviceLoginTarget): String {
+    suspend fun password(login: String, password: String, target: CloudDeviceLoginTarget): String {
         val validated = target.validated()
-        require(validUserId(userId)) { "Enter a valid user ID." }
+        val parsedLogin = parseLoginIdentity(login)
+            ?: throw IllegalArgumentException("Enter a valid username or email address.")
         require(password.isNotEmpty() && password.length <= 1024) { "Enter your password." }
         val reply = post(
             "cli/login/password",
-            LoginPasswordRequest(userId, password, validated.wireRole, validated.label, validated.environmentId, validated.scope),
+            CliPasswordLoginRequest(
+                login = parsedLogin.value,
+                password = password,
+                role = validated.wireRole,
+                label = validated.label,
+                environmentId = validated.environmentId,
+                scope = validated.scope,
+            ),
             listOf(password),
         )
         if (reply.status != 201) reply.rejectLogin()
@@ -262,6 +318,7 @@ internal class CloudDeviceLoginTransport(
     ): CloudAuthReply = http.postCloudAuthJson(
         endpoint = "$backendUrl/api/v1/auth/$path",
         operation = "Login",
+        protocolVersion = protocolVersion,
         serializer = serializer<T>(),
         payload = payload,
         secrets = secrets,
@@ -357,7 +414,7 @@ private fun CloudAuthReply.rejectLogin(
     reason: String? = null,
 ): Nothing = reject(
     summary = reason ?: when (status) {
-        401 -> "The user ID or password was not accepted."
+        401 -> "The username, email or password was not accepted."
         403 -> "The backend refused access to the login service."
         422 -> "Invalid login target. To register a new environment, use browser approval."
         429 -> "Too many login attempts. Try again later."
@@ -373,16 +430,6 @@ private class LoginStartRequest(
     @SerialName("environment_id") val environmentId: String?,
     val hostname: String?,
     @SerialName("os_platform") val osPlatform: OsPlatform?,
-    val scope: ResourceScope?,
-)
-
-@Serializable
-private class LoginPasswordRequest(
-    @SerialName("user_id") val userId: String,
-    val password: String,
-    val role: String,
-    val label: String,
-    @SerialName("environment_id") val environmentId: String?,
     val scope: ResourceScope?,
 )
 

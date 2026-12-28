@@ -11,9 +11,9 @@ import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 
 val agentAccessModelTest by testSuite {
-    val self = UserContext(UserId("a"), TenantId("one"), TenantRole.Member)
-    val peer = self.copy(userId = UserId("b"))
-    val foreign = TenantId("two")
+    val self = UserContext(UserId("00000000-0000-4000-8000-000000000001"), TenantId("00000000-0000-4000-8000-000000000011"), TenantRole.Member)
+    val peer = self.copy(userId = UserId("00000000-0000-4000-8000-000000000002"))
+    val foreign = TenantId("00000000-0000-4000-8000-000000000012")
     val owners = listOf(self, peer, self.copy(tenantId = foreign), peer.copy(tenantId = foreign))
     val members = mapOf(None to emptySet<UserContext>(), Self to setOf(self), Tenant to setOf(self, peer))
 

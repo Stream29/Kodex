@@ -32,6 +32,7 @@ import io.github.stream29.kodex.environment.host.EnvironmentHubConfig
 import io.github.stream29.kodex.environment.host.InjectedEnvironment
 import io.github.stream29.kodex.environment.host.OnEnvironmentRevoked
 import io.github.stream29.kodex.environment.host.RemoteExecutionResult
+import io.github.stream29.kodex.environment.host.TerminalOutputPullResult
 import io.github.stream29.kodex.environment.host.TerminalOutputPullWireResult
 import io.github.stream29.kodex.environment.host.pullTerminalOutput
 import io.github.stream29.kodex.env.protocol.DecodedTerminalOutputChunk
@@ -127,21 +128,35 @@ public class EnvironmentConnectionHub internal constructor(
     }
 
     internal val terminalOutputPullPort: TerminalOutputPullPort? = if (enableTerminalOutputPull) {
-        TerminalOutputPullPort { environmentId, ref, dispatchTicket, offset, limit, observedTotal ->
-            when (val pulled = channel.pullTerminalOutput(environmentId, ref, dispatchTicket, offset, limit, observedTotal)) {
-                TerminalOutputPullWireResult.Busy -> TerminalOutputPullOutcome.Busy
-                TerminalOutputPullWireResult.InvalidCursor -> TerminalOutputPullOutcome.InvalidCursor
-                TerminalOutputPullWireResult.Unavailable -> TerminalOutputPullOutcome.Unavailable
-                is TerminalOutputPullWireResult.Succeeded -> when (val decoded = decodeTerminalOutputChunk(pulled.chunk)) {
-                    is DecodedTerminalOutputChunk.Chunk -> TerminalOutputPullOutcome.Chunk(
-                        slice = decoded.slice,
-                        sealed = decoded.sealed,
-                        sealIncomplete = decoded.sealIncomplete,
-                    )
-                    DecodedTerminalOutputChunk.NotRetained -> TerminalOutputPullOutcome.NotRetained
-                    is DecodedTerminalOutputChunk.OffsetOutOfRange -> TerminalOutputPullOutcome.OffsetOutOfRange(decoded.totalByteCount)
-                    is DecodedTerminalOutputChunk.Invalid -> TerminalOutputPullOutcome.Unavailable
+        TerminalOutputPullPort { environmentId, ref, dispatchTicket, offset, limit, observedTotal, deadline ->
+            // Null is a non-retryable host abort (missing owner/relay, lost owner, or expired budget);
+            // wire Unavailable marks a retryable host failure (transport error or generation switch with live owner).
+            val pulled = channel.pullTerminalOutput(environmentId, ref, dispatchTicket, offset, limit, observedTotal, deadline)
+                ?: return@TerminalOutputPullPort TerminalOutputPullOutcome.Unavailable
+            val generation: ConnectionGeneration
+            val decoded = when (pulled) {
+                TerminalOutputPullWireResult.Busy -> return@TerminalOutputPullPort TerminalOutputPullOutcome.Busy
+                TerminalOutputPullWireResult.InvalidCursor -> return@TerminalOutputPullPort TerminalOutputPullOutcome.InvalidCursor
+                TerminalOutputPullWireResult.Unavailable -> return@TerminalOutputPullPort TerminalOutputPullOutcome.RetryableUnavailable
+                is TerminalOutputPullResult.Decoded -> {
+                    generation = pulled.generation
+                    pulled.value
                 }
+                is TerminalOutputPullResult.Succeeded -> {
+                    generation = pulled.generation
+                    decodeTerminalOutputChunk(pulled.chunk)
+                }
+            }
+            when (decoded) {
+                is DecodedTerminalOutputChunk.Chunk -> TerminalOutputPullOutcome.Chunk(
+                    slice = decoded.slice,
+                    sealed = decoded.sealed,
+                    sealIncomplete = decoded.sealIncomplete,
+                    generation = generation,
+                )
+                DecodedTerminalOutputChunk.NotRetained -> TerminalOutputPullOutcome.NotRetained
+                is DecodedTerminalOutputChunk.OffsetOutOfRange -> TerminalOutputPullOutcome.OffsetOutOfRange(decoded.totalByteCount)
+                is DecodedTerminalOutputChunk.Invalid -> TerminalOutputPullOutcome.Unavailable
             }
         }
     } else {

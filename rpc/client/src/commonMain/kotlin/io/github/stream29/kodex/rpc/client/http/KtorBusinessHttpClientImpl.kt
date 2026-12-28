@@ -6,6 +6,7 @@ import io.github.stream29.kodex.backend.http.BusinessJsonContentType
 import io.github.stream29.kodex.backend.http.BusinessProtocolHeader
 import io.github.stream29.kodex.env.protocol.validateBackendEndpoint
 import io.github.stream29.kodex.rpc.contract.http.AuthBusiness
+import io.github.stream29.kodex.rpc.contract.http.AuthRoutes
 import io.github.stream29.kodex.rpc.contract.http.BusinessHttpMethod
 import io.github.stream29.kodex.rpc.contract.http.SubjectHeader
 import io.ktor.client.HttpClient
@@ -66,7 +67,7 @@ private suspend fun <R> withKtorClient(
     allowInsecureLoopback: Boolean,
     block: suspend CoroutineScope.(BusinessHttpClient) -> R,
 ): R = coroutineScope {
-    val endpoint = validateBackendEndpoint(baseUrl, allowInsecureLoopback = allowInsecureLoopback).httpBaseUrl
+    val endpoint = validateBackendEndpoint(baseUrl, allowInsecureLoopback = allowInsecureLoopback)
     val newClient = {
         createClient {
             followRedirects = false
@@ -76,7 +77,13 @@ private suspend fun <R> withKtorClient(
         }
     }
     newClient().useOwnedHttpClient { shared ->
-        val transport = KtorBusinessTransport(endpoint, token, shared, newClient)
+        val transport = KtorBusinessTransport(
+            endpoint.httpBaseUrl,
+            token,
+            endpoint.origin.takeIf { token == null },
+            shared,
+            newClient,
+        )
         coroutineScope { block(businessHttpClient(protocolVersion, transport)) }
     }
 }
@@ -126,9 +133,16 @@ private suspend fun closeOwnedHttpClient(client: HttpClient) {
     }
 }
 
+private val InvitationOriginTargets: Set<String> = setOf(
+    AuthRoutes.lookupTenantInvitation.pathTemplate,
+    AuthRoutes.sendInvitationEmailCode.pathTemplate,
+    AuthRoutes.acceptTenantInvitation.pathTemplate,
+)
+
 private class KtorBusinessTransport(
     private val baseUrl: String,
     private val token: String?,
+    private val anonymousOrigin: String?,
     private val shared: HttpClient,
     private val newClient: () -> HttpClient,
 ) : BusinessHttpTransport {
@@ -148,6 +162,9 @@ private class KtorBusinessTransport(
                     }
                     header(HttpHeaders.Accept, request.accept)
                     if (token != null) header(HttpHeaders.Authorization, "Bearer $token")
+                    if (anonymousOrigin != null && request.method == BusinessHttpMethod.POST && request.target in InvitationOriginTargets) {
+                        header(HttpHeaders.Origin, anonymousOrigin)
+                    }
                     header(HttpHeaders.XRequestId, request.requestId)
                     header(BusinessProtocolHeader, request.protocol)
                     request.commandNonce?.let { header(BusinessCommandNonceHeader, it) }

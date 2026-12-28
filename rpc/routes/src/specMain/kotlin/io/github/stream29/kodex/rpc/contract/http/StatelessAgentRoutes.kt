@@ -11,6 +11,8 @@ import io.github.stream29.kodex.backend.http.BusinessErrorCode.*
 import io.github.stream29.kodex.rpc.models.AgentControlStopRequest
 import io.github.stream29.kodex.rpc.models.StreamingContentFrame
 import io.github.stream29.kodex.rpc.models.StreamingCursor
+import io.github.stream29.kodex.rpc.models.SwitchResult
+import io.github.stream29.kodex.rpc.models.SwitchResultQuery
 import io.github.stream29.kodex.rpc.models.TurnControlAccepted
 import io.github.stream29.kodex.rpc.models.TurnControlRequests
 import kotlinx.serialization.KSerializer
@@ -44,7 +46,7 @@ public object StatelessAgentRoutes {
         agent("A57", AgentBusiness::submit, "/messages", BusinessScope.AgentInvocation, CONTROL_PAYLOAD_CONFLICT)
             .accept(agentUrl, TurnControlRequests.Submit.serializer(), BusinessBudget.WX)
 
-    /** Returns the entry persisted under the supplied epoch, not a command acceptance. */
+    /** Returns the entry persisted under the supplied revert clock, not a command acceptance. */
     public val submitAskUserAnswer: BusinessHttpRoute<BusinessParameters.Ask, BusinessRequests.SubmitAnswer, AskUserEntry> =
         agent(
             "A58",
@@ -58,8 +60,8 @@ public object StatelessAgentRoutes {
             GENERATION_EXHAUSTED,
         ).post(askUrl, BusinessRequests.SubmitAnswer.serializer(), AskUserEntry.serializer(), BusinessBudget.WX)
 
-    public val resume: BusinessHttpRoute<BusinessParameters.Agent, TurnControlRequests.AtEpoch, TurnControlAccepted> =
-        turnControl("A59", AgentBusiness::resume, "/turn/resume").accept(agentUrl, TurnControlRequests.AtEpoch.serializer())
+    public val resume: BusinessHttpRoute<BusinessParameters.Agent, TurnControlRequests.AtRevertClock, TurnControlAccepted> =
+        turnControl("A59", AgentBusiness::resume, "/turn/resume").accept(agentUrl, TurnControlRequests.AtRevertClock.serializer())
 
     public val compact: BusinessHttpRoute<BusinessParameters.Agent, TurnControlRequests.Compact, TurnControlAccepted> =
         turnControl("A60", AgentBusiness::compact, "/turn/compact").accept(agentUrl, TurnControlRequests.Compact.serializer())
@@ -67,6 +69,17 @@ public object StatelessAgentRoutes {
     public val switchLlm: BusinessHttpRoute<BusinessParameters.Agent, TurnControlRequests.SwitchLlm, TurnControlAccepted> =
         agent("A61", AgentBusiness::switchLlm, "/execution/reconfigure", BusinessScope.AgentConfiguration, CONTROL_PAYLOAD_CONFLICT)
             .accept(agentUrl, TurnControlRequests.SwitchLlm.serializer(), BusinessBudget.WX)
+
+    /** Read-only outcome lookup for a [switchLlm] command; never dispatches or retries control. */
+    public val switchResult: BusinessHttpRoute<BusinessParameters.Agent, SwitchResultQuery, SwitchResult> =
+        agent("A70", AgentBusiness::switchResult, "/execution/reconfigure/result", BusinessScope.AgentConfiguration, REVERT_CLOCK_MISMATCH)
+            .post(
+                agentUrl,
+                SwitchResultQuery.serializer(),
+                SwitchResult.serializer(),
+                BusinessBudget.Q,
+                recovery = BusinessRecovery.RetrySameQuery,
+            )
 
     public val revertTo: BusinessHttpRoute<BusinessParameters.Agent, TurnControlRequests.RevertTo, TurnControlAccepted> =
         turnControl("A62", AgentBusiness::revertTo, "/history/revert").accept(agentUrl, TurnControlRequests.RevertTo.serializer())
@@ -80,7 +93,7 @@ public object StatelessAgentRoutes {
             .post(agentUrl, AgentControlStopRequest.serializer(), StopResult.serializer(), BusinessBudget.W)
 
     public val routes: List<BusinessHttpRoute<*, *, *>> =
-        listOf(submitAskUserAnswer, stop) + subscriptions + controls
+        listOf(submitAskUserAnswer, switchResult, stop) + subscriptions + controls
 }
 
 private fun agent(

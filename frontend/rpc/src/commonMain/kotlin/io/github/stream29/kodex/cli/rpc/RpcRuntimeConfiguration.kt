@@ -1,10 +1,10 @@
 package io.github.stream29.kodex.cli.rpc
 
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Recorded
 import io.github.stream29.kodex.app.runtimeconfiguration.*
 import io.github.stream29.kodex.app.settings.contract.ExecutionUnavailableReason
-import io.github.stream29.kodex.openai.*
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.*
 
@@ -16,24 +16,30 @@ internal fun createBoundRuntimeConfigurationViewModel(
     fun project(pendingEnvironmentId: String? = target.pendingWorkspace.value?.environmentId): RuntimeRunnerConfiguration {
         if (pendingEnvironmentId != null) return RuntimeRunnerConfiguration.Unselected(pendingEnvironmentId)
         val settings = target.settings.value
-        return when (val provider = settings.runner.providerConfig) {
-            is AgentProviderConfig.Responses -> RuntimeRunnerConfiguration.Responses(
-                provider.providerId, provider.model, provider.reasoningEffort, provider.serviceTier,
-                target.executionUnavailable.value as? ExecutionUnavailableReason.ProviderUnavailable,
+        return when (val runner = settings.runner) {
+            is AgentRunnerSettings.Responses -> when (val recorded = runner.providerConfig) {
+                is Recorded.Current -> RuntimeRunnerConfiguration.Responses(
+                    config = recorded.value,
+                    unavailableReason = target.executionUnavailable.value as? ExecutionUnavailableReason.ProviderUnavailable,
+                )
+                is Recorded.Legacy -> RuntimeRunnerConfiguration.LegacyResponses(
+                    legacy = recorded.value,
+                    unavailableReason = (target.executionUnavailable.value as? ExecutionUnavailableReason.ProviderUnavailable)
+                        ?: ExecutionUnavailableReason.ProviderUnavailable(recorded.value.providerId),
+                )
+            }
+            is AgentRunnerSettings.Gemini -> RuntimeRunnerConfiguration.Gemini(
+                config = runner.providerConfig.value,
+                unavailableReason = target.executionUnavailable.value as? ExecutionUnavailableReason.ProviderUnavailable,
             )
-            is AgentProviderConfig.Gemini -> RuntimeRunnerConfiguration.Gemini(
-                provider.providerId, provider.model, provider.reasoningEffort,
-                target.executionUnavailable.value as? ExecutionUnavailableReason.ProviderUnavailable,
-            )
-            is AgentProviderConfig.Acp -> {
-                val acpRunner = settings.runner as AgentRunnerSettings.Acp
-                val client = target.onlineAcpClients.value.firstOrNull { it.id == provider.clientConfigId }
+            is AgentRunnerSettings.Acp -> {
+                val config = runner.providerConfig.value
+                val client = target.onlineAcpClients.value.firstOrNull { it.id == config.clientConfigId }
                 RuntimeRunnerConfiguration.Acp(
-                    clientConfigId = provider.clientConfigId,
+                    config = config,
                     clientName = client?.name,
-                    configOverrides = provider.configOverrides,
-                    lastKnownConfigOptions = acpRunner.lastKnownConfigOptions,
-                    frozenDefaultModel = acpRunner.frozenDefaultModel,
+                    lastKnownConfigOptions = runner.lastKnownConfigOptions,
+                    frozenDefaultModel = runner.frozenDefaultModel,
                     unavailableReason = target.executionUnavailable.value as? ExecutionUnavailableReason.AcpClientUnavailable,
                     online = client?.online ?: (target.acpClients.value == null),
                 )
@@ -58,36 +64,11 @@ internal fun createBoundRuntimeConfigurationViewModel(
             override val acpClients = target.onlineAcpClients
             override val canApplyAndResume: Boolean get() = true
 
-            override suspend fun updateModelConfiguration(
-                providerId: String?,
-                model: OpenAiModelId,
-                effort: ReasoningEffort,
-                tier: ServiceTier,
+            override suspend fun select(
+                config: LlmConfig,
                 resume: Boolean,
             ): RuntimeConfigurationResult =
-                target.tryUpdateRuntimeModelConfiguration(providerId, model, effort, tier, resume)
-
-            override suspend fun selectAcpConfiguration(
-                clientConfigId: String,
-                configOverrides: Map<String, String>,
-                resume: Boolean,
-            ): RuntimeConfigurationResult =
-                target.selectAcpConfiguration(clientConfigId, configOverrides, resume)
-
-            override suspend fun selectGeminiConfiguration(
-                providerId: String,
-                model: OpenAiModelId,
-                reasoningEffort: ReasoningEffort?,
-                resume: Boolean,
-            ): RuntimeConfigurationResult =
-                target.selectGeminiConfiguration(providerId, model, reasoningEffort, resume)
-
-            override suspend fun applyAcpConfigOption(
-                configId: String,
-                value: String,
-                resume: Boolean,
-            ): RuntimeConfigurationResult =
-                target.applyAcpConfigOption(configId, value, resume)
+                target.selectExecution(config, resume)
         },
         ownerScope,
         reportFailure,

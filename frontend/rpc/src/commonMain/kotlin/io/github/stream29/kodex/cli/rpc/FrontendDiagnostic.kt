@@ -5,7 +5,6 @@ import io.github.stream29.kodex.backend.http.BusinessCallFailure
 import io.github.stream29.kodex.backend.http.BusinessFailureKey
 import io.github.stream29.kodex.backend.http.formatBusinessCallFailureMessage
 import io.github.stream29.kodex.utils.rpcexception.AgentNotFound
-import io.github.stream29.kodex.utils.rpcexception.CacheNonceMismatch
 import io.github.stream29.kodex.utils.rpcexception.SessionNotFound
 
 internal fun Throwable.findBusinessCall(): BusinessCallException? {
@@ -37,7 +36,7 @@ internal fun Throwable.operationDiagnostic(archiveAndClose: Boolean): OperationD
     var key: Any? = null
     val detail = renderDiagnostic { rpc ->
         val known = this === rpc || (cause === rpc &&
-            (this is AgentNotFound || this is CacheNonceMismatch || this is SessionNotFound))
+            (this is AgentNotFound || this is SessionNotFound))
         val value = rpc.comparisonKey
         key = if (known && key == null && value != null &&
             suppressedExceptions.isEmpty() && rpc.suppressedExceptions.isEmpty()

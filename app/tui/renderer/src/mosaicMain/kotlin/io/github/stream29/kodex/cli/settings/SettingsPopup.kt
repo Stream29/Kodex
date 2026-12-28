@@ -2,6 +2,8 @@ package io.github.stream29.kodex.cli.settings
 
 import androidx.compose.runtime.*
 import com.jakewharton.mosaic.LocalTerminalState
+import com.jakewharton.mosaic.focus.FocusRequester
+import com.jakewharton.mosaic.focus.focusRequester
 import com.jakewharton.mosaic.layout.*
 import com.jakewharton.mosaic.modifier.Modifier
 import com.jakewharton.mosaic.ui.*
@@ -12,7 +14,12 @@ import io.github.stream29.kodex.app.environmentsettings.EnvironmentSettingsDialo
 import io.github.stream29.kodex.app.mcpsettings.McpEditorDraft
 import io.github.stream29.kodex.app.mcpsettings.McpManualAuthorization
 import io.github.stream29.kodex.app.mcpsettings.McpSettingsDialog
+import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeMenuEntry
+import io.github.stream29.kodex.app.runtimeconfiguration.singleLineMenuText
 import io.github.stream29.kodex.app.settings.contract.*
+import io.github.stream29.kodex.app.tui.renderer.runtimeconfiguration.RuntimeNodes
+import io.github.stream29.kodex.app.tui.renderer.workingdirectory.WorkingDirectoryPopup
+import io.github.stream29.kodex.app.workingdirectory.contract.WorkingDirectoryViewModel
 import io.github.stream29.kodex.frontend.component.widgets.ui.UiAction
 import io.github.stream29.kodex.frontend.component.widgets.ui.UiActionRole
 import io.github.stream29.kodex.frontend.component.widgets.ui.UiChoiceOption
@@ -65,6 +72,8 @@ private class MosaicSettingsRoot(
 ) : SettingsRootRenderer, SettingsChrome {
     override val chrome: SettingsChrome get() = this
     private val preferences = MosaicSettingsRenderer()
+    private val cascadeMenus = mutableStateMapOf<String, CascadeBinding>()
+    private val workspaceMenus = mutableStateMapOf<String, WorkspaceMenuBinding>()
     override val fields = SettingsPageFields(
         preferences = preferences,
         providers = providers.renderer,
@@ -74,12 +83,18 @@ private class MosaicSettingsRoot(
     private val accessFields = MosaicSettingsRenderer()
     override val access: AccessSettingsRenderer = MosaicAccessSettingsRenderer(accessFields)
 
+    private fun dismissCascades() {
+        cascadeMenus.values.forEach { it.dropdown.dismiss() }
+        workspaceMenus.values.forEach { it.dropdown.dismiss() }
+    }
+
     @Composable
     override fun PreparePage(page: SettingsNavState) {
         LaunchedEffect(page) {
             preferences.dismissAll()
             providers.dismissAll()
             accessFields.dismissAll()
+            dismissCascades()
         }
     }
 
@@ -193,10 +208,14 @@ private class MosaicSettingsRoot(
     }
 
     @Composable
-    override fun IdentityHero(scope: SettingsScope, name: String, id: String, badge: String, actions: @Composable () -> Unit) {
+    override fun IdentityHero(
+        scope: SettingsScope, name: String, details: List<String>, badge: String, actions: @Composable () -> Unit,
+    ) {
         preferences.SectionHeader(name, actions)
         UiText(badge, UiTextRole.Supporting)
-        access.CopyableText(id, "Copy ${scope.name.lowercase()} ID")
+        details.filter(String::isNotBlank).forEach { detail ->
+            UiText(detail, UiTextRole.Supporting)
+        }
     }
 
     @Composable
@@ -218,10 +237,191 @@ private class MosaicSettingsRoot(
     }
 
     @Composable
-    override fun DirectoryList(paths: List<String>, rejected: List<String>, actions: @Composable (String) -> Unit) {
-        for (path in paths) key(path) {
-            UiProse(if (path in rejected) "Rejected: $path" else path)
-            actions(path)
+    override fun SharedCascade(
+        scope: SettingsScope,
+        field: SharedPreferenceCascadeField,
+        entries: List<RuntimeMenuEntry>,
+        enabled: Boolean,
+        onReset: () -> Unit,
+    ) {
+        val personal = scope == SettingsScope.User
+        key(field.key) {
+            val host = currentTuiPopupHostInteractionState()
+            val openTracker = remember { CascadeOpenTracker() }
+            val dropdown = rememberTuiDropdownState {
+                openTracker.baseOverlays = host?.activeInteractiveOverlays ?: 0
+                openTracker.restoreOnClose = true
+            }
+            val canOpen = enabled && entries.isNotEmpty()
+            val projection = rememberUpdatedState(CascadeProjection(entries, enabled))
+            val binding = remember(dropdown) { CascadeBinding(dropdown, projection) }
+            val focusRequester = remember(dropdown) { FocusRequester() }
+            DisposableEffect(field.key, binding) {
+                cascadeMenus[field.key] = binding
+                onDispose {
+                    openTracker.restoreOnClose = false
+                    dropdown.dismiss()
+                    if (cascadeMenus[field.key] === binding) cascadeMenus.remove(field.key)
+                }
+            }
+            LaunchedEffect(canOpen) {
+                if (!canOpen) {
+                    openTracker.restoreOnClose = false
+                    dropdown.dismiss()
+                }
+            }
+            LaunchedEffect(dropdown.expanded) {
+                if (dropdown.expanded) {
+                    openTracker.wasExpanded = true
+                } else if (openTracker.wasExpanded) {
+                    val shouldRestore = openTracker.restoreOnClose
+                    openTracker.wasExpanded = false
+                    openTracker.restoreOnClose = false
+                    if (shouldRestore) {
+                        withFrameNanos { }
+                        if (
+                            !dropdown.expanded &&
+                            projection.value.enabled &&
+                            projection.value.entries.isNotEmpty() &&
+                            (host == null || host.activeInteractiveOverlays == openTracker.baseOverlays)
+                        ) {
+                            focusRequester.requestFocus()
+                        }
+                    }
+                }
+            }
+            val colors = TuiTheme.colorScheme
+            val supportingText = buildList {
+                if (personal && field.isOverridden) add("User override")
+                if (field.isLegacy) add("Legacy value")
+                if (field.warning) add("Unavailable")
+            }.joinToString(", ").ifEmpty { null }
+            val triggerModifier = Modifier
+                .focusRequester(focusRequester)
+                .then(
+                    if (field.warning) {
+                        Modifier.background(if (canOpen) colors.error else colors.surfaceContainerHighest)
+                    } else {
+                        Modifier
+                    },
+                )
+            val triggerColor = if (field.warning && canOpen) colors.onError else SettingsForeground
+            SettingsItem(field.label, supportingText, enabled = enabled) {
+                TuiDropdownTrigger(
+                    dropdownState = dropdown,
+                    label = field.triggerLabel.singleLineMenuText(),
+                    modifier = triggerModifier,
+                    color = triggerColor,
+                    interactionStyle = TuiInteractionStyle.PreserveColors,
+                    enabled = canOpen,
+                )
+            }
+            if (personal && field.canReset) Action(
+                "Reset ${field.label}", SettingsActionPresentation.Icon.Reset, UiActionRole.Normal, enabled,
+            ) { onReset() }
+        }
+    }
+
+    @Composable
+    override fun SharedWorkspace(
+        scope: SettingsScope,
+        field: SharedPreferenceWorkspaceField,
+        enabled: Boolean,
+        canBrowse: Boolean,
+        onSelectDefault: () -> Unit,
+        onSelectUnset: () -> Unit,
+        onBrowse: () -> Unit,
+        onReset: () -> Unit,
+    ) {
+        val personal = scope == SettingsScope.User
+        key(field.key) {
+            val host = currentTuiPopupHostInteractionState()
+            val openTracker = remember { CascadeOpenTracker() }
+            val dropdown = rememberTuiDropdownState {
+                openTracker.baseOverlays = host?.activeInteractiveOverlays ?: 0
+                openTracker.restoreOnClose = true
+            }
+            val projection = rememberUpdatedState(
+                WorkspaceMenuProjection(field, enabled, canBrowse, onSelectDefault, onSelectUnset, onBrowse),
+            )
+            val binding = remember(dropdown) { WorkspaceMenuBinding(dropdown, projection) }
+            val focusRequester = remember(dropdown) { FocusRequester() }
+            DisposableEffect(field.key, binding) {
+                workspaceMenus[field.key] = binding
+                onDispose {
+                    openTracker.restoreOnClose = false
+                    dropdown.dismiss()
+                    if (workspaceMenus[field.key] === binding) workspaceMenus.remove(field.key)
+                }
+            }
+            LaunchedEffect(enabled) {
+                if (!enabled) {
+                    openTracker.restoreOnClose = false
+                    dropdown.dismiss()
+                }
+            }
+            LaunchedEffect(dropdown.expanded) {
+                if (dropdown.expanded) {
+                    openTracker.wasExpanded = true
+                } else if (openTracker.wasExpanded) {
+                    val shouldRestore = openTracker.restoreOnClose
+                    openTracker.wasExpanded = false
+                    openTracker.restoreOnClose = false
+                    if (shouldRestore) {
+                        withFrameNanos { }
+                        if (
+                            !dropdown.expanded &&
+                            projection.value.enabled &&
+                            (host == null || host.activeInteractiveOverlays == openTracker.baseOverlays)
+                        ) {
+                            focusRequester.requestFocus()
+                        }
+                    }
+                }
+            }
+            val colors = TuiTheme.colorScheme
+            val supportingText = buildList {
+                if (personal && field.isOverridden) add("User override")
+                field.source?.let { source ->
+                    add(if (field.isOverridden) "$source resource" else "Inherited from $source")
+                }
+                field.statusLabel?.let(::add)
+            }.joinToString(", ").ifEmpty { null }
+            val triggerModifier = Modifier
+                .focusRequester(focusRequester)
+                .then(
+                    if (field.warning) {
+                        Modifier.background(if (enabled) colors.error else colors.surfaceContainerHighest)
+                    } else {
+                        Modifier
+                    },
+                )
+            val triggerColor = if (field.warning && enabled) colors.onError else SettingsForeground
+            SettingsItem(field.label, supportingText, enabled = enabled) {
+                TuiDropdownTrigger(
+                    dropdownState = dropdown,
+                    label = field.triggerLabel.singleLineMenuText(),
+                    modifier = triggerModifier,
+                    color = triggerColor,
+                    interactionStyle = TuiInteractionStyle.PreserveColors,
+                    enabled = enabled,
+                )
+            }
+            if (personal && field.canReset) Action(
+                "Reset ${field.label}", SettingsActionPresentation.Icon.Reset, UiActionRole.Normal, enabled,
+            ) { onReset() }
+        }
+    }
+
+    @Composable
+    override fun DirectoryList(items: List<SharedDirectoryItem>, actions: @Composable (SharedDirectoryItem) -> Unit) {
+        for (item in items) key(item.value) {
+            val prefix = if (item.rejected) "Rejected: " else ""
+            UiProse("$prefix${item.displayLabel}", if (item.unavailable) UiTextRole.Error else UiTextRole.Body)
+            item.statusLabel?.let { status ->
+                UiText(status, if (item.unavailable) UiTextRole.Error else UiTextRole.Supporting)
+            }
+            actions(item)
         }
     }
 
@@ -244,6 +444,95 @@ private class MosaicSettingsRoot(
             SettingsFieldGroup.Access -> accessFields
         }
         with(renderer) { Menus() }
+        if (group == SettingsFieldGroup.Preferences) {
+            CascadeMenus()
+            WorkspaceMenus()
+        }
+    }
+
+    @Composable
+    private fun BoxScope.WorkspaceMenus() {
+        workspaceMenus.values.forEach { binding ->
+            key(binding) {
+                val projection by binding.projection
+                if (!projection.enabled) {
+                    LaunchedEffect(binding.dropdown, binding.dropdown.expanded) {
+                        if (binding.dropdown.expanded) binding.dropdown.dismiss()
+                    }
+                } else {
+                    val field = projection.field
+                    TuiDropdownMenu(
+                        dropdownState = binding.dropdown,
+                        backgroundColor = PopupMenuBackground,
+                    ) {
+                        TuiPopupMenuItem(
+                            key = "default",
+                            selected = field.isDefaultSelected,
+                            enabled = projection.enabled,
+                            onClick = {
+                                val latest = binding.projection.value
+                                binding.dropdown.dismiss()
+                                if (latest.enabled) latest.onSelectDefault()
+                            },
+                        ) { Text(field.defaultLabel.singleLineMenuText()) }
+                        TuiPopupMenuItem(
+                            key = "unset",
+                            selected = field.isUnsetSelected,
+                            enabled = projection.enabled,
+                            onClick = {
+                                val latest = binding.projection.value
+                                binding.dropdown.dismiss()
+                                if (latest.enabled) latest.onSelectUnset()
+                            },
+                        ) { Text("Unset") }
+                        field.selectedWorkspaceLabel?.let { currentLabel ->
+                            TuiPopupMenuItem(
+                                key = "current",
+                                selected = true,
+                                enabled = false,
+                                onClick = {},
+                            ) { Text(currentLabel.singleLineMenuText()) }
+                        }
+                        TuiPopupMenuItem(
+                            key = "choose",
+                            selected = false,
+                            enabled = projection.canBrowse,
+                            onClick = {
+                                val latest = binding.projection.value
+                                binding.dropdown.dismiss()
+                                if (latest.canBrowse) latest.onBrowse()
+                            },
+                        ) { Text("Choose workspace…") }
+                    }
+                }
+            }
+        }
+    }
+
+    @Composable
+    private fun BoxScope.CascadeMenus() {
+        cascadeMenus.values.forEach { binding ->
+            key(binding) {
+                val projection by binding.projection
+                if (!projection.enabled || projection.entries.isEmpty()) {
+                    LaunchedEffect(binding.dropdown, binding.dropdown.expanded) {
+                        if (binding.dropdown.expanded) binding.dropdown.dismiss()
+                    }
+                } else {
+                    val background = PopupMenuBackground
+                    TuiDropdownMenu(
+                        dropdownState = binding.dropdown,
+                        backgroundColor = background,
+                    ) {
+                        RuntimeNodes(
+                            entries = projection.entries,
+                            background = background,
+                            enabled = projection.enabled,
+                        )
+                    }
+                }
+            }
+        }
     }
 
     @Composable
@@ -266,6 +555,15 @@ private class MosaicSettingsRoot(
         content: @Composable () -> Unit,
     ) = with(box) {
         SettingsModalDialogFrame(title, modalMaximumWidth(kind), onDismiss, footer = footer, content = content)
+    }
+
+    @Composable
+    override fun DirectoryPicker(
+        viewModel: WorkingDirectoryViewModel,
+        onDismissRequest: () -> Unit,
+        onSelected: () -> Unit,
+    ) = with(box) {
+        WorkingDirectoryPopup(viewModel, onDismissRequest, onSelected, baseOverlayCount = 1)
     }
 
     private fun modalMaximumWidth(kind: SettingsModalFrame): Int = when (kind) {
@@ -649,6 +947,23 @@ internal fun SettingsPageViewport(width: Int, scrollState: ScrollState, content:
             )
         }
     }
+}
+
+private class CascadeBinding(val dropdown: TuiDropdownState, val projection: State<CascadeProjection>)
+private data class CascadeProjection(val entries: List<RuntimeMenuEntry>, val enabled: Boolean)
+private class WorkspaceMenuBinding(val dropdown: TuiDropdownState, val projection: State<WorkspaceMenuProjection>)
+private data class WorkspaceMenuProjection(
+    val field: SharedPreferenceWorkspaceField,
+    val enabled: Boolean,
+    val canBrowse: Boolean,
+    val onSelectDefault: () -> Unit,
+    val onSelectUnset: () -> Unit,
+    val onBrowse: () -> Unit,
+)
+private class CascadeOpenTracker {
+    var wasExpanded: Boolean = false
+    var restoreOnClose: Boolean = false
+    var baseOverlays: Int = 0
 }
 
 private const val SettingsMaximumWidth: Int = 132

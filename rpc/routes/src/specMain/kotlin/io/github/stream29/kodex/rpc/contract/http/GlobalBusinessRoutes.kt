@@ -55,6 +55,17 @@ public object GlobalBusinessRoutes {
     public val changeAccessPassword: BusinessHttpRoute<Unit, ChangeAccessPassword, AccessPasswordChangeResult> =
         g("G06", GlobalBusiness::changeAccessPassword, "/access/password/change", Access)
         .post(ChangeAccessPassword.serializer(), AccessPasswordChangeResult.serializer(), W)
+    public val accountEmail: BusinessHttpRoute<Unit, Unit, AccountEmailStatus> =
+        g("G147", GlobalBusiness::accountEmail, "/access/email", Access)
+            .get(AccountEmailStatus.serializer(), Q)
+    public val sendAccountEmailCode: BusinessHttpRoute<Unit, AccountEmailCodeRequest, EmailCodeResult> =
+        g("G148", GlobalBusiness::sendAccountEmailCode, "/access/email/code", Access,
+            EMAIL_VERIFICATION_DISABLED)
+            .post(AccountEmailCodeRequest.serializer(), EmailCodeResult.serializer(), W)
+    public val confirmAccountEmail: BusinessHttpRoute<Unit, ConfirmEmailRequest, EmailConfirmation> =
+        g("G149", GlobalBusiness::confirmAccountEmail, "/access/email/confirm", Access,
+            EMAIL_VERIFICATION_DISABLED)
+            .post(ConfirmEmailRequest.serializer(), EmailConfirmation.serializer(), W)
     public val logoutAllBrowserSessions: BusinessHttpRoute<Unit, Unit, Unit> =
         g("G07", GlobalBusiness::logoutAllBrowserSessions, "/access/browser-sessions/logout-all", Access)
         .command(noUrl, W)
@@ -238,7 +249,7 @@ public object GlobalBusinessRoutes {
         .post(BusinessRequests.DeleteSchedule.serializer(), Boolean.serializer(), W)
     public val forkAgentHistory: BusinessHttpRoute<BusinessParameters.Agent, BusinessRequests.HistoryBoundary, AgentId> =
         g("G56", GlobalBusiness::forkAgentHistory, "/agents/{agentId}/history/fork", ForkSource,
-        errors = arrayOf(AGENT_NOT_FOUND, CACHE_NONCE_MISMATCH, INVALID_HISTORY_BOUNDARY, TURN_BUSY, FORK_NOT_ALLOWED))
+        errors = arrayOf(AGENT_NOT_FOUND, REVERT_CLOCK_MISMATCH, INVALID_HISTORY_BOUNDARY, TURN_BUSY, FORK_NOT_ALLOWED))
         .post(agentUrl, BusinessRequests.HistoryBoundary.serializer(), AgentId.serializer(), W)
     public val deleteSession: BusinessHttpRoute<BusinessParameters.Root, Unit, Boolean> =
         g("G57", GlobalBusiness::deleteSession, "/sessions/{rootAgentId}/delete", SessionRoot,
@@ -353,6 +364,7 @@ public object GlobalBusinessRoutes {
 
     public val all: List<BusinessHttpRoute<*, *, *>> = listOf(
         listDeviceTokens, createDeviceToken, revokeDeviceToken, listPasskeys, deletePasskey, changeAccessPassword,
+        accountEmail, sendAccountEmailCode, confirmAccountEmail,
         logoutAllBrowserSessions, validateEnvironmentDirectory,
         updateProfile, getTenant, updateTenantName, listTenantMembers, updateMemberRole, transferTenantOwnership,
         transferResourceScope, removeMember,

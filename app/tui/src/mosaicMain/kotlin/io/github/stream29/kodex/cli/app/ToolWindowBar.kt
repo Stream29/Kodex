@@ -81,7 +81,7 @@ private val toolWindowLabels = mapOf(
     ToolWindowId.Schedules to listOf("[Schedules]", "[Sched]", "[Sch]", "[C]", "C"),
     ToolWindowId.HistoryIndex to listOf("[History]", "[History]", "[Idx]", "[H]", "H"),
     ToolWindowId.Subagents to listOf("[Subagents]", "[Subagents]", "[Sub]", "[A]", "A"),
-    ToolWindowId.TerminalSessions to listOf("[Terminal]", "[Terminal]", "[Term]", "[X]", "X"),
+    ToolWindowId.TerminalSessions to listOf("[Script Runs]", "[Runs]", "[Runs]", "[X]", "X"),
 )
 
 internal fun supportedTuiWindow(side: ToolWindowSide, id: ToolWindowId?): ToolWindowId? =
@@ -107,7 +107,7 @@ internal fun toolWindowBarButtons(
         else -> left + right
     }
     val labelIndex = when {
-        columns >= 58 -> 0
+        columns >= 61 -> 0
         columns >= 54 -> 1
         columns >= 33 -> 2
         columns >= 18 -> 3

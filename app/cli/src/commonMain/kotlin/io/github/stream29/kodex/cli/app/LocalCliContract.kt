@@ -13,12 +13,13 @@ import com.github.ajalt.clikt.parameters.options.option
 import com.github.ajalt.clikt.parsers.CommandInvocation
 import com.github.ajalt.clikt.parsers.CommandLineParser
 import com.github.ajalt.clikt.parsers.flatten
+import io.github.stream29.kodex.cli.usage.contract.CliCommandOutputMode
 import io.github.stream29.kodex.cli.usage.contract.CliScope
 import io.github.stream29.kodex.cli.usage.contract.LocalCliCommandId
 import io.github.stream29.kodex.cli.usage.contract.LocalCliCommandId.*
 import io.github.stream29.kodex.env.protocol.DaemonAutoUpdateHandoffFlag
 import io.github.stream29.kodex.identity.ResourceScope
-import io.github.stream29.kodex.identity.validUserId
+import io.github.stream29.kodex.rpc.models.parseLoginIdentity
 
 internal class LocalCliArguments(
     private val options: Map<String, List<String>>,
@@ -36,6 +37,17 @@ internal data class LocalCliCommand(
     val id: LocalCliCommandId,
     val arguments: LocalCliArguments,
 )
+
+internal fun LocalCliCommandId.outputMode(
+    json: Boolean = false,
+    foreground: Boolean = false,
+): CliCommandOutputMode = when (this) {
+    Launcher, DaemonRegister -> CliCommandOutputMode.Content
+    Tui, DaemonRun -> CliCommandOutputMode.Stream
+    ConfigLogin, ConfigStatus, ConfigLogout -> CliCommandOutputMode.NativeResult
+    DaemonStatus -> if (json) CliCommandOutputMode.NativeResult else CliCommandOutputMode.Content
+    DaemonEnroll -> if (foreground) CliCommandOutputMode.Stream else CliCommandOutputMode.Content
+}
 
 internal sealed interface LocalCliParseResult {
     data class Help(val text: String) : LocalCliParseResult
@@ -197,8 +209,8 @@ private val daemonAutoUpdateHandoffOption = LocalCliOption(
 )
 private val loginOptions = listOf(
     LocalCliOption("--password", description = "Sign in by entering a password with terminal echo disabled."),
-    LocalCliOption("--file", "PATH", "Read the password from a local regular file (requires --user-id)."),
-    LocalCliOption("--user-id", "ID", "User ID for password sign-in."),
+    LocalCliOption("--file", "PATH", "Read the password from a local regular file (requires --login)."),
+    LocalCliOption("--login", "USERNAME_OR_EMAIL", "Username or email address for password sign-in."),
 )
 private val daemonOptions = listOf(
     LocalCliOption("--env-id", "ID", "Registered environment identifier."),
@@ -283,6 +295,12 @@ private val localLeaves: List<LocalCliLeaf> = listOf(
     check(leaves.map { it.id }.sorted() == LocalCliCommandId.entries.sorted()) {
         "The local CLI contract must declare each local command exactly once."
     }
+    check(leaves.none {
+        it.id.outputMode() == CliCommandOutputMode.Operation ||
+            it.id.outputMode(json = true, foreground = true) == CliCommandOutputMode.Operation
+    }) {
+        "Local CLI commands must not use the remote operation envelope."
+    }
 }
 
 private class LocalStaticNode(
@@ -363,10 +381,12 @@ private fun LocalCliArguments.validateBootstrapBackend() {
 
 private fun LocalCliArguments.validateLogin() {
     exclusive("--password", "--file")
-    option("--user-id")?.let { requireSyntax(validUserId(it)) { "Invalid --user-id." } }
+    option("--login")?.let {
+        requireSyntax(parseLoginIdentity(it) != null) { "Invalid --login. Enter a valid username or email address." }
+    }
     nonBlank("--file")
-    requireSyntax(!flag("--file") || option("--user-id") != null) { "--file requires --user-id." }
-    requireSyntax(!flag("--token") || !(flag("--password") || flag("--file") || flag("--user-id"))) {
+    requireSyntax(!flag("--file") || option("--login") != null) { "--file requires --login." }
+    requireSyntax(!flag("--token") || !(flag("--password") || flag("--file") || flag("--login"))) {
         "Password options cannot be combined with --token."
     }
 }

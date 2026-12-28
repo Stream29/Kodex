@@ -19,7 +19,7 @@ internal data class SelectedControlEntry(
 /**
  * Deterministic selection policy over the unified `:controls` FIFO:
  * 1. Isolate the earliest [QueuedControlEntry.Corrupted] entry.
- * 2. Silently discard the earliest stale [TurnControl.ProgressNote] (`targetEpoch != revertClock`).
+ * 2. Silently discard the earliest stale [TurnControl.ProgressNote] (`targetRevertClock != revertClock`).
  * 3. In [AgentState.ToolPending], only yield to an effective [TurnControl.Revert] at the front of non-note controls.
  * 4. In [AgentState.AwaitPending] with any [PendingSpawnTerminalAwait], defer all ready [TurnControl.ProgressNote]
  *    entries and select the first main-track control (or `null` to park cleanly via version-fenced `finishTurnIfIdle`).
@@ -61,7 +61,7 @@ internal fun selectRunnable(
     for (i in entries.indices) {
         val entry = entries[i] as QueuedControlEntry.Valid
         val control = entry.control
-        if (control is TurnControl.ProgressNote && control.targetEpoch != revertClock) {
+        if (control is TurnControl.ProgressNote && control.targetRevertClock != revertClock) {
             return SelectedControlEntry(entry, i)
         }
     }
@@ -92,7 +92,7 @@ internal fun selectRunnable(
     if (firstNonNoteIndex >= 0) {
         val firstNonNote = entries[firstNonNoteIndex] as QueuedControlEntry.Valid
         val control = firstNonNote.control
-        if (control is TurnControl.Revert && control.targetEpoch == revertClock) {
+        if (control is TurnControl.Revert && control.targetRevertClock == revertClock) {
             return SelectedControlEntry(firstNonNote, firstNonNoteIndex)
         }
     }

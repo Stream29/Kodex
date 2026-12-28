@@ -7,6 +7,7 @@ import io.github.stream29.kodex.shell.ShellRejected
 import io.github.stream29.kodex.shell.ShellRejectionReason
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.OsPlatform
+import io.github.stream29.kodex.identity.ResourceOwner
 import io.github.stream29.kodex.identity.canWriteBy
 import io.github.stream29.kodex.identity.currentUser
 import io.github.stream29.kodex.identity.isVisibleTo
@@ -51,20 +52,23 @@ public class PostgresEnvironmentShellStore(
     private val caller get() = currentUser()
 
     override suspend fun read(environmentId: EnvironmentId): EnvironmentShellState = database.suspendTransaction {
-        loadState(environmentId, forUpdate = false, forLaunch = false)
+        loadState(environmentId, expectedOwner = null, forLaunch = false)
     }
 
-    /** Reject unauthorized refreshes before dispatch, then recheck when persisting the result. */
-    public fun catalog(probe: ShellProbePort): ShellCatalogService = ShellCatalogService(this, runtimeResolver()) { id ->
-        database.suspendTransaction { writableEnvironment(caller, id) ?: unavailable(id) }
-        probe.probe(id)
+    override suspend fun requireWritable(environmentId: EnvironmentId, expectedOwner: ResourceOwner) {
+        database.suspendTransaction {
+            loadState(environmentId, expectedOwner = expectedOwner, forLaunch = false)
+        }
     }
+
+    /** Pass [probe] directly; [ShellCatalogService.refresh] verifies ownership before dispatch and before persist. */
+    public fun catalog(probe: ShellProbePort): ShellCatalogService = ShellCatalogService(this, runtimeResolver(), probe)
 
     /** A launch needs the actual script. Do not expose the unredacted store to catalog callers. */
     private fun runtimeResolver(): EnvironmentShellResolver {
         val store = object : EnvironmentShellStore by this@PostgresEnvironmentShellStore {
             override suspend fun read(environmentId: EnvironmentId): EnvironmentShellState = database.suspendTransaction {
-                loadState(environmentId, forUpdate = false, forLaunch = true)
+                loadState(environmentId, expectedOwner = null, forLaunch = true)
             }
         }
         return EnvironmentShellResolver(store)
@@ -72,10 +76,11 @@ public class PostgresEnvironmentShellStore(
 
     override suspend fun update(
         environmentId: EnvironmentId,
+        expectedOwner: ResourceOwner,
         transform: (EnvironmentShellState) -> EnvironmentShellState,
     ): EnvironmentShellState = database.suspendTransaction {
         val id = environmentId
-        val before = loadState(id, forUpdate = true, forLaunch = false)
+        val before = loadState(id, expectedOwner = expectedOwner, forLaunch = false)
         val after = transform(before)
         require(after.environmentId == id)
         if (before.autoDetected != after.autoDetected || before.hostDefaultShell != after.hostDefaultShell) {
@@ -150,11 +155,11 @@ public class PostgresEnvironmentShellStore(
 
     private fun JdbcTransaction.loadState(
         environmentId: EnvironmentId,
-        forUpdate: Boolean,
+        expectedOwner: ResourceOwner?,
         forLaunch: Boolean,
     ): EnvironmentShellState {
         val env = OwnedEnvironments
-        val row = if (forUpdate) writableEnvironment(caller, environmentId) else env.selectAll().where {
+        val row = if (expectedOwner != null) writableEnvironment(caller, environmentId, expectedOwner) else env.selectAll().where {
             (env.environmentId eq environmentId.value) and env.revokedAt.isNull() and (env.tenantId eq caller.tenantId.value)
         }.singleOrNull()
         if (row == null || !row.environmentOwner().isVisibleTo(caller)) unavailable(environmentId)

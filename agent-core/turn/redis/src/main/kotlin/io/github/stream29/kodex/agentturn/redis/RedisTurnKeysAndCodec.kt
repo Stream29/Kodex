@@ -101,7 +101,7 @@ internal fun decodeTurn(raw: String, agentId: AgentId, key: String): TurnState.A
 
 internal fun encodeControl(control: TurnControl): String =
     TurnControlJson.encodeToJsonElement(TurnControl.serializer(), control).jsonObject
-        .mapInt64Field("targetEpoch", ::JsonPrimitive)
+        .mapInt64Field("targetRevertClock", ::JsonPrimitive)
         .let { JsonObject(it + ("delivery_id" to JsonPrimitive(UUID.randomUUID().toString()))) }
         .toString()
 
@@ -114,7 +114,7 @@ internal fun decodeValidEntry(raw: String, index: Int, agentId: AgentId, key: St
         val inner = TurnControlJson.parseToJsonElement(raw).jsonObject
         val control = TurnControlJson.decodeFromJsonElement(
             TurnControl.serializer(),
-            inner.mapInt64Field("targetEpoch") { JsonPrimitive(it.toLong()) },
+            inner.mapInt64Field("targetRevertClock") { JsonPrimitive(it.toLong()) },
         ).also(::requireValidControl)
         QueuedControlEntry.Valid(raw, index, control, inner["delivery_id"]?.let { inner.text("delivery_id") })
     }

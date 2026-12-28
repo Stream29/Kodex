@@ -7,10 +7,12 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.RecordedLlmConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSource
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.HistoryPosition
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
@@ -43,7 +45,7 @@ public expect class InMemoryKodexAgentStorage(
     agentId: AgentId? = null,
 ) : MutableObservableKodexAgentStorage {
     override val agentId: AgentId?
-    override val cacheNonce: StateFlow<Long>
+    override val revertClockFlow: StateFlow<Long>
     override val latestIndexFlow: StateFlow<Long>
 
     override suspend fun currentHead(): TimelineHead
@@ -72,6 +74,14 @@ public expect class InMemoryKodexAgentStorage(
         types: Set<CommitType>,
         limit: Int,
         expectedRevertClock: RevertClock?,
+    ): List<IndexedAgentCommit>
+    override suspend fun readCommitParts(
+        through: TimelineHead,
+        types: Set<CommitType>,
+        afterExclusive: HistoryPosition?,
+        throughPartIndex: Int,
+        limit: Int,
+        direction: CommitGroupPageDirection,
     ): List<IndexedAgentCommit>
     override suspend fun readCommitGroupPage(
         range: LongRange,
@@ -148,7 +158,7 @@ public expect class InMemoryKodexAgentStorage(
         expectedLeaseId: String?,
     ): Long
     override suspend fun settleParkedAwaitStopIfAt(
-        epoch: RevertClock,
+        expectedRevertClock: RevertClock,
         pendingSnapshotIndex: Long,
         expectedTurnClock: TurnClock,
         deferredProgressNotes: List<DeferredProgressNote>,
@@ -216,7 +226,7 @@ public expect class InMemoryKodexAgentStorage(
     override suspend fun removePendingAskUser(askId: AskId, expectedRevertClock: RevertClock, timestamp: Instant): Boolean
 
     public suspend fun getWorkspace(): AgentCwd
-    public suspend fun getExecutionBinding(): Pair<AgentCwd, AgentProviderConfig>
+    public suspend fun getExecutionBinding(): Pair<AgentCwd, RecordedLlmConfig>
 
     /**
      * Opens a handle sharing this timeline, clocks and tail, with an additional access guard.
@@ -231,7 +241,7 @@ public expect class InMemoryKodexAgentStorage(
     public companion object {
         /** Creates the uninitialized storage backing a freshly spawned AgentSession. */
         public fun empty(agentId: AgentId? = null): InMemoryKodexAgentStorage
-        public fun empty(agentId: AgentId?, cwd: AgentCwd, providerConfig: AgentProviderConfig): InMemoryKodexAgentStorage
+        public fun empty(agentId: AgentId?, cwd: AgentCwd, providerConfig: LlmConfig): InMemoryKodexAgentStorage
 
         /** Creates independent storage, preserving sparse indices and original partIndexs. */
         public fun importCommits(agentId: AgentId?, commits: List<IndexedAgentCommit>): InMemoryKodexAgentStorage

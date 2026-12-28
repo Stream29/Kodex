@@ -4,15 +4,14 @@ import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.auth.AgentPrincipal
 import io.github.stream29.kodex.backend.http.singleLineDiagnostic
 import io.github.stream29.kodex.env.protocol.AgentTerminalReportPathPrefix
-import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.MaxTerminalMetadataReportBytes
 import io.github.stream29.kodex.env.protocol.TerminalMetadataReport
 import io.github.stream29.kodex.env.protocol.TerminalMetadataReportSuffix
 import io.github.stream29.kodex.env.protocol.TerminalReportExitCodeHeader
 import io.github.stream29.kodex.env.protocol.TerminalReportOffsetHeader
 import io.github.stream29.kodex.terminal.TerminalHttpReportResult
-import io.github.stream29.kodex.terminal.TerminalService
-import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
+import io.github.stream29.kodex.terminal.ScriptRunService
+import io.github.stream29.kodex.tool.spawnterminal.ScriptRunRef
 import io.ktor.http.BadContentTypeFormatException
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
@@ -42,37 +41,14 @@ private const val RetiredReportRouteLabel: String = "POST $AgentTerminalReportPa
 private const val MetadataPath = "$AgentTerminalReportPathPrefix/{ref}$TerminalMetadataReportSuffix"
 private const val TerminalReportReadBufferBytes: Int = 8 * 1024
 
-internal enum class TerminalMetadataResult { Accepted, Forbidden, Conflict, Gone, Unavailable }
-
-internal fun interface TerminalMetadataSink {
-    suspend fun accept(
-        ref: EnvironmentTerminalRef,
-        callerEnvironmentId: EnvironmentId,
-        dispatchTicket: String,
-        totalByteCount: ULong,
-        exitCode: Int?,
-    ): TerminalMetadataResult
-}
-
-internal fun Route.installCloudAgentTerminalMetadataRoutes(terminals: TerminalService) {
-    installCloudAgentTerminalMetadataRoutes(TerminalMetadataSink { ref, env, dispatchTicket, totalByteCount, exitCode ->
-        when (terminals.handleMetadataReport(ref, env, dispatchTicket, totalByteCount, exitCode)) {
-            is TerminalHttpReportResult.Accepted -> TerminalMetadataResult.Accepted
-            is TerminalHttpReportResult.Conflict -> TerminalMetadataResult.Conflict
-            TerminalHttpReportResult.Forbidden -> TerminalMetadataResult.Forbidden
-            TerminalHttpReportResult.Gone -> TerminalMetadataResult.Gone
-        }
-    })
-}
-
-internal fun Route.installCloudAgentTerminalMetadataRoutes(sink: TerminalMetadataSink) {
+internal fun Route.installCloudAgentTerminalMetadataRoutes(terminals: ScriptRunService) {
     route(MetadataPath) {
         install(NoStoreHeadersPlugin)
         install(PureResponseWritePlugin)
         authenticate(AgentBearerAuth) {
             post {
                 call.trackBusinessDisconnect()
-                val status = call.acceptTerminalMetadata(sink)
+                val status = call.acceptTerminalMetadata(terminals)
                 call.withPureResponseWriteScope("POST $MetadataPath", status, terminalReportLogger) {
                     call.respond(status)
                 }
@@ -104,10 +80,10 @@ internal fun Route.installCloudAgentRetiredTerminalReportRoute() {
     }
 }
 
-private suspend fun RoutingCall.acceptTerminalMetadata(sink: TerminalMetadataSink): HttpStatusCode {
+private suspend fun RoutingCall.acceptTerminalMetadata(terminals: ScriptRunService): HttpStatusCode {
     val environment = principal<AgentPrincipal>()?.record?.boundEnvironmentId ?: return HttpStatusCode.Forbidden
     val rawRef = pathParameters["ref"].orEmpty()
-    if (!EnvironmentTerminalRef.isValid(rawRef)) return HttpStatusCode.BadRequest
+    if (!ScriptRunRef.isValid(rawRef)) return HttpStatusCode.BadRequest
     val headers = request.headers
     if (!isUtf8JsonContentType(headers.getAll(HttpHeaders.ContentType)) ||
         !isIdentityContentEncoding(headers.getAll(HttpHeaders.ContentEncoding))
@@ -129,8 +105,8 @@ private suspend fun RoutingCall.acceptTerminalMetadata(sink: TerminalMetadataSin
     if (length != null && length != bytes.size.toLong()) return HttpStatusCode.BadRequest
     val report = TerminalMetadataReport.decode(bytes) ?: return HttpStatusCode.BadRequest
     val result = try {
-        sink.accept(
-            EnvironmentTerminalRef(rawRef), environment, report.dispatchTicket, report.totalByteCount, report.exitCode,
+        terminals.handleMetadataReport(
+            ScriptRunRef(rawRef), environment, report.dispatchTicket, report.totalByteCount, report.exitCode,
         )
     } catch (_: CancellationException) {
         currentCoroutineContext().ensureActive()
@@ -141,11 +117,10 @@ private suspend fun RoutingCall.acceptTerminalMetadata(sink: TerminalMetadataSin
         return HttpStatusCode.ServiceUnavailable
     }
     return when (result) {
-        TerminalMetadataResult.Accepted -> HttpStatusCode.NoContent
-        TerminalMetadataResult.Forbidden -> HttpStatusCode.Forbidden
-        TerminalMetadataResult.Conflict -> HttpStatusCode.Conflict
-        TerminalMetadataResult.Gone -> HttpStatusCode.Gone
-        TerminalMetadataResult.Unavailable -> HttpStatusCode.ServiceUnavailable
+        TerminalHttpReportResult.Accepted -> HttpStatusCode.NoContent
+        TerminalHttpReportResult.Conflict -> HttpStatusCode.Conflict
+        TerminalHttpReportResult.Forbidden -> HttpStatusCode.Forbidden
+        TerminalHttpReportResult.Gone -> HttpStatusCode.Gone
     }
 }
 

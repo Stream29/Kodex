@@ -127,10 +127,10 @@ internal fun CliCommandId.access(): CliAccess = when (this) {
     EventAwait -> CliAccess(AgentAction.Observe, CliTarget.EventSources)
     Image -> CliAccess(AgentAction.Media, CliTarget.OptionalOrHost)
     Search -> CliAccess(AgentAction.History, CliTarget.OptionalOrHost)
-    ShellList, ShellAdd, ShellUpdate, ShellRemove, ShellRefresh -> CliAccess(AgentAction.History, CliTarget.ImplicitEnvironment)
-    TerminalSpawn -> CliAccess(AgentAction.Terminal, CliTarget.TerminalHost)
-    TerminalList -> CliAccess(AgentAction.Terminal, CliTarget.TerminalList)
-    TerminalDetails, TerminalRead, TerminalWrite, TerminalKill -> CliAccess(AgentAction.Terminal, CliTarget.TerminalRecord)
+    ScriptList, ScriptAdd, ScriptUpdate, ScriptRemove, ScriptRefresh -> CliAccess(AgentAction.History, CliTarget.ImplicitEnvironment)
+    ScriptSpawn -> CliAccess(AgentAction.Terminal, CliTarget.TerminalHost)
+    ScriptRuns -> CliAccess(AgentAction.Terminal, CliTarget.TerminalList)
+    ScriptDetails, ScriptRead, ScriptWrite, ScriptKill -> CliAccess(AgentAction.Terminal, CliTarget.TerminalRecord)
     AcpEnvs, AcpClientList, AcpClientAdd, AcpClientProbe, AcpClientUsage, AcpClientDelete, AcpClientTransferScope,
     EnvironmentList, EnvironmentConnect, EnvironmentRename, EnvironmentRemove, EnvironmentTransferScope,
     HookList, HookAdd, HookRemove, McpList, McpStatus, McpAdd, McpRemove, McpReconnect, McpEnable, McpDisable,

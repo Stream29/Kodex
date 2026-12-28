@@ -11,7 +11,7 @@ import kotlin.time.Duration.Companion.seconds
 
 public enum class BusinessHttpMethod { GET, POST }
 
-/** G132–G135 require one exact match against the authenticated subject. Never log or trace its value. */
+/** G132–G135 and G147–G149 require one exact match against the authenticated subject. Never log or trace its value. */
 public const val SubjectHeader: String = "X-Kodex-Expected-Subject"
 public expect val BusinessHttpRoute<*, *, *>.requiresExpectedSubject: Boolean
 

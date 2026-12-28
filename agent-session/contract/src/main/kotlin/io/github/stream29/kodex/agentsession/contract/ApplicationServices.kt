@@ -5,7 +5,7 @@ import io.github.stream29.kodex.agentstate.contract.AgentState
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
@@ -146,7 +146,7 @@ public interface SessionApplicationService : AgentReadService {
     public suspend fun listEntries(includeArchived: Boolean = true): List<KodexSessionEntry>
     public suspend fun listSessionSummaries(includeArchived: Boolean = true): List<SessionCatalogSummary>
     public suspend fun listAgents(query: AgentCatalogQuery): AgentCatalogPage
-    public suspend fun create(cwd: AgentCwd, providerConfig: AgentProviderConfig, name: String? = null): AgentId
+    public suspend fun create(cwd: AgentCwd, providerConfig: LlmConfig, name: String? = null): AgentId
 
     /**
      * Returns `false` if the target is absent under the tree lock, or `true` after the tree
@@ -176,14 +176,14 @@ public interface SessionApplicationService : AgentReadService {
 
     /**
      * Returns `null` for a missing Agent. A child Steer waits while the initial input can still
-     * enter the current epoch's queue for the first time, not for its execution. This wait and
+     * enter the current revert clock's queue for the first time, not for its execution. This wait and
      * [admit] share [admitTimeout]; blocking JDBC may overrun it. [InitialInputWaitTimeout]
      * means the budget expired before calling [admit], not an unknown queue outcome.
      *
      * For a child, [admit] runs without database locks or a transaction. For a root, it runs
      * under the tree and root row locks and must not borrow another database connection.
      * Only a first admission ([ControlAdmission.Accepted]) with a matching or unspecified
-     * target epoch can unarchive the root (`Root.Archived -> Root.Active`).
+     * target revert clock can unarchive the root (`Root.Archived -> Root.Active`).
      */
     public suspend fun admitInteractiveControl(
         agentId: AgentId,
@@ -217,7 +217,7 @@ public interface SessionApplicationService : AgentReadService {
 
     /**
      * Names a root only if still unnamed at [expectedRevertClock], returning `false` when absent,
-     * non-root, already named, or at a different revert epoch.
+     * non-root, already named, or at a different revert clock.
      */
     public suspend fun compareAndSetDefaultSessionName(
         rootAgentId: AgentId,

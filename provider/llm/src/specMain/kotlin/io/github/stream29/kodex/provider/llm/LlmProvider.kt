@@ -10,6 +10,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettin
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTerminal
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
+import io.github.stream29.kodex.agentturn.contract.SwitchDecision
 import io.github.stream29.kodex.openai.ToolSpec
 
 /** Shared application resources. Only an acquired turn receives write capabilities. */
@@ -19,7 +20,6 @@ public interface LlmProvider {
     public fun openTurn(
         agentId: AgentId,
         specs: List<ToolSpec>,
-        readAcpHistoryBound: (suspend (AgentId, MainTrackFrontier) -> Long)?,
         writes: RequestWrites,
         control: RequestControl,
         remote: RemoteToolWrites,
@@ -68,6 +68,7 @@ public interface LlmTurn : AutoCloseable {
         resume: Boolean,
         commandId: String,
         revalidateTarget: (suspend () -> Unit)? = null,
+        decision: SwitchDecision,
     ): SwitchLlmResult
 
     public fun reset()

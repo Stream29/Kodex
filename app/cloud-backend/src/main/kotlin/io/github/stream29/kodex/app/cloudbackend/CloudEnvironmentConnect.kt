@@ -574,6 +574,7 @@ private suspend fun ApplicationCall.respondCliCore(routeLabel: String, core: Clo
 }
 
 internal fun Routing.installCloudEnvironmentConnectRoutes(
+    protocolVersion: String,
     config: CloudBackendServerConfig,
     trustedProxies: TrustedProxyAllowlist,
     connectStore: EnvironmentInventory,
@@ -681,7 +682,7 @@ internal fun Routing.installCloudEnvironmentConnectRoutes(
         }
     }
 
-    authEndpoint(AuthRoutes.redeemEnvironment) { input ->
+    authEndpoint(protocolVersion, AuthRoutes.redeemEnvironment) { input ->
         if (request.headers[HttpHeaders.Authorization] != null) rejectBusiness(BusinessErrorCode.FORBIDDEN)
         val ip = clientIpRateLimitKey(this, trustedProxies)
         when (val result = environmentAuth.redeem(connectStore, ip, input)) {

@@ -16,7 +16,9 @@ import io.github.stream29.kodex.agentsession.toAgentStateValue
 import io.github.stream29.kodex.agentsession.toSubagentSummary
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Recorded
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.RecordedLlmConfigSerializer
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycleKind
 import io.github.stream29.kodex.agentstorage.postgres.CatalogHintKeys
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
@@ -34,7 +36,6 @@ import io.github.stream29.kodex.app.sessioncatalog.contract.DefaultCatalogPageLi
 import io.github.stream29.kodex.app.sessioncatalog.contract.Key
 import io.github.stream29.kodex.app.sessioncatalog.contract.MaxCatalogHintKeys
 import io.github.stream29.kodex.app.sessioncatalog.contract.Page
-import io.github.stream29.kodex.app.sessioncatalog.contract.SessionRunnerKind
 import io.github.stream29.kodex.app.sessioncatalog.contract.TabLookup
 import io.github.stream29.kodex.app.sessioncatalog.contract.TabsQuery
 import io.github.stream29.kodex.app.sessioncatalog.contract.TabsSnapshot
@@ -46,6 +47,7 @@ import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupS
 import io.github.stream29.kodex.app.sessioncatalog.contract.sessionGroupOrder
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedTasksQuery
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedTasksSnapshot
+import io.github.stream29.kodex.app.sessioncatalog.contract.runnerKind
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.identity.TenantId
@@ -82,6 +84,9 @@ private fun PostgresSessionType.rootLifecycleKindOrNull(): SessionLifecycleKind?
     PostgresSessionType.Subagent -> null
 }
 
+private fun isTenantDigest(value: String): Boolean =
+    value.length == 24 && value.all { ch -> ch in '0'..'9' || ch in 'a'..'f' }
+
 internal data class CatalogHintResolution(
     val changes: Map<CatalogOwnerKey, CatalogInvalidation>,
     val deletedOwners: Set<CatalogOwnerKey>,
@@ -94,6 +99,7 @@ private class OwnerChangeBuilder {
     var schedulesChanged: Boolean = false
     val parentAgentIds = LinkedHashSet<AgentId>()
     val tabAgentIds = LinkedHashSet<AgentId>()
+    var acpClientsChanged: Boolean = false
     var overflow: Boolean = false
 
     fun addParent(id: AgentId) {
@@ -121,13 +127,14 @@ private class OwnerChangeBuilder {
     fun build(): CatalogInvalidation? = when {
         overflow -> CatalogInvalidation.ResyncAll
         !catalogChanged && taskLifecycles.isEmpty() && !schedulesChanged &&
-            parentAgentIds.isEmpty() && tabAgentIds.isEmpty() -> null
+            parentAgentIds.isEmpty() && tabAgentIds.isEmpty() && !acpClientsChanged -> null
         else -> CatalogInvalidation.Changed(
             catalogChanged = catalogChanged,
             taskLifecycles = taskLifecycles,
             schedulesChanged = schedulesChanged,
             parentAgentIds = parentAgentIds,
             tabAgentIds = tabAgentIds,
+            acpClientsChanged = acpClientsChanged,
         )
     }
 }
@@ -416,8 +423,16 @@ public class PostgresUnifiedSessionCatalog(
         if (keys.isEmpty() || activeOwners.isEmpty()) {
             return CatalogHintResolution(emptyMap(), emptySet(), overflowAll = false)
         }
-        val ownerByDigest = activeOwners.associateBy {
-            CatalogHintKeys.ownerDigest(it.tenantId.value) to CatalogHintKeys.ownerDigest(it.userId.value)
+        val ownerByDigest = HashMap<Pair<String, String>, CatalogOwnerKey>(activeOwners.size)
+        val tenantDigestByOwner = HashMap<CatalogOwnerKey, String>(activeOwners.size)
+        val tenantDigestCache = HashMap<String, String>()
+        for (owner in activeOwners) {
+            val tenantDigest = tenantDigestCache.getOrPut(owner.tenantId.value) {
+                CatalogHintKeys.ownerDigest(owner.tenantId.value)
+            }
+            val userDigest = CatalogHintKeys.ownerDigest(owner.userId.value)
+            ownerByDigest[tenantDigest to userDigest] = owner
+            tenantDigestByOwner[owner] = tenantDigest
         }
         val builders = HashMap<CatalogOwnerKey, OwnerChangeBuilder>()
         fun builder(owner: CatalogOwnerKey) = builders.getOrPut(owner, ::OwnerChangeBuilder)
@@ -427,6 +442,7 @@ public class PostgresUnifiedSessionCatalog(
         val lifecycleTransitions = HashMap<Int, MutableSet<Char>>()
         val scheduleIds = LinkedHashSet<Long>()
         val acpConfigIds = LinkedHashSet<String>()
+        val acpScopeTenantDigests = LinkedHashSet<String>()
         var overflowAll = false
 
         for (raw in keys) {
@@ -462,6 +478,10 @@ public class PostgresUnifiedSessionCatalog(
                 raw.startsWith("acp:") -> {
                     val decoded = CatalogHintKeys.decodeAcpConfig(raw.substring(4))
                     if (decoded == null || decoded.isEmpty()) overflowAll = true else acpConfigIds.add(decoded)
+                }
+                raw.startsWith("acp-scope:") -> {
+                    val digest = raw.substring("acp-scope:".length)
+                    if (!isTenantDigest(digest)) overflowAll = true else acpScopeTenantDigests.add(digest)
                 }
                 raw.startsWith("o:") -> {
                     val parts = raw.split(':')
@@ -514,6 +534,13 @@ public class PostgresUnifiedSessionCatalog(
         }
         if (overflowAll) {
             return CatalogHintResolution(emptyMap(), deletedOwners, overflowAll = true)
+        }
+        if (acpScopeTenantDigests.isNotEmpty()) {
+            for (owner in activeOwners) {
+                if (tenantDigestByOwner[owner] in acpScopeTenantDigests) {
+                    builder(owner).acpClientsChanged = true
+                }
+            }
         }
         if (agentIds.isNotEmpty() || scheduleIds.isNotEmpty() || acpConfigIds.isNotEmpty()) {
             withReadOnlyConnection {
@@ -1148,16 +1175,12 @@ private fun ResultSet.readPages(
         val id = getInt(2)
         if (wasNull()) continue
         val root = AgentId(id)
-        val provider = OpenAiJsonCodec.decodeFromString(AgentProviderConfig.serializer(), getString(3))
+        val provider = OpenAiJsonCodec.decodeFromString(RecordedLlmConfigSerializer, getString(3))
         val frontier = getString(8)
         val environmentId = getString(4)
         entries[page] += UnifiedSessionEntry(
             rootAgentId = root,
-            runnerKind = when (provider) {
-                is AgentProviderConfig.Acp -> SessionRunnerKind.Acp
-                is AgentProviderConfig.Responses -> SessionRunnerKind.Responses
-                is AgentProviderConfig.Gemini -> SessionRunnerKind.Gemini
-            },
+            runnerKind = provider.runnerKind(),
             environmentId = environmentId,
             cwd = getString(5),
             name = getString(6)?.takeIf(String::isNotBlank),
@@ -1169,7 +1192,10 @@ private fun ResultSet.readPages(
             environmentOnline = environmentId in online,
             createdAt = instant(10),
             updatedAt = instant(11),
-            clientConfigId = (provider as? AgentProviderConfig.Acp)?.clientConfigId,
+            clientConfigId = when (provider) {
+                is Recorded.Current -> (provider.value as? LlmConfig.Acp)?.clientConfigId
+                is Recorded.Legacy -> null
+            },
         )
     }
     return entries.mapIndexed { index, rows ->

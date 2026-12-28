@@ -2,12 +2,14 @@ package io.github.stream29.kodex.rpc.client
 
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Recorded
 import io.github.stream29.kodex.app.settings.contract.SettingsAccountUsageState
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.OpenAiModelId
+import io.github.stream29.kodex.openai.ReasoningEffort
 import io.github.stream29.kodex.rpc.models.DirectoryQuery
 import io.github.stream29.kodex.rpc.models.DirectoryQueryFailure
 import io.github.stream29.kodex.rpc.models.DirectoryValidationResult
@@ -59,11 +61,23 @@ val rpcWireSerializersTest by testSuite {
         val runtime = RpcWireSerializers.serializer(typeOf<KodexAgentSettings>())
         val settings = KodexAgentSettings(
             cwd = AgentCwd("env-test", "."),
-            runner = AgentRunnerSettings.Responses(AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("fixture"))),
+            runner = AgentRunnerSettings.Responses(
+                Recorded.Current(
+                    LlmConfig.Codex(
+                        providerId = "test-provider",
+                        model = OpenAiModelId("fixture"),
+                        effort = ReasoningEffort.Medium,
+                    ),
+                ),
+            ),
             name = "Explicit name",
         )
         val encoded = json.encodeToJsonElement(runtime, settings).jsonObject
         assertEquals(settings.name, encoded.getValue("name").jsonPrimitive.content)
+        assertFalse("autoCompactionTokenLimit" in encoded)
+        val providerObj = encoded.getValue("runner").jsonObject.getValue("providerConfig").jsonObject
+        assertEquals("codex", providerObj.getValue("family").jsonPrimitive.content)
+        assertFalse("tier" in providerObj)
         assertEquals(settings, json.decodeFromJsonElement(runtime, encoded))
         for (oldField in listOf("threadName", "thread_name")) {
             assertFalse(oldField in encoded)

@@ -17,23 +17,57 @@ public expect fun agentPageStatusMetrics(
     providerCatalog: List<ProviderCatalogEntry> = emptyList(),
 ): AgentStatusMetrics?
 
+/** Whether the current runner applies a host auto-compaction threshold to context usage. */
+public enum class CompactionThresholdPolicy {
+    Applicable,
+    Disabled,
+    Unknown,
+    NotApplicable,
+}
+
 public class AgentStatusMetrics(
     usedTokens: Long?,
     effectiveContextWindow: Long?,
     public val latestResponseTpsSample: ResponseTpsSample?,
+    compactionThreshold: Long? = null,
+    public val compactionThresholdPolicy: CompactionThresholdPolicy = CompactionThresholdPolicy.Unknown,
 ) {
+    /** Raw reported usage, preserving known zero even when [effectiveContextWindow] is unavailable. */
+    public val rawUsedTokens: Long? = usedTokens
     public val effectiveContextWindow: Long? = effectiveContextWindow?.takeIf { it > 0L }
+    public val compactionThreshold: Long? = compactionThreshold?.takeIf { it > 0L }
+    /** Capacity-bar usage view, hiding zero when [effectiveContextWindow] is unavailable. */
     public val usedTokens: Long? = usedTokens?.takeUnless { it == 0L && this.effectiveContextWindow == null }
 
+    /** Positive threshold usable for context-usage projection when [compactionThresholdPolicy] is [CompactionThresholdPolicy.Applicable]. */
+    public val activeCompactionThreshold: Long? =
+        this.compactionThreshold?.takeIf { compactionThresholdPolicy == CompactionThresholdPolicy.Applicable }
+
+    /** Usage-panel denominator: applicable positive threshold, else positive effective window, else null. */
+    public val usageDenominator: Long? = activeCompactionThreshold ?: this.effectiveContextWindow
+
     override fun equals(other: Any?): Boolean = other is AgentStatusMetrics &&
-        usedTokens == other.usedTokens && effectiveContextWindow == other.effectiveContextWindow &&
+        rawUsedTokens == other.rawUsedTokens &&
+        effectiveContextWindow == other.effectiveContextWindow &&
+        compactionThreshold == other.compactionThreshold &&
+        compactionThresholdPolicy == other.compactionThresholdPolicy &&
         latestResponseTpsSample == other.latestResponseTpsSample
 
-    override fun hashCode(): Int =
-        31 * (31 * usedTokens.hashCode() + effectiveContextWindow.hashCode()) + latestResponseTpsSample.hashCode()
+    override fun hashCode(): Int {
+        var result = rawUsedTokens.hashCode()
+        result = 31 * result + effectiveContextWindow.hashCode()
+        result = 31 * result + compactionThreshold.hashCode()
+        result = 31 * result + compactionThresholdPolicy.hashCode()
+        result = 31 * result + latestResponseTpsSample.hashCode()
+        return result
+    }
 
     public val contextUsagePercentLabel: String? = this.effectiveContextWindow?.let { window ->
-        usedTokens?.let { "${(it * 100.0 / window).roundToLong()}%" }
+        this.usedTokens?.let { "${(it * 100.0 / window).roundToLong()}%" }
+    }
+    /** Usage-panel percent against [usageDenominator], retaining known zero usage. */
+    public val usagePercentLabel: String? = usageDenominator?.let { denominator ->
+        rawUsedTokens?.let { "${(it * 100.0 / denominator).roundToLong()}%" }
     }
     private val tps: Long? = latestResponseTpsSample?.let {
         when (it.estimateMode) {
@@ -77,27 +111,65 @@ public class AgentStatusMetrics(
                 "Current context: $used of $it tokens ($contextUsagePercentLabel of the effective context window)."
             } ?: "Current context: $used tokens (context window size unknown)."
         },
-        outputSpeedLabel?.let { label ->
-            val sample = latestResponseTpsSample
-            when (sample?.estimateMode) {
-                TpsEstimateMode.WindowDecode -> buildString {
-                    append("Estimated decode speed: $label")
-                    sample.fixedOverheadNs?.let { append("\nFixed overhead (T₀): ${it.nanoseconds}") }
-                    append("\nEffective end-to-end speed: ${sample.effectiveE2eTps} tps (n=${sample.windowSampleCount}).")
+        outputSpeedTooltipText(),
+    ).joinToString("\n")
+
+    /** Usage-panel tooltip separating threshold applicability from the capacity-based [tooltipText]. */
+    public fun usageTooltipText(): String = listOfNotNull(
+        rawUsedTokens?.let { used ->
+            val threshold = activeCompactionThreshold
+            val window = effectiveContextWindow
+            when {
+                threshold != null -> {
+                    val windowLine = window?.let { "Effective context window: $it tokens." }
+                        ?: "Effective context window: unknown."
+                    "Current context: $used of $threshold tokens ($usagePercentLabel of the auto-compaction threshold).\n" +
+                        windowLine
                 }
-                TpsEstimateMode.WindowEndToEnd ->
-                    "Effective end-to-end speed: $label (n=${sample.windowSampleCount}).\n" +
-                        "Too few distinct samples or too much latency variation to isolate fixed overhead."
-                null -> if (isPromptTurn) {
-                    "Average output speed of the latest completed turn: $label " +
-                        "(reported output tokens divided by the time from sending the prompt request to receiving its reply)."
-                } else {
-                    "Estimated output speed of the latest completed response: $label " +
-                        "(based on client-observed response time, not live generation speed)."
-                }
+                window != null ->
+                    "Current context: $used of $window tokens ($usagePercentLabel of the effective context window).\n" +
+                        compactionThresholdStatusLine()
+                else ->
+                    "Current context: $used tokens (effective context window unknown; ${compactionThresholdReason()})."
             }
         },
+        outputSpeedTooltipText(),
     ).joinToString("\n")
+
+    private fun compactionThresholdStatusLine(): String = when (compactionThresholdPolicy) {
+        CompactionThresholdPolicy.Applicable -> "Auto-compaction threshold: unavailable."
+        CompactionThresholdPolicy.Disabled -> "Auto-compaction: disabled by provider policy."
+        CompactionThresholdPolicy.Unknown -> "Auto-compaction threshold: unknown."
+        CompactionThresholdPolicy.NotApplicable -> "Auto-compaction: not applicable."
+    }
+
+    private fun compactionThresholdReason(): String = when (compactionThresholdPolicy) {
+        CompactionThresholdPolicy.Applicable -> "auto-compaction threshold unavailable"
+        CompactionThresholdPolicy.Disabled -> "auto-compaction disabled by provider policy"
+        CompactionThresholdPolicy.Unknown -> "auto-compaction threshold unknown"
+        CompactionThresholdPolicy.NotApplicable -> "auto-compaction not applicable"
+    }
+
+    private fun outputSpeedTooltipText(): String? = outputSpeedLabel?.let { label ->
+        val sample = latestResponseTpsSample
+        when (sample?.estimateMode) {
+            TpsEstimateMode.WindowDecode -> buildString {
+                append("Estimated decode speed: $label")
+                sample.fixedOverheadNs?.let { append("\nFixed overhead (T₀): ${it.nanoseconds}") }
+                append("\nEffective end-to-end speed: ${sample.effectiveE2eTps} tps (n=${sample.windowSampleCount}).")
+            }
+            TpsEstimateMode.WindowEndToEnd ->
+                "Effective end-to-end speed: $label (n=${sample.windowSampleCount}).\n" +
+                    "Too few distinct samples or too much latency variation to isolate fixed overhead."
+            null -> if (isPromptTurn) {
+                "Average output speed of the latest completed turn: $label " +
+                    "(reported output tokens divided by the time from sending the prompt request to receiving its reply)."
+            } else {
+                "Estimated output speed of the latest completed response: $label " +
+                    "(based on client-observed response time, not live generation speed)."
+            }
+        }
+    }
 }
 
 public enum class AgentStatusMetricsFormat { Full, CompactK, PercentAndTps, PercentOnly }

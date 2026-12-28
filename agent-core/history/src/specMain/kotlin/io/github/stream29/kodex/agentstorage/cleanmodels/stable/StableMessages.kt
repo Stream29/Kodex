@@ -30,7 +30,7 @@ public data class StableUserMessage(
 }
 
 @Serializable
-public sealed interface AssistantMessage : IndexCommit, HistoryIndexEvent {
+public sealed interface AssistantMessage : IndexCommit, HistoryIndexEvent, CompactionRetainedItem {
     public val content: List<ContentItem>
     public val id: ResponseItemId?
     public val phase: MessagePhase?

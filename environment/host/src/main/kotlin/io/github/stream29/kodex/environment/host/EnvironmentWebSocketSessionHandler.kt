@@ -612,8 +612,8 @@ internal suspend fun LiveAgentSession.claimOwner(
 public suspend fun EnvironmentChannel.runAgentWebSocketSession(
     session: EnvironmentFrameSession,
     tokenContext: AuthenticatedTokenContext,
-    envOwner: ResourceOwner,
     expectedProtocolVersion: String,
+    refreshStdioForHandshake: suspend (EnvironmentId, ResourceOwner) -> Unit,
 ) {
     val parent = currentCoroutineContext()[Job]
     val handshake = sessions.beginHandshakeAdmission(parent) ?: return withContext(NonCancellable) {
@@ -645,12 +645,8 @@ public suspend fun EnvironmentChannel.runAgentWebSocketSession(
                 return@withLock null
             }
 
-            if (envOwner == ResourceOwner.Platform) {
-                reject(HandshakeErrorCode.ENVIRONMENT_MISMATCH, "Invalid environment owner.")
-                return@withLock null
-            }
             if (!isAcceptingConnections) return@withLock null
-            val nextGeneration = withContext(store.ioDispatcher) {
+            val registration = withContext(store.ioDispatcher) {
                 store.registerHandshake(
                     environmentId = hello.environmentId,
                     displayName = hello.displayName,
@@ -661,22 +657,23 @@ public suspend fun EnvironmentChannel.runAgentWebSocketSession(
                 )
             }
             if (!isAcceptingConnections) return@withLock null
-            if (nextGeneration == null) {
+            if (registration == null) {
                 reject(HandshakeErrorCode.ENVIRONMENT_REVOKED, "Environment '${hello.environmentId}' has been revoked.")
                 return@withLock null
             }
 
             val previous = liveSession(hello.environmentId)
             if (previous != null) detachSession(previous, DisconnectReason.GenerationSuperseded)
+            refreshStdioForHandshake(hello.environmentId, registration.owner)
             val authorized = withContext(store.ioDispatcher) {
-                store.isCurrentGeneration(hello.environmentId, nextGeneration) && auth.isTokenActive(tokenContext.tokenId)
+                store.isCurrentGeneration(hello.environmentId, registration.generation) && auth.isTokenActive(tokenContext.tokenId)
             }
             if (!authorized || !isAcceptingConnections) return@withLock null
             val welcome = EnvironmentControlFrame.BackendWelcome(
                 protocolVersion = expectedProtocolVersion,
                 backendInstanceId = backendInstanceId,
                 environmentId = hello.environmentId,
-                connectionGeneration = nextGeneration,
+                connectionGeneration = registration.generation,
                 heartbeatIntervalMillis = config.heartbeatIntervalMillis,
                 deadTimeoutMillis = config.deadTimeoutMillis,
             )
@@ -687,7 +684,7 @@ public suspend fun EnvironmentChannel.runAgentWebSocketSession(
             } catch (error: Exception) {
                 if (error is CancellationException) throw error
                 wsSessionLogger.warn(diagnostics.forLog(error)) {
-                    "Could not send BackendWelcome to '${hello.environmentId}' generation=${nextGeneration.value}."
+                    "Could not send BackendWelcome to '${hello.environmentId}' generation=${registration.generation.value}."
                 }
                 return@withLock null
             }
@@ -696,10 +693,10 @@ public suspend fun EnvironmentChannel.runAgentWebSocketSession(
             val created = LiveAgentSession(
                 environmentId = hello.environmentId,
                 tokenId = tokenContext.tokenId,
-                generation = nextGeneration,
+                generation = registration.generation,
                 kodexHome = hello.kodexHome,
                 wsSession = session,
-                envOwner = envOwner,
+                envOwner = registration.owner,
                 lastActivityMark = connectedAt,
                 sessionJob = loopJob,
                 phase = SessionPhase.Staging,

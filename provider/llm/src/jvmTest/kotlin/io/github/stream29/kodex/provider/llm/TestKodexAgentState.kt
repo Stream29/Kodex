@@ -34,11 +34,10 @@ private val testGeminiModel = ModelInfo(
     contextWindow = 1_048_576L,
 )
 
-internal fun testGeminiSettings(autoCompactionTokenLimit: Long? = null): KodexAgentSettings =
+internal fun testGeminiSettings(): KodexAgentSettings =
     KodexAgentSettings(
         cwd = AgentCwd("test-env", "."),
-        runner = AgentRunnerSettings.fresh(AgentProviderConfig.Gemini("gemini", testGeminiModel.slug)),
-        autoCompactionTokenLimit = autoCompactionTokenLimit,
+        runner = AgentRunnerSettings.fresh(LlmConfig.Gemini("gemini", testGeminiModel.slug)),
     )
 
 internal fun testGeminiProvider(store: Boolean = false): GeminiLlmProvider {
@@ -186,9 +185,10 @@ internal fun testResponsesSettings(
     model: OpenAiModelId = OpenAiModelId("test-model"),
     cwd: AgentCwd = AgentCwd("test-env", "."),
     name: String = "",
-    autoCompactionTokenLimit: Long? = null,
-    runner: AgentRunnerSettings.Responses = AgentRunnerSettings.Responses(AgentProviderConfig.Responses("test-provider", model)),
-): KodexAgentSettings = KodexAgentSettings(cwd = cwd, name = name, runner = runner, autoCompactionTokenLimit = autoCompactionTokenLimit)
+    runner: AgentRunnerSettings.Responses = AgentRunnerSettings.Responses(
+        Recorded.Current(LlmConfig.Codex("test-provider", model, ReasoningEffort.Medium)),
+    ),
+): KodexAgentSettings = KodexAgentSettings(cwd = cwd, name = name, runner = runner)
 
 internal fun KodexAgentSettings.withResponses(transform: AgentRunnerSettings.Responses.() -> AgentRunnerSettings.Responses): KodexAgentSettings =
     copy(runner = (runner as AgentRunnerSettings.Responses).transform())

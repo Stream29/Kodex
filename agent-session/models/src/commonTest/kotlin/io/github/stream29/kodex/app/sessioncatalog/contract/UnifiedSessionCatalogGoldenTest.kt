@@ -4,12 +4,19 @@ import io.github.stream29.kodex.agentschedule.contract.ManagedScheduleEntry
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRecord
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.FixedLegacyResponses
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Recorded
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycleKind
 import io.github.stream29.kodex.backend.http.BusinessJson
+import io.github.stream29.kodex.openai.OpenAiModelId
+import io.github.stream29.kodex.openai.ReasoningEffort
+import io.github.stream29.kodex.openai.ServiceTier
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.jsonObject
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -159,7 +166,7 @@ class UnifiedSessionCatalogGoldenTest {
         val catalogEntry = SessionCatalogEntry(
             rootAgentId = AgentId(9),
             cwd = AgentCwd("env-1", "/repo"),
-            providerConfig = AgentProviderConfig.Acp("acp-1"),
+            providerConfig = Recorded.Current(LlmConfig.Acp("acp-1", emptyMap())),
             name = "Scheduled root",
             createdAt = t,
             updatedAt = t,
@@ -170,7 +177,37 @@ class UnifiedSessionCatalogGoldenTest {
         )
         val catalogSerializer = SessionCatalogEntry.serializer()
         val catalogWire = BusinessJson.encode(catalogSerializer, catalogEntry)
+        assertEquals(
+            Json.parseToJsonElement("""{"type":"current","value":{"type":"acp","clientConfigId":"acp-1","overrides":{}}}"""),
+            Json.parseToJsonElement(catalogWire).jsonObject["providerConfig"],
+        )
         assertEquals(catalogEntry, BusinessJson.decode(catalogSerializer, catalogWire))
+        val legacyCatalogEntry = catalogEntry.copy(
+            providerConfig = Recorded.Legacy(
+                FixedLegacyResponses(
+                    providerId = "legacy-provider",
+                    model = OpenAiModelId("fixture"),
+                    effort = ReasoningEffort.Custom("future-effort"),
+                    tier = ServiceTier.Fast,
+                ),
+            ),
+        )
+        val legacyCatalogWire = BusinessJson.encode(catalogSerializer, legacyCatalogEntry)
+        assertEquals(
+            Json.parseToJsonElement("""{"type":"legacy","value":{"providerId":"legacy-provider","model":"fixture","reasoningEffort":"future-effort","serviceTier":"priority"}}"""),
+            Json.parseToJsonElement(legacyCatalogWire).jsonObject["providerConfig"],
+        )
+        assertEquals(legacyCatalogEntry, BusinessJson.decode(catalogSerializer, legacyCatalogWire))
+        assertEquals(SessionRunnerKind.Acp, catalogEntry.providerConfig.runnerKind())
+        assertEquals(SessionRunnerKind.Responses, legacyCatalogEntry.providerConfig.runnerKind())
+        val unwrappedWire = JsonObject(
+            Json.parseToJsonElement(catalogWire).jsonObject + (
+                "providerConfig" to Json.parseToJsonElement("""{"type":"acp","clientConfigId":"acp-1","overrides":{}}""")
+                ),
+        ).toString()
+        assertFailsWith<SerializationException>("unwrapped providerConfig") {
+            BusinessJson.decode(catalogSerializer, unwrappedWire)
+        }
         for (legacyField in listOf(""""completionStatus":"failure"""", """"archived":false""")) {
             assertFailsWith<SerializationException>(legacyField) {
                 BusinessJson.decode(catalogSerializer, catalogWire.dropLast(1) + ",$legacyField}")

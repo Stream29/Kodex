@@ -535,7 +535,7 @@ public class OpenAiClient internal constructor(
         parallelToolCalls: Boolean,
         reasoning: Reasoning,
         include: Set<ResponseInclude>,
-        serviceTier: ServiceTier,
+        serviceTier: ServiceTier?,
         promptCacheKey: String?,
         text: TextControls,
         installationId: String?,
@@ -999,6 +999,7 @@ public class OpenAiClient internal constructor(
     }
 }
 
+/** @param serviceTier Special Codex routing, or `null` to omit `service_tier`. */
 internal fun projectResponsesApiRequest(
     model: OpenAiModelId,
     input: List<ResponseItem>,
@@ -1010,7 +1011,7 @@ internal fun projectResponsesApiRequest(
     parallelToolCalls: Boolean = false,
     reasoning: Reasoning = Reasoning(),
     include: Set<ResponseInclude> = emptySet(),
-    serviceTier: ServiceTier = ServiceTier.Default,
+    serviceTier: ServiceTier? = null,
     promptCacheKey: String? = null,
     text: TextControls = TextControls(),
     installationId: String? = null,
@@ -1067,8 +1068,9 @@ internal fun applyCodexResponsesHeaders(
     request.clientMetadata?.turnMetadata?.let { putHeader(HeaderCodexTurnMetadata, it) }
     request.clientMetadata?.windowId?.let { putHeader(HeaderCodexWindowId, it) }
     turnState?.let { putHeader(HeaderCodexTurnState, it) }
-    if (request.serviceTier == ServiceTier.Ultrafast) {
-        putHeader(HeaderCodexRoutingHint, "model=${request.model.value};tier=${request.serviceTier.requestValue}")
+    val tier = request.serviceTier
+    if (tier == ServiceTier.Ultrafast) {
+        putHeader(HeaderCodexRoutingHint, "model=${request.model.value};tier=${tier.requestValue}")
     }
 }
 

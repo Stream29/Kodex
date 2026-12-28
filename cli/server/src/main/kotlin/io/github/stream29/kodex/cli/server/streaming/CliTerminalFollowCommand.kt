@@ -4,10 +4,10 @@ package io.github.stream29.kodex.cli.server.streaming
 
 import io.github.stream29.kodex.backend.http.*
 import io.github.stream29.kodex.cli.server.core.*
-import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
+import io.github.stream29.kodex.tool.spawnterminal.ScriptRunRef
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalOutputFrame
 import io.github.stream29.kodex.rpc.models.TerminalLifecycle
-import io.github.stream29.kodex.terminal.TerminalService
+import io.github.stream29.kodex.terminal.ScriptRunService
 import io.github.stream29.kodex.utils.shellclient.StdoutSlice
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
@@ -15,8 +15,8 @@ import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.flow
 import kotlinx.serialization.Serializable
 
-public fun CliHandlers.registerCliTerminalFollowCommand(terminals: TerminalService): Unit {
-    suspend fun open(ref: EnvironmentTerminalRef, offset: ULong): CliResult.Stream {
+public fun CliHandlers.registerCliTerminalFollowCommand(terminals: ScriptRunService): Unit {
+    suspend fun open(ref: ScriptRunRef, offset: ULong): CliResult.Stream {
         val stream = terminals.follow(ref, offset)
         return CliResult.Stream(stream.projectTerminalFollow(ref, offset))
     }
@@ -32,7 +32,7 @@ public fun CliHandlers.registerCliTerminalFollowCommand(terminals: TerminalServi
 /** Text projection for the existing CLI JSON-lines output (not the G67 wire model). */
 @Serializable
 internal data class CliTerminalFollowLine(
-    val ref: EnvironmentTerminalRef,
+    val ref: ScriptRunRef,
     val status: String,
     val exitCode: Int? = null,
     val offset: ULong,
@@ -42,7 +42,7 @@ internal data class CliTerminalFollowLine(
 )
 
 private fun Flow<EnvironmentTerminalOutputFrame>.projectTerminalFollow(
-    ref: EnvironmentTerminalRef,
+    ref: ScriptRunRef,
     startOffset: ULong,
 ): Flow<CliStreamFrame> = flow<CliStreamFrame> {
     emit(CliStreamFrame.Cursor(CliResumeCursor.TerminalFollow(ref.value, startOffset)))
@@ -75,7 +75,7 @@ private fun Flow<EnvironmentTerminalOutputFrame>.projectTerminalFollow(
             val text = CliJson.encodeToString(CliTerminalFollowLine.serializer(), line) + "\n"
             if (done) {
                 finished = true
-                emit(CliStreamFrame.TerminalResult(text, "", 0))
+                emit(CliStreamFrame.TerminalResult(text, "", 0, CliResultKind.Raw))
             } else {
                 emit(CliStreamFrame.TerminalOutput(text, rendered.nextOffset))
             }
@@ -85,114 +85,80 @@ private fun Flow<EnvironmentTerminalOutputFrame>.projectTerminalFollow(
         checkpoint = rendered.nextOffset
     }
     if (!finished) {
-        emit(CliStreamFrame.TerminalResult("", "${BusinessErrorCode.UNAVAILABLE.name}\n", 1))
+        emit(CliStreamFrame.TerminalResult("", "${BusinessErrorCode.UNAVAILABLE.name}\n", 1, CliResultKind.Raw))
     }
 }.catch { failure ->
     if (failure is CancellationException || failure !is Exception) throw failure
     val code = (failure.normalizeRejection() as? BusinessRejected)?.code ?: BusinessErrorCode.INTERNAL
-    emit(CliStreamFrame.TerminalResult("", "${code.name}\n", 1))
+    emit(CliStreamFrame.TerminalResult("", "${code.name}\n", 1, CliResultKind.Raw))
 }
 
 internal data class RenderedTerminalSlice(
     val offset: ULong,
     val nextOffset: ULong,
-    val omittedByteCount: ULong,
     val text: String,
     val pending: ByteArray? = null,
 )
 
 /**
- * Renders a [StdoutSlice] into valid UTF-8 text while preserving T08 head/tail omission gaps
- * and holding back incomplete trailing UTF-8 code points while more bytes can arrive.
+ * Renders an already-aligned [StdoutSlice] into valid UTF-8 text while preserving T08 head/tail
+ * omission gaps and holding back valid-so-far incomplete trailing UTF-8 code points while more
+ * bytes can arrive.
  *
  * Byte conservation invariant:
- * `nextOffset - offset == emittedHeadBytes + omittedByteCount + emittedTailBytes`.
+ * `nextOffset - offset == decodedByteCount + slice.omittedByteCount`.
  */
 internal fun renderUtf8SafeTerminalSlice(
     slice: StdoutSlice,
     terminalRunning: Boolean,
 ): RenderedTerminalSlice {
     val canHoldIncompleteTail = terminalRunning || slice.nextOffset < slice.totalByteCount
-    if (slice.omittedByteCount == 0uL) {
-        val bytes = if (slice.tail.isEmpty()) slice.head else slice.head + slice.tail
-        if (bytes.isEmpty()) {
-            return RenderedTerminalSlice(
-                offset = slice.offset,
-                nextOffset = slice.nextOffset,
-                omittedByteCount = 0uL,
-                text = "",
-            )
-        }
-        val leadSkip = skipLeadingContinuationBytes(bytes)
-        val tailHold = if (canHoldIncompleteTail) incompleteTrailingUtf8Length(bytes, leadSkip) else 0
-        val validEnd = (bytes.size - tailHold).coerceAtLeast(leadSkip)
-        val text = if (validEnd > leadSkip) {
-            bytes.decodeToString(startIndex = leadSkip, endIndex = validEnd, throwOnInvalidSequence = false)
-        } else {
-            ""
-        }
-        return RenderedTerminalSlice(
-            offset = slice.offset + leadSkip.toULong(),
-            nextOffset = slice.nextOffset - tailHold.toULong(),
-            omittedByteCount = 0uL,
-            text = text,
-            pending = if (tailHold > 0) bytes.copyOfRange(validEnd, bytes.size) else null,
-        )
+    val hasGap = slice.omittedByteCount > 0uL
+    val trailingBytes = if (hasGap) {
+        slice.tail
+    } else if (slice.tail.isEmpty()) {
+        slice.head
+    } else {
+        slice.head + slice.tail
     }
-
-    val headLeadSkip = skipLeadingContinuationBytes(slice.head)
-    val headTrailTrim = incompleteTrailingUtf8Length(slice.head, headLeadSkip)
-    val headEnd = (slice.head.size - headTrailTrim).coerceAtLeast(headLeadSkip)
-    val headText = if (headEnd > headLeadSkip) {
-        slice.head.decodeToString(startIndex = headLeadSkip, endIndex = headEnd, throwOnInvalidSequence = false)
+    val tailHold = if (canHoldIncompleteTail) incompleteTrailingUtf8Length(trailingBytes) else 0
+    val tailEnd = trailingBytes.size - tailHold
+    val trailingText = if (tailEnd > 0) {
+        trailingBytes.decodeToString(startIndex = 0, endIndex = tailEnd, throwOnInvalidSequence = false)
     } else {
         ""
     }
-
-    val tailLeadSkip = skipLeadingContinuationBytes(slice.tail)
-    val tailHold = if (canHoldIncompleteTail) incompleteTrailingUtf8Length(slice.tail, tailLeadSkip) else 0
-    val tailEnd = (slice.tail.size - tailHold).coerceAtLeast(tailLeadSkip)
-    val tailText = if (tailEnd > tailLeadSkip) {
-        slice.tail.decodeToString(startIndex = tailLeadSkip, endIndex = tailEnd, throwOnInvalidSequence = false)
+    val text = if (hasGap) {
+        buildString {
+            if (slice.head.isNotEmpty()) {
+                append(slice.head.decodeToString(throwOnInvalidSequence = false))
+            }
+            append("\n... ").append(slice.omittedByteCount).append(" bytes omitted ...\n")
+            append(trailingText)
+        }
     } else {
-        ""
-    }
-
-    val effectiveOmitted = slice.omittedByteCount + headTrailTrim.toULong() + tailLeadSkip.toULong()
-    val rendered = buildString {
-        append(headText)
-        append("\n... ").append(effectiveOmitted).append(" bytes omitted ...\n")
-        append(tailText)
+        trailingText
     }
     return RenderedTerminalSlice(
-        offset = slice.offset + headLeadSkip.toULong(),
+        offset = slice.offset,
         nextOffset = slice.nextOffset - tailHold.toULong(),
-        omittedByteCount = effectiveOmitted,
-        text = rendered,
-        pending = if (tailHold > 0) slice.tail.copyOfRange(tailEnd, slice.tail.size) else null,
+        text = text,
+        pending = if (tailHold > 0) trailingBytes.copyOfRange(tailEnd, trailingBytes.size) else null,
     )
 }
 
 private fun isUtf8Continuation(byte: Byte): Boolean = (byte.toInt() and 0xC0) == 0x80
 
-private fun skipLeadingContinuationBytes(bytes: ByteArray): Int {
-    var index = 0
-    val limit = minOf(bytes.size, 3)
-    while (index < limit && isUtf8Continuation(bytes[index])) {
-        index++
-    }
-    return index
-}
-
 /**
  * Returns the number of bytes (`0..3`) belonging to a valid-so-far incomplete UTF-8 code point
- * at the end of `bytes[startIndex until bytes.size]`. Invalid sequences return `0` so they are
- * decoded with replacement instead of stalling the stream.
+ * at the end of `bytes`. Invalid sequences return `0` so they are decoded with replacement
+ * instead of stalling the stream. The backward scan ensures every byte after `index` is a
+ * continuation byte.
  */
-private fun incompleteTrailingUtf8Length(bytes: ByteArray, startIndex: Int): Int {
-    if (bytes.size <= startIndex) return 0
+private fun incompleteTrailingUtf8Length(bytes: ByteArray): Int {
+    if (bytes.isEmpty()) return 0
     var index = bytes.size - 1
-    val earliest = maxOf(startIndex, bytes.size - 4)
+    val earliest = maxOf(0, bytes.size - 4)
     while (index > earliest && isUtf8Continuation(bytes[index])) {
         index--
     }
@@ -205,9 +171,6 @@ private fun incompleteTrailingUtf8Length(bytes: ByteArray, startIndex: Int): Int
     }
     val available = bytes.size - index
     if (available >= expectedWidth) return 0
-    for (pos in (index + 1) until bytes.size) {
-        if (!isUtf8Continuation(bytes[pos])) return 0
-    }
     if (available >= 2) {
         val second = bytes[index + 1].toInt() and 0xFF
         val validSecond = when (lead) {

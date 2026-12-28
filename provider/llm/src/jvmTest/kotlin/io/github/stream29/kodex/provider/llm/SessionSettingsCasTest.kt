@@ -35,14 +35,14 @@ val sessionSettingsCasTest by testSuite(compartment = { TestCompartment.Concurre
 
         val headBefore = storage.currentHead()
         for (stale in listOf(
-            update.withResponses { copy(providerConfig = providerConfig.copy(model = OpenAiModelId("stale"))) },
+            update.withResponses { withModel(OpenAiModelId("stale")) },
             update.copy(name = "stale"),
             update.copy(instructions = "stale"),
         )) assertNull(storage.patchIfEqual(stale, update))
         for (illegal in listOf(
             update.copy(cwd = update.cwd.copy(environmentId = "other-env")),
             update.copy(cwd = update.cwd.copy(path = "/other")),
-            update.withResponses { copy(providerConfig = providerConfig.copy(model = OpenAiModelId("other"))) },
+            update.withResponses { withModel(OpenAiModelId("other")) },
         )) assertFailsWith<IllegalArgumentException> { storage.patchIfEqual(update, illegal) }
         assertEquals(headBefore, storage.currentHead())
     }
@@ -209,6 +209,19 @@ val sessionSettingsCasTest by testSuite(compartment = { TestCompartment.Concurre
         assertEquals(updated, storage.getSettingsAt(4L))
     }
 }
+
+private fun AgentRunnerSettings.Responses.withModel(model: OpenAiModelId): AgentRunnerSettings.Responses =
+    copy(
+        providerConfig = when (val recorded = providerConfig) {
+            is Recorded.Current -> Recorded.Current(
+                when (val config = recorded.value) {
+                    is LlmConfig.Codex -> config.copy(model = model)
+                    is LlmConfig.DeepSeek -> config.copy(model = model)
+                },
+            )
+            is Recorded.Legacy -> Recorded.Legacy(recorded.value.copy(model = model))
+        },
+    )
 
 private fun casStorage() = InMemoryKodexAgentStorage(testResponsesSettings(model = OpenAiModelId("initial")))
 private suspend fun MutableKodexAgentStorage.patchIfEqual(

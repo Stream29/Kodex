@@ -4,6 +4,8 @@ import io.github.stream29.kodex.auth.BrowserAuthMethod
 import io.github.stream29.kodex.env.protocol.TokenRole
 import io.github.stream29.kodex.eventbus.postgres.instantWithTimeZone
 import io.github.stream29.kodex.identity.TenantRole
+import io.github.stream29.kodex.identity.UserId
+import java.sql.Connection
 import kotlin.time.Instant
 import org.jetbrains.exposed.v1.core.Expression
 import org.jetbrains.exposed.v1.core.Op
@@ -15,6 +17,7 @@ import org.jetbrains.exposed.v1.core.inList
 import org.jetbrains.exposed.v1.core.isNull
 import org.jetbrains.exposed.v1.core.leftJoin
 import org.jetbrains.exposed.v1.core.or
+import org.jetbrains.exposed.v1.jdbc.JdbcTransaction
 
 internal fun tenantRole(value: String): TenantRole = when (value) {
     "owner" -> TenantRole.Owner
@@ -35,6 +38,9 @@ internal object AuthTenants : Table("tenants") {
 internal object AuthUsers : Table("users") {
     val userId = text("user_id")
     val tenantId = text("tenant_id")
+    val username = text("username")
+    val email = text("email").nullable()
+    val emailVerifiedAt = instantWithTimeZone("email_verified_at").nullable()
     val displayName = text("display_name")
     val passwordHash = text("password_hash")
     val passwordUpdatedAt = instantWithTimeZone("password_updated_at")
@@ -110,6 +116,99 @@ internal object AuthSessions : Table("cloud_browser_sessions") {
             AuthTokens.revokedAt.isNull() and (AuthTokens.expiresAt.isNull() or (AuthTokens.expiresAt greater tokenNow))
         return revokedAt.isNull() and (expiresAt greater sessionNow) and (tokenless or device)
     }
+
+    /**
+     * Verifies and optionally deletes the exact active session matching [userId] and [sessionHash]
+     * after the caller has locked the `users` row. Locks `cloud_device_tokens FOR SHARE` (when
+     * token-backed) before `cloud_browser_sessions FOR UPDATE` to match existing lock order, then
+     * evaluates revocation, ownership, method pairing, and `clock_timestamp()` expiry in a separate
+     * statement after all locks complete (so lock-wait rollback cannot bypass expiry).
+     * When [delete] is `true`, returns `true` only when `RETURNING session_id_hash` proves that
+     * exact row was deleted.
+     */
+    fun consumeActive(
+        tx: JdbcTransaction,
+        userId: UserId,
+        sessionHash: String,
+        delete: Boolean = true,
+    ): Boolean {
+        if (sessionHash.isBlank()) return false
+        val conn = tx.connection.connection as Connection
+        val initialTokenId = conn.prepareStatement(
+            "SELECT token_id FROM cloud_browser_sessions WHERE session_id_hash = ? AND user_id = ? AND revoked_at IS NULL",
+        ).use { stmt ->
+            stmt.setString(1, sessionHash)
+            stmt.setString(2, userId.value)
+            stmt.executeQuery().use { rows ->
+                if (!rows.next()) return false
+                rows.getString(1)
+            }
+        }
+        if (initialTokenId != null) {
+            conn.prepareStatement(
+                "SELECT 1 FROM cloud_device_tokens WHERE token_id = ? FOR SHARE",
+            ).use { stmt ->
+                stmt.setString(1, initialTokenId)
+                stmt.executeQuery().use { rows ->
+                    if (!rows.next()) return false
+                }
+            }
+        }
+        conn.prepareStatement(
+            "SELECT 1 FROM cloud_browser_sessions WHERE session_id_hash = ? AND user_id = ? FOR UPDATE",
+        ).use { stmt ->
+            stmt.setString(1, sessionHash)
+            stmt.setString(2, userId.value)
+            stmt.executeQuery().use { rows ->
+                if (!rows.next()) return false
+            }
+        }
+        val tokenMatch = if (initialTokenId == null) {
+            "s.token_id IS NULL AND s.auth_method = ANY(?)"
+        } else {
+            """s.token_id = ?
+               AND s.auth_method = ?
+               AND EXISTS (
+                   SELECT 1 FROM cloud_device_tokens t
+                   WHERE t.token_id = s.token_id
+                     AND t.user_id = s.user_id
+                     AND t.role = ?
+                     AND t.revoked_at IS NULL
+                     AND (t.expires_at IS NULL OR t.expires_at > clock_timestamp())
+               )"""
+        }
+        val sql = if (delete) {
+            """DELETE FROM cloud_browser_sessions s
+               WHERE s.session_id_hash = ?
+                 AND s.user_id = ?
+                 AND s.revoked_at IS NULL
+                 AND s.expires_at > clock_timestamp()
+                 AND $tokenMatch
+               RETURNING s.session_id_hash"""
+        } else {
+            """SELECT s.session_id_hash
+               FROM cloud_browser_sessions s
+               WHERE s.session_id_hash = ?
+                 AND s.user_id = ?
+                 AND s.revoked_at IS NULL
+                 AND s.expires_at > clock_timestamp()
+                 AND $tokenMatch"""
+        }
+        return conn.prepareStatement(sql).use { stmt ->
+            stmt.setString(1, sessionHash)
+            stmt.setString(2, userId.value)
+            if (initialTokenId == null) {
+                stmt.setArray(3, conn.createArrayOf("text", tokenlessMethods.toTypedArray()))
+            } else {
+                stmt.setString(3, initialTokenId)
+                stmt.setString(4, BrowserAuthMethod.DeviceToken.wireName)
+                stmt.setString(5, TokenRole.FrontendClient.name)
+            }
+            stmt.executeQuery().use { rows ->
+                rows.next() && rows.getString(1) == sessionHash && !rows.next()
+            }
+        }
+    }
 }
 
 internal object AuthEnvironments : Table("cloud_environments") {
@@ -119,4 +218,23 @@ internal object AuthEnvironments : Table("cloud_environments") {
     val ownerKind = text("owner_kind")
     val revokedAt = instantWithTimeZone("revoked_at").nullable()
     override val primaryKey = PrimaryKey(environmentId)
+}
+
+internal object AuthEmailChallenges : Table("email_challenges") {
+    val inviteId = text("invite_id").nullable()
+    val userId = text("user_id").nullable()
+    val targetDigest = binary("target_digest")
+    val generationSalt = binary("generation_salt")
+    val codeMac = binary("code_mac")
+    val expiresAt = instantWithTimeZone("expires_at")
+    val attemptsLeft = integer("attempts_left")
+}
+
+internal object AuthEmailSendLimits : Table("email_send_limits") {
+    val dimension = text("dimension")
+    val keyDigest = binary("key_digest")
+    val windowStart = instantWithTimeZone("window_start")
+    val sendCount = integer("send_count")
+    val lastSentAt = instantWithTimeZone("last_sent_at")
+    override val primaryKey = PrimaryKey(dimension, keyDigest)
 }

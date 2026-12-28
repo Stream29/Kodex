@@ -50,8 +50,8 @@ internal fun rememberComposeApplicationPopupRenderer(
     openExternalUrl: suspend (String) -> Boolean,
 ): ApplicationPopupRenderer {
     val open = rememberUpdatedState(openExternalUrl)
-    val settings = rememberComposeSettingsRootRenderer()
     val directory = rememberComposeDirectoryPickerRenderer()
+    val settings = rememberComposeSettingsRootRenderer(directory)
     return remember(open, settings, directory) { ComposeApplicationPopups(open, settings, directory) }
 }
 

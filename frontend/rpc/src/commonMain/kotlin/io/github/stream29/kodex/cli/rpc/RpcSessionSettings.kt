@@ -1,17 +1,11 @@
 package io.github.stream29.kodex.cli.rpc
 
-import io.github.stream29.kodex.app.settings.contract.supportsSessionLimit
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
-import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent
-import io.github.stream29.kodex.frontend.component.agent.contract.AgentCoreSyncState
 import io.github.stream29.kodex.frontend.component.agent.contract.AgentLifecycleState
 import io.github.stream29.kodex.app.session.contract.AgentTabRole
 import io.github.stream29.kodex.app.sessioncatalog.contract.role
 import io.github.stream29.kodex.app.settings.contract.SessionSettingsDataSource
 import io.github.stream29.kodex.app.settings.contract.SessionSettingsDataState
 import io.github.stream29.kodex.app.settings.contract.SessionSettingsSnapshot
-import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionRejection
-import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionResult
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.ensureActive
@@ -57,11 +51,9 @@ internal class RpcSessionSettingsSource private constructor(
 
     private val owner = Job(scope.coroutineContext[Job])
     private val lock = Mutex()
-    private fun version() = binding.publishedCore.value?.let { it.head.revertClock to it.core.settingsCommitIndex }
-    private var publishedVersion = version()
     private val mutable = MutableStateFlow<SessionSettingsDataState>(
         if (isCurrent()) {
-            SessionSettingsDataState.Available(snapshot(0, binding.settings.value, sessionNameFlow.value, binding.coreSync.value))
+            SessionSettingsDataState.Available(snapshot(0, sessionNameFlow.value))
         } else {
             SessionSettingsDataState.Expired
         },
@@ -72,19 +64,17 @@ internal class RpcSessionSettingsSource private constructor(
         if (mutable.value is SessionSettingsDataState.Available) {
             CoroutineScope(scope.coroutineContext + owner).launch {
                 try {
-                    combine(binding.publishedCore, sessionNameFlow, binding.coreSync, currentChanges) { published, name, sync, current ->
-                        if (current && isCurrent() && published != null) {
-                            snapshot(0, published.core.settings, name, sync) to (published.head.revertClock to published.core.settingsCommitIndex)
-                        } else null
-                    }.collect { next ->
-                        if (!isCurrent()) {
+                    combine(sessionNameFlow, currentChanges) { name, current ->
+                        name to current
+                    }.collect { (name, current) ->
+                        if (!current || !isCurrent()) {
                             expire()
-                        } else if (next != null) {
-                            val (snapshot, version) = next
+                        } else {
                             val previous = (mutable.value as? SessionSettingsDataState.Available)?.snapshot ?: return@collect
-                            val unchanged = version == publishedVersion && snapshot.revisionKey() == previous.revisionKey()
-                            publishedVersion = version
-                            mutable.value = SessionSettingsDataState.Available(snapshot.copy(revision = if (unchanged) previous.revision else previous.revision + 1))
+                            val next = snapshot(previous.revision, name)
+                            if (next.revisionKey() != previous.revisionKey()) {
+                                mutable.value = SessionSettingsDataState.Available(next.copy(revision = previous.revision + 1))
+                            }
                         }
                     }
                 } finally {
@@ -103,44 +93,13 @@ internal class RpcSessionSettingsSource private constructor(
         owner.cancel()
     }
 
-    private fun snapshot(revision: Long, settings: KodexAgentSettings, name: String, sync: AgentCoreSyncState) =
-        SessionSettingsSnapshot(
-            revision, name, settings, editable = sync == AgentCoreSyncState.Ready, canRenameSession = canRenameSession,
-        )
+    private fun snapshot(revision: Long, name: String) =
+        SessionSettingsSnapshot(revision, name, canRenameSession = canRenameSession)
 
     private fun checkOwner() {
         owner.ensureActive()
         binding.ensureActive()
         check(isCurrent()) { "The settings target expired." }
-    }
-
-    override suspend fun tryUpdateSettings(expectedRevision: Long, settings: KodexAgentSettings): Boolean = lock.withLock {
-        if (!isCurrent() || binding.coreSync.value != AgentCoreSyncState.Ready) return false
-        val expected = (state.value as? SessionSettingsDataState.Available)?.snapshot ?: return false
-        val baseline = publishedVersion ?: return false
-        fun writable(): Boolean = expected.revision == expectedRevision && expected.editable &&
-            (state.value as? SessionSettingsDataState.Available)?.snapshot?.revision == expectedRevision &&
-            baseline == version() && baseline.first == binding.head.value.revertClock &&
-            binding.coreSync.value == AgentCoreSyncState.Ready && sessionNameFlow.value == expected.sessionName &&
-            binding.settings.value.runner.supportsSessionLimit() &&
-            binding.settings.value.runner.providerConfig == expected.settings.runner.providerConfig
-        if (!writable()) return false
-        checkOwner()
-        when (val result = binding.applyExecutionIntent(
-            ExecutionConfigurationIntent.AutoCompactionTokenLimit(settings.autoCompactionTokenLimit),
-            resume = false,
-            expectedEpoch = baseline.first.value,
-            checkOwner = {
-                checkOwner()
-                check(writable()) { "Session settings changed. Review the current limit." }
-            },
-        )) {
-            is ReconfigureAgentExecutionResult.Updated -> true
-            is ReconfigureAgentExecutionResult.Rejected -> {
-                if (result.reason == ReconfigureAgentExecutionRejection.BaselineMismatch) false
-                else error(result.message ?: "Could not update auto-compaction token limit (${result.reason}).")
-            }
-        }
     }
 
     override suspend fun tryRenameSession(expectedRevision: Long, sessionName: String): Boolean = lock.withLock {
@@ -163,4 +122,4 @@ internal class RpcSessionSettingsSource private constructor(
 }
 
 private fun SessionSettingsSnapshot.revisionKey(): List<Any?> =
-    listOf(sessionName, editable, settings.cwd, settings.runner.providerConfig, settings.autoCompactionTokenLimit)
+    listOf(sessionName, canRenameSession)

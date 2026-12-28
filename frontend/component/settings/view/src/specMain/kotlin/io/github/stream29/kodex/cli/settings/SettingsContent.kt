@@ -5,8 +5,8 @@ import androidx.compose.runtime.ProvidableCompositionLocal
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.staticCompositionLocalOf
 import io.github.stream29.kodex.app.settings.contract.GlobalSettingsEffect
-import io.github.stream29.kodex.app.settings.contract.SettingsTransferTarget
 import io.github.stream29.kodex.app.settings.contract.SettingsViewModel
+import io.github.stream29.kodex.app.workingdirectory.contract.WorkingDirectoryViewModel
 import io.github.stream29.kodex.frontend.component.widgets.ui.SettingsRenderer
 import io.github.stream29.kodex.frontend.component.widgets.ui.UiTextRole
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
@@ -14,20 +14,20 @@ import io.github.stream29.kodex.identity.ResourceOwner
 import io.github.stream29.kodex.identity.ResourceScope
 import io.github.stream29.kodex.identity.UserContext
 import io.github.stream29.kodex.identity.resolveResourceScopeTransfer
+import io.github.stream29.kodex.rpc.contract.http.ResourceRef
 import kotlinx.coroutines.flow.StateFlow
 
 /** Host-provided intent to request a confirmed ownership transfer between private and tenant scopes. */
 public class ResourceScopeTransferAction(
     public val caller: UserContext,
-    public val onRequest: (label: String, target: SettingsTransferTarget, targetScope: ResourceScope) -> Unit,
+    public val onRequest: (label: String, target: ResourceRef.Selected, targetScope: ResourceScope) -> Unit,
 ) {
     public fun targetScopeFor(owner: ResourceOwner?): ResourceScope? {
-        if (owner == null || !caller.role.canManageTenant) return null
         val candidate = when (owner) {
-            is ResourceOwner.User -> if (owner.userId == caller.userId && owner.tenantId == caller.tenantId) ResourceScope.Tenant else null
-            is ResourceOwner.Tenant -> if (owner.tenantId == caller.tenantId) ResourceScope.User else null
-            ResourceOwner.Platform -> null
-        } ?: return null
+            is ResourceOwner.User -> ResourceScope.Tenant
+            is ResourceOwner.Tenant -> ResourceScope.User
+            ResourceOwner.Platform, null -> return null
+        }
         return candidate.takeIf { resolveResourceScopeTransfer(caller, owner, it) != null }
     }
 
@@ -37,7 +37,7 @@ public class ResourceScopeTransferAction(
         null -> null
     }
 
-    public fun request(label: String, target: SettingsTransferTarget, owner: ResourceOwner?) {
+    public fun request(label: String, target: ResourceRef.Selected, owner: ResourceOwner?) {
         val targetScope = targetScopeFor(owner) ?: return
         onRequest(label, target, targetScope)
     }
@@ -99,13 +99,13 @@ public data class SettingsPageFields(
 public data class SettingsNavigationEntry(public val page: SettingsSectionId, public val label: String) {
     private val keywords: String = when (page) {
         SettingsSectionId.Profile ->
-            "identity security password passkeys browser sessions sign out personal tokens PAT appearance default document preview local browser data cache clear sidebars local errors"
+            "identity security email verification password passkeys browser sessions sign out personal tokens PAT appearance default document preview local browser data cache clear sidebars local errors"
         SettingsSectionId.Notifications -> "browser web push notification hooks alerts"
         SettingsSectionId.Members -> "tenant identity workspace name id people roles invite invitations rbac"
         SettingsSectionId.SharedSettings ->
-            "input new line key new session defaults default model reasoning effort service tier automatic session title " +
+            "input new line key new session defaults default workspace default model reasoning effort service tier automatic session title " +
                 "web search image generation routing provider preferences custom context directories reset all skills rules git root agents home"
-        SettingsSectionId.Resources -> "providers compaction environments daemon agent tokens shells ACP clients MCP"
+        SettingsSectionId.Resources -> "providers compaction environments daemon agent tokens scripts interpreters ACP clients MCP"
     }
 
     public fun matches(query: String): Boolean {
@@ -178,6 +178,11 @@ public interface SettingsRootRenderer {
         onDismiss: () -> Unit,
         footer: @Composable () -> Unit,
         content: @Composable () -> Unit,
+    )
+    @Composable public fun DirectoryPicker(
+        viewModel: WorkingDirectoryViewModel,
+        onDismissRequest: () -> Unit,
+        onSelected: () -> Unit,
     )
 }
 

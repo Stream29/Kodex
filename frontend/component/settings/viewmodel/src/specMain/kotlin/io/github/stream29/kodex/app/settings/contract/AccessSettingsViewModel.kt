@@ -1,9 +1,17 @@
 package io.github.stream29.kodex.app.settings.contract
 
+import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
+import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.rpc.models.*
 import io.github.stream29.kodex.identity.UserContext
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.StateFlow
+import kotlin.time.Instant
+
+/** Maps each non-read-only environment to whether it is revoked. */
+public expect fun managedEnvironmentProjection(
+    environments: List<EnvironmentDescriptor>,
+): Map<EnvironmentId, Boolean>
 
 /** Operator operations. A create response is the only operation that returns a plaintext token. */
 public interface AccessSettingsDataSource {
@@ -14,6 +22,27 @@ public interface AccessSettingsDataSource {
     public suspend fun deletePasskey(id: String): Boolean
     public suspend fun changePassword(request: ChangeAccessPassword): AccessPasswordChangeResult
     public suspend fun logoutAllBrowserSessions(): Unit
+    public suspend fun accountEmail(): AccountEmailStatus
+    public suspend fun sendAccountEmailCode(request: AccountEmailCodeRequest): EmailCodeResult
+    public suspend fun confirmAccountEmail(request: ConfirmEmailRequest): EmailConfirmation
+}
+
+/** Result of requesting an account email verification code. */
+public sealed interface AccountEmailCodeOutcome {
+    public data class Issued(
+        public val delivery: EmailDelivery,
+        public val cooldownSeconds: Int?,
+        public val expiresAt: Instant?,
+    ) : AccountEmailCodeOutcome
+
+    public data class Failed(public val message: String) : AccountEmailCodeOutcome
+}
+
+/** Result of confirming an account email address with a verification code. */
+public sealed interface AccountEmailConfirmOutcome {
+    public data object Verified : AccountEmailConfirmOutcome
+    public data class VerifiedRefreshFailed(public val message: String) : AccountEmailConfirmOutcome
+    public data class Failed(public val message: String) : AccountEmailConfirmOutcome
 }
 
 /** Redacted metadata and credential-safe operation diagnostics. Null lists have not loaded. */
@@ -21,14 +50,32 @@ public data class AccessSettingsState(
     public val caller: UserContext? = null,
     /** Stable across metadata updates, distinct on every activation even for the same caller. */
     public val mountKey: Any = Any(),
+    /** Baseline projection of manageable environments for the active Environments mount; null on Profile or inactive. */
+    public val observedEnvironments: Map<EnvironmentId, Boolean>? = null,
     public val refreshPending: Boolean = false,
     public val tokens: List<AccessDeviceToken>? = null,
     public val passkeys: List<AccessPasskey>? = null,
+    public val emailStatus: AccountEmailStatus? = null,
+    public val emailCooldownUntil: Instant? = null,
+    public val emailError: String? = null,
+    public val emailNotice: String? = null,
     public val busy: Boolean = false,
     public val refreshing: Boolean = false,
     public val error: String? = null,
     public val tokenError: AccessTokenError? = null,
-)
+) {
+    override fun toString(): String {
+        val emailSummary = emailStatus?.let {
+            "configured=${it.email != null},verified=${it.verifiedAt != null},enabled=${it.enabled}"
+        } ?: "null"
+        return "AccessSettingsState(hasCaller=${caller != null}, observedEnvironments=${observedEnvironments?.size}, " +
+            "refreshPending=$refreshPending, " +
+            "tokens=${tokens?.size}, passkeys=${passkeys?.size}, email=$emailSummary, " +
+            "hasEmailCooldown=${emailCooldownUntil != null}, hasEmailError=${emailError != null}, " +
+            "hasEmailNotice=${emailNotice != null}, busy=$busy, refreshing=$refreshing, " +
+            "hasError=${error != null}, hasTokenError=${tokenError != null})"
+    }
+}
 
 /** Creation belongs to its dialog; revocation belongs to the presentation that opened the confirmation. */
 public class AccessTokenError(private val key: Any, private val message: String) {
@@ -49,12 +96,30 @@ public interface AccessSettingsViewModel : AutoCloseable {
     public val tokenReveal: StateFlow<AccessTokenReveal?>
 
     /** Activate the page and read its metadata. A repeated show does nothing. */
-    public fun showPage(caller: UserContext): Unit
+    public fun showPage(caller: UserContext, observedEnvironments: Map<EnvironmentId, Boolean>?): Unit
     /** Clear the modal, drop pending plaintext delivery, and release page operations. */
     public fun hidePage(): Unit
     /** Only the initiating dialog may discard its pending or delivered result. */
     public fun dismissTokenReveal(requestKey: Any): Unit
+    /** Record a changed manageable-environment projection and refresh device tokens when idle. */
+    public fun onEnvironmentsChanged(
+        mountKey: Any,
+        observedEnvironments: Map<EnvironmentId, Boolean>,
+        deferRefresh: Boolean,
+    ): Unit
     public fun refresh(): Unit
+    public fun refreshEmail(): Unit
+    public fun sendAccountEmailCode(
+        email: String,
+        currentPassword: String,
+        onResult: (AccountEmailCodeOutcome) -> Unit,
+    ): Unit
+    public fun confirmAccountEmail(
+        email: String,
+        currentPassword: String,
+        code: String,
+        onResult: (AccountEmailConfirmOutcome) -> Unit,
+    ): Unit
     public fun createToken(request: CreateAccessDeviceToken, requestKey: Any, isCurrent: () -> Boolean): Unit
     public fun revokeToken(id: String, presentationKey: Any): Unit
     public fun deletePasskey(id: String): Unit
@@ -83,4 +148,5 @@ public expect fun createAccessSettingsViewModel(
     dataSource: AccessSettingsDataSource,
     ownerScope: CoroutineScope,
     backendUrl: String?,
+    onAccountEmailStatus: (UserContext, AccountEmailStatus) -> Unit = { _, _ -> },
 ): AccessSettingsViewModel

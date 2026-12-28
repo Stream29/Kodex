@@ -5,8 +5,7 @@ package io.github.stream29.kodex.frontend.component.application.viewmodel.newses
 import io.github.stream29.kodex.acp.contract.AcpClientConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmConfig
 import io.github.stream29.kodex.frontend.component.composer.viewmodel.contract.ComposerViewModel
 import io.github.stream29.kodex.frontend.component.agent.contract.defaultAgentEnvironmentIdState
 import io.github.stream29.kodex.frontend.component.agent.contract.defaultAgentProviderCatalogState
@@ -18,7 +17,6 @@ import io.github.stream29.kodex.frontend.component.application.viewmodel.contrac
 import io.github.stream29.kodex.frontend.component.session.contract.AgentTabRegistry
 import io.github.stream29.kodex.app.sessioncatalog.contract.defaultSessionCatalogEnvironmentsState
 import io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry
-import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -77,22 +75,12 @@ public interface NewSessionDraftPort : AutoCloseable {
         get() = defaultAgentEnvironmentIdState()
     public val environments: StateFlow<List<EnvironmentDescriptor>>
         get() = defaultSessionCatalogEnvironmentsState()
-    public suspend fun <F> editDefaults(
-        select: (KodexNewSessionSettings) -> F,
-        replace: (KodexNewSessionSettings) -> KodexNewSessionSettings,
-    )
-    public suspend fun <F> editResponses(
-        select: (AgentProviderSelection.Responses) -> F,
-        replace: (AgentProviderSelection.Responses) -> AgentProviderSelection.Responses,
-    ): Unit = editDefaults(
-        { value -> (value.providerConfig as? AgentProviderSelection.Responses)?.let { true to select(it) } },
-        { value ->
-            val provider = value.providerConfig as? AgentProviderSelection.Responses
-            checkNotNull(provider) { "The default runner is no longer Responses." }
-            value.copy(providerConfig = replace(provider))
-        },
-    )
-    public fun selectProvider(expectedCwd: AgentCwd?, configuration: AgentProviderConfig)
+    /**
+     * Replaces only this draft's local provider override with the complete [configuration]
+     * (never writing shared settings or sending A61). Distinguishes explicit selection from
+     * following shared defaults even when [configuration] equals the current default.
+     */
+    public fun selectProvider(expectedCwd: AgentCwd?, configuration: LlmConfig)
     public fun updateWorkingDirectory(path: String)
     public fun updateEnvironmentAndDirectory(environmentId: String, path: String) {
         updateWorkingDirectory(path)
@@ -105,7 +93,7 @@ public interface NewSessionDraftPort : AutoCloseable {
      * submission or clearing the draft when [canSubmit] returns `false`.
      * When a matching pending first submission already exists, bypasses draft-preference [canSubmit]
      * and session creation, reopens the original root, and admits A57 only if that root's synced
-     * A67 state and actual bound runner pass validation at the original revert clock.
+     * A67 state and actual bound [LlmConfig] match the creation-captured value at the original revert clock.
      */
     public suspend fun <T> submit(
         expectedRevision: Long,

@@ -2,15 +2,31 @@ package io.github.stream29.kodex.openai
 
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.openai.jsoncodec.OpenAiJsonCodec
+import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonObject
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 
 val explicitReasoningSerializationTest by testSuite {
     val model = OpenAiModelId("test-model")
     val codecs = listOf(OpenAiJsonCodec, Json(OpenAiJsonCodec) { encodeDefaults = false })
+
+    test("known effort selections use strings and reject metadata-only values") {
+        for (wire in listOf("none", "minimal", "low", "medium", "high", "xhigh", "max", "auto")) {
+            val encoded = "\"$wire\""
+            val effort = OpenAiJsonCodec.decodeFromString<ReasoningEffort.Known>(encoded)
+            assertEquals(wire, effort.wireName)
+            assertEquals(encoded, OpenAiJsonCodec.encodeToString(effort))
+        }
+        for (wire in listOf("future", "ultra", "persistent", "disabled")) {
+            assertFailsWith<SerializationException> {
+                OpenAiJsonCodec.decodeFromString<ReasoningEffort.Known>("\"$wire\"")
+            }
+        }
+    }
 
     test("default and explicit efforts are sent in full response and search requests") {
         for (codec in codecs) {

@@ -8,8 +8,10 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.HistoryPosition
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.activeContinuationAfter
 import io.github.stream29.kodex.agentstorage.contract.AcpNativeAskBatchEffect
+import io.github.stream29.kodex.agentstorage.contract.CommitGroupPageDirection
 import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
+import io.github.stream29.kodex.agentstorage.contract.TimelineHead
 import io.github.stream29.kodex.agentstorage.contract.applyAcpNativeAskBatchEffect
 import io.github.stream29.kodex.agentstorage.contract.classifyAcpNativeAskBatchEffect
 
@@ -23,35 +25,62 @@ public actual suspend fun KodexAgentStorage.modelWindowAt(
     expectedRevertClock: RevertClock,
     after: IndexedContinuation<Continuation>?,
 ): List<IndexedAgentCommit> {
-    require(index >= 0L)
-    val checkpoint = getLastCommitsIn(1L..index, setOf(CommitType.CompactionPoint), 1, expectedRevertClock).lastOrNull()
-    val cursor = after?.let { HistoryPosition(it.commitIndex, it.partIndex) }
-    if (cursor != null) require(cursor.commitIndex <= index && (checkpoint == null || cursor > checkpoint.position))
-    val start = cursor?.commitIndex ?: checkpoint?.commitIndex ?: 1L
-    return getFirstCommitsIn(start..index, CommitType.IndexCommitTypes + CommitType.WorkCommitTypes,
-        expectedRevertClock = expectedRevertClock).filter { row ->
-        when {
-            cursor != null -> row.position > cursor
-            checkpoint != null -> row.position >= checkpoint.position
-            else -> true
-        }
+    val window = readModelWindow(
+        TimelineHead(expectedRevertClock, index),
+        CommitType.IndexCommitTypes + CommitType.WorkCommitTypes,
+        cursor = after?.let { HistoryPosition(it.commitIndex, it.partIndex) },
+    )
+    val checkpoint = window.checkpoint
+    if (after != null || checkpoint == null) return window.suffix
+    return listOf(checkpoint) + window.suffix
+}
+
+public actual suspend fun KodexAgentStorage.modelWindowAt(
+    through: TimelineHead,
+    types: Set<CommitType>,
+    throughPartIndex: Int,
+): ModelWindow = readModelWindow(through, types, throughPartIndex)
+
+internal actual suspend fun KodexAgentStorage.latestWindowPartAt(
+    through: TimelineHead,
+    type: CommitType,
+): IndexedAgentCommit? = readModelWindow(through, setOf(type), latestOnly = true).suffix.singleOrNull()
+
+private suspend fun KodexAgentStorage.readModelWindow(
+    through: TimelineHead,
+    types: Set<CommitType>,
+    throughPartIndex: Int = Int.MAX_VALUE,
+    cursor: HistoryPosition? = null,
+    latestOnly: Boolean = false,
+): ModelWindow {
+    val checkpoint = readCommitParts(
+        through, setOf(CommitType.CompactionPoint), throughPartIndex = throughPartIndex,
+        limit = 1, direction = CommitGroupPageDirection.Last,
+    ).singleOrNull()
+    if (cursor != null) {
+        require(cursor.commitIndex <= through.headIndex && (checkpoint == null || cursor > checkpoint.position))
     }
+    val suffix = readCommitParts(
+        through, types - CommitType.CompactionPoint, cursor ?: checkpoint?.position, throughPartIndex,
+        limit = if (latestOnly) 1 else Int.MAX_VALUE,
+        direction = if (latestOnly) CommitGroupPageDirection.Last else CommitGroupPageDirection.First,
+    )
+    return ModelWindow(checkpoint, suffix)
 }
 
 public actual suspend fun KodexAgentStorage.latestActiveContinuationWithIndex(
     revertClock: Long,
     throughIndex: Long,
 ): IndexedContinuation<Continuation>? {
-    val clock = RevertClock(revertClock)
-    val row = getLastCommitsIn(1L..throughIndex, setOf(CommitType.Continuation), 1, clock).lastOrNull() ?: return null
-    val checkpoint = getLastCommitsIn(row.commitIndex..throughIndex, setOf(CommitType.CompactionPoint), 1, clock).lastOrNull()
-    val cursor = row.activeContinuationAfter(checkpoint?.position) ?: return null
+    val head = TimelineHead(RevertClock(revertClock), throughIndex)
+    val row = latestWindowPartAt(head, CommitType.Continuation) ?: return null
+    val cursor = row.activeContinuationAfter(null) ?: return null
     return IndexedContinuation(row.commitIndex, row.partIndex, cursor)
 }
 
 public actual suspend fun KodexAgentStorage.matchesSwitchGroup(
     before: Long,
-    epoch: RevertClock,
+    expectedRevertClock: RevertClock,
     cursor: Continuation?,
     submitted: List<AgentCommit>,
     actual: List<AgentCommit>,
@@ -59,7 +88,7 @@ public actual suspend fun KodexAgentStorage.matchesSwitchGroup(
     AcpNativeAskBatchEffect.None -> actual == submitted
     is AcpNativeAskBatchEffect.Withdraw -> false
     is AcpNativeAskBatchEffect.Unbind -> {
-        val snapshot = getLastCommitsIn(1L..before, setOf(CommitType.SnapshotAskUser), 1, epoch).lastOrNull()
+        val snapshot = getLastCommitsIn(1L..before, setOf(CommitType.SnapshotAskUser), 1, expectedRevertClock).lastOrNull()
         val entries = snapshot?.let { (it.commit as AskUserSnapshot).entries }.orEmpty()
         actual == applyAcpNativeAskBatchEffect(submitted, effect, entries)
     }

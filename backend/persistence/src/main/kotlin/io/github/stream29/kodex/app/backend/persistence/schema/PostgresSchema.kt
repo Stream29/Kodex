@@ -24,8 +24,18 @@ private val CloudColumns = mapOf(
     ),
     "cloud_system_policy" to arrayOf("singleton:bool!", "invitations_enabled:bool!", "updated_at:timestamptz!"),
     "users" to arrayOf(
-        "user_id:text!", "tenant_id:text!", "display_name:text!", "password_hash:text!", "password_updated_at:timestamptz!",
+        "user_id:text!", "tenant_id:text!", "username:text!", "email:text", "email_verified_at:timestamptz",
+        "display_name:text!", "password_hash:text!", "password_updated_at:timestamptz!",
         "tenant_role:text!", "deleting_at:timestamptz", "created_at:timestamptz!",
+    ),
+    "email_challenges" to arrayOf(
+        "invite_id:text", "user_id:text", "target_digest:bytea!",
+        "generation_salt:bytea!", "code_mac:bytea!",
+        "expires_at:timestamptz!", "attempts_left:int4!",
+    ),
+    "email_send_limits" to arrayOf(
+        "dimension:text!", "key_digest:bytea!",
+        "window_start:timestamptz!", "send_count:int4!", "last_sent_at:timestamptz!",
     ),
     "tenant_invitations" to arrayOf(
         "invite_id:text!", "tenant_id:text!", "role:text!", "token_hash:text!", "invited_by:text", "expires_at:timestamptz!",
@@ -280,17 +290,21 @@ private fun coreDdlForSchema(schema: String): List<String> {
         add(PostgresV27CatalogSql)
         add(resource("cloud-v28-admin"))
         add(resource("cloud-v29-agent-access"))
+        add("ALTER TABLE $s.users ADD COLUMN username TEXT COLLATE \"C\", ADD COLUMN email TEXT COLLATE \"C\"")
+        // Fresh schemas reuse cloud-v30 (UUID identity) and cloud-v32 (email verification), initializing directly to v32.
+        add(resource("cloud-v30"))
+        add(resource("cloud-v32"))
         add("REVOKE ALL PRIVILEGES ON TABLE $privateTableList FROM PUBLIC")
         add("REVOKE ALL PRIVILEGES ON TABLE ${PublicReadOnlyRelations.joinToString { "$s.${quotePostgresIdentifier(it)}" }} FROM PUBLIC")
         add("REVOKE ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA $s FROM PUBLIC")
     }
 }
 
-/** Predecessor PostgreSQL schema version supported by [migrateKodexPostgresSchema]. */
-internal const val PredecessorSchemaVersion: Int = 28
+/** Predecessor PostgreSQL schema version (v31 revert clock) requiring offline v31 -> v32 email verification migration before startup. */
+internal const val PredecessorSchemaVersion: Int = 31
 
-/** Target PostgreSQL schema version for the Cloud JVM Backend store. */
-public const val PostgresSchemaVersion: Int = 29
+/** Target PostgreSQL schema version for the Cloud JVM Backend store (v29 -> v30 UUID identity -> v31 revert clock -> v32 email verification). */
+public const val PostgresSchemaVersion: Int = 32
 
 /** Lock wait timeout (< statement budget < socket timeout < Job 600s deadline) for migrate only. */
 public const val MigrateLockTimeoutSeconds: Int = 30
@@ -321,9 +335,11 @@ public fun requireCloudSettingsSchema(database: PostgresDatabase) {
 }
 
 /**
- * Initializes a fresh schema to v29, upgrades v28 -> v29 in a single transaction, or verifies an
- * existing v29 schema idempotently (verify-only, no writes). Role grants and verification run on
- * the same migration connection and transaction before commit.
+ * Initializes a fresh schema to v32 (reusing cloud-v30 identity and cloud-v32 email verification DDL)
+ * or verifies an existing v32 schema idempotently (verify-only, no writes). Refuses automatic upgrade
+ * of any non-empty older schema, including v29, v30, and v31: apply the offline v29 -> v30 (UUID identity),
+ * v30 -> v31 (revert clock), and v31 -> v32 (email verification) migrations first. Role grants and
+ * verification run on the same migration connection and transaction before commit.
  */
 public fun migrateKodexPostgresSchema(
     database: PostgresDatabase,
@@ -368,6 +384,7 @@ public fun migrateKodexPostgresSchema(
             requireCoreSchema(jdbc, catalog)
             verifyCatalogAppRolePrivileges(jdbc, catalog, resolvedAppRole)
             verifyAdminAppRolePrivileges(jdbc, catalog, resolvedAppRole)
+            verifyEmailAppRolePrivileges(jdbc, catalog, resolvedAppRole)
             verifyDefaultAndRequestedReaders(jdbc, catalog, resolvedRoRole)
             return@transaction
         }
@@ -387,52 +404,32 @@ public fun migrateKodexPostgresSchema(
             }
         }
         when (version) {
-            PredecessorSchemaVersion -> {
-                requireCoreSchema(jdbc, catalog, expectedVersion = version, predecessor = true)
-                verifyCatalogBackfillParity(jdbc, catalog)
-                applyRemainingBudget()
-                jdbc.createStatement().use { stmt ->
-                    stmt.execute("SET LOCAL search_path TO $s, pg_catalog, pg_temp")
-                    stmt.execute(resource("cloud-v29-agent-access"))
-                }
-                applyRemainingBudget()
-                catalog = PostgresSchemaCatalog(jdbc, catalog.schema)
-                requireCoreSchema(jdbc, catalog, expectedVersion = PredecessorSchemaVersion)
-                verifyCatalogBackfillParity(jdbc, catalog)
-                verifyCatalogAppRolePrivileges(jdbc, catalog, resolvedAppRole)
-                verifyAdminAppRolePrivileges(jdbc, catalog, resolvedAppRole)
-                verifyDefaultAndRequestedReaders(jdbc, catalog, resolvedRoRole)
-                val advanced = jdbc.createStatement().use { stmt ->
-                    stmt.executeUpdate(
-                        "UPDATE $s.schema_version SET version = $PostgresSchemaVersion WHERE singleton IS TRUE AND version = $PredecessorSchemaVersion",
-                    )
-                }
-                check(advanced == 1) { "Failed to advance schema_version from v$PredecessorSchemaVersion to v$PostgresSchemaVersion." }
-                jdbc.createStatement().use { stmt ->
-                    stmt.executeQuery("SELECT singleton, version FROM $s.schema_version").use { rs ->
-                        check(rs.next() && rs.getBoolean(1) && rs.getInt(2) == PostgresSchemaVersion && !rs.next()) {
-                            "Unexpected schema_version state after upgrade."
-                        }
-                    }
-                }
-            }
             PostgresSchemaVersion -> {
                 // Verify-only re-entry: no DDL, GRANT, REVOKE or UPDATE.
                 requireCoreSchema(jdbc, catalog)
                 verifyCatalogBackfillParity(jdbc, catalog)
                 verifyCatalogAppRolePrivileges(jdbc, catalog, resolvedAppRole)
                 verifyAdminAppRolePrivileges(jdbc, catalog, resolvedAppRole)
+                verifyEmailAppRolePrivileges(jdbc, catalog, resolvedAppRole)
                 verifyDefaultAndRequestedReaders(jdbc, catalog, resolvedRoRole)
             }
+            PredecessorSchemaVersion -> error(
+                "Automatic upgrade from PostgreSQL schema v$PredecessorSchemaVersion to v$PostgresSchemaVersion on " +
+                    "'${catalog.schema}' is not supported. Run scripts/maintenance/v$PredecessorSchemaVersion-to-v$PostgresSchemaVersion.sql " +
+                    "(email verification) before verifying v$PostgresSchemaVersion.",
+            )
             else -> error(
                 "Unsupported PostgreSQL schema version v$version on '${catalog.schema}'. " +
-                    "Expected v$PredecessorSchemaVersion or v$PostgresSchemaVersion.",
+                    "Automatic upgrade is disabled; expected v$PostgresSchemaVersion. For older schemas, apply the " +
+                    "offline migrations sequentially through v29 -> v30 (UUID identity) -> " +
+                    "v$PredecessorSchemaVersion (revert clock) -> v$PostgresSchemaVersion (email verification) " +
+                    "before verifying v$PostgresSchemaVersion.",
             )
         }
     }
 }
 
-/** Validates v29 (or initializes an empty schema) and installs the optional owner-managed G106 index. Never upgrades v28. */
+/** Validates v32 (or initializes an empty schema reusing cloud-v30 and cloud-v32 DDL) and installs the optional owner-managed G106 index. Never upgrades older schemas. */
 public fun ensureKodexPostgresSchema(database: PostgresDatabase) {
     database.transaction {
         ensureCoreSchema(connection.connection as Connection, database.config.schema, initializeOnly = false)
@@ -518,24 +515,24 @@ private fun installSubagentDirectory(connection: Connection, catalog: PostgresSc
 private fun requireCoreSchema(
     connection: Connection,
     catalog: PostgresSchemaCatalog,
-    expectedVersion: Int = PostgresSchemaVersion,
-    predecessor: Boolean = false,
 ) = with(catalog) {
     requireTable("schema_version", "singleton:bool!", "version:int4!")
     requireStrictSchemaVersionAndProviderLayout(connection, catalog)
     val s = quotePostgresIdentifier(schema)
     connection.createStatement().use { stmt ->
         stmt.executeQuery("SELECT singleton, version FROM $s.schema_version").use { rs ->
-            check(rs.next() && rs.getBoolean(1) && rs.getInt(2) == expectedVersion && !rs.next()) {
-                "Expected PostgreSQL schema v$expectedVersion. Run the applicable maintenance migration before startup."
+            check(rs.next() && rs.getBoolean(1) && rs.getInt(2) == PostgresSchemaVersion && !rs.next()) {
+                "Expected PostgreSQL schema v$PostgresSchemaVersion. Apply the offline migrations sequentially " +
+                    "through v29 -> v30 (UUID identity) -> v$PredecessorSchemaVersion (revert clock) -> " +
+                    "v$PostgresSchemaVersion (email verification) before startup."
             }
         }
         // Pin deparsing and regclass resolution to this namespace, even for callers
         // whose connection normally selects a different schema.
         stmt.execute("SET LOCAL search_path TO $s, pg_catalog, pg_temp")
-        check(hasRelation("agent_frozen_outcomes") == !predecessor) { "Unexpected frozen outcome table layout." }
+        check(hasRelation("agent_frozen_outcomes")) { "Unexpected frozen outcome table layout." }
         stmt.execute(resource("cloud-v29-isolation"))
-        if (!predecessor) stmt.execute(resource("cloud-v29-verify"))
+        stmt.execute(resource("cloud-v29-verify"))
     }
     RetiredTables.forEach(::rejectRelation)
     requireTable(
@@ -580,7 +577,7 @@ private fun requireCoreSchema(
         "pending_events", "event_id:text!", "listeners:_int4!", "payload:jsonb", "deadline:timestamptz",
         "tenant_id:text!",
         "created_at:timestamptz!", "updated_at:timestamptz!",
-        *(if (predecessor) emptyArray() else arrayOf("terminal_environment_id:text")),
+        "terminal_environment_id:text",
     )
     requireTable(
         "pg_wakeup_outbox",
@@ -613,7 +610,7 @@ private fun requireCoreSchema(
         statement.setLong(1, namespaceOid)
         statement.executeQuery().use { rows ->
             check(rows.next() && rows.getBoolean(1)) {
-                "PostgreSQL v$expectedVersion ownership triggers are missing."
+                "PostgreSQL v$PostgresSchemaVersion ownership triggers are missing."
             }
         }
     }
@@ -767,6 +764,8 @@ private fun requireCoreSchema(
     requireConstraint("cloud_passkey_challenges", "PRIMARY KEY (challenge)")
     requireStrictV25MetadataIndexes(connection, catalog)
     requireStrictV26TenantRoles(connection, catalog)
+    requireStrictV30IdentitySchema(connection, catalog)
+    requireStrictV32EmailVerificationSchema(connection, catalog)
     connection.createStatement().use { stmt ->
         stmt.executeQuery("SELECT 1 FROM $s.cloud_backend_metadata WHERE singleton_key = 1").use { rs ->
             check(rs.next()) { "Missing backend identity in '$schema.cloud_backend_metadata'." }
@@ -962,6 +961,509 @@ private fun requireStrictV26TenantRoles(connection: Connection, catalog: Postgre
                 "PostgreSQL schema '${catalog.schema}' is not current. Missing or invalid required v26 three-role CHECK constraints."
             }
         }
+    }
+}
+
+private fun requireStrictV30IdentitySchema(connection: Connection, catalog: PostgresSchemaCatalog) = with(catalog) {
+    requireCollationC("users", "username")
+    requireCollationC("users", "email")
+    val idDefault = "(gen_random_uuid())::text"
+    requireDefault("tenants", "tenant_id", idDefault)
+    requireDefault("users", "user_id", idDefault)
+    val prevSearchPath = connection.createStatement().use { stmt ->
+        stmt.executeQuery("SELECT pg_catalog.current_setting('search_path')").use { rs ->
+            check(rs.next()) { "Unable to read current search_path." }
+            rs.getString(1)
+        }
+    }
+    // Deparse defaults and CHECK constraints with pg_catalog first so shadowed functions/operators cannot pass.
+    connection.createStatement().use { stmt ->
+        stmt.execute("SELECT pg_catalog.set_config('search_path', 'pg_catalog, pg_temp', true)")
+    }
+    val defaultsCount = connection.prepareStatement(
+        """
+        SELECT count(*)
+        FROM (VALUES
+            ('tenants', 'tenant_id'),
+            ('users', 'user_id')
+        ) AS spec(tbl, col)
+        WHERE EXISTS (
+            SELECT FROM pg_catalog.pg_class c
+            JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid
+            JOIN pg_catalog.pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
+            WHERE c.relnamespace = ? AND c.relname = spec.tbl AND c.relkind = 'r'
+              AND a.attname = spec.col
+              AND NOT a.attisdropped AND a.attnotnull AND a.attidentity = '' AND a.attgenerated = ''
+              AND pg_catalog.pg_get_expr(d.adbin, d.adrelid) = '$idDefault'
+        )
+        """.trimIndent(),
+    ).use { stmt ->
+        stmt.setLong(1, namespaceOid)
+        stmt.executeQuery().use { rows ->
+            check(rows.next())
+            rows.getInt(1)
+        }
+    }
+    val uniqueCount = connection.prepareStatement(
+        """
+        SELECT count(*)
+        FROM (VALUES
+            ('username'::text, 'users_username_key'::text),
+            ('email'::text, 'users_email_key'::text)
+        ) AS spec(col, con)
+        WHERE EXISTS (
+            SELECT FROM pg_catalog.pg_class c
+            JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid
+            JOIN pg_catalog.pg_collation coll ON coll.oid = a.attcollation
+            JOIN pg_catalog.pg_constraint k ON k.conrelid = a.attrelid AND k.contype = 'u'
+            JOIN pg_catalog.pg_index x ON x.indexrelid = k.conindid AND x.indrelid = a.attrelid
+            JOIN pg_catalog.pg_class i ON i.oid = x.indexrelid
+            JOIN pg_catalog.pg_am am ON am.oid = i.relam
+            WHERE c.relnamespace = ? AND c.relname = 'users' AND c.relkind = 'r'
+              AND a.attname = spec.col
+              AND NOT a.attisdropped AND a.atttypid = 'pg_catalog.text'::pg_catalog.regtype
+              AND coll.collnamespace = 'pg_catalog'::regnamespace AND coll.collname = 'C'
+              AND a.attnotnull = (spec.col = 'username')
+              AND a.attidentity = '' AND a.attgenerated = '' AND NOT a.atthasdef
+              AND k.conname = spec.con AND i.relname = spec.con
+              AND k.convalidated AND NOT k.condeferrable
+              AND k.conkey = ARRAY[a.attnum]
+              AND x.indisunique AND x.indisvalid AND x.indisready AND x.indislive
+              AND NOT x.indisprimary AND NOT x.indisexclusion AND NOT x.indnullsnotdistinct
+              AND am.amname = 'btree' AND x.indexprs IS NULL AND x.indpred IS NULL
+              AND x.indnkeyatts = 1 AND x.indnatts = 1
+              AND pg_catalog.array_length(x.indkey::int2[], 1) = 1
+              AND pg_catalog.array_length(x.indoption::int2[], 1) = 1
+              AND pg_catalog.array_length(x.indcollation::oid[], 1) = 1
+              AND pg_catalog.array_length(x.indclass::oid[], 1) = 1
+              AND (
+                  SELECT pg_catalog.array_agg(u.attnum ORDER BY u.ord)
+                  FROM pg_catalog.unnest(x.indkey::int2[]) WITH ORDINALITY AS u(attnum, ord)
+              ) = ARRAY[a.attnum]
+              AND (
+                  SELECT pg_catalog.array_agg(u.opt ORDER BY u.ord)
+                  FROM pg_catalog.unnest(x.indoption::int2[]) WITH ORDINALITY AS u(opt, ord)
+              ) = ARRAY[0::int2]
+              AND (
+                  SELECT pg_catalog.array_agg(u.coll ORDER BY u.ord)
+                  FROM pg_catalog.unnest(x.indcollation::oid[]) WITH ORDINALITY AS u(coll, ord)
+              ) = ARRAY[coll.oid]
+              AND EXISTS (
+                  SELECT FROM pg_catalog.unnest(x.indclass::oid[]) AS u(opc)
+                  JOIN pg_catalog.pg_opclass op ON op.oid = u.opc
+                  WHERE op.opcnamespace = 'pg_catalog'::regnamespace
+                    AND op.opcmethod = am.oid
+                    AND op.opcintype = a.atttypid
+                    AND op.opcname = 'text_ops'
+                    AND op.opcdefault
+              )
+        )
+        """.trimIndent(),
+    ).use { stmt ->
+        stmt.setLong(1, namespaceOid)
+        stmt.executeQuery().use { rows ->
+            check(rows.next())
+            rows.getInt(1)
+        }
+    }
+    val checkCount = connection.prepareStatement(
+        """
+        SELECT count(*)
+        FROM (VALUES
+            ('tenants', 'tenants_tenant_id_uuid_check',
+                'CHECK (((tenant_id COLLATE "C") ~ ''^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$''::text))'),
+            ('users', 'users_user_id_uuid_check',
+                'CHECK (((user_id COLLATE "C") ~ ''^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$''::text))'),
+            ('users', 'users_username_check',
+                'CHECK (((username ~ ''^[a-z0-9][a-z0-9._-]{0,63}$''::text) AND (username !~ ''^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$''::text)))'),
+            ('users', 'users_email_check',
+                'CHECK (((email IS NULL) OR ((char_length(email) <= 254) AND (char_length(split_part(email, ''@''::text, 1)) <= 64) AND (email ~ ''^[a-z0-9_+%-]+(\.[a-z0-9_+%-]+)*@[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$''::text))))'),
+            ('users', 'users_display_name_check',
+                'CHECK (((display_name <> ''''::text) AND (btrim(display_name, '''
+                || U&'\0009\000A\000B\000C\000D\001C\001D\001E\001F\0020\00A0\1680\2000\2001\2002\2003\2004\2005\2006\2007\2008\2009\200A\2028\2029\202F\205F\3000'
+                || '''::text) = display_name) AND ((display_name COLLATE "C") !~ ''[\u0001-\u001f\u007f-\u009f]''::text)))')
+        ) AS spec(tbl, con, def)
+        WHERE EXISTS (
+            SELECT FROM pg_catalog.pg_constraint k
+            JOIN pg_catalog.pg_class c ON c.oid = k.conrelid
+            WHERE c.relnamespace = ? AND c.relname = spec.tbl AND c.relkind = 'r'
+              AND k.conname = spec.con AND k.contype = 'c'
+              AND k.convalidated AND NOT k.condeferrable
+              AND pg_catalog.pg_get_constraintdef(k.oid) = spec.def
+        )
+        """.trimIndent(),
+    ).use { stmt ->
+        stmt.setLong(1, namespaceOid)
+        stmt.executeQuery().use { rows ->
+            check(rows.next())
+            rows.getInt(1)
+        }
+    }
+    val triggerCount = connection.prepareStatement(
+        """
+        SELECT count(*)
+        FROM (VALUES
+            ('tenants', 'tenants_fixed_identity', ARRAY['tenant_id']::text[]),
+            ('users', 'users_fixed_identity', ARRAY['tenant_id', 'user_id']::text[])
+        ) AS spec(tbl, trg, cols)
+        WHERE EXISTS (
+            SELECT FROM pg_catalog.pg_trigger t
+            JOIN pg_catalog.pg_class c ON c.oid = t.tgrelid
+            JOIN pg_catalog.pg_proc p ON p.oid = t.tgfoid
+            WHERE c.relnamespace = ? AND c.relname = spec.tbl AND c.relkind = 'r'
+              AND t.tgname = spec.trg
+              AND NOT t.tgisinternal AND t.tgconstraint = 0
+              AND t.tgenabled IN ('O', 'A') AND t.tgtype = 19 AND t.tgqual IS NOT NULL
+              AND (
+                  SELECT pg_catalog.array_agg(a.attname::text ORDER BY a.attname COLLATE "C")
+                  FROM pg_catalog.unnest(t.tgattr::int2[]) AS u(attnum)
+                  JOIN pg_catalog.pg_attribute a ON a.attrelid = t.tgrelid AND a.attnum = u.attnum AND NOT a.attisdropped
+              ) = spec.cols
+              AND p.pronamespace = ? AND p.proname = 'reject_identity_change'
+              AND p.prorettype = 'pg_catalog.trigger'::pg_catalog.regtype
+              AND p.pronargs = 0
+        )
+        """.trimIndent(),
+    ).use { stmt ->
+        stmt.setLong(1, namespaceOid)
+        stmt.setLong(2, namespaceOid)
+        stmt.executeQuery().use { rows ->
+            check(rows.next())
+            rows.getInt(1)
+        }
+    }
+    connection.prepareStatement("SELECT pg_catalog.set_config('search_path', ?, true)").use { stmt ->
+        stmt.setString(1, prevSearchPath)
+        stmt.execute()
+    }
+    check(defaultsCount == 2) {
+        "PostgreSQL schema '$schema' is not current. Missing or invalid v30 UUID DEFAULT gen_random_uuid()::text on tenants.tenant_id or users.user_id."
+    }
+    check(uniqueCount == 2) {
+        "PostgreSQL schema '$schema' is not current. Missing or invalid v30 UNIQUE constraint " +
+            "(users_username_key/users_email_key) or COLLATE \"C\" layout on users.username or users.email."
+    }
+    check(checkCount == 5) {
+        "PostgreSQL schema '$schema' is not current. Missing or invalid v30 identity/login/display_name CHECK constraints."
+    }
+    check(triggerCount == 2) {
+        "PostgreSQL schema '$schema' is not current. Missing or invalid enabled fixed-identity triggers on tenants or users."
+    }
+}
+
+private fun requireStrictV32EmailVerificationSchema(connection: Connection, catalog: PostgresSchemaCatalog) {
+    val usersOid = checkNotNull(catalog.relationOid("users"))
+    val invitesOid = checkNotNull(catalog.relationOid("tenant_invitations"))
+    val challengesOid = checkNotNull(catalog.relationOid("email_challenges"))
+    val limitsOid = checkNotNull(catalog.relationOid("email_send_limits"))
+    val allTablePrivs = readOnlyTablePrivileges(connection)
+    val prevSearchPath = connection.createStatement().use { stmt ->
+        stmt.executeQuery("SELECT pg_catalog.current_setting('search_path')").use { rs ->
+            check(rs.next()) { "Unable to read current search_path." }
+            rs.getString(1)
+        }
+    }
+    connection.createStatement().use { stmt ->
+        stmt.execute("SELECT pg_catalog.set_config('search_path', 'pg_catalog, pg_temp', true)")
+    }
+    try {
+        val tablesOrdinary = connection.prepareStatement(
+            """
+            SELECT count(*) FROM pg_catalog.pg_class c
+            WHERE c.oid IN (?, ?)
+              AND c.relnamespace = ?
+              AND c.relkind = 'r' AND c.relpersistence = 'p' AND NOT c.relrowsecurity
+              AND NOT EXISTS (SELECT FROM pg_catalog.pg_inherits i WHERE i.inhrelid = c.oid OR i.inhparent = c.oid)
+            """.trimIndent(),
+        ).use { stmt ->
+            stmt.setLong(1, challengesOid)
+            stmt.setLong(2, limitsOid)
+            stmt.setLong(3, catalog.namespaceOid)
+            stmt.executeQuery().use { rs -> rs.next(); rs.getInt(1) }
+        }
+        check(tablesOrdinary == 2) {
+            "PostgreSQL schema '${catalog.schema}' is not current. email_challenges and email_send_limits must be ordinary non-RLS tables."
+        }
+
+        val badAttrs = connection.prepareStatement(
+            """
+            SELECT EXISTS (
+                SELECT FROM pg_catalog.pg_attribute a
+                WHERE (
+                    (a.attrelid = ? AND a.attname = 'email_verified_at')
+                    OR a.attrelid IN (?, ?)
+                )
+                  AND a.attnum > 0 AND NOT a.attisdropped
+                  AND (a.atthasdef OR a.attidentity <> '' OR a.attgenerated <> '' OR a.attinhcount <> 0)
+            ) OR EXISTS (
+                SELECT FROM pg_catalog.pg_attribute a
+                LEFT JOIN pg_catalog.pg_collation coll ON coll.oid = a.attcollation
+                WHERE a.attrelid = ? AND a.attname IN ('invite_id', 'user_id') AND NOT a.attisdropped
+                  AND (
+                      a.atttypid <> 'pg_catalog.text'::pg_catalog.regtype
+                      OR coll.oid IS NULL
+                      OR coll.collnamespace IS DISTINCT FROM 'pg_catalog'::regnamespace
+                      OR coll.collname IS DISTINCT FROM 'default'
+                  )
+            )
+            """.trimIndent(),
+        ).use { stmt ->
+            stmt.setLong(1, usersOid)
+            stmt.setLong(2, challengesOid)
+            stmt.setLong(3, limitsOid)
+            stmt.setLong(4, challengesOid)
+            stmt.executeQuery().use { rs -> rs.next() && rs.getBoolean(1) }
+        }
+        check(!badAttrs) {
+            "PostgreSQL schema '${catalog.schema}' is not current. Invalid default, generation, inheritance or collation on v32 email objects."
+        }
+
+        val usersCheckOk = connection.prepareStatement(
+            """
+            SELECT EXISTS (
+                SELECT FROM pg_catalog.pg_constraint k
+                WHERE k.conrelid = ? AND k.conname = 'users_email_verified_at_check'
+                  AND k.contype = 'c' AND k.convalidated AND NOT k.condeferrable AND NOT k.condeferred
+                  AND pg_catalog.pg_get_constraintdef(k.oid) = 'CHECK (((email_verified_at IS NULL) OR (email IS NOT NULL)))'
+            )
+            """.trimIndent(),
+        ).use { stmt ->
+            stmt.setLong(1, usersOid)
+            stmt.executeQuery().use { rs -> rs.next() && rs.getBoolean(1) }
+        }
+        check(usersCheckOk) {
+            "PostgreSQL schema '${catalog.schema}' is not current. Missing or invalid users_email_verified_at_check constraint."
+        }
+
+        val challengesShapeOk = connection.prepareStatement(
+            """
+            SELECT
+                (SELECT count(*) FROM pg_catalog.pg_constraint k WHERE k.conrelid = ? AND k.contype = 'c') = 5
+                AND (SELECT count(*) FROM pg_catalog.pg_constraint k WHERE k.conrelid = ? AND k.contype = 'p') = 0
+                AND (SELECT count(*) FROM pg_catalog.pg_constraint k WHERE k.conrelid = ? AND k.contype = 'u') = 2
+                AND (SELECT count(*) FROM pg_catalog.pg_constraint k WHERE k.conrelid = ? AND k.contype = 'f') = 2
+                AND (
+                    SELECT count(*) FROM (VALUES
+                        ('email_challenges_subject_check', 'CHECK (((invite_id IS NOT NULL) <> (user_id IS NOT NULL)))'),
+                        ('email_challenges_target_digest_check', 'CHECK ((octet_length(target_digest) = 32))'),
+                        ('email_challenges_generation_salt_check', 'CHECK ((octet_length(generation_salt) = 16))'),
+                        ('email_challenges_code_mac_check', 'CHECK ((octet_length(code_mac) = 32))'),
+                        ('email_challenges_attempts_left_check', 'CHECK (((attempts_left >= 1) AND (attempts_left <= 5)))')
+                    ) AS spec(con, def)
+                    WHERE EXISTS (
+                        SELECT FROM pg_catalog.pg_constraint k
+                        WHERE k.conrelid = ? AND k.conname = spec.con
+                          AND k.contype = 'c' AND k.convalidated AND NOT k.condeferrable AND NOT k.condeferred
+                          AND pg_catalog.pg_get_constraintdef(k.oid) = spec.def
+                    )
+                ) = 5
+                AND (
+                    SELECT count(*) FROM (VALUES
+                        ('invite_id'::text, 'email_challenges_invite_id_key'::text),
+                        ('user_id'::text, 'email_challenges_user_id_key'::text)
+                    ) AS spec(col, con)
+                    WHERE EXISTS (
+                        SELECT FROM pg_catalog.pg_attribute a
+                        JOIN pg_catalog.pg_constraint k ON k.conrelid = a.attrelid AND k.contype = 'u'
+                        JOIN pg_catalog.pg_index x ON x.indexrelid = k.conindid AND x.indrelid = a.attrelid
+                        JOIN pg_catalog.pg_class i ON i.oid = x.indexrelid
+                        JOIN pg_catalog.pg_am am ON am.oid = i.relam
+                        WHERE a.attrelid = ? AND a.attname = spec.col AND NOT a.attisdropped
+                          AND k.conname = spec.con AND i.relname = spec.con
+                          AND k.convalidated AND NOT k.condeferrable AND NOT k.condeferred
+                          AND k.conkey = ARRAY[a.attnum]
+                          AND x.indisunique AND x.indisvalid AND x.indisready AND x.indislive
+                          AND NOT x.indisprimary AND NOT x.indisexclusion AND NOT x.indnullsnotdistinct
+                          AND am.amname = 'btree' AND x.indexprs IS NULL AND x.indpred IS NULL
+                          AND x.indnkeyatts = 1 AND x.indnatts = 1
+                          AND (SELECT pg_catalog.array_agg(u.opt ORDER BY u.ord) FROM pg_catalog.unnest(x.indoption::int2[]) WITH ORDINALITY AS u(opt, ord)) = ARRAY[0::int2]
+                          AND (SELECT pg_catalog.array_agg(u.coll ORDER BY u.ord) FROM pg_catalog.unnest(x.indcollation::oid[]) WITH ORDINALITY AS u(coll, ord)) = ARRAY[a.attcollation]
+                          AND EXISTS (
+                              SELECT FROM pg_catalog.unnest(x.indclass::oid[]) AS u(opc)
+                              JOIN pg_catalog.pg_opclass op ON op.oid = u.opc
+                              WHERE op.opcnamespace = 'pg_catalog'::regnamespace
+                                AND op.opcmethod = am.oid AND op.opcintype = a.atttypid
+                                AND op.opcname = 'text_ops' AND op.opcdefault
+                          )
+                    )
+                ) = 2
+                AND (
+                    SELECT count(*) FROM (VALUES
+                        ('email_challenges_invite_id_fkey', 'invite_id', ?::oid, 'invite_id'),
+                        ('email_challenges_user_id_fkey', 'user_id', ?::oid, 'user_id')
+                    ) AS spec(con, src_col, tgt_oid, tgt_col)
+                    WHERE EXISTS (
+                        SELECT FROM pg_catalog.pg_constraint k
+                        JOIN pg_catalog.pg_attribute sa ON sa.attrelid = ? AND sa.attname = spec.src_col AND NOT sa.attisdropped
+                        JOIN pg_catalog.pg_attribute ta ON ta.attrelid = spec.tgt_oid AND ta.attname = spec.tgt_col AND NOT ta.attisdropped
+                        WHERE k.conrelid = ? AND k.confrelid = spec.tgt_oid
+                          AND k.conname = spec.con AND k.contype = 'f'
+                          AND k.convalidated AND NOT k.condeferrable AND NOT k.condeferred
+                          AND k.confdeltype = 'c'
+                          AND k.conkey = ARRAY[sa.attnum]
+                          AND k.confkey = ARRAY[ta.attnum]
+                          AND sa.atttypid = ta.atttypid AND sa.attcollation = ta.attcollation
+                    )
+                ) = 2
+            """.trimIndent(),
+        ).use { stmt ->
+            var i = 1
+            stmt.setLong(i++, challengesOid)
+            stmt.setLong(i++, challengesOid)
+            stmt.setLong(i++, challengesOid)
+            stmt.setLong(i++, challengesOid)
+            stmt.setLong(i++, challengesOid)
+            stmt.setLong(i++, challengesOid)
+            stmt.setLong(i++, invitesOid)
+            stmt.setLong(i++, usersOid)
+            stmt.setLong(i++, challengesOid)
+            stmt.setLong(i, challengesOid)
+            stmt.executeQuery().use { rs -> rs.next() && rs.getBoolean(1) }
+        }
+        check(challengesShapeOk) {
+            "PostgreSQL schema '${catalog.schema}' is not current. Missing or invalid v32 email_challenges constraints or cascading FKs."
+        }
+
+        val limitsShapeOk = connection.prepareStatement(
+            """
+            SELECT
+                (SELECT count(*) FROM pg_catalog.pg_constraint k WHERE k.conrelid = ? AND k.contype = 'c') = 3
+                AND (SELECT count(*) FROM pg_catalog.pg_constraint k WHERE k.conrelid = ? AND k.contype = 'f') = 0
+                AND (SELECT count(*) FROM pg_catalog.pg_constraint k WHERE k.conrelid = ? AND k.contype = 'p') = 1
+                AND (
+                    SELECT count(*) FROM (VALUES
+                        ('email_send_limits_dimension_check', 'CHECK ((dimension = ANY (ARRAY[''email''::text, ''invite''::text, ''user''::text])))'),
+                        ('email_send_limits_key_digest_check', 'CHECK ((octet_length(key_digest) = 32))'),
+                        ('email_send_limits_send_count_check', 'CHECK (((send_count >= 1) AND (send_count <= 5)))')
+                    ) AS spec(con, def)
+                    WHERE EXISTS (
+                        SELECT FROM pg_catalog.pg_constraint k
+                        WHERE k.conrelid = ? AND k.conname = spec.con
+                          AND k.contype = 'c' AND k.convalidated AND NOT k.condeferrable AND NOT k.condeferred
+                          AND pg_catalog.pg_get_constraintdef(k.oid) = spec.def
+                    )
+                ) = 3
+                AND EXISTS (
+                    SELECT FROM pg_catalog.pg_constraint k
+                    JOIN pg_catalog.pg_index x ON x.indexrelid = k.conindid AND x.indrelid = ?
+                    JOIN pg_catalog.pg_class i ON i.oid = x.indexrelid
+                    JOIN pg_catalog.pg_am am ON am.oid = i.relam
+                    WHERE k.conrelid = ? AND k.conname = 'email_send_limits_pkey'
+                      AND k.contype = 'p' AND k.convalidated AND NOT k.condeferrable AND NOT k.condeferred
+                      AND i.relname = 'email_send_limits_pkey'
+                      AND x.indisprimary AND x.indisunique AND x.indisvalid AND x.indisready AND x.indislive
+                      AND am.amname = 'btree' AND x.indexprs IS NULL AND x.indpred IS NULL
+                      AND x.indnkeyatts = 2 AND x.indnatts = 2
+                      AND (
+                          SELECT pg_catalog.array_agg(a.attname::text ORDER BY u.ord)
+                          FROM pg_catalog.unnest(x.indkey::int2[]) WITH ORDINALITY AS u(attnum, ord)
+                          JOIN pg_catalog.pg_attribute a ON a.attrelid = ? AND a.attnum = u.attnum AND NOT a.attisdropped
+                      ) = ARRAY['dimension', 'key_digest']::text[]
+                      AND (SELECT pg_catalog.array_agg(u.opt ORDER BY u.ord) FROM pg_catalog.unnest(x.indoption::int2[]) WITH ORDINALITY AS u(opt, ord)) = ARRAY[0::int2, 0::int2]
+                      AND NOT EXISTS (
+                          SELECT FROM pg_catalog.unnest(x.indkey::int2[]) WITH ORDINALITY AS u(attnum, ord)
+                          LEFT JOIN pg_catalog.unnest(x.indcollation::oid[]) WITH ORDINALITY AS c(coll, ord) ON c.ord = u.ord
+                          LEFT JOIN pg_catalog.unnest(x.indclass::oid[]) WITH ORDINALITY AS o(opc, ord) ON o.ord = u.ord
+                          LEFT JOIN pg_catalog.pg_attribute a ON a.attrelid = ? AND a.attnum = u.attnum AND NOT a.attisdropped
+                          LEFT JOIN pg_catalog.pg_opclass op ON op.oid = o.opc
+                          WHERE a.attnum IS NULL OR c.coll IS NULL OR a.attcollation IS DISTINCT FROM c.coll
+                             OR op.oid IS NULL OR op.opcnamespace IS DISTINCT FROM 'pg_catalog'::regnamespace
+                             OR op.opcmethod IS DISTINCT FROM am.oid OR op.opcintype IS DISTINCT FROM a.atttypid
+                             OR NOT op.opcdefault
+                      )
+                )
+            """.trimIndent(),
+        ).use { stmt ->
+            var i = 1
+            repeat(8) { stmt.setLong(i++, limitsOid) }
+            stmt.executeQuery().use { rs -> rs.next() && rs.getBoolean(1) }
+        }
+        check(limitsShapeOk) {
+            "PostgreSQL schema '${catalog.schema}' is not current. Missing or invalid v32 email_send_limits PK/CHECK/no-FK constraints."
+        }
+
+        val indexesOk = connection.prepareStatement(
+            """
+            SELECT count(*)
+            FROM (VALUES
+                (?::oid, 'idx_email_challenges_expires_at', ARRAY['expires_at']::text[]),
+                (?::oid, 'idx_email_send_limits_window_start', ARRAY['window_start', 'last_sent_at']::text[])
+            ) AS spec(rel_oid, idx_name, cols)
+            WHERE EXISTS (
+                SELECT FROM pg_catalog.pg_index x
+                JOIN pg_catalog.pg_class i ON i.oid = x.indexrelid
+                JOIN pg_catalog.pg_am am ON am.oid = i.relam
+                WHERE x.indrelid = spec.rel_oid AND i.relnamespace = ? AND i.relname = spec.idx_name
+                  AND i.relkind = 'i'
+                  AND x.indisvalid AND x.indisready AND x.indislive
+                  AND NOT x.indisprimary AND NOT x.indisunique AND NOT x.indisexclusion
+                  AND NOT x.indnullsnotdistinct
+                  AND am.amname = 'btree' AND x.indexprs IS NULL AND x.indpred IS NULL
+                  AND x.indnkeyatts = pg_catalog.cardinality(spec.cols)
+                  AND x.indnatts = pg_catalog.cardinality(spec.cols)
+                  AND (
+                      SELECT pg_catalog.array_agg(a.attname::text ORDER BY u.ord)
+                      FROM pg_catalog.unnest(x.indkey::int2[]) WITH ORDINALITY AS u(attnum, ord)
+                      JOIN pg_catalog.pg_attribute a ON a.attrelid = x.indrelid AND a.attnum = u.attnum AND NOT a.attisdropped
+                  ) = spec.cols
+                  AND (
+                      SELECT pg_catalog.array_agg(u.opt ORDER BY u.ord)
+                      FROM pg_catalog.unnest(x.indoption::int2[]) WITH ORDINALITY AS u(opt, ord)
+                  ) = pg_catalog.array_fill(0::int2, ARRAY[pg_catalog.cardinality(spec.cols)])
+                  AND NOT EXISTS (
+                      SELECT FROM pg_catalog.unnest(x.indkey::int2[]) WITH ORDINALITY AS u(attnum, ord)
+                      LEFT JOIN pg_catalog.unnest(x.indcollation::oid[]) WITH ORDINALITY AS c(coll, ord) ON c.ord = u.ord
+                      LEFT JOIN pg_catalog.unnest(x.indclass::oid[]) WITH ORDINALITY AS o(opc, ord) ON o.ord = u.ord
+                      LEFT JOIN pg_catalog.pg_attribute a ON a.attrelid = x.indrelid AND a.attnum = u.attnum AND NOT a.attisdropped
+                      LEFT JOIN pg_catalog.pg_opclass op ON op.oid = o.opc
+                      WHERE a.attnum IS NULL OR c.coll IS NULL OR a.attcollation IS DISTINCT FROM c.coll
+                         OR op.oid IS NULL OR op.opcnamespace IS DISTINCT FROM 'pg_catalog'::regnamespace
+                         OR op.opcmethod IS DISTINCT FROM am.oid OR op.opcintype IS DISTINCT FROM a.atttypid
+                         OR NOT op.opcdefault
+                  )
+            )
+            """.trimIndent(),
+        ).use { stmt ->
+            stmt.setLong(1, challengesOid)
+            stmt.setLong(2, limitsOid)
+            stmt.setLong(3, catalog.namespaceOid)
+            stmt.executeQuery().use { rs -> rs.next(); rs.getInt(1) }
+        }
+        check(indexesOk == 2) {
+            "PostgreSQL schema '${catalog.schema}' is not current. Missing or invalid v32 email cleanup indexes."
+        }
+    } finally {
+        connection.prepareStatement("SELECT pg_catalog.set_config('search_path', ?, true)").use { stmt ->
+            stmt.setString(1, prevSearchPath)
+            stmt.execute()
+        }
+    }
+
+    val exposedPrivs = connection.prepareStatement(
+        """
+        SELECT EXISTS (
+            SELECT FROM pg_catalog.unnest(ARRAY[?::oid, ?::oid, ?::oid]) AS t(rel_oid)
+            WHERE pg_catalog.has_table_privilege('public', t.rel_oid, ?)
+               OR pg_catalog.has_any_column_privilege('public', t.rel_oid, 'SELECT,INSERT,UPDATE,REFERENCES')
+               OR (
+                   pg_catalog.to_regrole('kodex_sql_ro') IS NOT NULL
+                   AND (
+                       pg_catalog.has_table_privilege('kodex_sql_ro', t.rel_oid, ?)
+                       OR pg_catalog.has_any_column_privilege('kodex_sql_ro', t.rel_oid, 'SELECT,INSERT,UPDATE,REFERENCES')
+                   )
+               )
+        )
+        """.trimIndent(),
+    ).use { stmt ->
+        stmt.setLong(1, usersOid)
+        stmt.setLong(2, challengesOid)
+        stmt.setLong(3, limitsOid)
+        stmt.setString(4, allTablePrivs)
+        stmt.setString(5, allTablePrivs)
+        stmt.executeQuery().use { rs -> rs.next() && rs.getBoolean(1) }
+    }
+    check(!exposedPrivs) {
+        "PostgreSQL schema '${catalog.schema}' failed v32 private isolation check on users, email_challenges or email_send_limits."
     }
 }
 
@@ -1448,6 +1950,7 @@ private fun verifyDefaultAndRequestedReaders(jdbc: Connection, catalog: Postgres
 }
 
 private val AdminPanelTables = setOf("cloud_admin_audit_logs", "cloud_system_policy")
+private val EmailVerificationTables = setOf("email_challenges", "email_send_limits")
 
 private fun grantFreshAppRoleIfSeparate(jdbc: Connection, catalog: PostgresSchemaCatalog, appRole: String) {
     check(roleExists(jdbc, appRole)) { "Configured app role '$appRole' does not exist." }
@@ -1456,7 +1959,7 @@ private fun grantFreshAppRoleIfSeparate(jdbc: Connection, catalog: PostgresSchem
         val s = quotePostgresIdentifier(catalog.schema)
         val appIdent = quotePostgresIdentifier(appRole)
         val writableTables = (
-            CoreRelations - AdminPanelTables - "agent_frozen_outcomes" -
+            CoreRelations - AdminPanelTables - EmailVerificationTables - "agent_frozen_outcomes" -
                 setOf("schema_version", "catalog_owner_revision", "session_catalog_view", "agent_timeline_preview_view", SubagentDirectory)
             ).filter { catalog.hasRelation(it) }
         val readOnlyForApp = setOf("schema_version", "catalog_owner_revision", "session_catalog_view", "agent_timeline_preview_view")
@@ -1480,6 +1983,64 @@ private fun grantFreshAppRoleIfSeparate(jdbc: Connection, catalog: PostgresSchem
         }
     }
     grantAdminTablesToAppRoleIfSeparate(jdbc, catalog, appRole)
+    grantEmailTablesToAppRoleIfSeparate(jdbc, catalog, appRole)
+}
+
+private fun grantEmailTablesToAppRoleIfSeparate(jdbc: Connection, catalog: PostgresSchemaCatalog, appRole: String) {
+    check(roleExists(jdbc, appRole)) { "Configured app role '$appRole' does not exist." }
+    val s = quotePostgresIdentifier(catalog.schema)
+    val appIdent = quotePostgresIdentifier(appRole)
+    jdbc.createStatement().use { stmt ->
+        for (table in EmailVerificationTables) {
+            val oid = checkNotNull(catalog.relationOid(table)) { "Missing $table." }
+            if (!isRelationOwnerRole(jdbc, appRole, oid)) {
+                stmt.execute("REVOKE ALL PRIVILEGES ON TABLE $s.$table FROM $appIdent")
+                stmt.execute("GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE $s.$table TO $appIdent")
+            }
+        }
+    }
+}
+
+private fun verifyEmailAppRolePrivileges(jdbc: Connection, catalog: PostgresSchemaCatalog, appRole: String?) {
+    if (appRole == null) return
+    check(roleExists(jdbc, appRole)) { "Configured app role '$appRole' does not exist." }
+    val usersOid = checkNotNull(catalog.relationOid("users")) { "Missing users." }
+    fun hasTablePriv(oid: Long, priv: String): Boolean =
+        jdbc.prepareStatement("SELECT pg_catalog.has_table_privilege(?, ?::oid, ?)").use { stmt ->
+            stmt.setString(1, appRole)
+            stmt.setLong(2, oid)
+            stmt.setString(3, priv)
+            stmt.executeQuery().use { it.next() && it.getBoolean(1) }
+        }
+    fun hasColPriv(oid: Long, col: String, priv: String): Boolean =
+        jdbc.prepareStatement("SELECT pg_catalog.has_column_privilege(?, ?::oid, ?, ?)").use { stmt ->
+            stmt.setString(1, appRole)
+            stmt.setLong(2, oid)
+            stmt.setString(3, col)
+            stmt.setString(4, priv)
+            stmt.executeQuery().use { it.next() && it.getBoolean(1) }
+        }
+    for (priv in listOf("SELECT", "UPDATE")) {
+        check(hasColPriv(usersOid, "email_verified_at", priv)) {
+            "App role '$appRole' lacks $priv on '${catalog.schema}.users.email_verified_at'."
+        }
+    }
+    val allTablePrivs = readOnlyTablePrivileges(jdbc).split(',')
+    for (table in EmailVerificationTables) {
+        val oid = checkNotNull(catalog.relationOid(table)) { "Missing $table." }
+        for (priv in listOf("SELECT", "INSERT", "UPDATE", "DELETE")) {
+            check(hasTablePriv(oid, priv)) {
+                "App role '$appRole' lacks $priv on '${catalog.schema}.$table'."
+            }
+        }
+        if (!isRelationOwnerRole(jdbc, appRole, oid)) {
+            for (priv in allTablePrivs - setOf("SELECT", "INSERT", "UPDATE", "DELETE")) {
+                check(!hasTablePriv(oid, priv)) {
+                    "Non-owner app role '$appRole' must not have $priv on '${catalog.schema}.$table'."
+                }
+            }
+        }
+    }
 }
 
 private fun grantAdminTablesToAppRoleIfSeparate(jdbc: Connection, catalog: PostgresSchemaCatalog, appRole: String) {

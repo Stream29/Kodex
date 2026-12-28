@@ -9,11 +9,12 @@ package io.github.stream29.kodex.app.backend.persistence
 import io.github.stream29.kodex.terminal.TerminalRejected
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTerminalExitedEvent
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableScriptRunExitedEvent
 import io.github.stream29.kodex.agentstorage.postgres.AgentsTable
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentstorage.postgres.activeAgentOwner
 import io.github.stream29.kodex.agentstorage.postgres.visibleAgents
+import io.github.stream29.kodex.env.protocol.ConnectionGeneration
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
@@ -31,7 +32,7 @@ import io.github.stream29.kodex.identity.userContextElement
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalActiveLease
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalDetails
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalOutputFrame
-import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
+import io.github.stream29.kodex.tool.spawnterminal.ScriptRunRef
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalRetention
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalSummary
 import io.github.stream29.kodex.rpc.models.TerminalLifecycle
@@ -39,10 +40,10 @@ import io.github.stream29.kodex.terminal.*
 import io.github.stream29.kodex.tool.intentname.isValidIntentName
 import io.github.stream29.kodex.utils.redis.RedisLuaScript
 import io.github.stream29.kodex.utils.redis.RedisPubSubBus
+import io.github.stream29.kodex.utils.redis.RedisPubSubEvent
 import io.github.stream29.kodex.utils.redis.SharedRedisClient
 import io.github.stream29.kodex.utils.redis.awaitRedisCancellable
 import io.github.stream29.kodex.utils.redis.evalLuaScript
-import io.github.stream29.kodex.utils.shellclient.StdoutSlice
 import io.lettuce.core.KeyValue
 import io.lettuce.core.ScanArgs
 import io.lettuce.core.ScanCursor
@@ -54,6 +55,7 @@ import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.Instant
+import kotlin.time.TimeMark
 import kotlin.time.TimeSource
 import kotlin.uuid.Uuid
 import kotlinx.coroutines.CancellationException
@@ -62,6 +64,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.channels.ReceiveChannel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
@@ -94,7 +97,16 @@ import org.jetbrains.exposed.v1.jdbc.select
 
 private val terminalStoreLogger = KotlinLogging.logger {}
 private val TerminalKeepalive: Duration = 20.seconds
+private val TerminalOutputPullBudget: Duration = TerminalOutputPullTimeoutMillis.milliseconds
+private val TerminalOutputPullTransportRetryMinRemaining: Duration = 50.milliseconds
+private const val MaxTerminalOutputPullAttempts: Int = 2
 private const val ExpiryWakeupSlackMs = 250L
+
+private fun remainingPullDuration(deadline: TimeMark): Duration? {
+    if (deadline.hasPassedNow()) return null
+    val remaining = -deadline.elapsedNow()
+    return remaining.takeIf { it.isPositive() }
+}
 private const val MinExpiryWakeupMs = 25L
 private const val IndexZsetExpiryPaddingMillis: Long = 60_000L
 private const val FrozenTicketRetentionMillis: Long = 24L * 60L * 60L * 1000L
@@ -106,6 +118,30 @@ private val TerminalOutboxJson: Json = Json {
     explicitNulls = false
 }
 
+private const val TicketField = "dispatchTicket"
+private const val TotalByteCountField = "totalByteCount"
+
+private val BaseRegistrationFields = listOf(
+    "ref",
+    "environmentId",
+    "agentId",
+    "rootAgentId",
+    "status",
+    "exitCode",
+    "expiresAtMs",
+)
+
+private val DisplayRecordFields = listOf(
+    "name",
+    "command",
+    "cwd",
+    "shell",
+    TotalByteCountField,
+    "createdAtMs",
+    "updatedAtMs",
+    "hardDeadlineMs",
+)
+
 internal enum class TerminalMetaProjection(val fields: List<String>) {
     Liveness(
         listOf(
@@ -115,43 +151,16 @@ internal enum class TerminalMetaProjection(val fields: List<String>) {
         ),
     ),
     Record(
-        listOf(
-            "ref",
-            "environmentId",
-            "agentId",
-            "rootAgentId",
-            "name",
-            "command",
-            "cwd",
-            "shell",
-            "status",
-            "exitCode",
-            "totalByteCount",
-            "createdAtMs",
-            "updatedAtMs",
-            "expiresAtMs",
-            "hardDeadlineMs",
-        ),
+        BaseRegistrationFields + DisplayRecordFields,
     ),
-    Pull(
-        listOf(
-            "ref",
-            "dispatchTicket",
-            "environmentId",
-            "agentId",
-            "rootAgentId",
-            "name",
-            "command",
-            "cwd",
-            "shell",
-            "status",
-            "exitCode",
-            "totalByteCount",
-            "createdAtMs",
-            "updatedAtMs",
-            "expiresAtMs",
-            "hardDeadlineMs",
-        ),
+    PullAuth(
+        BaseRegistrationFields + TicketField,
+    ),
+    PullFollow(
+        BaseRegistrationFields + TicketField + TotalByteCountField,
+    ),
+    PullSnapshot(
+        BaseRegistrationFields + DisplayRecordFields + TicketField,
     ),
     ;
 
@@ -185,36 +194,58 @@ internal fun isTerminalRunningMeta(
 }
 
 // A missing or malformed owner is not evidence of an independent CLI terminal.
-private fun EnvironmentTerminalRef.matchesOwner(agent: AgentId?): Boolean {
+private fun ScriptRunRef.matchesOwner(agent: AgentId?): Boolean {
     if (value.startsWith("cli:")) return agent == null
     if (agent == null) return false
     val address = parseAgentAddressOrNull()
     return address == null || address.agentId == agent.value
 }
 
-internal fun parseTerminalMeta(
-    m: Map<String, String>,
-    resolveEnvironmentName: (String) -> String,
-): TerminalRecord? {
-    val ref = runCatching { EnvironmentTerminalRef(m["ref"] ?: return null) }.getOrNull() ?: return null
+internal data class ParsedTerminalRegistration(
+    val ref: ScriptRunRef,
+    val environmentId: String,
+    val agentId: AgentId?,
+    val lifecycle: TerminalLifecycle,
+    val storageExpireAt: Instant,
+)
+
+private fun Map<String, String>.parseTotalByteCount(): ULong =
+    get(TotalByteCountField)?.toULongOrNull() ?: 0uL
+
+internal fun parseTerminalRegistration(m: Map<String, String>): ParsedTerminalRegistration? {
+    val ref = runCatching { ScriptRunRef(m["ref"] ?: return null) }.getOrNull() ?: return null
     val envId = m["environmentId"] ?: return null
     val owner = m["agentId"] ?: return null
     val agentId = owner.takeIf { it.isNotEmpty() }?.let {
         AgentId(it.toIntOrNull()?.takeIf { id -> id >= 0 && id.toString() == owner } ?: return null)
     }
     if (!ref.matchesOwner(agentId) || (agentId == null && !m["rootAgentId"].isNullOrEmpty())) return null
-    val command = m["command"] ?: ""
     val lifecycle = when (m["status"]) {
         "running" -> TerminalLifecycle.Running
         "exited" -> TerminalLifecycle.Exited(m["exitCode"]?.toIntOrNull() ?: return null)
         "killed" -> TerminalLifecycle.Killed
         else -> return null
     }
+    val storageExpireAt = Instant.fromEpochMilliseconds(m["expiresAtMs"]?.toLongOrNull() ?: return null)
+    return ParsedTerminalRegistration(
+        ref = ref,
+        environmentId = envId,
+        agentId = agentId,
+        lifecycle = lifecycle,
+        storageExpireAt = storageExpireAt,
+    )
+}
+
+private fun ParsedTerminalRegistration.toRecord(
+    m: Map<String, String>,
+    resolveEnvironmentName: (String) -> String,
+): TerminalRecord {
+    val command = m["command"] ?: ""
     return TerminalRecord(
         summary = EnvironmentTerminalSummary(
             ref = ref,
-            environmentId = envId,
-            environmentName = resolveEnvironmentName(envId),
+            environmentId = environmentId,
+            environmentName = resolveEnvironmentName(environmentId),
             agentId = agentId,
             name = m["name"]?.takeIf { it.isNotEmpty() } ?: command,
             command = command,
@@ -224,12 +255,17 @@ internal fun parseTerminalMeta(
             createdAt = Instant.fromEpochMilliseconds(m["createdAtMs"]?.toLongOrNull() ?: 0L),
             hardDeadlineAt = m["hardDeadlineMs"]?.toLongOrNull()?.let { Instant.fromEpochMilliseconds(it) },
         ),
-        totalByteCount = m["totalByteCount"]?.toULongOrNull() ?: 0uL,
+        totalByteCount = m.parseTotalByteCount(),
         retainedStartOffset = m["retainedStartOffset"]?.toULongOrNull() ?: 0uL,
         updatedAt = Instant.fromEpochMilliseconds(m["updatedAtMs"]?.toLongOrNull() ?: 0L),
-        storageExpireAt = Instant.fromEpochMilliseconds(m["expiresAtMs"]?.toLongOrNull() ?: return null),
+        storageExpireAt = storageExpireAt,
     )
 }
+
+internal fun parseTerminalMeta(
+    m: Map<String, String>,
+    resolveEnvironmentName: (String) -> String,
+): TerminalRecord? = parseTerminalRegistration(m)?.toRecord(m, resolveEnvironmentName)
 
 /**
  * Redis-backed store for environment terminal metadata lifecycles, 60s rolling leases,
@@ -258,15 +294,15 @@ public class RedisEnvironmentTerminalStore(
     private val closed = AtomicBoolean(false)
     private val deliveryLock = Mutex()
 
-    private fun metaKey(ref: EnvironmentTerminalRef) = "$keyPrefix:meta:${ref.value}".encodeToByteArray()
+    private fun metaKey(ref: ScriptRunRef) = "$keyPrefix:meta:${ref.value}".encodeToByteArray()
     private fun envZsetKey(envId: EnvironmentId) = "$keyPrefix:env:${envId.value}:terminals".encodeToByteArray()
     private fun envZsetPrefix() = "$keyPrefix:env:"
     private fun leasesKey() = "$keyPrefix:leases".encodeToByteArray()
     private fun hardDeadlinesKey() = "$keyPrefix:hard-deadlines".encodeToByteArray()
     private fun provenanceKey() = "$keyPrefix:provenance".encodeToByteArray()
-    private fun frozenTicketKey(ref: EnvironmentTerminalRef) = "$keyPrefix:ticket-frozen:${ref.value}".encodeToByteArray()
+    private fun frozenTicketKey(ref: ScriptRunRef) = "$keyPrefix:ticket-frozen:${ref.value}".encodeToByteArray()
     private fun pendingEventsKey() = "$keyPrefix:terminal-event-outbox".encodeToByteArray()
-    private fun channel(ref: EnvironmentTerminalRef) = "$keyPrefix:ch:${ref.value}"
+    private fun channel(ref: ScriptRunRef) = "$keyPrefix:ch:${ref.value}"
     private fun changesPrefix() = "$keyPrefix:changes:"
     private fun changesChannel(environmentId: EnvironmentId) = changesPrefix() + "env:${environmentId.value}"
 
@@ -274,7 +310,7 @@ public class RedisEnvironmentTerminalStore(
     private var triggerTerminalEventDrain: () -> Unit = {}
 
     @Volatile
-    public var onTerminalTerminated: suspend (EnvironmentTerminalRef) -> Unit = {}
+    public var onTerminalTerminated: suspend (ScriptRunRef) -> Unit = {}
 
     private suspend fun conn(): StatefulRedisConnection<ByteArray, ByteArray> {
         if (closed.get()) throw TerminalRejected.Closed()
@@ -295,7 +331,7 @@ public class RedisEnvironmentTerminalStore(
         filter { it.status != EnvironmentStatus.Revoked && (id == null || id == it.environmentId) }
             .associate { it.environmentId to it.terminalName() }
 
-    private suspend fun visibleEnvironment(ref: EnvironmentTerminalRef): EnvironmentId? =
+    private suspend fun visibleEnvironment(ref: ScriptRunRef): EnvironmentId? =
         get(ref)?.environmentId?.let(::EnvironmentId)
 
     private fun activeCaller() = with(originalAgentCaller()) {
@@ -316,13 +352,34 @@ public class RedisEnvironmentTerminalStore(
         }
     }
 
-    private suspend fun visibleRecord(ref: EnvironmentTerminalRef, metadata: Map<String, String>): TerminalRecord? {
+    private suspend inline fun authorizeTerminalMeta(
+        ref: ScriptRunRef,
+        metadata: Map<String, String>,
+        bind: (UserContext, EnvironmentId) -> Boolean,
+    ): ParsedTerminalRegistration? {
         if (metadata["ref"] != ref.value) return null
         val id = metadata["environmentId"]?.let(::EnvironmentId) ?: return null
-        val descriptor = inventory.bindEnvironment(originalAgentCaller(), id) ?: return null
-        val record = parseTerminalMeta(metadata) { descriptor.terminalName() } ?: return null
-        if (!canAccessAgentTerminal(record.summary.agentId)) return null
-        return record
+        if (!bind(originalAgentCaller(), id)) return null
+        val registration = parseTerminalRegistration(metadata) ?: return null
+        if (!canAccessAgentTerminal(registration.agentId)) return null
+        return registration
+    }
+
+    private suspend fun visibleRecord(ref: ScriptRunRef, metadata: Map<String, String>): TerminalRecord? {
+        var descriptor: EnvironmentDescriptor? = null
+        val registration = authorizeTerminalMeta(ref, metadata) { caller, id ->
+            descriptor = inventory.bindEnvironment(caller, id)
+            descriptor != null
+        } ?: return null
+        val envName = checkNotNull(descriptor).terminalName()
+        return registration.toRecord(metadata) { envName }
+    }
+
+    private suspend fun visibleRegistration(
+        ref: ScriptRunRef,
+        metadata: Map<String, String>,
+    ): ParsedTerminalRegistration? = authorizeTerminalMeta(ref, metadata) { caller, id ->
+        inventory.canBindEnvironment(caller, id)
     }
 
     private suspend fun canAccessAgentTerminal(agent: AgentId?): Boolean =
@@ -359,7 +416,7 @@ public class RedisEnvironmentTerminalStore(
      * already claimed/terminated, or owned by another ticket.
      */
     override suspend fun claimDispatchTicket(
-        ref: EnvironmentTerminalRef,
+        ref: ScriptRunRef,
         dispatchTicket: String,
         environmentId: EnvironmentId,
         agentId: AgentId?,
@@ -379,7 +436,7 @@ public class RedisEnvironmentTerminalStore(
         val activeLeaseMs = activeLease.inWholeMilliseconds.coerceAtLeast(1L)
         val ttlMs = ttlSeconds?.let { Math.multiplyExact(it, 1000L) }
         val resolvedName = name.takeIf(String::isValidIntentName)
-            ?: command.takeIf(String::isValidIntentName) ?: "Terminal command"
+            ?: command.takeIf(String::isValidIntentName) ?: "Script run"
         val raw = conn().evalLuaScript<ByteArray, ByteArray, List<Any?>>(
             LUA_CLAIM_DISPATCH_TICKET,
             ScriptOutputType.MULTI,
@@ -456,7 +513,7 @@ public class RedisEnvironmentTerminalStore(
      * cannot claim or dispatch it. Leaves `dispatching`, `terminated`, and foreign tickets intact.
      */
     override suspend fun freezePreparingTicket(
-        ref: EnvironmentTerminalRef,
+        ref: ScriptRunRef,
         dispatchTicket: String,
     ): TerminalTicketFreezeOutcome {
         val rc = conn().evalLuaScript<ByteArray, ByteArray, Long>(
@@ -492,7 +549,7 @@ public class RedisEnvironmentTerminalStore(
 
     /** Generates a ticket and uses the same claim and event binding as normal dispatch. */
     override suspend fun createPendingRunning(
-        ref: EnvironmentTerminalRef,
+        ref: ScriptRunRef,
         environmentId: EnvironmentId,
         agentId: AgentId?,
         name: String,
@@ -526,7 +583,7 @@ public class RedisEnvironmentTerminalStore(
      * ticket if supplied, clears provenance/lease, and revokes any issued terminal CLI credential.
      */
     override suspend fun rollbackSpawn(
-        ref: EnvironmentTerminalRef,
+        ref: ScriptRunRef,
         environmentId: EnvironmentId,
         agentId: AgentId?,
         dispatchTicket: String?,
@@ -558,12 +615,12 @@ public class RedisEnvironmentTerminalStore(
 
     /**
      * The authenticated device supplies only its original dispatch ticket and an absolute sample.
-     * Accepted/Conflict carry the stored total for the adapter, not an instruction to replay bytes.
+     * Returns only the admission verdict; the stored total is not echoed back as a continuation cursor.
      * Forbidden is an identity rejection, not a request to kill the local process.
      */
     override suspend fun acceptMetadataReport(
         callerEnvironmentId: EnvironmentId,
-        ref: EnvironmentTerminalRef,
+        ref: ScriptRunRef,
         dispatchTicket: String,
         totalByteCount: ULong,
         exitCode: Int?,
@@ -597,31 +654,33 @@ public class RedisEnvironmentTerminalStore(
             ),
         ) ?: error("Missing terminal report result.")
 
-        val statusCode = (raw[0] as Number).toLong()
-        val totalBytes = when (val total = raw[1]) {
-            is ByteArray -> total.decodeToString().toULong()
-            is Number -> total.toLong().toULong()
-            else -> error("Invalid terminal report total.")
+        if (raw.size != 2) error("Invalid terminal report result arity: ${raw.size}")
+        val statusCode = when (val rawStatus = raw[0]) {
+            is Long -> rawStatus
+            is Int -> rawStatus.toLong()
+            else -> error("Invalid terminal report status type.")
         }
-        val terminalSignal = (raw.getOrNull(2) as? Number)?.toLong() ?: 0L
-
-        if (terminalSignal == 2L) {
-            triggerTerminalEventDrain()
+        val justTerminated = when (val rawFlag = raw[1]) {
+            is Long -> rawFlag
+            is Int -> rawFlag.toLong()
+            else -> error("Invalid terminal report termination flag type.")
         }
-        if (terminalSignal >= 1L) {
-            runBestEffortRevoke(ref)
-        }
-
-        return when (statusCode) {
-            200L -> TerminalHttpReportResult.Accepted(
-                acceptedOffset = totalBytes,
-                leaseSeconds = activeLease.inWholeSeconds.coerceAtLeast(1L),
-            )
-            409L -> TerminalHttpReportResult.Conflict(expectedOffset = totalBytes)
+        val verdict = when (statusCode) {
+            200L -> TerminalHttpReportResult.Accepted
+            409L -> TerminalHttpReportResult.Conflict
             403L -> TerminalHttpReportResult.Forbidden
             410L -> TerminalHttpReportResult.Gone
             else -> error("Invalid terminal report status: $statusCode")
         }
+        when (justTerminated) {
+            0L -> Unit
+            1L -> {
+                triggerTerminalEventDrain()
+                runBestEffortRevoke(ref)
+            }
+            else -> error("Invalid terminal report termination flag: $justTerminated")
+        }
+        return verdict
     }
 
     /**
@@ -629,7 +688,7 @@ public class RedisEnvironmentTerminalStore(
      * so subsequent HTTP reports immediately receive `410 Gone` and kill the remote process tree,
      * while unconditionally recording the `Killed` fact in `terminal-event-outbox`.
      */
-    override suspend fun markKilled(ref: EnvironmentTerminalRef): Boolean {
+    override suspend fun markKilled(ref: ScriptRunRef): Boolean {
         val summary = get(ref) ?: throw TerminalRejected.Local(TerminalReason.SHELL_NOT_REGISTERED)
         if (killBatch(ref, EnvironmentId(summary.environmentId), summary.agentId).isEmpty()) return false
         runBestEffortRevoke(ref)
@@ -639,7 +698,7 @@ public class RedisEnvironmentTerminalStore(
     override suspend fun retireAgentTerminals(
         agentId: AgentId,
         environmentId: EnvironmentId,
-        dispatchKill: suspend (EnvironmentTerminalRef) -> Unit,
+        dispatchKill: suspend (ScriptRunRef) -> Unit,
     ) {
         // This is an already accepted reconfiguration running as the target's active owner.
         val owner = currentUser()
@@ -662,7 +721,7 @@ public class RedisEnvironmentTerminalStore(
         }
     }
 
-    private suspend fun runBestEffortRevoke(ref: EnvironmentTerminalRef) {
+    private suspend fun runBestEffortRevoke(ref: ScriptRunRef) {
         try {
             onTerminalTerminated(ref)
         } catch (cancelled: CancellationException) {
@@ -675,9 +734,9 @@ public class RedisEnvironmentTerminalStore(
 
     private suspend fun runBestEffortKill(
         environmentId: EnvironmentId,
-        ref: EnvironmentTerminalRef,
+        ref: ScriptRunRef,
         caller: String,
-        kill: suspend (EnvironmentId, EnvironmentTerminalRef) -> Unit,
+        kill: suspend (EnvironmentId, ScriptRunRef) -> Unit,
     ) {
         if (caller.isEmpty()) return
         try {
@@ -694,7 +753,7 @@ public class RedisEnvironmentTerminalStore(
     /** Only the replica winning the Redis transition dispatches KillTerminal. */
     public fun startLeaseReaper(
         scope: CoroutineScope, events: PostgresTerminalEvents,
-        kill: suspend (EnvironmentId, EnvironmentTerminalRef) -> Unit,
+        kill: suspend (EnvironmentId, ScriptRunRef) -> Unit,
     ): Job = scope.launch(CoroutineName("cloud-env-terminal-lease-reaper")) {
         val requests = Channel<Unit>(Channel.CONFLATED)
         triggerTerminalEventDrain = { requests.trySend(Unit) }
@@ -761,12 +820,12 @@ public class RedisEnvironmentTerminalStore(
         }
     }
 
-    private data class KilledTerminal(val ref: EnvironmentTerminalRef, val environmentId: EnvironmentId, val caller: String)
+    private data class KilledTerminal(val ref: ScriptRunRef, val environmentId: EnvironmentId, val caller: String)
 
     private suspend fun reapHardDeadlines(): List<KilledTerminal> = killBatch(null, null, null)
 
     private suspend fun killBatch(
-        ref: EnvironmentTerminalRef?,
+        ref: ScriptRunRef?,
         environment: EnvironmentId?,
         agent: AgentId?,
     ): List<KilledTerminal> {
@@ -787,12 +846,12 @@ public class RedisEnvironmentTerminalStore(
         ).orEmpty()
         if (killed.isNotEmpty()) triggerTerminalEventDrain()
         return killed.chunked(3).map { (id, env, caller) ->
-            KilledTerminal(EnvironmentTerminalRef(id.decodeToString()), EnvironmentId(env.decodeToString()), caller.decodeToString())
+            KilledTerminal(ScriptRunRef(id.decodeToString()), EnvironmentId(env.decodeToString()), caller.decodeToString())
         }
     }
 
     /** Suppress Owner notification without suppressing the exit fact or explicit listeners. */
-    override suspend fun disableExitNotification(ref: EnvironmentTerminalRef) {
+    override suspend fun disableExitNotification(ref: ScriptRunRef) {
         val environment = visibleEnvironment(ref) ?: return
         conn().evalLuaScript<ByteArray, ByteArray, Long>(
             LUA_DISABLE_NOTIFY,
@@ -807,7 +866,7 @@ public class RedisEnvironmentTerminalStore(
      * keeping `terminal details.updatedAt` visible after EOF writes without extending key TTL
      * or storing a `stdinClosed` flag (the Daemon authoritatively enforces `SHELL_STDIN_CLOSED`).
      */
-    override suspend fun markStdinClosed(ref: EnvironmentTerminalRef): Boolean {
+    override suspend fun markStdinClosed(ref: ScriptRunRef): Boolean {
         val environment = visibleEnvironment(ref) ?: return false
         return conn().evalLuaScript<ByteArray, ByteArray, Long>(
             LUA_TOUCH_RUNNING,
@@ -821,7 +880,7 @@ public class RedisEnvironmentTerminalStore(
      * Fast Redis liveness check for terminal-bound `AgentCli` credentials.
      */
     override suspend fun isTerminalRunning(
-        ref: EnvironmentTerminalRef,
+        ref: ScriptRunRef,
         environmentId: EnvironmentId,
         agentId: AgentId?,
     ): Boolean = isTerminalRunningMeta(
@@ -834,7 +893,7 @@ public class RedisEnvironmentTerminalStore(
      * Unacknowledged exits visible through both the original environment and any associated
      * Agent. The event reader still verifies reservations and authorizes committed facts.
      */
-    public suspend fun pendingExits(refs: Set<EnvironmentTerminalRef>): Set<EnvironmentTerminalRef> {
+    public suspend fun pendingExits(refs: Set<ScriptRunRef>): Set<ScriptRunRef> {
         if (refs.isEmpty()) return emptySet()
         // Provenance survives metadata expiry and is removed only after the ledger commits.
         val pending = conn().evalLuaScript<ByteArray, ByteArray, List<ByteArray>>(
@@ -842,7 +901,7 @@ public class RedisEnvironmentTerminalStore(
             refs.map { it.value.encodeToByteArray() }.toTypedArray(),
         )
         val bindings = checkNotNull(pending).chunked(2).associate { (ref, env) ->
-            EnvironmentTerminalRef(ref.decodeToString()) to EnvironmentId(env.decodeToString())
+            ScriptRunRef(ref.decodeToString()) to EnvironmentId(env.decodeToString())
         }
         if (bindings.isEmpty()) return emptySet()
         val environments = activeEnvironments(bindings.values.toSet())
@@ -877,7 +936,7 @@ public class RedisEnvironmentTerminalStore(
                         continue
                     }
                     if (event.ref.value != rawRef || event.dispatchTicket.isBlank() || event.version < 2 ||
-                        (event.status == StableTerminalExitedEvent.Status.Exited) != (event.exitCode != null)
+                        (event.status == StableScriptRunExitedEvent.Status.Exited) != (event.exitCode != null)
                     ) {
                         terminalStoreLogger.error { "Invalid exit identity, version or status for $rawRef; isolating entry." }
                         ackTerminalOutbox(refBytes, payloadBytes, null)
@@ -924,7 +983,7 @@ public class RedisEnvironmentTerminalStore(
             arrayOf(clockOverrideArg(), ReapBatchSize.toString().encodeToByteArray()),
         ).orEmpty()
 
-    private suspend fun reapLeaseOnce(ref: EnvironmentTerminalRef): LeaseReapResult {
+    private suspend fun reapLeaseOnce(ref: ScriptRunRef): LeaseReapResult {
         val raw = conn().evalLuaScript<ByteArray, ByteArray, List<Any?>>(
             LUA_REAP_LEASE,
             ScriptOutputType.MULTI,
@@ -966,7 +1025,7 @@ public class RedisEnvironmentTerminalStore(
      * immediately for winners, and isolating best-effort kill and credential revocation.
      */
     private suspend fun reapExpiredTerminals(
-        dispatchKill: suspend (EnvironmentId, EnvironmentTerminalRef) -> Unit,
+        dispatchKill: suspend (EnvironmentId, ScriptRunRef) -> Unit,
     ) {
         val async = conn().async()
         while (true) {
@@ -977,7 +1036,7 @@ public class RedisEnvironmentTerminalStore(
             coroutineScope {
                 for (raw in due) {
                     val rawStr = raw.decodeToString()
-                    val ref = runCatching { EnvironmentTerminalRef(rawStr) }.getOrNull()
+                    val ref = runCatching { ScriptRunRef(rawStr) }.getOrNull()
                     if (ref == null) {
                         val removed = try {
                             async.zrem(leasesKey(), raw).awaitRedisCancellable() ?: 0L
@@ -1041,7 +1100,7 @@ public class RedisEnvironmentTerminalStore(
     }
 
     private suspend fun readMeta(
-        ref: EnvironmentTerminalRef,
+        ref: ScriptRunRef,
         projection: TerminalMetaProjection,
     ): Map<String, String> =
         decodeTerminalMeta(
@@ -1049,13 +1108,13 @@ public class RedisEnvironmentTerminalStore(
             conn().async().hmget(metaKey(ref), *projection.encodedKeys).awaitRedisCancellable().orEmpty(),
         )
 
-    override suspend fun get(ref: EnvironmentTerminalRef): EnvironmentTerminalSummary? =
+    override suspend fun get(ref: ScriptRunRef): EnvironmentTerminalSummary? =
         getRecord(ref)?.summary
 
-    override suspend fun getRecord(ref: EnvironmentTerminalRef): TerminalRecord? =
+    override suspend fun getRecord(ref: ScriptRunRef): TerminalRecord? =
         visibleRecord(ref, readMeta(ref, TerminalMetaProjection.Record))
 
-    override suspend fun getDetails(ref: EnvironmentTerminalRef): EnvironmentTerminalDetails? =
+    override suspend fun getDetails(ref: ScriptRunRef): EnvironmentTerminalDetails? =
         getRecord(ref)?.toDetails()
 
     private data class TerminalListSnapshot(
@@ -1082,7 +1141,7 @@ public class RedisEnvironmentTerminalStore(
         }
     }
 
-    private data class IndexedTerminal(val ref: EnvironmentTerminalRef, val agent: AgentId?, val remainingMs: Long)
+    private data class IndexedTerminal(val ref: ScriptRunRef, val agent: AgentId?, val remainingMs: Long)
 
     private suspend fun indexedTerminals(environments: Set<String>, agentId: AgentId?): List<IndexedTerminal> {
         val raw = conn().evalLuaScript<ByteArray, ByteArray, List<ByteArray>>(
@@ -1094,7 +1153,7 @@ public class RedisEnvironmentTerminalStore(
         if (raw.isEmpty()) return emptyList()
         val serverNowMs = raw[0].decodeToString().toLong()
         return raw.drop(1).chunked(3).mapNotNull { (key, score, owner) ->
-            val ref = runCatching { EnvironmentTerminalRef(key.decodeToString()) }.getOrNull() ?: return@mapNotNull null
+            val ref = runCatching { ScriptRunRef(key.decodeToString()) }.getOrNull() ?: return@mapNotNull null
             val agent = owner.decodeToString().takeIf { it.isNotEmpty() }?.let {
                 AgentId(it.toIntOrNull()?.takeIf { id -> id >= 0 } ?: return@mapNotNull null)
             }
@@ -1174,149 +1233,487 @@ public class RedisEnvironmentTerminalStore(
      * retained bytes; retry with a larger limit. The skipped retention gap does not
      * consume the limit.
      */
-    private data class PullMeta(
-        val record: TerminalRecord,
+    private fun newTerminalPullDeadline(): TimeMark =
+        TimeSource.Monotonic.markNow() + TerminalOutputPullBudget
+
+    private suspend inline fun <T> withPullSliceTimeout(
+        deadline: TimeMark,
+        crossinline block: suspend () -> T,
+    ): T? {
+        currentCoroutineContext().ensureActive()
+        val remaining = remainingPullDuration(deadline) ?: return null
+        val result = withTimeoutOrNull(remaining) { block() }
+        currentCoroutineContext().ensureActive()
+        return result
+    }
+
+    private data class PullIdentity(
+        val environmentId: String,
+        val agentId: AgentId?,
         val dispatchTicket: String,
+    ) {
+        fun matches(environmentId: String, agentId: AgentId?, dispatchTicket: String): Boolean =
+            this.dispatchTicket == dispatchTicket &&
+                this.environmentId == environmentId &&
+                this.agentId == agentId
+
+        fun matches(other: PullIdentity): Boolean =
+            matches(other.environmentId, other.agentId, other.dispatchTicket)
+    }
+
+    private data class PullBefore<out M>(
+        val identity: PullIdentity,
+        val lifecycle: TerminalLifecycle,
+        val meta: M? = null,
     )
 
-    private sealed interface PullStep {
-        data object NotFound : PullStep
-        data object NotRetained : PullStep
-        data object Unavailable : PullStep
-        data class OffsetOutOfRange(val totalByteCount: ULong) : PullStep
-        data class Chunk(
-            val record: TerminalRecord,
-            val dispatchTicket: String,
-            val slice: StdoutSlice,
-            val sealed: Boolean,
-            val sealIncomplete: Boolean,
-            val serverTotal: ULong,
-            val serverLifecycle: TerminalLifecycle,
-        ) : PullStep
+    private data class FollowPullMeta(
+        val identity: PullIdentity,
+        val lifecycle: TerminalLifecycle,
+        val sampledTotal: ULong,
+    )
+
+    private data class BoundPullIdentity(
+        val identity: PullIdentity,
+        val lifecycle: TerminalLifecycle,
+        val connectionGeneration: ConnectionGeneration?,
+    )
+
+    private data class SealedWaitTarget(
+        val identity: PullIdentity,
+        val generation: ConnectionGeneration,
+    )
+
+    private enum class SealedWaitReason {
+        GenerationChanged,
+        Terminated,
     }
+
+    private sealed interface PullStep<out M> {
+        data class NotFound<out M>(val meta: M? = null) : PullStep<M>
+        data class Closed<out M>(val meta: M? = null) : PullStep<M>
+        data class NotRetained<out M>(val meta: M? = null) : PullStep<M>
+        data class Busy<out M>(val meta: M? = null) : PullStep<M>
+        data class InvalidCursor<out M>(val meta: M? = null) : PullStep<M>
+        data class Unavailable<out M>(val meta: M? = null) : PullStep<M>
+        data class RetryableUnavailable<out M>(val meta: M? = null) : PullStep<M>
+        data class OffsetOutOfRange(val totalByteCount: ULong) : PullStep<Nothing>
+        data class Chunk<out M>(
+            val meta: M,
+            val outcome: TerminalOutputPullOutcome.Chunk,
+        ) : PullStep<M>
+    }
+
+    private sealed interface FollowPreflight {
+        /** Already-fetched valid first slice; delayed collection still re-verifies binding with 8-slot projection and reuses it. */
+        data class Ready(
+            val chunk: PullStep.Chunk<FollowPullMeta>,
+            val identity: PullIdentity,
+        ) : FollowPreflight
+
+        /**
+         * Preflight hit the follow end-of-stream mismatch condition that must be handled inside the stream.
+         * Retains only the initial identity, observed device total N, and original [retryDeadline] when an attempt remains.
+         */
+        data class MismatchedTerminal(
+            val identity: PullIdentity,
+            val observedTotal: ULong,
+            val retryDeadline: TimeMark?,
+        ) : FollowPreflight
+    }
+
+    private data class FollowRoundOutcome(
+        val outcome: TerminalOutputPullOutcome.Chunk,
+        val shouldEmit: Boolean,
+        val emittedLifecycle: TerminalLifecycle,
+        val throwAfterEmit: Throwable? = null,
+        val done: Boolean = false,
+        val waitTarget: SealedWaitTarget? = null,
+    )
 
     private suspend fun verifyCaller() {
         currentCoroutineContext()[TerminalCallerVerifier]?.verify?.invoke()
     }
 
-    private suspend fun readPullMeta(ref: EnvironmentTerminalRef): PullMeta? {
-        val metadata = readMeta(ref, TerminalMetaProjection.Pull)
-        val record = visibleRecord(ref, metadata) ?: return null
-        return PullMeta(
-            record = record.copy(retainedStartOffset = 0uL),
-            dispatchTicket = metadata["dispatchTicket"].orEmpty(),
+    private suspend fun readPullBefore(ref: ScriptRunRef): PullBefore<Nothing>? {
+        val metadata = readMeta(ref, TerminalMetaProjection.PullAuth)
+        val registration = visibleRegistration(ref, metadata) ?: return null
+        return PullBefore(
+            identity = PullIdentity(
+                environmentId = registration.environmentId,
+                agentId = registration.agentId,
+                dispatchTicket = metadata[TicketField].orEmpty(),
+            ),
+            lifecycle = registration.lifecycle,
         )
     }
 
-    private suspend fun pullOnce(
+    private suspend fun readBoundPullIdentity(ref: ScriptRunRef): BoundPullIdentity? {
+        val metadata = readMeta(ref, TerminalMetaProjection.PullAuth)
+        var descriptor: EnvironmentDescriptor? = null
+        val registration = authorizeTerminalMeta(ref, metadata) { caller, id ->
+            descriptor = inventory.bindEnvironment(caller, id)
+            descriptor != null
+        } ?: return null
+        return BoundPullIdentity(
+            identity = PullIdentity(
+                environmentId = registration.environmentId,
+                agentId = registration.agentId,
+                dispatchTicket = metadata[TicketField].orEmpty(),
+            ),
+            lifecycle = registration.lifecycle,
+            connectionGeneration = checkNotNull(descriptor).connectionGeneration,
+        )
+    }
+
+    private suspend fun readSnapshotPullBefore(ref: ScriptRunRef): PullBefore<TerminalRecord>? {
+        val metadata = readMeta(ref, TerminalMetaProjection.PullSnapshot)
+        val record = visibleRecord(ref, metadata) ?: return null
+        return PullBefore(
+            identity = PullIdentity(
+                environmentId = record.summary.environmentId,
+                agentId = record.summary.agentId,
+                dispatchTicket = metadata[TicketField].orEmpty(),
+            ),
+            lifecycle = record.summary.lifecycle,
+            meta = record,
+        )
+    }
+
+    private suspend inline fun <M : Any> readAuthorizedPullMeta(
+        ref: ScriptRunRef,
+        expected: PullIdentity,
+        projection: TerminalMetaProjection,
+        bind: (UserContext, EnvironmentId) -> Boolean,
+        project: (ParsedTerminalRegistration, Map<String, String>) -> M,
+    ): M? {
+        val metadata = readMeta(ref, projection)
+        val registration = authorizeTerminalMeta(ref, metadata, bind) ?: return null
+        if (!expected.matches(registration.environmentId, registration.agentId, metadata[TicketField].orEmpty())) {
+            return null
+        }
+        return project(registration, metadata)
+    }
+
+    private suspend fun readAuthorizedFollowMeta(
+        ref: ScriptRunRef,
+        expected: PullIdentity,
+    ): FollowPullMeta? = readAuthorizedPullMeta(
+        ref = ref,
+        expected = expected,
+        projection = TerminalMetaProjection.PullFollow,
+        bind = { caller, id -> inventory.canBindEnvironment(caller, id) },
+    ) { registration, metadata ->
+        FollowPullMeta(
+            identity = expected,
+            lifecycle = registration.lifecycle,
+            sampledTotal = metadata.parseTotalByteCount(),
+        )
+    }
+
+    private suspend fun readAuthorizedSnapshotMeta(
+        ref: ScriptRunRef,
+        expected: PullIdentity,
+    ): TerminalRecord? {
+        var descriptor: EnvironmentDescriptor? = null
+        return readAuthorizedPullMeta(
+            ref = ref,
+            expected = expected,
+            projection = TerminalMetaProjection.PullSnapshot,
+            bind = { caller, id ->
+                descriptor = inventory.bindEnvironment(caller, id)
+                descriptor != null
+            },
+        ) { registration, metadata ->
+            val envName = checkNotNull(descriptor).terminalName()
+            registration.toRecord(metadata) { envName }
+        }
+    }
+
+    private suspend fun <M : Any> pullOnce(
         pullPort: TerminalOutputPullPort,
-        ref: EnvironmentTerminalRef,
+        ref: ScriptRunRef,
         offset: ULong,
         limit: UInt,
         observedTotal: ULong?,
-        prevTotal: ULong?,
-    ): PullStep {
+        deadline: TimeMark,
+        readBefore: suspend (ScriptRunRef) -> PullBefore<M>?,
+        readAfter: suspend (ScriptRunRef, PullIdentity) -> M?,
+        expectedIdentity: PullIdentity? = null,
+        latestMeta: M? = null,
+        retainFailureMeta: Boolean = false,
+        requireTerminal: Boolean = false,
+        afterLifecycle: ((M) -> TerminalLifecycle)? = null,
+    ): PullStep<M> {
+        currentCoroutineContext().ensureActive()
         verifyCaller()
-        val before = readPullMeta(ref) ?: return PullStep.NotFound
-        val beforeLifecycle = before.record.summary.lifecycle
-        if (before.dispatchTicket.isBlank()) {
-            return if (beforeLifecycle == TerminalLifecycle.Running) PullStep.Unavailable else PullStep.NotRetained
+        if (remainingPullDuration(deadline) == null) return PullStep.Unavailable(latestMeta)
+        val before = try {
+            readBefore(ref)
+        } catch (closed: TerminalRejected.Closed) {
+            if (latestMeta != null) return PullStep.Closed(latestMeta)
+            throw closed
+        } ?: return PullStep.NotFound(latestMeta)
+        currentCoroutineContext().ensureActive()
+        if (expectedIdentity != null && !before.identity.matches(expectedIdentity)) {
+            return PullStep.NotFound(latestMeta)
         }
-        val envId = EnvironmentId(before.record.summary.environmentId)
-        val pulled = pullPort.pull(envId, ref, before.dispatchTicket, offset, limit, observedTotal)
+        val currentMeta = before.meta ?: latestMeta
+        if (remainingPullDuration(deadline) == null) return PullStep.Unavailable(currentMeta)
+        if (requireTerminal && before.lifecycle == TerminalLifecycle.Running) {
+            return PullStep.Unavailable(currentMeta)
+        }
+        if (before.identity.dispatchTicket.isBlank()) {
+            return if (before.lifecycle == TerminalLifecycle.Running) {
+                PullStep.Unavailable(currentMeta)
+            } else {
+                PullStep.NotRetained(currentMeta)
+            }
+        }
+        val envId = EnvironmentId(before.identity.environmentId)
+        val pulled = pullPort.pull(envId, ref, before.identity.dispatchTicket, offset, limit, observedTotal, deadline)
+        currentCoroutineContext().ensureActive()
         verifyCaller()
+        if (remainingPullDuration(deadline) == null) return PullStep.Unavailable(currentMeta)
         // Even a cursor error can disclose the current output length.
-        val after = readPullMeta(ref) ?: return PullStep.NotFound
-        if (!after.matches(before.record.summary, before.dispatchTicket)) return PullStep.NotFound
+        val after = try {
+            readAfter(ref, before.identity)
+        } catch (_: TerminalRejected.Closed) {
+            return PullStep.Closed(currentMeta)
+        } ?: return PullStep.NotFound(currentMeta)
+        currentCoroutineContext().ensureActive()
+        val failureMeta = if (retainFailureMeta) after else null
+        if (remainingPullDuration(deadline) == null) return PullStep.Unavailable(failureMeta)
+        if (afterLifecycle != null &&
+            before.lifecycle != TerminalLifecycle.Running &&
+            afterLifecycle(after) == TerminalLifecycle.Running
+        ) {
+            return PullStep.Unavailable(failureMeta)
+        }
         return when (pulled) {
-            TerminalOutputPullOutcome.Busy -> throw TerminalRejected.Local(TerminalReason.BUSY)
-            TerminalOutputPullOutcome.InvalidCursor -> throw TerminalRejected.Local(TerminalReason.INVALID_REQUEST)
-            TerminalOutputPullOutcome.Unavailable -> PullStep.Unavailable
+            TerminalOutputPullOutcome.Busy -> PullStep.Busy(failureMeta)
+            TerminalOutputPullOutcome.InvalidCursor -> PullStep.InvalidCursor(failureMeta)
+            TerminalOutputPullOutcome.Unavailable -> PullStep.Unavailable(failureMeta)
+            TerminalOutputPullOutcome.RetryableUnavailable -> PullStep.RetryableUnavailable(failureMeta)
             is TerminalOutputPullOutcome.OffsetOutOfRange -> PullStep.OffsetOutOfRange(pulled.totalByteCount)
             TerminalOutputPullOutcome.NotRetained ->
-                if (beforeLifecycle == TerminalLifecycle.Running) PullStep.Unavailable else PullStep.NotRetained
+                if (before.lifecycle == TerminalLifecycle.Running) {
+                    PullStep.Unavailable(failureMeta)
+                } else {
+                    PullStep.NotRetained(failureMeta)
+                }
             is TerminalOutputPullOutcome.Chunk -> {
-                if (prevTotal != null && pulled.slice.totalByteCount < prevTotal) {
+                if (observedTotal != null && pulled.slice.totalByteCount < observedTotal) {
                     throw TerminalRejected.Local(TerminalReason.INVALID_REQUEST, "Terminal output total regressed.")
                 }
-                PullStep.Chunk(
-                    record = after.record.copy(totalByteCount = pulled.slice.totalByteCount, retainedStartOffset = 0uL),
-                    dispatchTicket = after.dispatchTicket,
-                    slice = pulled.slice,
-                    sealed = pulled.sealed,
-                    sealIncomplete = pulled.sealIncomplete,
-                    serverTotal = after.record.totalByteCount,
-                    serverLifecycle = after.record.summary.lifecycle,
-                )
+                PullStep.Chunk(meta = after, outcome = pulled)
             }
         }
     }
 
-    private fun PullMeta.matches(summary: EnvironmentTerminalSummary, ticket: String): Boolean =
-        dispatchTicket == ticket && record.summary.environmentId == summary.environmentId &&
-            record.summary.agentId == summary.agentId
-
-    private fun PullStep.Chunk.canEmitTerminal(): Boolean = !sealIncomplete && (
-        (serverLifecycle is TerminalLifecycle.Exited && sealed && slice.totalByteCount == serverTotal) ||
-            (serverLifecycle == TerminalLifecycle.Killed && sealed)
+    private fun canEmitTerminal(
+        outcome: TerminalOutputPullOutcome.Chunk,
+        lifecycle: TerminalLifecycle,
+        sampledTotal: ULong,
+    ): Boolean = !outcome.sealIncomplete && (
+        (lifecycle is TerminalLifecycle.Exited && outcome.sealed && outcome.slice.totalByteCount == sampledTotal) ||
+            (lifecycle == TerminalLifecycle.Killed && outcome.sealed)
         )
+
+    private fun PullStep.Chunk<FollowPullMeta>.canEmitTerminal(): Boolean =
+        canEmitTerminal(outcome, meta.lifecycle, meta.sampledTotal)
+
+    private fun canRetryTransport(attemptsUsed: Int, deadline: TimeMark): Boolean {
+        if (attemptsUsed >= MaxTerminalOutputPullAttempts) return false
+        val remaining = remainingPullDuration(deadline) ?: return false
+        return remaining > TerminalOutputPullTransportRetryMinRemaining
+    }
+
+    private fun canRetryTerminalMismatch(attemptsUsed: Int, deadline: TimeMark): Boolean =
+        attemptsUsed < MaxTerminalOutputPullAttempts && remainingPullDuration(deadline) != null
 
     private suspend fun pullSingleRead(
         pullPort: TerminalOutputPullPort,
-        ref: EnvironmentTerminalRef,
+        ref: ScriptRunRef,
         offset: ULong,
         limit: UInt,
-    ): TerminalReadResult {
+        readBefore: suspend (ScriptRunRef) -> PullBefore<TerminalRecord>?,
+        retainFailureMeta: Boolean,
+    ): PullStep<TerminalRecord> {
         val boundedLimit = minOf(limit, MaxTerminalOutputSnapshotBytes)
-        val started = TimeSource.Monotonic.markNow()
-        for (attempt in 0..1) {
-            val step = pullOnce(pullPort, ref, offset, boundedLimit, observedTotal = null, prevTotal = null)
-            when (step) {
-                PullStep.NotFound -> return TerminalReadResult.NotFound
-                PullStep.NotRetained -> return TerminalReadResult.NotRetained
-                is PullStep.OffsetOutOfRange -> return TerminalReadResult.OffsetOutOfRange(step.totalByteCount)
-                PullStep.Unavailable -> throw TerminalRejected.Local(TerminalReason.UNAVAILABLE)
-                is PullStep.Chunk -> {
-                    if (step.sealIncomplete) {
-                        return TerminalReadResult.Chunk(step.record, step.slice, incomplete = true)
-                    }
-                    val mismatchedTerminal = (step.serverLifecycle is TerminalLifecycle.Exited && step.sealed &&
-                        step.slice.totalByteCount != step.serverTotal) ||
-                        (step.serverLifecycle == TerminalLifecycle.Killed && !step.sealed)
-                    if (mismatchedTerminal) {
-                        if (attempt == 0 && started.elapsedNow().inWholeMilliseconds < TerminalOutputPullTimeoutMillis) continue
-                        throw TerminalRejected.Local(TerminalReason.UNAVAILABLE)
-                    }
-                    return TerminalReadResult.Chunk(step.record, step.slice)
-                }
-            }
-        }
-        throw TerminalRejected.Local(TerminalReason.UNAVAILABLE)
+        val deadline = newTerminalPullDeadline()
+        return withPullSliceTimeout(deadline) {
+            pullSingleReadLoop(
+                pullPort = pullPort,
+                ref = ref,
+                offset = offset,
+                boundedLimit = boundedLimit,
+                deadline = deadline,
+                readBefore = readBefore,
+                retainFailureMeta = retainFailureMeta,
+            )
+        } ?: throw TerminalRejected.Local(TerminalReason.UNAVAILABLE)
     }
 
-    private suspend fun awaitTerminalMetaChange(
-        ref: EnvironmentTerminalRef,
-        expectedTicket: String,
-    ) {
-        bus.withSubscription(channel(ref)) { wakeups ->
-            // Subscribe before rechecking metadata so an exit report between pull and wait cannot be missed.
-            val current = readPullMeta(ref)
-            if (current == null || current.dispatchTicket != expectedTicket || current.record.summary.lifecycle != TerminalLifecycle.Running) {
-                return@withSubscription
+    private suspend fun pullSingleReadLoop(
+        pullPort: TerminalOutputPullPort,
+        ref: ScriptRunRef,
+        offset: ULong,
+        boundedLimit: UInt,
+        deadline: TimeMark,
+        readBefore: suspend (ScriptRunRef) -> PullBefore<TerminalRecord>?,
+        retainFailureMeta: Boolean,
+    ): PullStep<TerminalRecord> {
+        var attemptsUsed = 0
+        var expectedIdentity: PullIdentity? = null
+        var attemptIdentity: PullIdentity? = null
+        var latestMeta: TerminalRecord? = null
+        while (true) {
+            currentCoroutineContext().ensureActive()
+            val step = pullOnce(
+                pullPort = pullPort,
+                ref = ref,
+                offset = offset,
+                limit = boundedLimit,
+                observedTotal = null,
+                deadline = deadline,
+                readBefore = { targetRef ->
+                    readBefore(targetRef)?.also {
+                        if (expectedIdentity == null) attemptIdentity = it.identity
+                    }
+                },
+                readAfter = ::readAuthorizedSnapshotMeta,
+                expectedIdentity = expectedIdentity,
+                latestMeta = latestMeta,
+                retainFailureMeta = retainFailureMeta,
+            )
+            attemptsUsed++
+            if (step is PullStep.RetryableUnavailable) {
+                if (canRetryTransport(attemptsUsed, deadline)) {
+                    if (expectedIdentity == null) expectedIdentity = checkNotNull(attemptIdentity)
+                    if (retainFailureMeta) latestMeta = step.meta
+                    continue
+                }
+                return PullStep.Unavailable(if (retainFailureMeta) step.meta else null)
+            }
+            if (step is PullStep.Chunk && !step.outcome.sealIncomplete) {
+                val record = step.meta
+                val lifecycle = record.summary.lifecycle
+                if (lifecycle != TerminalLifecycle.Running &&
+                    !canEmitTerminal(step.outcome, lifecycle, record.totalByteCount)
+                ) {
+                    if (canRetryTerminalMismatch(attemptsUsed, deadline)) {
+                        if (expectedIdentity == null) expectedIdentity = checkNotNull(attemptIdentity)
+                        if (retainFailureMeta) latestMeta = record
+                        continue
+                    }
+                    return PullStep.Unavailable(if (retainFailureMeta) record else null)
+                }
+            }
+            return step
+        }
+    }
+
+    private suspend fun awaitSealedFollowChange(
+        ref: ScriptRunRef,
+        expected: PullIdentity,
+        expectedGeneration: ConnectionGeneration,
+    ): SealedWaitReason = bus.withSubscription(channel(ref)) { wakeups ->
+        awaitSealedFollowChangeLoop(ref, expected, expectedGeneration, wakeups)
+    }
+
+    private suspend fun awaitSealedFollowChangeLoop(
+        ref: ScriptRunRef,
+        expected: PullIdentity,
+        expectedGeneration: ConnectionGeneration,
+        wakeups: ReceiveChannel<RedisPubSubEvent>,
+    ): SealedWaitReason {
+        while (true) {
+            // Subscribe before rechecking metadata so a transition before wait cannot be missed.
+            currentCoroutineContext().ensureActive()
+            verifyCaller()
+            val current = readBoundPullIdentity(ref)
+            if (current == null || !current.identity.matches(expected)) {
+                throw TerminalRejected.Local(TerminalReason.SHELL_NOT_REGISTERED)
+            }
+            if (current.lifecycle != TerminalLifecycle.Running) {
+                return SealedWaitReason.Terminated
+            }
+            val liveGeneration = current.connectionGeneration
+                ?: throw TerminalRejected.Local(TerminalReason.UNAVAILABLE)
+            if (liveGeneration != expectedGeneration) {
+                return SealedWaitReason.GenerationChanged
             }
             val signal = withTimeoutOrNull(TerminalOutputPullWaitMillis.milliseconds) {
                 wakeups.receiveCatching()
             }
             if (signal?.isClosed == true) throw signal.exceptionOrNull() ?: TerminalRejected.Closed()
-            while (wakeups.tryReceive().isSuccess) { /* coalesce bursts */ }
+            while (true) {
+                val extra = wakeups.tryReceive()
+                if (extra.isClosed) throw extra.exceptionOrNull() ?: TerminalRejected.Closed()
+                if (!extra.isSuccess) break
+            }
         }
     }
 
-    private fun PullStep.toChunkOrThrow(): PullStep.Chunk = when (this) {
-        PullStep.NotFound -> throw TerminalRejected.Local(TerminalReason.SHELL_NOT_REGISTERED)
-        PullStep.NotRetained -> throw TerminalRejected.Local(TerminalReason.OUTPUT_NOT_RETAINED)
+    private suspend fun awaitSealedEnd(
+        pullPort: TerminalOutputPullPort,
+        ref: ScriptRunRef,
+        target: SealedWaitTarget,
+        cursor: ULong,
+    ): EnvironmentTerminalOutputFrame {
+        var generation = target.generation
+        while (true) {
+            val waitReason = awaitSealedFollowChange(ref, target.identity, generation)
+            val deadline = newTerminalPullDeadline()
+            val step = withPullSliceTimeout(deadline) {
+                pullOnce(
+                    pullPort = pullPort,
+                    ref = ref,
+                    offset = cursor,
+                    limit = 0u,
+                    observedTotal = cursor,
+                    deadline = deadline,
+                    readBefore = ::readPullBefore,
+                    readAfter = ::readAuthorizedFollowMeta,
+                    expectedIdentity = target.identity,
+                    retainFailureMeta = false,
+                    requireTerminal = waitReason == SealedWaitReason.Terminated,
+                    afterLifecycle = { it.lifecycle },
+                )
+            } ?: throw TerminalRejected.Local(TerminalReason.UNAVAILABLE)
+            val rechecked = step.toChunkOrThrow()
+            if (rechecked.outcome.sealIncomplete) {
+                throw TerminalRejected.Local(TerminalReason.OUTPUT_INCOMPLETE, "Terminal output ended incompletely.")
+            }
+            val exactSealedEnd = rechecked.outcome.sealed &&
+                rechecked.outcome.slice.offset == cursor &&
+                rechecked.outcome.slice.nextOffset == cursor &&
+                rechecked.outcome.slice.totalByteCount == cursor
+            if (!exactSealedEnd) {
+                throw TerminalRejected.Local(TerminalReason.UNAVAILABLE)
+            }
+            if (rechecked.meta.lifecycle == TerminalLifecycle.Running) {
+                generation = rechecked.outcome.generation
+                continue
+            }
+            if (!rechecked.canEmitTerminal()) {
+                throw TerminalRejected.Local(TerminalReason.UNAVAILABLE)
+            }
+            return EnvironmentTerminalOutputFrame(ref, rechecked.meta.lifecycle, rechecked.outcome.slice)
+        }
+    }
+
+    private fun <M> PullStep<M>.toChunkOrThrow(): PullStep.Chunk<M> = when (this) {
+        is PullStep.NotFound -> throw TerminalRejected.Local(TerminalReason.SHELL_NOT_REGISTERED)
+        is PullStep.Closed -> throw TerminalRejected.Closed()
+        is PullStep.NotRetained -> throw TerminalRejected.Local(TerminalReason.OUTPUT_NOT_RETAINED)
         is PullStep.OffsetOutOfRange -> throw TerminalRejected.Local(TerminalReason.OFFSET_OUT_OF_RANGE)
-        PullStep.Unavailable -> throw TerminalRejected.Local(TerminalReason.UNAVAILABLE)
+        is PullStep.Busy -> throw TerminalRejected.Local(TerminalReason.BUSY)
+        is PullStep.InvalidCursor -> throw TerminalRejected.Local(TerminalReason.INVALID_REQUEST)
+        is PullStep.Unavailable,
+        is PullStep.RetryableUnavailable,
+        -> throw TerminalRejected.Local(TerminalReason.UNAVAILABLE)
         is PullStep.Chunk -> this
     }
 
@@ -1326,87 +1723,317 @@ public class RedisEnvironmentTerminalStore(
             "Terminal output pull is unavailable.",
         )
 
-    override suspend fun readOutput(ref: EnvironmentTerminalRef, offset: ULong, limit: UInt): TerminalReadResult =
-        pullSingleRead(requirePullPort(), ref, offset, limit)
+    private fun PullStep.Chunk<TerminalRecord>.toReadChunk(): TerminalReadResult.Chunk = TerminalReadResult.Chunk(
+        record = meta.copy(totalByteCount = outcome.slice.totalByteCount),
+        slice = outcome.slice,
+        incomplete = outcome.sealIncomplete,
+    )
 
-    override suspend fun openFollowOutput(ref: EnvironmentTerminalRef, offset: ULong): Flow<EnvironmentTerminalOutputFrame> {
-        val pullPort = requirePullPort()
-        val first = pullOnce(
-            pullPort = pullPort,
-            ref = ref,
-            offset = offset,
-            limit = TerminalOutputFollowChunkBytes,
-            observedTotal = null,
-            prevTotal = null,
-        ).toChunkOrThrow()
-        if (first.sealIncomplete && first.slice.nextOffset >= first.slice.totalByteCount && first.slice.nextOffset == offset) {
-            throw TerminalRejected.Local(TerminalReason.OUTPUT_INCOMPLETE, "Terminal output ended incompletely.")
+    private fun isFollowMismatchedTerminal(step: PullStep.Chunk<FollowPullMeta>, atEnd: Boolean): Boolean =
+        !step.outcome.sealIncomplete && atEnd && step.meta.lifecycle != TerminalLifecycle.Running && !step.canEmitTerminal()
+
+    private fun classifyFollowChunk(
+        step: PullStep.Chunk<FollowPullMeta>,
+        cursor: ULong,
+        initialEmitted: Boolean,
+    ): FollowRoundOutcome {
+        val meta = step.meta
+        val outcome = step.outcome
+        val slice = outcome.slice
+        val advanced = slice.nextOffset > cursor
+        val atEnd = slice.nextOffset >= slice.totalByteCount
+        val terminalEligible = step.canEmitTerminal() && atEnd
+        if (outcome.sealIncomplete && atEnd) {
+            return FollowRoundOutcome(
+                outcome = outcome,
+                shouldEmit = advanced,
+                emittedLifecycle = TerminalLifecycle.Running,
+                throwAfterEmit = TerminalRejected.Local(
+                    TerminalReason.OUTPUT_INCOMPLETE,
+                    "Terminal output ended incompletely.",
+                ),
+            )
         }
-        return pullFollowFlow(pullPort, ref, offset, initial = first)
+        val emittedLifecycle = if (terminalEligible) meta.lifecycle else TerminalLifecycle.Running
+        val waitTarget = if (!terminalEligible &&
+            outcome.sealed &&
+            !outcome.sealIncomplete &&
+            meta.lifecycle == TerminalLifecycle.Running &&
+            atEnd &&
+            slice.nextOffset == slice.totalByteCount
+        ) {
+            SealedWaitTarget(meta.identity, outcome.generation)
+        } else {
+            null
+        }
+        return FollowRoundOutcome(
+            outcome = outcome,
+            shouldEmit = !initialEmitted || advanced || terminalEligible,
+            emittedLifecycle = emittedLifecycle,
+            done = terminalEligible,
+            waitTarget = waitTarget,
+        )
     }
 
-    override fun followOutput(ref: EnvironmentTerminalRef, offset: ULong): Flow<EnvironmentTerminalOutputFrame> =
-        pullFollowFlow(requirePullPort(), ref, offset, initial = null)
+    private suspend fun resolveFollowSliceWithRetry(
+        pullPort: TerminalOutputPullPort,
+        ref: ScriptRunRef,
+        cursor: ULong,
+        initialObservedTotal: ULong?,
+        initialEmitted: Boolean,
+        deadline: TimeMark,
+        initialIdentity: PullIdentity?,
+        initialAttempts: Int,
+    ): FollowRoundOutcome {
+        var attemptsUsed = initialAttempts
+        var identity = initialIdentity
+        var attemptIdentity: PullIdentity? = null
+        var observedTotal = initialObservedTotal
+        while (true) {
+            currentCoroutineContext().ensureActive()
+            val step = pullOnce(
+                pullPort = pullPort,
+                ref = ref,
+                offset = cursor,
+                limit = TerminalOutputFollowChunkBytes,
+                observedTotal = observedTotal,
+                deadline = deadline,
+                readBefore = { targetRef ->
+                    readPullBefore(targetRef)?.also {
+                        if (identity == null) attemptIdentity = it.identity
+                    }
+                },
+                readAfter = ::readAuthorizedFollowMeta,
+                expectedIdentity = identity,
+                retainFailureMeta = false,
+            )
+            attemptsUsed++
+            when (step) {
+                is PullStep.RetryableUnavailable -> {
+                    if (canRetryTransport(attemptsUsed, deadline)) {
+                        if (identity == null) identity = checkNotNull(attemptIdentity)
+                        continue
+                    }
+                    throw TerminalRejected.Local(TerminalReason.UNAVAILABLE)
+                }
+                is PullStep.Chunk -> {
+                    if (identity == null) {
+                        identity = step.meta.identity
+                    }
+                    val atEnd = step.outcome.slice.nextOffset >= step.outcome.slice.totalByteCount
+                    if (isFollowMismatchedTerminal(step, atEnd)) {
+                        if (canRetryTerminalMismatch(attemptsUsed, deadline)) {
+                            observedTotal = step.outcome.slice.totalByteCount
+                            continue
+                        }
+                        throw TerminalRejected.Local(TerminalReason.UNAVAILABLE)
+                    }
+                    return classifyFollowChunk(step, cursor, initialEmitted)
+                }
+                else -> step.toChunkOrThrow()
+            }
+        }
+    }
+
+    override suspend fun readOutput(ref: ScriptRunRef, offset: ULong, limit: UInt): TerminalReadResult =
+        when (val step = pullSingleRead(
+            pullPort = requirePullPort(),
+            ref = ref,
+            offset = offset,
+            limit = limit,
+            readBefore = ::readPullBefore,
+            retainFailureMeta = false,
+        )) {
+            is PullStep.NotFound -> TerminalReadResult.NotFound
+            is PullStep.NotRetained -> TerminalReadResult.NotRetained
+            is PullStep.OffsetOutOfRange -> TerminalReadResult.OffsetOutOfRange(step.totalByteCount)
+            is PullStep.Busy -> throw TerminalRejected.Local(TerminalReason.BUSY)
+            is PullStep.InvalidCursor -> throw TerminalRejected.Local(TerminalReason.INVALID_REQUEST)
+            is PullStep.Unavailable,
+            is PullStep.RetryableUnavailable,
+            -> throw TerminalRejected.Local(TerminalReason.UNAVAILABLE)
+            is PullStep.Closed -> throw TerminalRejected.Closed()
+            is PullStep.Chunk -> step.toReadChunk()
+        }
+
+    override suspend fun readOutputSnapshot(ref: ScriptRunRef): TerminalOutputSnapshot =
+        when (val step = pullSingleRead(
+            pullPort = requirePullPort(),
+            ref = ref,
+            offset = 0uL,
+            limit = UInt.MAX_VALUE,
+            readBefore = ::readSnapshotPullBefore,
+            retainFailureMeta = true,
+        )) {
+            is PullStep.NotFound -> {
+                val prior = step.meta
+                if (prior == null) {
+                    TerminalReadResult.NotFound
+                } else {
+                    requireAccess(prior.summary)
+                    TerminalOutputReadFailed(prior, TerminalOutputReadFailure.NotFound)
+                }
+            }
+            is PullStep.Closed -> {
+                val prior = checkNotNull(step.meta)
+                requireAccess(prior.summary)
+                TerminalOutputReadFailed(prior, TerminalOutputReadFailure.Closed)
+            }
+            is PullStep.NotRetained -> TerminalOutputReadFailed(checkNotNull(step.meta), TerminalOutputReadFailure.NotRetained)
+            is PullStep.Busy -> TerminalOutputReadFailed(checkNotNull(step.meta), TerminalOutputReadFailure.Busy)
+            is PullStep.InvalidCursor -> TerminalOutputReadFailed(checkNotNull(step.meta), TerminalOutputReadFailure.InvalidCursor)
+            is PullStep.Unavailable -> TerminalOutputReadFailed(checkNotNull(step.meta), TerminalOutputReadFailure.Unavailable)
+            is PullStep.RetryableUnavailable -> TerminalOutputReadFailed(checkNotNull(step.meta), TerminalOutputReadFailure.Unavailable)
+            is PullStep.OffsetOutOfRange -> TerminalReadResult.OffsetOutOfRange(step.totalByteCount)
+            is PullStep.Chunk -> step.toReadChunk()
+        }
+
+    override suspend fun openFollowOutput(ref: ScriptRunRef, offset: ULong): Flow<EnvironmentTerminalOutputFrame> {
+        val pullPort = requirePullPort()
+        val deadline = newTerminalPullDeadline()
+        val preflight: FollowPreflight = withPullSliceTimeout(deadline) {
+            openFollowPreflightLoop(pullPort, ref, offset, deadline)
+        } ?: throw TerminalRejected.Local(TerminalReason.UNAVAILABLE)
+        return pullFollowFlow(pullPort, ref, offset, preflight)
+    }
+
+    private suspend fun openFollowPreflightLoop(
+        pullPort: TerminalOutputPullPort,
+        ref: ScriptRunRef,
+        offset: ULong,
+        deadline: TimeMark,
+    ): FollowPreflight {
+        var attemptsUsed = 0
+        var identity: PullIdentity? = null
+        var attemptIdentity: PullIdentity? = null
+        while (true) {
+            currentCoroutineContext().ensureActive()
+            val step = pullOnce(
+                pullPort = pullPort,
+                ref = ref,
+                offset = offset,
+                limit = TerminalOutputFollowChunkBytes,
+                observedTotal = null,
+                deadline = deadline,
+                readBefore = { targetRef ->
+                    readPullBefore(targetRef)?.also {
+                        if (identity == null) attemptIdentity = it.identity
+                    }
+                },
+                readAfter = ::readAuthorizedFollowMeta,
+                expectedIdentity = identity,
+                retainFailureMeta = false,
+            )
+            attemptsUsed++
+            when (step) {
+                is PullStep.RetryableUnavailable -> {
+                    if (canRetryTransport(attemptsUsed, deadline)) {
+                        if (identity == null) identity = checkNotNull(attemptIdentity)
+                        continue
+                    }
+                    throw TerminalRejected.Local(TerminalReason.UNAVAILABLE)
+                }
+                is PullStep.Chunk -> {
+                    val resolvedIdentity = identity ?: step.meta.identity
+                    val slice = step.outcome.slice
+                    val atEnd = slice.nextOffset >= slice.totalByteCount
+                    if (step.outcome.sealIncomplete && atEnd && slice.nextOffset == offset) {
+                        throw TerminalRejected.Local(TerminalReason.OUTPUT_INCOMPLETE, "Terminal output ended incompletely.")
+                    }
+                    return if (isFollowMismatchedTerminal(step, atEnd)) {
+                        // Keep stream-level mismatch failure inside the flow so CLI emits its cursor before failing.
+                        FollowPreflight.MismatchedTerminal(
+                            identity = resolvedIdentity,
+                            observedTotal = slice.totalByteCount,
+                            retryDeadline = if (canRetryTerminalMismatch(attemptsUsed, deadline)) deadline else null,
+                        )
+                    } else {
+                        FollowPreflight.Ready(chunk = step, identity = resolvedIdentity)
+                    }
+                }
+                else -> step.toChunkOrThrow()
+            }
+        }
+    }
+
+    override fun followOutput(ref: ScriptRunRef, offset: ULong): Flow<EnvironmentTerminalOutputFrame> =
+        pullFollowFlow(requirePullPort(), ref, offset, preflight = null)
 
     private fun pullFollowFlow(
         pullPort: TerminalOutputPullPort,
-        ref: EnvironmentTerminalRef,
+        ref: ScriptRunRef,
         offset: ULong,
-        initial: PullStep.Chunk?,
+        preflight: FollowPreflight?,
     ): Flow<EnvironmentTerminalOutputFrame> = flow {
-        // Collection can start well after preflight, including on a resumed CLI stream.
-        if (initial != null) {
-            verifyCaller()
-            if (readPullMeta(ref)?.matches(initial.record.summary, initial.dispatchTicket) != true) {
-                throw TerminalRejected.Local(TerminalReason.SHELL_NOT_REGISTERED)
-            }
-        }
         var cursor = offset
         var observedTotal: ULong? = null
         var initialEmitted = false
-        var pending = initial
-        var mismatchedRetries = 0
+        var pending = preflight
         while (true) {
-            val step = if (pending != null) {
-                pending.also { pending = null }
-            } else {
-                pullOnce(
-                    pullPort = pullPort,
-                    ref = ref,
-                    offset = cursor,
-                    limit = TerminalOutputFollowChunkBytes,
-                    observedTotal = observedTotal,
-                    prevTotal = observedTotal,
-                ).toChunkOrThrow()
-            }
-            val slice = step.slice
-            val advanced = slice.nextOffset > cursor
-            val atEnd = slice.nextOffset >= slice.totalByteCount
-            val terminalEligible = step.canEmitTerminal() && atEnd
-            if (step.sealIncomplete && atEnd) {
-                if (advanced) {
-                    emit(EnvironmentTerminalOutputFrame(ref, TerminalLifecycle.Running, slice))
+            val round = pending
+            pending = null
+            val outcome = when (round) {
+                is FollowPreflight.Ready -> {
+                    // Collection can start well after preflight, including on a resumed CLI stream.
+                    currentCoroutineContext().ensureActive()
+                    verifyCaller()
+                    val current = readPullBefore(ref)
+                    if (current == null || !current.identity.matches(round.identity)) {
+                        throw TerminalRejected.Local(TerminalReason.SHELL_NOT_REGISTERED)
+                    }
+                    classifyFollowChunk(round.chunk, cursor, initialEmitted)
                 }
-                throw TerminalRejected.Local(TerminalReason.OUTPUT_INCOMPLETE, "Terminal output ended incompletely.")
-            }
-            if (step.serverLifecycle != TerminalLifecycle.Running && !terminalEligible && atEnd) {
-                if (mismatchedRetries++ < 1) {
-                    observedTotal = slice.totalByteCount
-                    continue
+                is FollowPreflight.MismatchedTerminal -> {
+                    currentCoroutineContext().ensureActive()
+                    val retryDeadline = round.retryDeadline
+                        ?: throw TerminalRejected.Local(TerminalReason.UNAVAILABLE)
+                    if (remainingPullDuration(retryDeadline) == null) {
+                        throw TerminalRejected.Local(TerminalReason.UNAVAILABLE)
+                    }
+                    withPullSliceTimeout(retryDeadline) {
+                        resolveFollowSliceWithRetry(
+                            pullPort = pullPort,
+                            ref = ref,
+                            cursor = cursor,
+                            initialObservedTotal = round.observedTotal,
+                            initialEmitted = initialEmitted,
+                            deadline = retryDeadline,
+                            initialIdentity = round.identity,
+                            initialAttempts = 1,
+                        )
+                    } ?: throw TerminalRejected.Local(TerminalReason.UNAVAILABLE)
                 }
-                throw TerminalRejected.Local(TerminalReason.UNAVAILABLE)
+                null -> {
+                    val deadline = newTerminalPullDeadline()
+                    withPullSliceTimeout(deadline) {
+                        resolveFollowSliceWithRetry(
+                            pullPort = pullPort,
+                            ref = ref,
+                            cursor = cursor,
+                            initialObservedTotal = observedTotal,
+                            initialEmitted = initialEmitted,
+                            deadline = deadline,
+                            initialIdentity = null,
+                            initialAttempts = 0,
+                        )
+                    } ?: throw TerminalRejected.Local(TerminalReason.UNAVAILABLE)
+                }
             }
-            mismatchedRetries = 0
-            val emittedLifecycle = if (terminalEligible) step.serverLifecycle else TerminalLifecycle.Running
-            if (!initialEmitted || advanced || terminalEligible) {
-                emit(EnvironmentTerminalOutputFrame(ref, emittedLifecycle, slice))
+            val slice = outcome.outcome.slice
+            // Downstream emission, backpressure, and post-seal metadata waits run outside the slice deadline.
+            if (outcome.shouldEmit) {
+                emit(EnvironmentTerminalOutputFrame(ref, outcome.emittedLifecycle, slice))
                 initialEmitted = true
                 cursor = slice.nextOffset
             }
             observedTotal = slice.totalByteCount
-            if (terminalEligible) return@flow
-            if (step.sealed && !step.sealIncomplete && step.serverLifecycle == TerminalLifecycle.Running && atEnd) {
-                awaitTerminalMetaChange(ref, step.dispatchTicket)
+            outcome.throwAfterEmit?.let { throw it }
+            if (outcome.done) return@flow
+            outcome.waitTarget?.let { target ->
+                if (cursor == slice.totalByteCount) {
+                    emit(awaitSealedEnd(pullPort, ref, target, cursor))
+                    return@flow
+                }
             }
         }
     }
@@ -1416,7 +2043,7 @@ public class RedisEnvironmentTerminalStore(
             .coerceIn(MinExpiryWakeupMs, TerminalKeepalive.inWholeMilliseconds)
 
     /** Subscribe before the first read so an exit between admission and collection cannot be missed. */
-    override fun observe(ref: EnvironmentTerminalRef): Flow<EnvironmentTerminalSummary?> = flow {
+    override fun observe(ref: ScriptRunRef): Flow<EnvironmentTerminalSummary?> = flow {
         bus.withSubscription(channel(ref)) { wakeups ->
             while (true) {
                 val summary = get(ref)
@@ -1623,32 +2250,32 @@ public class RedisEnvironmentTerminalStore(
         private val LUA_REPORT = RedisLuaScript(
             LUA_CLOCK_HELPERS + "\n" + LUA_JSON_HELPERS + "\n" + LUA_PUBLISH_CHANGES + "\n" + """
             local ticket = ARGV[11]
-            if ticket == '' then return {403, 0, 0} end
+            if ticket == '' then return {403, 0} end
             local row = redis.call('HMGET', KEYS[1], 'status', 'environmentId', 'totalByteCount',
                 'ref', 'dispatchTicket', 'exitCode', 'expiresAtMs', 'hardDeadlineMs')
             local status, envId, total = row[1], row[2], row[3]
-            if not status then return {410, 0, 0} end
-            if envId ~= ARGV[2] or row[4] ~= ARGV[1] or row[5] ~= ticket then return {403, 0, 0} end
+            if not status then return {410, 0} end
+            if envId ~= ARGV[2] or row[4] ~= ARGV[1] or row[5] ~= ticket then return {403, 0} end
             local nowMs = resolveNowMs(ARGV[5])
-            if not row[7] or nowMs >= tonumber(row[7]) then return {410, 0, 0} end
+            if not row[7] or nowMs >= tonumber(row[7]) then return {410, 0} end
             -- RESP integers and Lua numbers cannot carry every ULong. Both operands are canonical decimals.
             if not total or not (total == '0' or total:match('^[1-9][0-9]*$')) or #total > 20
-                or (#total == 20 and total > '18446744073709551615') then return {409, 0, 0} end
-            if status == 'killed' then return {410, total, 0} end
+                or (#total == 20 and total > '18446744073709551615') then return {409, 0} end
+            if status == 'killed' then return {410, 0} end
             if status == 'exited' then
                 -- PG ACK can already have removed provenance. The retained meta still pins this exact exit.
                 if ARGV[4] == '' or ARGV[4] ~= row[6] or ARGV[3] ~= total then
-                    return {409, total, 0}
+                    return {409, 0}
                 end
-                return {200, total, 0}
+                return {200, 0}
             end
             local raw = redis.call('HGET', KEYS[6], ARGV[1])
             local p = raw and cjson.decode(raw)
-            if not p or p.ticketState ~= 'dispatching' then return {410, total, 0} end
-            if p.dispatchTicket ~= ticket or p.environmentId ~= envId or p.version ~= 2 then return {403, 0, 0} end
+            if not p or p.ticketState ~= 'dispatching' then return {410, 0} end
+            if p.dispatchTicket ~= ticket or p.environmentId ~= envId or p.version ~= 2 then return {403, 0} end
             local lease = redis.call('ZSCORE', KEYS[3], ARGV[1])
-            if status ~= 'running' or not lease or tonumber(lease) <= nowMs then return {410, total, 0} end
-            if redis.call('HEXISTS', KEYS[5], ARGV[1]) == 1 then return {409, total, 0} end
+            if status ~= 'running' or not lease or tonumber(lease) <= nowMs then return {410, 0} end
+            if redis.call('HEXISTS', KEYS[5], ARGV[1]) == 1 then return {409, 0} end
             local nowStr = formatInt(nowMs)
             local activeLeaseMs = math.floor(tonumber(ARGV[6]))
             local retentionMs = math.floor(tonumber(ARGV[7]))
@@ -1674,24 +2301,23 @@ public class RedisEnvironmentTerminalStore(
             local hardDeadline = tonumber(row[8])
             if hardDeadline and nowMs >= hardDeadline then
                 terminate('killed', nil)
-                return {410, total, 2}
+                return {410, 1}
             end
             local sample = ARGV[3]
             if #sample < #total or (#sample == #total and sample < total) then
                 -- An overtaken heartbeat does not extend the lease. A smaller final N is inconsistent.
-                return {ARGV[4] == '' and 200 or 409, total, 0}
+                return {ARGV[4] == '' and 200 or 409, 0}
             end
             if sample ~= total then redis.call('HSET', KEYS[1], 'totalByteCount', sample) end
-            total = sample
             if ARGV[4] ~= '' then
                 terminate('exited', tonumber(ARGV[4]))
-                return {200, total, 2}
+                return {200, 1}
             else
                 local leaseExpireAt = nowMs + activeLeaseMs
                 redis.call('HSET', KEYS[1], 'updatedAtMs', nowStr, 'expiresAtMs', formatInt(leaseExpireAt))
                 retain(leaseExpireAt, activeLeaseMs)
                 redis.call('ZADD', KEYS[3], leaseExpireAt, ARGV[1])
-                return {200, total, 0}
+                return {200, 0}
             end
             """.trimIndent(),
         )

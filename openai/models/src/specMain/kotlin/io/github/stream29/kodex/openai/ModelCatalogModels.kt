@@ -99,46 +99,14 @@ public fun ModelInfo.availableReasoningEfforts(): List<ReasoningEffort.Known> =
         .distinct()
 
 /**
- * Returns the selectable tiers for this model.
- *
- * [ServiceTier.Default] is always present and means standard routing. Unknown
- * backend tier ids remain represented in [serviceTiers], but cannot be sent by
- * the typed Responses API until a corresponding [ServiceTier] is added.
- * Results follow [ServiceTier.entries] order and contain each known tier once,
- * even if the metadata repeats it. [ServiceTier.Ultrafast] is included only
- * when this model metadata advertises its exact request value; model names
- * alone do not enable it. This projection does not change a saved selection
- * or check account entitlement.
+ * Known special tiers advertised by exact ID, once each in enum order.
+ * Standard routing needs no entry. Unknown IDs remain in [ModelInfo.serviceTiers].
  */
 public fun ModelInfo.availableServiceTiers(): List<ServiceTier> =
-    ServiceTier.entries.filter { tier ->
-        tier == ServiceTier.Default || serviceTiers.any { it.id == tier.requestValue }
-    }
+    ServiceTier.entries.filter { tier -> serviceTiers.any { it.id == tier.requestValue } }
 
 /** Matches Codex's default effective fraction for model context windows. */
 public const val DefaultEffectiveContextWindowPercent: Long = 95L
-
-/**
- * Context-window accounting for one model snapshot.
- *
- * @property activeContextTokens Latest provider-reported token count for the
- * active conversation context.
- * @property autoCompactionTokenLimit Nullable because no automatic threshold
- * can be derived when both model metadata and the caller omit a context limit;
- * `null` means auto-compaction is not bounded by this component.
- * @property effectiveContextWindow Nullable because model metadata may omit
- * both context-window fields; `null` means the hard active-context boundary is
- * unavailable.
- * @property tokensUntilCompaction Nullable because neither a compaction
- * threshold nor an effective context-window boundary may be known; `null`
- * means remaining context cannot be calculated.
- */
-public data class ModelContextWindowTokenStatus(
-    public val activeContextTokens: Long,
-    public val autoCompactionTokenLimit: Long?,
-    public val effectiveContextWindow: Long?,
-    public val tokensUntilCompaction: Long?,
-)
 
 /** Returns the model's nominal context window, preferring its explicit value. */
 public fun ModelInfo.resolvedContextWindow(): Long? =
@@ -156,60 +124,16 @@ public fun ModelInfo.effectiveContextWindow(): Long? = windowPercent(effectiveCo
 
 internal fun ModelInfo.compactionContextCap(): Long? = windowPercent(90L)
 
-/**
- * Resolves the auto-compaction threshold using Codex's 90%-of-context cap.
- *
- * @param configuredLimit Nullable because an agent may not override the model
- * policy; `null` means use [ModelInfo.autoCompactionTokenLimit], then the 90%
- * default when a context window is known.
- */
-public fun ModelInfo.resolvedAutoCompactionTokenLimit(configuredLimit: Long?): Long? {
-    val contextBound = compactionContextCap()
-    val requestedLimit = configuredLimit ?: autoCompactionTokenLimit
-    return when {
-        contextBound == null -> requestedLimit
-        requestedLimit == null -> contextBound
-        else -> minOf(requestedLimit, contextBound)
-    }
+private fun minKnown(first: Long?, second: Long?): Long? = when {
+    first == null -> second
+    second == null -> first
+    else -> minOf(first, second)
 }
 
-/**
- * Resolves the single repository-wide auto-compaction token threshold for this
- * model and an optional session-level [sessionLimit].
- *
- * An explicit [sessionLimit] replaces [ModelInfo.autoCompactionTokenLimit]
- * rather than taking the minimum against it, then remains bounded by both the
- * 90% nominal-context cap and [effectiveContextWindow].
- */
-public fun ModelInfo.compactionThreshold(sessionLimit: Long? = null): Long? {
-    val autoLimit = resolvedAutoCompactionTokenLimit(sessionLimit)
-    val effectiveWindow = effectiveContextWindow()
-    return when {
-        autoLimit == null -> effectiveWindow
-        effectiveWindow == null -> autoLimit
-        else -> minOf(autoLimit, effectiveWindow)
-    }
-}
+/** Intermediate model limit capped at 90% of the nominal window. */
+internal fun ModelInfo.resolvedAutoCompactionTokenLimit(): Long? =
+    minKnown(autoCompactionTokenLimit, compactionContextCap())
 
-/**
- * Calculates the remaining token budget before a runtime should compact.
- *
- * The result is the remaining amount until [compactionThreshold], matching
- * Codex's total-context policy.
- */
-public fun ModelInfo.contextWindowTokenStatus(
-    activeContextTokens: Long,
-    configuredAutoCompactionTokenLimit: Long?,
-): ModelContextWindowTokenStatus {
-    val autoCompactionLimit = resolvedAutoCompactionTokenLimit(configuredAutoCompactionTokenLimit)
-    val contextWindow = effectiveContextWindow()
-    val threshold = compactionThreshold(configuredAutoCompactionTokenLimit)
-    return ModelContextWindowTokenStatus(
-        activeContextTokens = activeContextTokens,
-        autoCompactionTokenLimit = autoCompactionLimit,
-        effectiveContextWindow = contextWindow,
-        tokensUntilCompaction = threshold?.let { limit ->
-            (limit - activeContextTokens).coerceAtLeast(0L)
-        },
-    )
-}
+/** Minimum known limit on the effective row, or null if no bound is known. */
+public fun ModelInfo.compactionThreshold(): Long? =
+    minKnown(resolvedAutoCompactionTokenLimit(), effectiveContextWindow())

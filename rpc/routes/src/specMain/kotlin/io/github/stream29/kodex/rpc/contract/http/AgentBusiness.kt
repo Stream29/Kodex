@@ -17,6 +17,8 @@ import io.github.stream29.kodex.rpc.models.SessionSpawnRequest
 import io.github.stream29.kodex.rpc.models.SessionSpawnResult
 import io.github.stream29.kodex.rpc.models.StreamingContentFrame
 import io.github.stream29.kodex.rpc.models.StreamingCursor
+import io.github.stream29.kodex.rpc.models.SwitchResult
+import io.github.stream29.kodex.rpc.models.SwitchResultQuery
 import io.github.stream29.kodex.rpc.models.TurnControlAccepted
 import io.github.stream29.kodex.rpc.models.TurnControlRequests
 import kotlinx.coroutines.flow.Flow
@@ -59,11 +61,18 @@ public interface AgentBusiness {
         agentId: AgentId, askId: AskId, request: BusinessRequests.SubmitAnswer,
     ): AskUserEntry
     /** See [submit] for the HTTP 202 matching-`commandId` admission guarantee and `Unconfirmed` failure semantics. */
-    public suspend fun resume(agentId: AgentId, request: TurnControlRequests.AtEpoch): TurnControlAccepted
+    public suspend fun resume(agentId: AgentId, request: TurnControlRequests.AtRevertClock): TurnControlAccepted
     /** See [submit] for the HTTP 202 matching-`commandId` admission guarantee and `Unconfirmed` failure semantics. */
     public suspend fun compact(agentId: AgentId, request: TurnControlRequests.Compact): TurnControlAccepted
     /** See [submit] for the HTTP 202 matching-`commandId` admission guarantee and `Unconfirmed` failure semantics. */
     public suspend fun switchLlm(agentId: AgentId, request: TurnControlRequests.SwitchLlm): TurnControlAccepted
+    /**
+     * Read-only lookup for a [switchLlm] outcome bound to `(agentId, request.revertClock, request.commandId)`.
+     * Never dispatches or retries control commands and exposes no internal evidence. Implementations must fail
+     * with `BusinessCallFailure.Unconfirmed` on the same route if the response `commandId` or `revertClock`
+     * does not match the request.
+     */
+    public suspend fun switchResult(agentId: AgentId, request: SwitchResultQuery): SwitchResult
     /** See [submit] for the HTTP 202 matching-`commandId` admission guarantee and `Unconfirmed` failure semantics. */
     public suspend fun revertTo(agentId: AgentId, request: TurnControlRequests.RevertTo): TurnControlAccepted
 

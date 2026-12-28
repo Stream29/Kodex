@@ -34,25 +34,41 @@ internal class ClientAgentContextScanner(
     private val fileSystem: CoroutineFileSystem = pathResolver.fileSystem
 
     suspend fun scanEnvironmentContext(
-        workingDirectory: String,
+        workingDirectory: String?,
         sources: AgentContextSourceSettings = AgentContextSourceSettings(),
     ): EnvironmentOperationResult.EnvironmentContextScanned {
-        val (workingDirectoryPhysical, logicalWorkdir) = try {
-            val resolvedWorkdir = pathResolver.resolveWorkingDirectory(workingDirectory)
-            resolvedWorkdir.physical to resolvedWorkdir.logical
-        } catch (missing: MissingWorkingDirectoryException) {
-            null to missing.logicalPath
-        }
-        val discovery = discoverEntries(workingDirectoryPhysical, sources)
-        val files = ArrayList<DiscoveredContextFile>(discovery.entries.size)
-        val result = EnvironmentOperationResult.EnvironmentContextScanned(
-            canonicalWorkingDirectory = logicalWorkdir,
-            files = files,
+        val workingDirectoryPhysical: Path?
+        val logicalWorkdir: String?
+        val workingDirectoryStatus: ContextWorkingDirectoryStatus?
+        if (workingDirectory == null) {
+            workingDirectoryPhysical = null
+            logicalWorkdir = null
+            workingDirectoryStatus = null
+        } else {
+            val resolved = try {
+                val resolvedWorkdir = pathResolver.resolveWorkingDirectory(workingDirectory)
+                resolvedWorkdir.physical to resolvedWorkdir.logical
+            } catch (missing: MissingWorkingDirectoryException) {
+                null to missing.logicalPath
+            }
+            workingDirectoryPhysical = resolved.first
+            logicalWorkdir = resolved.second
             workingDirectoryStatus = if (workingDirectoryPhysical == null) {
                 ContextWorkingDirectoryStatus.MissingOrNotDirectory
             } else {
                 ContextWorkingDirectoryStatus.Available
-            },
+            }
+        }
+        val discovery = discoverEntries(
+            workingDirectoryPhysical = workingDirectoryPhysical,
+            sources = sources,
+            includeBuiltInUserRoots = workingDirectory != null,
+        )
+        val files = ArrayList<DiscoveredContextFile>(discovery.entries.size)
+        val result = EnvironmentOperationResult.EnvironmentContextScanned(
+            canonicalWorkingDirectory = logicalWorkdir,
+            files = files,
+            workingDirectoryStatus = workingDirectoryStatus,
         )
         // The compact JSON array adds only commas to the encoded files. Reserve the envelope
         // with truncated=false (one byte longer than true), including the result discriminator.
@@ -74,8 +90,14 @@ internal class ClientAgentContextScanner(
                 continue
             }
             val readLimit = if (isProjectInstruction) MaxContextFileBytes else minOf(MaxContextFileBytes, remaining)
-            if (entry.kind == KindSkill) {
-                val decoded = try {
+            val isOptional = entry.kind == KindSkill || entry.customRootIndex != null
+            val decoded = if (isOptional) {
+                val action = if (entry.kind == KindSkill) {
+                    "read or decode skill file"
+                } else {
+                    "read or decode custom instruction file"
+                }
+                try {
                     val bytes = readBoundedBytes(entry.physical, readLimit)
                     if (bytes == null) {
                         truncated = true
@@ -87,27 +109,15 @@ internal class ClientAgentContextScanner(
                 } catch (failure: Exception) {
                     truncated = true
                     logOptionalScanFailure(
-                        action = "read or decode skill file",
+                        action = action,
                         path = entry.logicalPath,
                         scope = entry.scope,
                         kind = entry.kind,
+                        customRootIndex = entry.customRootIndex,
                         failure = failure,
                     )
                     continue
                 }
-                val file = DiscoveredContextFile(
-                    path = entry.logicalPath,
-                    scope = entry.scope,
-                    kind = entry.kind,
-                    content = decoded,
-                )
-                val size = encodedEntrySize(file, files.isEmpty())
-                if (size > remaining) {
-                    truncated = true
-                    continue
-                }
-                remaining -= size
-                files += file
             } else {
                 val bytes = readContextFile(entry, "read") {
                     readBoundedBytes(entry.physical, readLimit)
@@ -116,47 +126,49 @@ internal class ClientAgentContextScanner(
                     truncated = true
                     continue
                 }
-                val decoded = readContextFile(entry, "decode UTF-8 in") {
+                readContextFile(entry, "decode UTF-8 in") {
                     bytes.decodeToString(throwOnInvalidSequence = true)
                 }
-                if (isProjectInstruction) {
-                    val step = projectBudget.consumeProjectInstruction(decoded)
-                    val accepted = step.acceptedContent
-                    if (accepted == null) {
-                        projectBudget = step.nextBudget
-                        if (step.dropped) truncated = true
-                        continue
-                    }
-                    val file = DiscoveredContextFile(
-                        path = entry.logicalPath,
-                        scope = entry.scope,
-                        kind = entry.kind,
-                        content = accepted,
-                    )
-                    val size = encodedEntrySize(file, files.isEmpty())
-                    if (size > remaining) {
-                        truncated = true
-                        continue
-                    }
-                    remaining -= size
-                    files += file
+            }
+            if (isProjectInstruction) {
+                val step = projectBudget.consumeProjectInstruction(decoded)
+                val accepted = step.acceptedContent
+                if (accepted == null) {
                     projectBudget = step.nextBudget
                     if (step.dropped) truncated = true
-                } else {
-                    val file = DiscoveredContextFile(
-                        path = entry.logicalPath,
-                        scope = entry.scope,
-                        kind = entry.kind,
-                        content = decoded,
-                    )
-                    val size = encodedEntrySize(file, files.isEmpty())
-                    if (size > remaining) {
-                        truncated = true
-                        continue
-                    }
-                    remaining -= size
-                    files += file
+                    continue
                 }
+                val file = DiscoveredContextFile(
+                    path = entry.logicalPath,
+                    scope = entry.scope,
+                    kind = entry.kind,
+                    content = accepted,
+                    customRootIndex = entry.customRootIndex,
+                )
+                val size = encodedEntrySize(file, files.isEmpty())
+                if (size > remaining) {
+                    truncated = true
+                    continue
+                }
+                remaining -= size
+                files += file
+                projectBudget = step.nextBudget
+                if (step.dropped) truncated = true
+            } else {
+                val file = DiscoveredContextFile(
+                    path = entry.logicalPath,
+                    scope = entry.scope,
+                    kind = entry.kind,
+                    content = decoded,
+                    customRootIndex = entry.customRootIndex,
+                )
+                val size = encodedEntrySize(file, files.isEmpty())
+                if (size > remaining) {
+                    truncated = true
+                    continue
+                }
+                remaining -= size
+                files += file
             }
         }
         return result.copy(truncated = truncated)
@@ -179,82 +191,101 @@ internal class ClientAgentContextScanner(
     private suspend fun discoverEntries(
         workingDirectoryPhysical: Path?,
         sources: AgentContextSourceSettings,
+        includeBuiltInUserRoots: Boolean,
     ): Discovery {
         val discovery = Discovery()
-        val userRoots = resolveUserContextRoots(sources, discovery)
+        val userRoots = resolveUserContextRoots(
+            sources = sources,
+            discovery = discovery,
+            includeBuiltInRoots = includeBuiltInUserRoots,
+        )
         val projectRoots = if (workingDirectoryPhysical == null) emptyList() else {
             resolveProjectRoots(workingDirectoryPhysical, sources)
         }
 
-        // Project roots take precedence over global roots.
-        val selected = linkedMapOf<Path, Boolean>()
+        // Project roots take precedence over global roots. Among user roots, built-in precedes
+        // custom and the first occurrence wins physical alias deduplication.
+        val selected = linkedMapOf<Path, RootSource>()
         for (root in userRoots) {
-            if (root !in selected) selected[root] = false
+            if (root.physical !in selected) {
+                selected[root.physical] = RootSource(scope = ScopeUser, customRootIndex = root.customRootIndex)
+            }
         }
         for (root in projectRoots) {
             selected.remove(root)
-            selected[root] = true
+            selected[root] = RootSource(scope = ScopeProject, customRootIndex = null)
         }
-        val effectiveUserRoots = selected.filterValues { !it }.keys.toList()
-        val effectiveProjectRoots = selected.filterValues { it }.keys.toList()
+        val effectiveUserRoots = selected.entries.filter { it.value.scope == ScopeUser }
+        val effectiveProjectRoots = selected.entries.filter { it.value.scope == ScopeProject }
 
-        for ((root, project) in selected) {
-            collectInstructionFiles(root, if (project) ScopeProject else ScopeUser, discovery)
+        for ((root, source) in selected) {
+            collectInstructionFiles(root, source.scope, source.customRootIndex, discovery)
             if (discovery.fileLimitExceeded) return discovery
         }
         val skillStart = discovery.entries.size
-        for (root in effectiveUserRoots) {
-            collectSkillFiles(Path(root, SkillsDirName), ScopeUser, discovery)
+        for ((root, source) in effectiveUserRoots) {
+            collectSkillFiles(Path(root, SkillsDirName), source.scope, source.customRootIndex, discovery)
             if (discovery.fileLimitExceeded) break
         }
-        for (root in effectiveProjectRoots) {
+        for ((root, _) in effectiveProjectRoots) {
             if (discovery.fileLimitExceeded) break
-            collectSkillFiles(Path(root, SkillsDirName), ScopeProject, discovery)
+            collectSkillFiles(Path(root, SkillsDirName), ScopeProject, null, discovery)
             if (discovery.fileLimitExceeded) break
-            collectSkillFiles(Path(root, ProjectAgentsSkillsPath), ScopeProject, discovery)
+            collectSkillFiles(Path(root, ProjectAgentsSkillsPath), ScopeProject, null, discovery)
         }
-        discovery.entries.subList(skillStart, discovery.entries.size)
-            .sortWith(compareBy<DiscoveredEntry> { it.scope }.thenBy { it.logicalPath })
+        // Match mergeContextDocuments: preserve discovery order within built-in user and project
+        // skill groups; sort only custom user skills by root index and logical path.
+        discovery.entries.subList(skillStart, discovery.entries.size).sortWith(
+            compareBy<DiscoveredEntry> { it.skillGroupOrder() }
+                .thenBy { if (it.skillGroupOrder() == SkillGroupCustomUser) it.customRootIndex ?: -1 else 0 }
+                .thenBy { if (it.skillGroupOrder() == SkillGroupCustomUser) it.logicalPath else "" },
+        )
         return discovery
     }
 
     private suspend fun resolveUserContextRoots(
         sources: AgentContextSourceSettings,
         discovery: Discovery,
-    ): List<Path> {
-        val explicit = userContextRoots
-        val baseRoots = if (explicit != null) {
-            explicit
-        } else {
-            val home = pathResolver.effectiveUserHomePhysical()
-            if (home != null) {
-                buildList {
-                    if (sources.agentsHomeEnabled) add(Path(home, ".agents"))
-                    if (sources.kodexHomeEnabled) add(Path(home, ".kodex"))
-                    if (sources.codexHomeEnabled) add(Path(home, ".codex"))
-                }
+        includeBuiltInRoots: Boolean,
+    ): List<ResolvedContextRoot> {
+        val resolved = mutableListOf<ResolvedContextRoot>()
+        if (includeBuiltInRoots) {
+            val explicit = userContextRoots
+            val baseRoots = if (explicit != null) {
+                explicit
             } else {
-                emptyList()
-            }
-        }
-        val resolved = mutableListOf<Path>()
-        for (candidate in baseRoots) {
-            if (metadata(candidate)?.isDirectory != true) {
-                if (explicit != null) {
-                    ContextScanLogger.warn { "Context root '$candidate' does not exist or is not a directory" }
+                val home = pathResolver.effectiveUserHomePhysical()
+                if (home != null) {
+                    buildList {
+                        if (sources.agentsHomeEnabled) add(Path(home, ".agents"))
+                        if (sources.kodexHomeEnabled) add(Path(home, ".kodex"))
+                        if (sources.codexHomeEnabled) add(Path(home, ".codex"))
+                    }
+                } else {
+                    emptyList()
                 }
-                continue
             }
-            resolved += scanPath("resolve context root '$candidate'") { fileSystem.resolve(candidate) }
+            for (candidate in baseRoots) {
+                if (metadata(candidate)?.isDirectory != true) {
+                    if (explicit != null) {
+                        ContextScanLogger.warn { "Context root '$candidate' does not exist or is not a directory" }
+                    }
+                    continue
+                }
+                val canonical = scanPath("resolve context root '$candidate'") { fileSystem.resolve(candidate) }
+                resolved += ResolvedContextRoot(canonical, customRootIndex = null)
+            }
         }
-        for (custom in sources.customSources) {
+        for ((index, custom) in sources.customSources.withIndex()) {
             if (!custom.enabled) continue
-            val raw = custom.path.trim()
+            val raw = custom.path
             if (raw.isEmpty() || raw.startsWith("$")) continue
             val canonical = isolateOptionalScan(
                 action = "resolve custom context root",
                 path = raw,
                 discovery = discovery,
+                scope = ScopeUser,
+                customRootIndex = index,
             ) {
                 val candidate = pathResolver.resolvePath(raw).physical
                 if (pathResolver.contextMetadataOrNull(candidate)?.isDirectory != true) {
@@ -264,7 +295,7 @@ internal class ClientAgentContextScanner(
                     fileSystem.resolve(candidate)
                 }
             }
-            if (canonical != null) resolved += canonical
+            if (canonical != null) resolved += ResolvedContextRoot(canonical, customRootIndex = index)
         }
         return resolved
     }
@@ -297,6 +328,7 @@ internal class ClientAgentContextScanner(
     private suspend fun collectInstructionFiles(
         root: Path,
         scope: String,
+        customRootIndex: Int?,
         discovery: Discovery,
     ) {
         val candidates = listOf(
@@ -305,14 +337,53 @@ internal class ClientAgentContextScanner(
         )
         for ((fileName, kind) in candidates) {
             val file = Path(root, fileName)
-            val metadata = metadata(file)
-            if (metadata?.isRegularFile != true) continue
-            val resolved = scanPath("resolve instruction file '$file'") { fileSystem.resolve(file) }
-            if (discovery.contains(resolved)) continue
-            val logicalPath = scanPath("format instruction path '$resolved'") {
-                pathResolver.formatPhysicalAsLogical(resolved)
+            val metadata = if (customRootIndex != null) {
+                isolateOptionalScan(
+                    action = "inspect instruction file",
+                    path = file.toString(),
+                    discovery = discovery,
+                    scope = scope,
+                    kind = kind,
+                    customRootIndex = customRootIndex,
+                ) {
+                    pathResolver.contextMetadataOrNull(file)
+                }
+            } else {
+                metadata(file)
             }
-            discovery.add(resolved, logicalPath, scope, kind)
+            if (metadata?.isRegularFile != true) continue
+            val resolved = if (customRootIndex != null) {
+                isolateOptionalScan(
+                    action = "resolve instruction file",
+                    path = file.toString(),
+                    discovery = discovery,
+                    scope = scope,
+                    kind = kind,
+                    customRootIndex = customRootIndex,
+                ) {
+                    fileSystem.resolve(file)
+                } ?: continue
+            } else {
+                scanPath("resolve instruction file '$file'") { fileSystem.resolve(file) }
+            }
+            if (discovery.contains(resolved)) continue
+            val logicalPath = if (customRootIndex != null) {
+                isolateOptionalScan(
+                    action = "format instruction path",
+                    path = resolved.toString(),
+                    discovery = discovery,
+                    scope = scope,
+                    kind = kind,
+                    customRootIndex = customRootIndex,
+                ) {
+                    pathResolver.formatPhysicalAsLogical(resolved)
+                } ?: continue
+            } else {
+                scanPath("format instruction path '$resolved'") {
+                    pathResolver.formatPhysicalAsLogical(resolved)
+                }
+            }
+            discovery.add(resolved, logicalPath, scope, kind, customRootIndex)
             if (discovery.fileLimitExceeded) return
         }
     }
@@ -320,6 +391,7 @@ internal class ClientAgentContextScanner(
     private suspend fun collectSkillFiles(
         skillsRoot: Path,
         scope: String,
+        customRootIndex: Int?,
         discovery: Discovery,
     ) {
         val rootMetadata = isolateOptionalScan(
@@ -328,6 +400,7 @@ internal class ClientAgentContextScanner(
             discovery = discovery,
             scope = scope,
             kind = KindSkill,
+            customRootIndex = customRootIndex,
         ) {
             pathResolver.contextMetadataOrNull(skillsRoot)
         }
@@ -338,6 +411,7 @@ internal class ClientAgentContextScanner(
             discovery = discovery,
             scope = scope,
             kind = KindSkill,
+            customRootIndex = customRootIndex,
         ) {
             fileSystem.resolve(skillsRoot)
         } ?: return
@@ -351,6 +425,7 @@ internal class ClientAgentContextScanner(
                 discovery = discovery,
                 scope = scope,
                 kind = KindSkill,
+                customRootIndex = customRootIndex,
             ) {
                 fileSystem.resolve(directory)
             } ?: return
@@ -371,6 +446,7 @@ internal class ClientAgentContextScanner(
                 discovery = discovery,
                 scope = scope,
                 kind = KindSkill,
+                customRootIndex = customRootIndex,
             ) {
                 fileSystem.list(resolvedDir).sortedBy(Path::toString)
             } ?: return
@@ -383,6 +459,7 @@ internal class ClientAgentContextScanner(
                     discovery = discovery,
                     scope = scope,
                     kind = KindSkill,
+                    customRootIndex = customRootIndex,
                 ) {
                     val resolvedSkill = fileSystem.resolve(skillCandidate)
                     if (pathResolver.contextMetadataOrNull(resolvedSkill)?.isRegularFile != true) {
@@ -394,7 +471,7 @@ internal class ClientAgentContextScanner(
                     }
                 }
                 if (discoveredSkill != null) {
-                    discovery.add(discoveredSkill.first, discoveredSkill.second, scope, KindSkill)
+                    discovery.add(discoveredSkill.first, discoveredSkill.second, scope, KindSkill, customRootIndex)
                     if (discovery.fileLimitExceeded) return
                 }
             }
@@ -407,6 +484,7 @@ internal class ClientAgentContextScanner(
                     discovery = discovery,
                     scope = scope,
                     kind = KindSkill,
+                    customRootIndex = customRootIndex,
                 ) {
                     pathResolver.contextMetadataOrNull(child)
                 }
@@ -428,10 +506,10 @@ internal class ClientAgentContextScanner(
 
         fun contains(path: Path): Boolean = path in seen
 
-        fun add(path: Path, logicalPath: String, scope: String, kind: String) {
+        fun add(path: Path, logicalPath: String, scope: String, kind: String, customRootIndex: Int?) {
             if (!seen.add(path)) return
             if (fileLimitExceeded) truncated = true
-            else entries += DiscoveredEntry(path, logicalPath, scope, kind)
+            else entries += DiscoveredEntry(path, logicalPath, scope, kind, customRootIndex)
         }
     }
 
@@ -452,6 +530,7 @@ internal class ClientAgentContextScanner(
         discovery: Discovery,
         scope: String? = null,
         kind: String? = null,
+        customRootIndex: Int? = null,
         block: () -> T,
     ): T? = try {
         block()
@@ -459,7 +538,14 @@ internal class ClientAgentContextScanner(
         throw cancelled
     } catch (failure: Exception) {
         discovery.truncated = true
-        logOptionalScanFailure(action = action, path = path, scope = scope, kind = kind, failure = failure)
+        logOptionalScanFailure(
+            action = action,
+            path = path,
+            scope = scope,
+            kind = kind,
+            customRootIndex = customRootIndex,
+            failure = failure,
+        )
         null
     }
 
@@ -469,6 +555,7 @@ internal class ClientAgentContextScanner(
         failure: Exception,
         scope: String? = null,
         kind: String? = null,
+        customRootIndex: Int? = null,
     ) {
         val detail = buildString {
             append("Skipping optional context scan item (action=")
@@ -483,6 +570,10 @@ internal class ClientAgentContextScanner(
             if (kind != null) {
                 append(", kind=")
                 append(kind)
+            }
+            if (customRootIndex != null) {
+                append(", customRootIndex=")
+                append(customRootIndex)
             }
             append(", error=")
             append(failure::class.simpleName ?: "Exception")
@@ -505,12 +596,33 @@ internal class ClientAgentContextScanner(
     }
 }
 
+private data class ResolvedContextRoot(
+    val physical: Path,
+    val customRootIndex: Int?,
+)
+
+private data class RootSource(
+    val scope: String,
+    val customRootIndex: Int?,
+)
+
 private data class DiscoveredEntry(
     val physical: Path,
     val logicalPath: String,
     val scope: String,
     val kind: String,
+    val customRootIndex: Int?,
 )
+
+private fun DiscoveredEntry.skillGroupOrder(): Int = when {
+    scope == ScopeProject -> SkillGroupProject
+    customRootIndex == null -> SkillGroupBuiltInUser
+    else -> SkillGroupCustomUser
+}
+
+private const val SkillGroupBuiltInUser: Int = 0
+private const val SkillGroupCustomUser: Int = 1
+private const val SkillGroupProject: Int = 2
 
 private val ContextScanLogger = KotlinLogging.logger {}
 private const val ScopeUser: String = "user"

@@ -3,7 +3,7 @@ package io.github.stream29.kodex.clientagent
 import io.github.stream29.kodex.env.protocol.OsPlatform
 import io.github.stream29.kodex.utils.shellclient.RawProcessCommand
 import io.github.stream29.kodex.utils.shellclient.ShellClient
-import io.github.stream29.kodex.utils.shellclient.renderedBytes
+import io.github.stream29.kodex.utils.shellclient.renderedText
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -100,7 +100,7 @@ private suspend fun ShellClient.query(executable: String, arguments: List<String
         val slice = process.stdout.read(offset = 0uL, limit = limit.toUInt())
         // Never parse partial diagnostics or include command output in the status document.
         val text = if (slice.omittedByteCount == 0uL && slice.totalByteCount <= limit.toULong()) {
-            slice.renderedBytes().decodeToString()
+            slice.renderedText()
         } else null
         QueryReply(exit, text)
     }

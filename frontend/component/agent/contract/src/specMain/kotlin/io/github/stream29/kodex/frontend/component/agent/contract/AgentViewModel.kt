@@ -6,16 +6,13 @@ import io.github.stream29.kodex.frontend.component.requestuserinput.viewmodel.co
 
 import io.github.stream29.kodex.acp.contract.AcpConfigOption
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
 import io.github.stream29.kodex.app.history.contract.AgentHistoryViewModel
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationViewModel
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
-import io.github.stream29.kodex.openai.OpenAiModelId
-import io.github.stream29.kodex.openai.ReasoningEffort
-import io.github.stream29.kodex.openai.ServiceTier
 import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
 import io.github.stream29.kodex.agentstorage.contract.TimelineHead
 import io.github.stream29.kodex.agentturn.contract.TurnState
@@ -27,23 +24,20 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.CancellationException
-import io.github.stream29.kodex.utils.rpcexception.CacheNonceMismatch
 import kotlinx.io.files.Path
 
 /**
- * Direct settings contract implemented by every stable settings owner.
+ * Direct workspace-and-catalog contract implemented by every stable settings owner.
  *
- * Field-specific commands must transform the latest complete snapshot so a
- * frontend cannot overwrite unrelated runtime-owned settings with an old copy.
  * Implementations receive their actual settings source, model catalog and write
  * dependency through their existing typed constructor/factory, not through a renderer
  * or Application service locator. Settings and provider catalog are borrowed observations.
  *
- * Persisted Agent commands capture their field baseline, validate the exact still-open
- * binding and use full-snapshot CAS; an unrelated-field conflict may be retried but a
- * changed edited field is rejected. A New Session owner can stage its own working location
- * and provider without modifying the shared defaults. Neither uses
- * the application settings queue.
+ * Persisted Agent commands validate the exact still-open binding and use snapshot CAS;
+ * model selection is submitted as one complete [LlmConfig] through the stable
+ * [RuntimeConfigurationViewModel] child (`RuntimeConfigurationDependencies.select(config, resume)`).
+ * A New Session owner can stage its own working location and provider without modifying
+ * the shared defaults. Neither uses the application settings queue.
  * Render settings from this observation or the stable Runtime Configuration child;
  * never keep another editable configuration authority in the parent renderer.
  */
@@ -56,52 +50,7 @@ public interface ExecutionSettingsEditor {
      * @throws IllegalStateException when the edited baseline changed.
      * @throws Exception when the settings write fails; cancellation stops the caller's wait.
      */
-    public suspend fun updateModel(model: OpenAiModelId): Unit
-
-    /**
-     * @throws CancellationException when the owner/binding is closed or the caller stops waiting.
-     * @throws IllegalStateException when the edited baseline changed.
-     * @throws Exception when the settings write fails; cancellation stops the caller's wait.
-     */
     public suspend fun updateWorkingDirectory(workingDirectory: String): Unit
-
-    /**
-     * @throws CancellationException when the owner/binding is closed or the caller stops waiting.
-     * @throws IllegalStateException when the edited baseline changed.
-     * @throws Exception when the settings write fails; cancellation stops the caller's wait.
-     */
-    public suspend fun updateReasoningEffort(reasoningEffort: ReasoningEffort): Unit
-
-    /**
-     * @throws CancellationException when the owner/binding is closed or the caller stops waiting.
-     * @throws IllegalStateException when the edited baseline changed.
-     * @throws Exception when the settings write fails; cancellation stops the caller's wait.
-     */
-    public suspend fun updateServiceTier(serviceTier: ServiceTier): Unit
-
-    /**
-     * Atomically updates the three fields selected by the runtime model menu.
-     * Never split this into three writes.
-     *
-     * @throws CancellationException when the owner/binding is closed or the caller stops waiting.
-     * @throws IllegalStateException when an edited baseline changed.
-     * @throws Exception when the settings write fails; cancellation stops the caller's wait.
-     */
-    public suspend fun updateModelConfiguration(
-        model: OpenAiModelId,
-        reasoningEffort: ReasoningEffort,
-        serviceTier: ServiceTier,
-    ): Unit
-
-    /**
-     * Atomically updates the provider and model configuration selected by the runtime model menu.
-     */
-    public suspend fun updateModelConfiguration(
-        providerId: String?,
-        model: OpenAiModelId,
-        reasoningEffort: ReasoningEffort,
-        serviceTier: ServiceTier,
-    ): Unit = updateModelConfiguration(model, reasoningEffort, serviceTier)
 }
 
 /** A persisted Agent's editor, backed by committed settings. */
@@ -228,11 +177,11 @@ public interface AgentViewModel :
     }
 
     /**
-     * Atomically reconfigures the working location and provider in place.
+     * Atomically reconfigures the working location and complete [LlmConfig] in place.
      */
     public suspend fun reconfigureExecution(
         targetCwd: AgentCwd,
-        targetProviderConfig: AgentProviderConfig,
+        targetProviderConfig: LlmConfig,
         resume: Boolean,
     ): KodexAgentSettings = throw UnsupportedOperationException(
         "Execution reconfiguration is not supported by this Agent view.",
@@ -274,12 +223,12 @@ public interface AgentViewModel :
     /**
      * Copies this exact Agent's history through the exclusive boundary into a new
      * independent Session. Returns the new Session ID without navigating.
-     * [expectedGeneration] is the backend cache nonce captured with the boundary.
-     * A stale binding or nonce is rejected, never refreshed and retried.
+     * [expectedGeneration] is the backend revert clock captured with the boundary.
+     * A stale binding or revert clock is rejected, never refreshed and retried.
      *
      * @throws IllegalStateException when [canEditHistory] is false.
      * @throws RevertClockMismatchException when [expectedGeneration] does not match the locally observed [head] revert clock before admission.
-     * @throws CacheNonceMismatch when remote G56 rejects a stale [expectedGeneration] (`CACHE_NONCE_MISMATCH`).
+     * @throws Exception when remote G56 rejects a stale [expectedGeneration] (`REVERT_CLOCK_MISMATCH`).
      */
     public suspend fun forkHistory(untilExclusive: Long, expectedGeneration: Long): AgentId
 

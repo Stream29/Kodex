@@ -5,7 +5,7 @@ import io.github.stream29.kodex.backend.http.BusinessJson
 import io.github.stream29.kodex.backend.http.isBusinessOpaqueReference
 import io.github.stream29.kodex.identity.TenantId
 import io.github.stream29.kodex.identity.UserId
-import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
+import io.github.stream29.kodex.tool.spawnterminal.ScriptRunRef
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -13,7 +13,9 @@ import kotlin.io.encoding.Base64
 
 public actual val BusinessHttpRoute<*, *, *>.requiresExpectedSubject: Boolean
     get() = this === GlobalBusinessRoutes.getSharedSettings || this === GlobalBusinessRoutes.getSharedSettingsFlow ||
-        this === GlobalBusinessRoutes.compareAndSetUserSettings || this === GlobalBusinessRoutes.compareAndSetTenantSettings
+        this === GlobalBusinessRoutes.compareAndSetUserSettings || this === GlobalBusinessRoutes.compareAndSetTenantSettings ||
+        this === GlobalBusinessRoutes.accountEmail || this === GlobalBusinessRoutes.sendAccountEmailCode ||
+        this === GlobalBusinessRoutes.confirmAccountEmail
 
 public actual fun encodeExpectedSubject(backendInstanceId: String, userId: UserId, tenantId: TenantId): String =
     listOf(backendInstanceId, userId.value, tenantId.value).joinToString("") { field ->
@@ -44,7 +46,7 @@ private fun urlFields(
             BusinessToken.Long -> JsonPrimitive(BusinessDecimal.longOrNull(raw)?.toString() ?: invalidUrl())
             BusinessToken.ULong -> JsonPrimitive(BusinessDecimal.ulongOrNull(raw)?.toString() ?: invalidUrl())
             BusinessToken.Opaque128 -> JsonPrimitive(raw.takeIf(::isBusinessOpaqueReference) ?: invalidUrl())
-            BusinessToken.TerminalRef -> JsonPrimitive(raw.takeIf { EnvironmentTerminalRef.isValid(it) } ?: invalidUrl())
+            BusinessToken.TerminalRef -> JsonPrimitive(raw.takeIf { ScriptRunRef.isValid(it) } ?: invalidUrl())
         }
         field.name to scalar
     }

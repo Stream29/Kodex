@@ -25,7 +25,7 @@ internal interface StorageContractFixture {
 private fun contractSettings(): KodexAgentSettings =
     KodexAgentSettings(
         cwd = AgentCwd("test-env", "."),
-        runner = AgentRunnerSettings.Acp(AgentProviderConfig.Acp(clientConfigId = "test-acp-client")),
+        runner = AgentRunnerSettings.fresh(LlmConfig.Acp(clientConfigId = "test-acp-client", overrides = emptyMap())),
     )
 private fun contractPending(callId: String): PendingReadMedia =
     PendingReadMedia(callId = callId, arguments = ReadMediaToolArguments(path = "/work/$callId.png"))

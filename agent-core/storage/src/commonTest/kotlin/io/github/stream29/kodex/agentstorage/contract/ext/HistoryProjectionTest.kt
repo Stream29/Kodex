@@ -22,7 +22,7 @@ private fun historyStorage(): InMemoryKodexAgentStorage =
         KodexAgentSettings(
             cwd = AgentCwd("test-env", "."),
             runner = AgentRunnerSettings.fresh(
-                AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("test-model")),
+                LlmConfig.Codex(providerId = "test-provider", model = OpenAiModelId("test-model"), effort = ReasoningEffort.Medium),
             ),
         ),
     )

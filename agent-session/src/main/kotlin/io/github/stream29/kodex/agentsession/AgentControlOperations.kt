@@ -73,6 +73,8 @@ import io.github.stream29.kodex.rpc.models.Metadata
 import io.github.stream29.kodex.rpc.models.StreamingContentFrame
 import io.github.stream29.kodex.rpc.models.StreamingCursor
 import io.github.stream29.kodex.rpc.models.SubagentSummary
+import io.github.stream29.kodex.rpc.models.SwitchResult
+import io.github.stream29.kodex.rpc.models.SwitchResultQuery
 import io.github.stream29.kodex.rpc.models.TPS_WINDOW_SIZE
 import io.github.stream29.kodex.rpc.models.Tps
 import io.github.stream29.kodex.rpc.models.TpsObservation
@@ -236,8 +238,8 @@ public class AgentControlOperations(
         val problem = progressNoteProblem(message)
         if (problem != null) throw AgentOperationRejected(SessionRejectionReason.INVALID_REQUEST, problem)
         return access.asOwner(agentId, AgentAction.Control) {
-            val epoch = sessions.currentRevertClock(agentId) ?: throw AgentNotFound()
-            val control = TurnControl.ProgressNote(commandId, epoch, message)
+            val revertClock = sessions.currentRevertClock(agentId) ?: throw AgentNotFound()
+            val control = TurnControl.ProgressNote(commandId, revertClock, message)
             toAccepted(control, admit(agentId, control).admission)
         }
     }
@@ -288,14 +290,14 @@ public class AgentControlOperations(
 
     public suspend fun stop(agentId: AgentId, request: AgentControlStopRequest): StopResult {
         val expectedLeaseId = request.expectedLeaseId
-        val epoch = request.epoch
+        val revertClock = request.revertClock
         val pendingSnapshotIndex = request.pendingSnapshotIndex
         return when {
             expectedLeaseId != null ->
                 stop(agentId, expectedLeaseId, TurnStopReason.Cancelled)
 
-            epoch != null && pendingSnapshotIndex != null ->
-                access.asOwner(agentId, AgentAction.Control) { stopParkedAwait(agentId, epoch, pendingSnapshotIndex) }
+            revertClock != null && pendingSnapshotIndex != null ->
+                access.asOwner(agentId, AgentAction.Control) { stopParkedAwait(agentId, revertClock, pendingSnapshotIndex) }
 
             else ->
                 stop(agentId, null, TurnStopReason.Cancelled)
@@ -305,7 +307,7 @@ public class AgentControlOperations(
     @OptIn(ExperimentalUuidApi::class)
     private suspend fun stopParkedAwait(
         agentId: AgentId,
-        epoch: RevertClock,
+        revertClock: RevertClock,
         pendingSnapshotIndex: Long,
     ): StopResult {
         val storage = sessions.mutableStorage(agentId)
@@ -318,14 +320,14 @@ public class AgentControlOperations(
             return classifyParkedStopMiss(
                 agentId = agentId,
                 storage = storage,
-                targetEpoch = epoch,
+                targetRevertClock = revertClock,
                 checkLiveStore = true,
             )
         }
         // A replacement turn can keep the same pending snapshot after this short lease expires.
         val turnStop = storage.currentTurnStop()
         if (turnStop.lastStopped != turnStop.turnClock) {
-            return classifyParkedStopMiss(agentId, storage, epoch, checkLiveStore = true)
+            return classifyParkedStopMiss(agentId, storage, revertClock, checkLiveStore = true)
         }
         val expectedTurnClock = turnStop.turnClock
         val leaseId = TurnLeaseId("$ParkedStopLeasePrefix${Uuid.random()}")
@@ -338,7 +340,7 @@ public class AgentControlOperations(
         ) ?: return classifyParkedStopMiss(
             agentId = agentId,
             storage = storage,
-            targetEpoch = epoch,
+            targetRevertClock = revertClock,
             checkLiveStore = true,
         )
         var leaseLost = false
@@ -348,7 +350,7 @@ public class AgentControlOperations(
             val progressEntries = snapshot.entries.map { it as QueuedControlEntry.Valid }
             val deferredNotes = progressEntries.mapNotNull { entry ->
                 val note = entry.control as TurnControl.ProgressNote
-                if (note.targetEpoch == epoch) {
+                if (note.targetRevertClock == revertClock) {
                     DeferredProgressNote(note.message, "control:${note.commandId}")
                 } else {
                     null
@@ -356,10 +358,10 @@ public class AgentControlOperations(
             }
             recheckAgentCaller()
             val settled = storage.settleParkedAwaitStopIfAt(
-                epoch = epoch,
-                pendingSnapshotIndex = pendingSnapshotIndex,
-                expectedTurnClock = expectedTurnClock,
-                deferredProgressNotes = deferredNotes,
+                revertClock,
+                pendingSnapshotIndex,
+                expectedTurnClock,
+                deferredNotes,
                 verifyLease = {
                     val live = runBlocking(userContextElement(owner)) {
                         withTimeoutOrNull(2_000) { turnStore.getTurnState(agentId) }
@@ -377,7 +379,7 @@ public class AgentControlOperations(
                 withContext(NonCancellable) {
                     for (entry in progressEntries) {
                         val note = entry.control as TurnControl.ProgressNote
-                        if (note.targetEpoch.value <= epoch.value) {
+                        if (note.targetRevertClock.value <= revertClock.value) {
                             runCatching {
                                 turnStore.ackControl(agentId, lease.leaseId, entry.rawToken)
                             }.onFailure { failure ->
@@ -388,10 +390,10 @@ public class AgentControlOperations(
                         }
                     }
                     runCatching {
-                        headBus.publishHead(agentId, TimelineHead(epoch, settled))
+                        headBus.publishHead(agentId, TimelineHead(revertClock, settled))
                     }.onFailure { failure ->
                         agentControlLogger.warn(failure) {
-                            "Failed to publish head after parked AwaitPending stop for agent $agentId at $epoch:$settled."
+                            "Failed to publish head after parked AwaitPending stop for agent $agentId at $revertClock:$settled."
                         }
                     }
                 }
@@ -412,7 +414,7 @@ public class AgentControlOperations(
                 }.onFailure { releaseFailure ->
                     if (settled != null) {
                         agentControlLogger.warn(releaseFailure) {
-                            "Failed to release parked stop lease ${lease.leaseId} for agent $agentId after durable settlement at $epoch:$settled."
+                            "Failed to release parked stop lease ${lease.leaseId} for agent $agentId after durable settlement at $revertClock:$settled."
                         }
                     } else if (primaryError != null) {
                         if (primaryError !== releaseFailure) {
@@ -426,13 +428,13 @@ public class AgentControlOperations(
                 }
             }
         }
-        return classifyParkedStopMiss(agentId, storage, epoch, checkLiveStore = true)
+        return classifyParkedStopMiss(agentId, storage, revertClock, checkLiveStore = true)
     }
 
     private suspend fun classifyParkedStopMiss(
         agentId: AgentId,
         storage: KodexAgentStorage,
-        targetEpoch: RevertClock,
+        targetRevertClock: RevertClock,
         checkLiveStore: Boolean,
     ): StopResult {
         if (checkLiveStore) {
@@ -446,7 +448,7 @@ public class AgentControlOperations(
         }
         return try {
             val head = storage.currentHead()
-            if (head.revertClock != targetEpoch) {
+            if (head.revertClock != targetRevertClock) {
                 return StopResult.TargetChanged
             }
             val frontier = storage.getStateAndPendingAt(head.revertClock, head.headIndex)
@@ -496,11 +498,11 @@ public class AgentControlOperations(
         val events = listOf(StableUserMessage(request.content).withVerifiedAuthor({
             access.require(it, AgentAction.Personal)
         }, callerContext, invocations))
-        val control = TurnControl.Steer(request.commandId, request.targetEpoch, events)
+        val control = TurnControl.Steer(request.commandId, request.targetRevertClock, events)
         return decision.asOwner {
             val record = sessions.getAgentRecord(agentId) ?: throw AgentNotFound()
             val prepared = if (record.parentAgentId == null) {
-                sessionTitles?.prepareSubmitTitle(agentId, request.targetEpoch, request.content)
+                sessionTitles?.prepareSubmitTitle(agentId, request.targetRevertClock, request.content)
             } else {
                 null
             }
@@ -511,23 +513,49 @@ public class AgentControlOperations(
         }
     }
 
-    public suspend fun resume(agentId: AgentId, request: TurnControlRequests.AtEpoch): TurnControlAccepted =
-        accept(agentId, TurnControl.Resume(request.commandId, request.targetEpoch))
+    public suspend fun resume(agentId: AgentId, request: TurnControlRequests.AtRevertClock): TurnControlAccepted =
+        accept(agentId, TurnControl.Resume(request.commandId, request.targetRevertClock))
 
     public suspend fun compact(agentId: AgentId, request: TurnControlRequests.Compact): TurnControlAccepted =
-        accept(agentId, TurnControl.Compact(request.commandId, request.targetEpoch, request.resume))
+        accept(agentId, TurnControl.Compact(request.commandId, request.targetRevertClock, request.resume))
 
     public suspend fun switchLlm(agentId: AgentId, request: TurnControlRequests.SwitchLlm): TurnControlAccepted =
         accept(
             agentId,
-            TurnControl.ReconfigureExecution(request.commandId, request.targetEpoch, request.intent, request.resume),
+            TurnControl.ReconfigureExecution(request.commandId, request.targetRevertClock, request.intent, request.resume),
         )
+
+    /** Read-only outcome lookup for a `switchLlm` command under one timeline generation (`A70`). */
+    public suspend fun switchResult(agentId: AgentId, query: SwitchResultQuery): SwitchResult {
+        access.require(agentId, AgentAction.Configure)
+        return mapRevertMismatch {
+            sessions.withAgentReadSnapshot(agentId) {
+                val head = storage.currentHead()
+                if (head.revertClock != query.revertClock) {
+                    throw RevertClockMismatchException(query.revertClock, head.revertClock)
+                }
+                storage.resolveSwitchResult(agentId, query, head)
+            } ?: throw AgentNotFound()
+        }
+    }
 
     public suspend fun revertTo(agentId: AgentId, request: TurnControlRequests.RevertTo): TurnControlAccepted =
         accept(
             agentId,
-            TurnControl.Revert(request.commandId, request.targetEpoch, request.untilExclusive, request.resume),
+            TurnControl.Revert(request.commandId, request.targetRevertClock, request.untilExclusive, request.resume),
         )
+
+    /** CLI-only entry: binds once to the target's current revert clock under owner authorization. */
+    public suspend fun revertAtCurrentClock(
+        agentId: AgentId,
+        commandId: String,
+        untilExclusive: Long,
+        resume: Boolean,
+    ): TurnControlAccepted = access.asOwner(agentId, AgentAction.Control) {
+        val revertClock = sessions.currentRevertClock(agentId) ?: throw AgentNotFound()
+        val control = TurnControl.Revert(commandId, revertClock, untilExclusive, resume)
+        toAccepted(control, admit(agentId, control).admission)
+    }
 
     private suspend fun accept(agentId: AgentId, control: TurnControl): TurnControlAccepted =
         toAccepted(control, enqueue(agentId, control, ControlDeduplicationScope.Client))
@@ -568,14 +596,10 @@ public class AgentControlOperations(
         to: Long? = null,
         first: Int? = null,
         last: Int? = null,
-        expectedEpoch: RevertClock? = null,
     ): AgentCommitPage {
         access.require(agentId, AgentAction.History)
         return sessions.withAgentReadSnapshot(agentId) {
             val head = storage.currentHead()
-            if (expectedEpoch != null && expectedEpoch != head.revertClock) {
-                throw RevertClockMismatchException(expectedEpoch, head.revertClock)
-            }
             val range = from..minOf(to ?: head.headIndex, head.headIndex)
             if (range.isEmpty()) return@withAgentReadSnapshot AgentCommitPage(head, range, emptyList(), hasMore = false)
             val limit = first ?: last ?: 20

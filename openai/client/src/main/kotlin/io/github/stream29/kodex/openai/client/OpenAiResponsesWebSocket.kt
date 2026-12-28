@@ -559,7 +559,7 @@ internal class OpenAiResponsesTurnSessionImpl(
         parallelToolCalls: Boolean,
         reasoning: Reasoning,
         include: Set<ResponseInclude>,
-        serviceTier: ServiceTier,
+        serviceTier: ServiceTier?,
         promptCacheKey: String?,
         text: TextControls,
         installationId: String?,

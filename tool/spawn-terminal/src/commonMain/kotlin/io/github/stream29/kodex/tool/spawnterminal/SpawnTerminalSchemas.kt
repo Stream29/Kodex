@@ -4,17 +4,17 @@ import kotlinx.schema.json.ObjectPropertyDefinition
 import kotlinx.schema.json.PropertyBuilder
 
 internal const val SpawnTerminalShellDescription: String =
-    "Shell name from the target environment's available shells (see `<shells>` in `<environment_context>` or `kodex shell list`). " +
-        "Defaults to the environment's default shell; derived or non-POSIX shells execute `cmd` directly in their target environment."
+    "Interpreter name from the target environment's available interpreters (see `<interpreters>` in `<environment_context>` or `kodex script list`). " +
+        "Defaults to the environment's default interpreter; custom scripts or non-POSIX interpreters execute `script` directly in their target environment."
 
 public actual val SpawnTerminalParametersSchema: ObjectPropertyDefinition =
     PropertyBuilder().obj {
         additionalProperties = false
-        property("cmd") {
+        property("script") {
             required = true
             string {
-                description = "Nonblank command or source text to execute in a pseudoterminal, interpreted directly by the selected `shell` " +
-                    "(for example, Python or JavaScript source directly when `shell` is `python` or `node`, or raw target input for a derived shell)."
+                description = "Nonblank script or command source text to execute in a pseudoterminal, interpreted directly by the selected `interpreter` " +
+                    "(for example, Python or JavaScript source directly when `interpreter` is `python` or `node`, or raw target input for a custom script)."
             }
         }
         property("name") {
@@ -36,7 +36,7 @@ public actual val SpawnTerminalParametersSchema: ObjectPropertyDefinition =
         property("workdir") {
             string { description = "Working directory for the command. Defaults to the turn cwd." }
         }
-        property("shell") {
+        property("interpreter") {
             string { description = SpawnTerminalShellDescription }
         }
         property("max_output_tokens") {

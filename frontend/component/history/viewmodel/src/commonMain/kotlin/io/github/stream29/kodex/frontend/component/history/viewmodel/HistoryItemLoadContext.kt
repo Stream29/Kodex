@@ -12,7 +12,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatch
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableReasoning
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableScheduleEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SubagentHistoryCommit
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTerminalExitedEvent
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableScriptRunExitedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.app.history.contract.item.HistoryItemViewModel
@@ -93,7 +93,7 @@ internal fun AgentCommit.toHistoryItemDescriptor(
         is StableReasoning -> HistoryItemKind.Reasoning
         is IndexEvent.Steer.TurnAborted -> HistoryItemKind.TurnStatus
         is StablePatch -> HistoryItemKind.Patch
-        is StableTerminalExitedEvent, is Work.Event, is UnknownWork -> HistoryItemKind.WorkEvent
+        is StableScriptRunExitedEvent, is Work.Event, is UnknownWork -> HistoryItemKind.WorkEvent
         is ExpandableToolCommit -> HistoryItemKind.Tool
         else -> throw IllegalArgumentException("Commit ${commitType.wireName} is not a history row.")
     },

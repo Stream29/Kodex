@@ -36,7 +36,7 @@ import com.jakewharton.mosaic.ui.unit.IntOffset
 import com.jakewharton.mosaic.ui.unit.IntSize
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexEvent
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTerminalExitedEvent
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableScriptRunExitedEvent
 import io.github.stream29.kodex.app.history.contract.item.ContextCompactionHistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.item.HistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.item.PatchHistoryItemState
@@ -105,7 +105,7 @@ internal class MosaicHistoryItemRenderer(
             is PatchHistoryItemViewModel -> item.state.collectAsState().value !is PatchHistoryItemState.Failed
             is ReasoningHistoryItemViewModel -> item.summary.isNotBlank()
             is ContextCompactionHistoryItemViewModel -> !item.summary.isNullOrBlank()
-            is WorkEventHistoryItemViewModel -> item.event is StableTerminalExitedEvent
+            is WorkEventHistoryItemViewModel -> item.event is StableScriptRunExitedEvent
             is SubagentEventHistoryItemViewModel -> when (val event = item.event) {
                 is IndexEvent.NoSteer.SubagentCreated -> event.prompt.isNotBlank() || hasSubagentNav
                 else -> hasSubagentNav

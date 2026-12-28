@@ -27,7 +27,6 @@ public class AuthenticatedPrincipal internal constructor(
 
 public class AgentPrincipal(verified: VerifiedDeviceToken.Environment) {
     public val record: DeviceTokenRecord = verified.record
-    public val owner: ResourceOwner = verified.owner
 }
 
 /** The authenticated identity; only [Cli] variants may reach the server CLI. */

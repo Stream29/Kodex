@@ -8,6 +8,7 @@ import io.github.stream29.kodex.agentstorage.contract.AskUserUnavailable
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentstorage.postgres.PostgresFailure
 import io.github.stream29.kodex.app.backend.persistence.BusinessCommandAdmission
+import io.github.stream29.kodex.auth.BusinessCredentialKey
 import io.github.stream29.kodex.backend.http.BusinessCacheControl
 import io.github.stream29.kodex.backend.http.BusinessCommandNonceHeader
 import io.github.stream29.kodex.backend.http.BusinessEffect
@@ -37,12 +38,14 @@ import io.github.stream29.kodex.rpc.contract.http.BusinessHttpRoute
 import io.github.stream29.kodex.rpc.contract.http.BusinessRecovery
 import io.github.stream29.kodex.rpc.contract.http.BusinessRequests
 import io.github.stream29.kodex.rpc.contract.http.BusinessRoutes
+import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes as G
 import io.github.stream29.kodex.rpc.contract.http.StatelessAgentRoutes
 import io.github.stream29.kodex.rpc.contract.http.SubjectHeader
 import io.github.stream29.kodex.rpc.contract.http.decode
 import io.github.stream29.kodex.rpc.contract.http.encodeExpectedSubject
 import io.github.stream29.kodex.rpc.contract.http.encodeValue
 import io.github.stream29.kodex.rpc.contract.http.requiresExpectedSubject
+import io.github.stream29.kodex.rpc.models.AccessPasswordChangeResult
 import io.github.stream29.kodex.terminal.TerminalCallerVerifier
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
@@ -99,11 +102,35 @@ internal class CloudBusinessCall(
     private val observation: BusinessObservation,
     val identity: CloudBusinessIdentity,
     val requestCall: RoutingCall,
+    private val spec: BusinessHttpRoute<*, *, *>,
 ) {
     val user: UserContext get() = identity.user
+    private var selfRevokedPasswordChangeBrowser: BusinessCredentialKey.Browser? = null
 
     /** A directory adapter may time the real daemon operation (not the HTTP caller's path). */
     suspend fun <T> daemon(block: suspend () -> T): T = observation.measure(BusinessStage.Daemon, block)
+
+    internal fun recordSelfRevokedPasswordChange(browser: BusinessCredentialKey.Browser) {
+        check(spec === G.changeAccessPassword) {
+            "Self-revoked password-change proof is only valid for G06."
+        }
+        check(identity.caller == BusinessCaller.OperatorCookie) {
+            "Self-revoked password-change proof requires an OperatorCookie caller."
+        }
+        check(identity.credential?.key == browser) {
+            "Self-revoked password-change proof does not match the request credential."
+        }
+        selfRevokedPasswordChangeBrowser = browser
+    }
+
+    internal fun consumeSelfRevokedPasswordChange(result: Any?): Boolean {
+        val proved = selfRevokedPasswordChangeBrowser ?: return false
+        selfRevokedPasswordChangeBrowser = null
+        return spec === G.changeAccessPassword &&
+            result == AccessPasswordChangeResult.Changed &&
+            identity.caller == BusinessCaller.OperatorCookie &&
+            identity.credential?.key == proved
+    }
 }
 
 internal class CloudBusinessRoutes(
@@ -139,10 +166,14 @@ internal class CloudBusinessRoutes(
      * Cancel the HTTP wait, never launch or detach the work here. Use the original owner/admission
      * boundary for accepted commands. Turn controls deduplicate by command ID, not transport nonce.
      */
-    fun <P, B, R> unary(spec: BusinessHttpRoute<P, B, R>, handle: suspend CloudBusinessCall.(P, B) -> R) {
+    fun <P, B, R> unary(
+        spec: BusinessHttpRoute<P, B, R>,
+        operatorOnly: Boolean = false,
+        handle: suspend CloudBusinessCall.(P, B) -> R,
+    ) {
         require(spec.response.event == null)
         endpoint(spec) { observation ->
-            serveUnary(spec, observation, handle)
+            serveUnary(spec, observation, operatorOnly, handle)
         }
     }
 
@@ -181,12 +212,13 @@ internal class CloudBusinessRoutes(
     private suspend fun <P, B, R> RoutingCall.serveUnary(
         spec: BusinessHttpRoute<P, B, R>,
         observation: BusinessObservation,
+        operatorOnly: Boolean,
         handle: suspend CloudBusinessCall.(P, B) -> R,
     ) {
         val call = this
         observation.beginUnary(call.businessHttpProtocol())
         val finished = withTimeoutOrNull(spec.wait) {
-            val (context, parameters, body) = prepare(spec, observation)
+            val (context, parameters, body) = prepare(spec, observation, operatorOnly)
             val value = withContext(context.callerContext()) {
                 if (spec.recovery == BusinessRecovery.NeverReplay) admitCommand(observation)
                 context.identity.recheckProcessCredential()
@@ -194,12 +226,15 @@ internal class CloudBusinessRoutes(
                     withClientDisconnectCancellation {
                         database.reviewBusinessAccess(spec, parameters, body)
                         val result = context.handle(parameters, body)
-                        try {
-                            context.verifyCredential()
-                        } catch (failure: BusinessRejected) {
-                            // Loss of the credential after a command cannot prove it wasn't applied.
-                            if (spec.recovery == BusinessRecovery.RetrySameQuery) throw failure
-                            throw BusinessRejected(failure.code, BusinessEffect.Unknown, message = failure.message)
+                        // G06 with OperatorCookie already verified and deleted this session inside the committed transaction.
+                        if (!context.consumeSelfRevokedPasswordChange(result)) {
+                            try {
+                                context.verifyCredential()
+                            } catch (failure: BusinessRejected) {
+                                // Loss of the credential after a command cannot prove it wasn't applied.
+                                if (spec.recovery == BusinessRecovery.RetrySameQuery) throw failure
+                                throw BusinessRejected(failure.code, BusinessEffect.Unknown, message = failure.message)
+                            }
                         }
                         result
                     }
@@ -351,8 +386,12 @@ internal class CloudBusinessRoutes(
     private suspend fun <P, B, R> RoutingCall.prepare(
         spec: BusinessHttpRoute<P, B, R>,
         observation: BusinessObservation,
+        operatorOnly: Boolean = false,
     ): Triple<CloudBusinessCall, P, B> {
         val identity = prepareIdentity(observation)
+        if (operatorOnly && identity.caller != BusinessCaller.OperatorBearer && identity.caller != BusinessCaller.OperatorCookie) {
+            rejectBusiness(BusinessErrorCode.FORBIDDEN)
+        }
         if (spec.requiresExpectedSubject) {
             val expected = request.headers.getAll(SubjectHeader)?.singleOrNull()
             if (expected != encodeExpectedSubject(backendInstanceId, identity.user.userId, identity.user.tenantId)) {
@@ -366,7 +405,7 @@ internal class CloudBusinessRoutes(
         if (body is BusinessRequests.FrontendError &&
             body.message?.let { BusinessUtf8.byteCount(it) > BusinessFrontendErrorMaxTextBytes.toUInt() } == true
         ) rejectBusiness(BusinessErrorCode.REQUEST_TOO_LARGE, "Frontend error message exceeds $BusinessFrontendErrorMaxTextBytes bytes.")
-        return Triple(CloudBusinessCall(observation, identity, this), parameters, body)
+        return Triple(CloudBusinessCall(observation, identity, this, spec), parameters, body)
     }
 }
 

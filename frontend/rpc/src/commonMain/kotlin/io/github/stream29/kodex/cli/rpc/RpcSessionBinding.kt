@@ -31,12 +31,11 @@ import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
 import io.github.stream29.kodex.rpc.models.AgentTurnError
 import io.github.stream29.kodex.rpc.models.StreamingCursor
 import io.github.stream29.kodex.rpc.models.TurnControlRequests
-import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
+import io.github.stream29.kodex.tool.spawnterminal.ScriptRunRef
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalOutputFrame
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalSummary
 import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionRequest
 import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionResult
-import io.github.stream29.kodex.utils.rpcexception.CacheNonceMismatch
 import io.github.stream29.kodex.utils.rpcexception.SessionNotFound
 import io.github.stream29.kodex.utils.rpcexception.AgentNotFound
 import kotlinx.coroutines.CoroutineScope
@@ -59,15 +58,15 @@ import kotlin.time.Instant
 internal interface SessionBindingActions {
     suspend fun resume()
     suspend fun stop(request: AgentControlStopRequest): StopResult
-    fun followEnvironmentTerminalOutput(ref: EnvironmentTerminalRef, offset: ULong): Flow<EnvironmentTerminalOutputFrame>
-    suspend fun killEnvironmentTerminal(ref: EnvironmentTerminalRef)
-    suspend fun forkHistory(untilExclusive: Long, selectedCacheNonce: Long): AgentId
+    fun followEnvironmentTerminalOutput(ref: ScriptRunRef, offset: ULong): Flow<EnvironmentTerminalOutputFrame>
+    suspend fun killEnvironmentTerminal(ref: ScriptRunRef)
+    suspend fun forkHistory(untilExclusive: Long, expectedRevertClock: Long): AgentId
     suspend fun reconfigureExecution(request: ReconfigureAgentExecutionRequest): ReconfigureAgentExecutionResult
-    suspend fun applyExecutionIntent(intent: ExecutionConfigurationIntent, expectedEpoch: RevertClock, resume: Boolean): ReconfigureAgentExecutionResult
+    suspend fun applyExecutionIntent(intent: ExecutionConfigurationIntent, expectedRevertClock: RevertClock, resume: Boolean): ReconfigureAgentExecutionResult
 }
 
 internal data class TerminalSnapshot(
-    val sessions: Map<EnvironmentTerminalRef, EnvironmentTerminalSummary> = emptyMap(),
+    val sessions: Map<ScriptRunRef, EnvironmentTerminalSummary> = emptyMap(),
     val status: AgentTerminalsLoadState = AgentTerminalsLoadState.Loading,
 )
 
@@ -96,7 +95,7 @@ internal class RpcSessionBinding private constructor(
     val pendingSnapshotIndex: StateFlow<Long?> = core.parkedStopSnapshot.projectState { it?.core?.pendingSnapshotIndex }
     internal val timelineControls: AgentTimelineControls = agent.timelineControls
     internal val askUserTrackUpdates = core.askUserTrackUpdates
-    val environmentTerminals: StateFlow<Map<EnvironmentTerminalRef, EnvironmentTerminalSummary>> =
+    val environmentTerminals: StateFlow<Map<ScriptRunRef, EnvironmentTerminalSummary>> =
         terminalSnapshot.projectState { it.sessions }
     internal fun observeStreamingContent(cursor: StreamingCursor) = agent.subscriptions.observeStreamingContent(cursor)
     internal suspend fun submitAskUserAnswer(askId: AskId, request: BusinessRequests.SubmitAnswer) =
@@ -150,17 +149,17 @@ internal class RpcSessionBinding private constructor(
     suspend fun resume(): Unit = command { actions.resume() }
     fun captureStopTarget(): AgentControlStopRequest? = agent.captureStopTarget()
     suspend fun stop(request: AgentControlStopRequest): StopResult = command { actions.stop(request) }
-    fun followEnvironmentTerminalOutput(ref: EnvironmentTerminalRef, offset: ULong): Flow<EnvironmentTerminalOutputFrame> = flow {
+    fun followEnvironmentTerminalOutput(ref: ScriptRunRef, offset: ULong): Flow<EnvironmentTerminalOutputFrame> = flow {
         command(requiresCore = false) { actions.followEnvironmentTerminalOutput(ref, offset).collect { emit(it) } }
     }
-    suspend fun killEnvironmentTerminal(ref: EnvironmentTerminalRef): Unit =
+    suspend fun killEnvironmentTerminal(ref: ScriptRunRef): Unit =
         command(requiresCore = false) { actions.killEnvironmentTerminal(ref) }
     suspend fun reconfigureExecution(request: ReconfigureAgentExecutionRequest): ReconfigureAgentExecutionResult =
         command { actions.reconfigureExecution(request) }
     internal suspend fun applyExecutionIntent(
         intent: ExecutionConfigurationIntent,
         resume: Boolean,
-        expectedEpoch: Long = head.value.revertClock.value,
+        expectedRevertClock: Long = head.value.revertClock.value,
         checkOwner: () -> Unit = {},
     ): ReconfigureAgentExecutionResult = command {
         coroutineScope {
@@ -168,7 +167,7 @@ internal class RpcSessionBinding private constructor(
             val link = owner.invokeOnCompletion { request.cancel() }
             try {
                 checkOwner()
-                actions.applyExecutionIntent(intent, RevertClock(expectedEpoch), resume).also { owner.ensureActive() }
+                actions.applyExecutionIntent(intent, RevertClock(expectedRevertClock), resume).also { owner.ensureActive() }
             } finally {
                 link.dispose()
             }
@@ -177,8 +176,8 @@ internal class RpcSessionBinding private constructor(
 
     suspend fun renameAgent(action: suspend () -> Unit): Unit =
         command(requiresCore = false) { action() }
-    suspend fun forkHistory(untilExclusive: Long, selectedCacheNonce: Long): AgentId =
-        command { actions.forkHistory(untilExclusive, selectedCacheNonce) }
+    suspend fun forkHistory(untilExclusive: Long, expectedRevertClock: Long): AgentId =
+        command { actions.forkHistory(untilExclusive, expectedRevertClock) }
     suspend fun readCreatedAt(): Instant? =
         initialOpen.metadata.selected.createdAt?.takeUnless { it == Instant.DISTANT_PAST }
     suspend fun readUpdatedAt(): Instant? =
@@ -212,7 +211,7 @@ internal class RpcSessionBinding private constructor(
             val terminals = MutableStateFlow(TerminalSnapshot())
             val terminalRefresh = MutableStateFlow(0L)
             val terminalRoute = GlobalBusinessRoutes.listEnvironmentTerminalsFlow
-            val terminalStream = "Terminal Sessions for Agent #${agentId.value}"
+            val terminalStream = "Script Runs for Agent #${agentId.value}"
             fun publishFailure(failure: Throwable) {
                 val status = AgentTerminalsLoadState.Failed(
                     failure.businessDetailOr("Could not load $terminalStream (${terminalRoute.id} ${terminalRoute.pathTemplate})."),
@@ -247,20 +246,20 @@ internal class RpcSessionBinding private constructor(
             val actions = object : SessionBindingActions {
                 override suspend fun resume() = httpBinding.resume()
                 override suspend fun stop(request: AgentControlStopRequest): StopResult = httpBinding.stop(request)
-                override fun followEnvironmentTerminalOutput(ref: EnvironmentTerminalRef, offset: ULong) =
+                override fun followEnvironmentTerminalOutput(ref: ScriptRunRef, offset: ULong) =
                     global.followEnvironmentTerminalOutput(ref, offset)
-                override suspend fun killEnvironmentTerminal(ref: EnvironmentTerminalRef) =
+                override suspend fun killEnvironmentTerminal(ref: ScriptRunRef) =
                     global.killEnvironmentTerminal(ref)
-                override suspend fun forkHistory(untilExclusive: Long, selectedCacheNonce: Long) =
-                    global.forkAgentHistory(agentId, untilExclusive, selectedCacheNonce)
+                override suspend fun forkHistory(untilExclusive: Long, expectedRevertClock: Long) =
+                    global.forkAgentHistory(agentId, untilExclusive, expectedRevertClock)
                 override suspend fun reconfigureExecution(request: ReconfigureAgentExecutionRequest): ReconfigureAgentExecutionResult =
                     core.switchExecution(
-                        agentId, request.executionIntent(core.settings.value),
-                        request.expectNonce?.toLong()?.let(::RevertClock) ?: core.subscriptions.head.value.revertClock,
-                        resume = request.resume, validateEnvironmentDirectory = global::validateEnvironmentDirectory,
+                        agentId, request.executionIntent(),
+                        request.expectedRevertClock?.toLong()?.let(::RevertClock) ?: core.subscriptions.head.value.revertClock,
+                        resume = request.resume,
                     )
-                override suspend fun applyExecutionIntent(intent: ExecutionConfigurationIntent, expectedEpoch: RevertClock, resume: Boolean) =
-                    core.switchExecution(agentId, intent, expectedEpoch, resume, global::validateEnvironmentDirectory)
+                override suspend fun applyExecutionIntent(intent: ExecutionConfigurationIntent, expectedRevertClock: RevertClock, resume: Boolean) =
+                    core.switchExecution(agentId, intent, expectedRevertClock, resume)
             }
             return RpcSessionBinding(
                 agentId = agentId,
@@ -287,7 +286,6 @@ internal fun Throwable.toKnownSessionRejectionOrNull(): Throwable? {
     if (rejection.effect != BusinessEffect.NotApplied) return null
     return when (rejection.code) {
         BusinessErrorCode.AGENT_NOT_FOUND -> AgentNotFound(this)
-        BusinessErrorCode.CACHE_NONCE_MISMATCH -> CacheNonceMismatch(this)
         BusinessErrorCode.SESSION_NOT_FOUND -> SessionNotFound(this)
         else -> null
     }

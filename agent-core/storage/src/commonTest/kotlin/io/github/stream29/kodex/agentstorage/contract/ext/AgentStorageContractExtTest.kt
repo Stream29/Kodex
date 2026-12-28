@@ -30,7 +30,7 @@ private fun storage(): InMemoryKodexAgentStorage =
     InMemoryKodexAgentStorage(
         KodexAgentSettings(
             cwd = AgentCwd("test-env", "."),
-            runner = AgentRunnerSettings.fresh(AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("test-model"))),
+            runner = AgentRunnerSettings.fresh(LlmConfig.Codex(providerId = "test-provider", model = OpenAiModelId("test-model"), effort = ReasoningEffort.Medium)),
         ),
     )
 
@@ -160,7 +160,7 @@ val agentStorageContractExtTest by testSuite {
         val t0 = Instant.fromEpochSeconds(1_700_000_000L)
         val initialSettings = KodexAgentSettings(
             cwd = AgentCwd("test-env", "."),
-            runner = AgentRunnerSettings.fresh(AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("test-model"))),
+            runner = AgentRunnerSettings.fresh(LlmConfig.Codex(providerId = "test-provider", model = OpenAiModelId("test-model"), effort = ReasoningEffort.Medium)),
         )
         val rawRows = listOf(
             IndexedAgentCommit(1L, initialSettings, t0, 0),
@@ -263,7 +263,7 @@ val agentStorageContractExtTest by testSuite {
         val t0 = Instant.fromEpochSeconds(1_700_000_000L)
         val initialSettings = KodexAgentSettings(
             cwd = AgentCwd("test-env", "."),
-            runner = AgentRunnerSettings.fresh(AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("test-model"))),
+            runner = AgentRunnerSettings.fresh(LlmConfig.Codex(providerId = "test-provider", model = OpenAiModelId("test-model"), effort = ReasoningEffort.Medium)),
         )
         val ask1Pending = AskUserEntry(AskId(1), askQuestion("q1"), createdAt = t0)
         val ask2Pending = AskUserEntry(
@@ -346,7 +346,7 @@ val agentStorageContractExtTest by testSuite {
         val t6 = Instant.fromEpochSeconds(1_700_000_040L)
         val initialSettings = KodexAgentSettings(
             cwd = AgentCwd("test-env", "."),
-            runner = AgentRunnerSettings.fresh(AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("test-model"))),
+            runner = AgentRunnerSettings.fresh(LlmConfig.Codex(providerId = "test-provider", model = OpenAiModelId("test-model"), effort = ReasoningEffort.Medium)),
         )
         val ask1Answered = AskUserEntry(
             AskId(1),

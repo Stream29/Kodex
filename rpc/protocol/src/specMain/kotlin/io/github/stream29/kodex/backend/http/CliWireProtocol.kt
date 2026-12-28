@@ -158,6 +158,7 @@ public sealed interface CliStreamFrame {
         public val stdout: String,
         public val stderr: String,
         @SerialName("exit_code") public val exitCode: Int,
+        @SerialName("result_kind") public val resultKind: CliResultKind,
     ) : CliStreamFrame
 
     /** Follow output and its logical byte offset, independent of rendered text length. */

@@ -15,7 +15,4 @@ kotlin {
         api(project(":openai-account-usage"))
         api(libs.kotlinx.serialization.json)
     }
-    sourceSets.commonTest.dependencies {
-        implementation(project(":rpc-protocol"))
-    }
 }

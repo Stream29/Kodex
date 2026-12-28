@@ -38,6 +38,8 @@ import io.github.stream29.kodex.provider.OAuthRefreshWriteResult
 import io.github.stream29.kodex.provider.ProviderMutationResult
 import io.github.stream29.kodex.provider.ProviderStore
 import io.github.stream29.kodex.provider.StoredProvider
+import io.github.stream29.kodex.provider.catalog.ProviderRejectionReason
+import io.github.stream29.kodex.provider.catalog.providerRejection
 import io.github.stream29.kodex.provider.oauthCredentialFingerprint
 import io.github.stream29.kodex.provider.providerOwner
 import io.github.stream29.kodex.provider.subscriptionRefreshAt
@@ -129,9 +131,9 @@ private object OwnedProvidersTable : Table("cloud_providers") {
 }
 
 /** bindResources already holds FOR SHARE on this row. Keep SQL failures visible to the transaction. */
-internal fun JdbcTransaction.readLockedSearchProvider(id: String, owner: ResourceOwner): StoredProvider {
+internal fun JdbcTransaction.readLockedProvider(id: String, owner: ResourceOwner): StoredProvider {
     val row = requireNotNull(OwnedProvidersTable.selectAll().where { OwnedProvidersTable.owned(id, owner) }.singleOrNull())
-    return credentialOperation("Decoding search provider") { row.toStoredProvider() }
+    return credentialOperation("Decoding provider") { row.toStoredProvider() }
 }
 
 private fun UpdateBuilder<*>.setOwner(owner: ResourceOwner) {
@@ -269,14 +271,29 @@ public class PostgresProviderStore(
             }.singleOrNull()?.toStoredProvider()?.matchesForAdmission(record) == true
         }
 
-    override suspend fun requireWritableProvider(caller: UserContext, record: StoredProvider): Unit =
-        providerTransaction("Authorizing provider operation") {
+    override suspend fun requireWritableProvider(caller: UserContext, record: StoredProvider) {
+        val found = providerTransaction("Authorizing provider operation") {
             requireResourceWrite(caller, record.owner)
             val current = OwnedProvidersTable.selectAll().where {
                 OwnedProvidersTable.owned(record.id, record.owner)
             }.forUpdate().singleOrNull()?.toStoredProvider()
-            require(current?.matchesForAdmission(record) == true) { "Provider changed or unavailable." }
+                ?: return@providerTransaction false
+            require(current.matchesForAdmission(record)) { "Provider changed or unavailable." }
+            true
         }
+        if (!found) {
+            throw providerRejection(ProviderRejectionReason.CREDENTIAL_NOT_FOUND, "Provider '${record.id}' does not exist.")
+        }
+    }
+
+    override suspend fun isWritableChatGptOAuthProvider(
+        caller: UserContext,
+        owner: ResourceOwner,
+        id: String,
+    ): Boolean = providerTransaction("Authorizing provider account usage refresh") {
+        requireResourceWrite(caller, owner)
+        lockChatGptOAuthProvider(id, owner)
+    }
 
     // A v22 cross-scope label conflict is raised by a BEFORE trigger, not handled by ON CONFLICT.
     private suspend fun mutate(
@@ -746,14 +763,24 @@ public class PostgresProviderStore(
             val nextOwner = resolveResourceScopeTransfer(caller, current.owner, targetScope)
                 ?: return@providerTransaction ProviderMutationResult.Forbidden
             if (nextOwner == current.owner) return@providerTransaction ProviderMutationResult.Success(current)
-            val updated = OwnedProvidersTable.updateReturning(where = {
-                OwnedProvidersTable.owned(current.id, current.owner)
-            }) {
+            val persistedUpdatedAt = OwnedProvidersTable.updateReturning(
+                listOf(OwnedProvidersTable.updatedAt),
+                where = { OwnedProvidersTable.owned(current.id, current.owner) },
+            ) {
                 it.setOwner(nextOwner)
                 it[updatedAt] = now
-            }.single().toStoredProvider()
+            }.single()[OwnedProvidersTable.updatedAt]
+            (connection.connection as Connection).prepareStatement(
+                "UPDATE cloud_oauth_attempts SET owner_kind = ?, tenant_id = ?, user_id = ? " +
+                    "WHERE attempt_id = ? AND $ProviderOwnerSql",
+            ).use { statement ->
+                statement.bindOwner(1, nextOwner)
+                statement.setString(4, providerRefreshAttemptId(current.id))
+                statement.bindOwner(5, current.owner)
+                statement.executeUpdate()
+            }
             notifyProvidersChanged()
-            ProviderMutationResult.Success(updated)
+            ProviderMutationResult.Success(current.copy(owner = nextOwner, updatedAt = persistedUpdatedAt))
         }
     } catch (failure: PostgresFailure) {
         if (failure.kind == PostgresErrorKind.UniqueViolation) ProviderMutationResult.LabelConflict else throw failure

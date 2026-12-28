@@ -8,7 +8,7 @@ import io.github.stream29.kodex.openai.ResponseItemId
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventArguments
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventInput
 import io.github.stream29.kodex.tool.readmedia.ReadMediaToolArguments
-import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
+import io.github.stream29.kodex.tool.spawnterminal.ScriptRunRef
 import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalArguments
 import io.github.stream29.kodex.utils.applypatch.parsePatch
 import kotlinx.serialization.SerializationException
@@ -55,14 +55,14 @@ val pendingToolEventSerializationTest by testSuite {
 
     test("failures in both terminal spawn stages replay as spawn_terminal without losing the started terminal ID") {
         val args = SpawnTerminalArguments(cmd = "echo ready", name = "Run fixture", timeout = 5)
-        val terminal = EnvironmentTerminalRef("AAAAAAAAAAAAAAAAAAAAAA")
+        val terminal = ScriptRunRef("AAAAAAAAAAAAAAAAAAAAAA")
         val itemId = ResponseItemId("item_spawn")
         val oldPending = PendingSpawnTerminal("spawn", itemId, args)
         val newPending = PendingSpawnTerminalAwait(
             "spawn", itemId, args, terminal, Instant.fromEpochSeconds(10), Instant.fromEpochSeconds(15),
         )
         for (pending in listOf<PendingToolCall>(oldPending, newPending)) {
-            assertEquals("spawn_terminal", pending.toolName)
+            assertEquals("spawn_script", pending.toolName)
             assertNull(pending.toolNamespace)
             val failed = assertIs<StableSpawnTerminal>(pending.toFailedToolEvent("interrupted"))
             assertEquals("spawn", failed.callId)
@@ -85,12 +85,12 @@ val pendingToolEventSerializationTest by testSuite {
             ) to ("read_media" to null),
             PendingAwait(
                 callId = "call_await",
-                arguments = AwaitEventArguments(listOf(AwaitEventInput.TerminalExited(7)), name = "Wait for terminal exit"),
+                arguments = AwaitEventArguments(listOf(AwaitEventInput.ScriptRunExited(7)), name = "Wait for terminal exit"),
             ) to ("await_event" to null),
             PendingSpawnTerminal(
                 callId = "call_spawn",
                 arguments = SpawnTerminalArguments(cmd = "pwd", name = "Inspect working directory", timeout = 10),
-            ) to ("spawn_terminal" to null),
+            ) to ("spawn_script" to null),
         )
 
         cases.forEach { (event, identity) ->

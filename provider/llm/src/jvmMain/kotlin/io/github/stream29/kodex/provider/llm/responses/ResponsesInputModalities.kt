@@ -3,12 +3,19 @@ package io.github.stream29.kodex.provider.llm.responses
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AssistantMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionPoint
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionRetainedItem
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAskUserEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableImageGenerationCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableReadMedia
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableReadMediaResult
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableScheduleEvent
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentAskEvent
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCompletedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ToolIntentTitle
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.expandWindow
 import io.github.stream29.kodex.openai.CallToolResult
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.FunctionCallOutputBody
@@ -49,18 +56,43 @@ internal fun Iterable<ResponseItem>.containsImageResponseInput(): Boolean =
 internal fun ResponsesRequestInput.containsImageInput(): Boolean =
     input.containsImageResponseInput()
 
+internal fun CompactionRetainedItem.containsImageRetainedInput(): Boolean = when (this) {
+    is StableUserMessage -> content.containsImageContent()
+    is AssistantMessage -> content.containsImageContent()
+    is ToolIntentTitle,
+    is IndexEvent.NoSteer.ProgressNote,
+    is IndexEvent.NoSteer.SubagentCreated,
+    is StableAskUserEvent,
+    is StableScheduleEvent,
+    is StableSubagentAskEvent,
+    is StableSubagentCompletedEvent,
+    -> false
+}
+
+internal fun Iterable<CompactionRetainedItem>.containsImageRetainedInput(): Boolean =
+    any { it.containsImageRetainedInput() }
+
 internal fun AgentCommit.containsImageInput(): Boolean = when (this) {
     is StableUserMessage -> content.containsImageContent()
     is AssistantMessage -> content.containsImageContent()
     is IndexEvent.NoSteer.LegacyDeveloperMessage -> content.containsImageContent()
     is StableReadMedia -> result is StableReadMediaResult.Success
     is StableImageGenerationCall -> item.result.isNotBlank()
-    is CompactionPoint.Pruned ->
-        retainedItems.any { it.containsImageInput() } || items.any { it.containsImageInput() }
-    is CompactionPoint.Repaired ->
-        retainedItems.any { it.containsImageInput() } || items.any { it.containsImageInput() }
-    is CompactionPoint -> retainedItems.any { it.containsImageInput() }
+    is CompactionPoint.Pruned -> containsImageInExpanded(items)
+    is CompactionPoint.Repaired -> containsImageInExpanded(items)
+    is CompactionPoint -> retainedItems.containsImageRetainedInput()
     else -> false
+}
+
+private fun CompactionPoint.containsImageInExpanded(items: List<AgentCommit>): Boolean {
+    val window = expandWindow()
+    return if (window.ambiguous) {
+        items.containsImageCommitInput()
+    } else {
+        window.history.containsImageRetainedInput() ||
+            window.artifact?.containsImageInput() == true ||
+            window.active.containsImageCommitInput()
+    }
 }
 
 internal fun Iterable<AgentCommit>.containsImageCommitInput(): Boolean =

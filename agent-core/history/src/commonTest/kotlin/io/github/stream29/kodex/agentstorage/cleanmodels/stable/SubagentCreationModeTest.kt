@@ -2,6 +2,7 @@ package io.github.stream29.kodex.agentstorage.cleanmodels.stable
 
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.openai.OpenAiModelId
+import io.github.stream29.kodex.openai.ReasoningEffort
 import io.github.stream29.kodex.openai.jsoncodec.OpenAiJsonCodec
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonObject
@@ -19,7 +20,7 @@ val subagentCreationModeTest by testSuite {
         assertEquals(SubagentCreationMode.Reject, read(""","subagentCreationMode":"reject"""").subagentCreationMode)
         val value = KodexAgentSettings(
             cwd = AgentCwd("env-1", "."),
-            runner = AgentRunnerSettings.Responses(AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("fixture"))),
+            runner = AgentRunnerSettings.fresh(LlmConfig.Codex("test-provider", OpenAiModelId("fixture"), ReasoningEffort.Medium)),
             subagentCreationMode = SubagentCreationMode.Reject,
         )
         val payload = OpenAiJsonCodec.encodeToJsonElement(serializer, value).jsonObject

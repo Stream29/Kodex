@@ -246,7 +246,7 @@ private class MosaicAgentPageScope(
     override fun UserInput(viewModel: RequestUserInputViewModel, state: RequestUserInputState.Pending) {
         if (layout.toolRows > 0) {
             val host = currentTuiPopupHostInteractionState()
-            val ask = remember(viewModel, state.askId, state.expectedEpoch, state.instanceId, host) {
+            val ask = remember(viewModel, state.askId, state.expectedRevertClock, state.instanceId, host) {
                 MosaicAskFocus(host) { viewModel.state.value }
             }
             DisposableEffect(ask) {

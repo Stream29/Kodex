@@ -28,6 +28,12 @@ private fun spawnCallJson(vararg overrides: Pair<String, String?>): String =
         .entries.mapNotNull { (field, value) -> value?.let { "\"$field\":$it" } }
         .joinToString(prefix = "{", postfix = "}")
 
+/** Overrides are raw JSON values for the model-facing `spawn_script` key set. */
+private fun spawnScriptCallJson(vararg overrides: Pair<String, String?>): String =
+    (mapOf("script" to "\"$Command\"", "name" to "\"$Intent\"", "timeout" to "0") + overrides)
+        .entries.mapNotNull { (field, value) -> value?.let { "\"$field\":$it" } }
+        .joinToString(prefix = "{", postfix = "}")
+
 private val jsonWithDefaults = Json { encodeDefaults = true }
 
 val spawnTerminalContractTest by testSuite {
@@ -107,7 +113,12 @@ val spawnTerminalContractTest by testSuite {
     }
 
     test("model ingress rejects unknown fields and legacy millisecond arguments") {
-        for ((field, value) in listOf("extra" to "true", "yield_time_ms" to "1000")) {
+        for ((field, value) in listOf(
+            "extra" to "true",
+            "yield_time_ms" to "1000",
+            "script" to "\"$Command\"",
+            "interpreter" to "\"bash\"",
+        )) {
             assertFailsWith<IllegalArgumentException>(field) {
                 decodeSpawnTerminalArguments(spawnCallJson(field to value))
             }
@@ -162,7 +173,7 @@ val spawnTerminalContractTest by testSuite {
     }
 
     test("new result JSON round trips statuses and only emits timed_out when true") {
-        val base = terminalOutput(EnvironmentTerminalRef(TerminalId)).copy(
+        val base = terminalOutput(ScriptRunRef(TerminalId)).copy(
             exitedEventId = "terminal:$TerminalId:exited",
         )
         val fixtures = listOf(
@@ -206,7 +217,7 @@ val spawnTerminalContractTest by testSuite {
 
         val legacyRunning = JsonObject((legacyFields - "exit_code") + ("terminal_id" to JsonPrimitive(TerminalId)))
         val running = Json.decodeFromJsonElement(SpawnTerminalOutput.serializer(), legacyRunning)
-        assertEquals(terminalOutput(EnvironmentTerminalRef(TerminalId)), running)
+        assertEquals(terminalOutput(ScriptRunRef(TerminalId)), running)
         assertEquals(legacyRunning, Json.encodeToJsonElement(SpawnTerminalOutput.serializer(), running))
         assertEquals(
             JsonObject(legacyRunning + ("exit_code" to JsonNull)),
@@ -214,25 +225,108 @@ val spawnTerminalContractTest by testSuite {
         )
     }
 
+    test("spawn_script codec round trips new keys with optional interpreter and preserves overrides") {
+        val defaultArguments = SpawnTerminalArguments(cmd = Command, name = Intent, timeout = 0L)
+        assertEquals(defaultArguments, decodeSpawnScriptArguments(spawnScriptCallJson()))
+        assertEquals(
+            defaultArguments,
+            decodeSpawnScriptArguments(spawnScriptCallJson("workdir" to "null", "interpreter" to "null")),
+        )
+        assertEquals(
+            Json.parseToJsonElement(spawnScriptCallJson()),
+            Json.parseToJsonElement(encodeSpawnScriptArguments(defaultArguments)),
+        )
+        val json = spawnScriptCallJson(
+            "timeout" to "2147483648",
+            "notify_on_exit" to "false",
+            "workdir" to "\"relative/path\"",
+            "interpreter" to "\" bash \"",
+            "max_output_tokens" to "1",
+        )
+        val expected = SpawnTerminalArguments(
+            cmd = Command,
+            name = Intent,
+            timeout = 2_147_483_648L,
+            notifyOnExit = false,
+            workdir = "relative/path",
+            shell = " bash ",
+            maxOutputTokens = 1L,
+        )
+        assertEquals(expected, decodeSpawnScriptArguments(json))
+        val encoded = encodeSpawnScriptArguments(expected)
+        assertEquals(Json.parseToJsonElement(json), Json.parseToJsonElement(encoded))
+        assertEquals(expected, decodeSpawnScriptArguments(encoded))
+    }
+
+    test("spawn_script codec rejects old keys, mixed keys, unknown keys, missing required fields, and invalid types or values") {
+        for (input in listOf(
+            "null",
+            "[]",
+            "\"command\"",
+            "42",
+            spawnCallJson(),
+            spawnCallJson("shell" to "\"bash\""),
+            spawnScriptCallJson("script" to null),
+            spawnScriptCallJson("name" to null),
+            spawnScriptCallJson("timeout" to null),
+            spawnScriptCallJson("cmd" to "\"$Command\""),
+            spawnScriptCallJson("shell" to "\"bash\""),
+            spawnScriptCallJson("interpreter" to "\"zsh\"", "shell" to "\"bash\""),
+            spawnScriptCallJson("cmd" to "\"$Command\"", "shell" to "\"bash\""),
+            spawnScriptCallJson("extra" to "true"),
+            spawnScriptCallJson("yield_time_ms" to "1000"),
+            spawnScriptCallJson("script" to "\" \""),
+            spawnScriptCallJson("script" to "null"),
+            spawnScriptCallJson("name" to "\"first\\nsecond\""),
+            spawnScriptCallJson("name" to "null"),
+            spawnScriptCallJson("timeout" to "-1"),
+            spawnScriptCallJson("max_output_tokens" to "0"),
+            spawnScriptCallJson("max_output_tokens" to "-1"),
+        )) {
+            assertFailsWith<IllegalArgumentException>(input) { decodeSpawnScriptArguments(input) }
+        }
+        for (field in listOf("timeout", "max_output_tokens")) {
+            for (value in listOf("\"1\"", "1.0", "1.5", "1e-1", "9223372036854775808", "true", "null")) {
+                assertFailsWith<IllegalArgumentException>("$field = $value") {
+                    decodeSpawnScriptArguments(spawnScriptCallJson(field to value))
+                }
+            }
+        }
+        for (value in listOf("\"true\"", "\"false\"", "1", "null")) {
+            assertFailsWith<IllegalArgumentException>("notify_on_exit = $value") {
+                decodeSpawnScriptArguments(spawnScriptCallJson("notify_on_exit" to value))
+            }
+        }
+        for (field in listOf("script", "name", "workdir", "interpreter")) {
+            for (value in listOf("123", "true", "[]", "{}")) {
+                assertFailsWith<IllegalArgumentException>("$field = $value") {
+                    decodeSpawnScriptArguments(spawnScriptCallJson(field to value))
+                }
+            }
+        }
+    }
+
     test("schema is a closed object with exactly seven fields and integer minima") {
+        assertEquals("spawn_script", SpawnTerminalTools.Name)
+        assertEquals("spawn_script", SpawnTerminalTools.spec.name)
         val schema = Json.encodeToJsonElement(ObjectPropertyDefinition.serializer(), SpawnTerminalParametersSchema).jsonObject
         assertEquals(JsonPrimitive("object"), schema["type"])
         assertEquals(JsonPrimitive(false), schema["additionalProperties"])
         val required = assertIs<JsonArray>(schema["required"])
         assertEquals(
-            setOf(JsonPrimitive("cmd"), JsonPrimitive("name"), JsonPrimitive("timeout")),
+            setOf(JsonPrimitive("script"), JsonPrimitive("name"), JsonPrimitive("timeout")),
             required.toSet(),
         )
         assertEquals(3, required.size)
         val properties = schema.getValue("properties").jsonObject
         assertEquals(
             mapOf(
-                "cmd" to JsonPrimitive("string"),
+                "script" to JsonPrimitive("string"),
                 "name" to JsonPrimitive("string"),
                 "timeout" to JsonPrimitive("integer"),
                 "notify_on_exit" to JsonPrimitive("boolean"),
                 "workdir" to JsonPrimitive("string"),
-                "shell" to JsonPrimitive("string"),
+                "interpreter" to JsonPrimitive("string"),
                 "max_output_tokens" to JsonPrimitive("integer"),
             ),
             properties.mapValues { (_, field) -> assertIs<JsonPrimitive>(field.jsonObject["type"]) },
@@ -246,7 +340,7 @@ val spawnTerminalContractTest by testSuite {
 
 }
 
-private fun terminalOutput(terminalId: EnvironmentTerminalRef?): SpawnTerminalOutput =
+private fun terminalOutput(terminalId: ScriptRunRef?): SpawnTerminalOutput =
     SpawnTerminalOutput(
         chunkId = "first",
         wallTimeSeconds = 0.25,

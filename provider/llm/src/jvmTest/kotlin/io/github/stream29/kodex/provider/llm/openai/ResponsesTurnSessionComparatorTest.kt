@@ -60,7 +60,7 @@ val responsesTurnSessionComparatorTest by testSuite(compartment = { TestCompartm
             parallelToolCalls = true,
             reasoning = Reasoning(effort = ReasoningEffort.Medium),
             include = setOf(ResponseInclude.ReasoningEncryptedContent),
-            serviceTier = ServiceTier.Default,
+            serviceTier = null,
             promptCacheKey = "thread-1",
             text = TextControls(verbosity = OpenAiVerbosity.Medium),
             clientMetadata = CodexResponsesClientMetadata(
@@ -96,7 +96,7 @@ val responsesTurnSessionComparatorTest by testSuite(compartment = { TestCompartm
                 minimalBase.copy(
                     instructions = "",
                     reasoning = Reasoning(),
-                    serviceTier = ServiceTier.Default,
+                    serviceTier = null,
                     text = TextControls(),
                 ),
             ),

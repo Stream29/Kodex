@@ -1,7 +1,7 @@
 package io.github.stream29.kodex.env.protocol
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
+import io.github.stream29.kodex.tool.spawnterminal.ScriptRunRef
 import io.github.stream29.kodex.utils.shellclient.StdoutSlice
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.decodeFromString
@@ -252,7 +252,7 @@ class TerminalOutputPullModelsTest {
     fun readTerminalOutputRoundTripsAndRedactsDispatchTicket() {
         val secret = "super-secret-ticket-9f8e7d"
         val op: EnvironmentOperation = EnvironmentOperation.ReadTerminalOutput(
-            terminalId = EnvironmentTerminalRef("AAAAAAAAAAAAAAAAAAAAAA"),
+            terminalId = ScriptRunRef("AAAAAAAAAAAAAAAAAAAAAA"),
             dispatchTicket = secret,
             offset = 42uL,
             limit = TerminalOutputFollowChunkBytes,

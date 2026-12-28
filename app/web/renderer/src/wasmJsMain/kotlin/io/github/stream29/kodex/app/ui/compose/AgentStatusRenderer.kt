@@ -28,7 +28,7 @@ import io.github.stream29.kodex.cli.app.AgentStatusMetrics
 import io.github.stream29.kodex.cli.app.AgentStatusRenderer
 import io.github.stream29.kodex.frontend.component.agent.view.runtimeconfiguration.RuntimeConfigurationMenu
 import io.github.stream29.kodex.frontend.component.agent.view.runtimeconfiguration.RuntimeConfigurationMenuContent
-import io.github.stream29.kodex.frontend.component.agent.view.runtimeconfiguration.RuntimeMenuEntry
+import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeMenuEntry
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.env.protocol.formatEnvironmentDirectory
 import kotlinx.coroutines.launch

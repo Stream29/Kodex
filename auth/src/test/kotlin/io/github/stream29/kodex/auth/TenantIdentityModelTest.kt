@@ -18,19 +18,20 @@ import kotlin.test.assertFailsWith
 import kotlin.test.assertNull
 
 val tenantIdentityModelTest by testSuite {
-    val owner = UserContext(UserId("a"), TenantId("one"), TenantRole.Owner)
-    val admin = owner.copy(userId = UserId("d"), role = TenantRole.Admin)
-    val member = owner.copy(userId = UserId("e"), role = TenantRole.Member)
-    val peerAdmin = owner.copy(userId = UserId("b"), role = TenantRole.Admin)
-    val peerMember = owner.copy(userId = UserId("b"), role = TenantRole.Member)
-    val outside = owner.copy(userId = UserId("c"), tenantId = TenantId("two"))
+    val owner = UserContext(UserId("00000000-0000-4000-8000-000000000001"), TenantId("00000000-0000-4000-8000-000000000011"), TenantRole.Owner)
+    val admin = owner.copy(userId = UserId("00000000-0000-4000-8000-000000000004"), role = TenantRole.Admin)
+    val member = owner.copy(userId = UserId("00000000-0000-4000-8000-000000000005"), role = TenantRole.Member)
+    val peerId = UserId("00000000-0000-4000-8000-000000000002")
+    val peerAdmin = owner.copy(userId = peerId, role = TenantRole.Admin)
+    val peerMember = owner.copy(userId = peerId, role = TenantRole.Member)
+    val outside = owner.copy(userId = UserId("00000000-0000-4000-8000-000000000003"), tenantId = TenantId("00000000-0000-4000-8000-000000000012"))
     val env = EnvironmentId("env")
 
     test("three-role member transitions and ownership transfers enforce local authority and single-owner rules") {
         for (other in listOf(null, peerAdmin, peerMember)) {
             val active = listOfNotNull(owner, admin, member, other, outside)
-            val callers = listOf(owner, admin, member, owner.copy(userId = UserId("f"), role = TenantRole.Admin), outside)
-            val targets = listOf(owner.userId, admin.userId, member.userId, UserId("b"), outside.userId)
+            val callers = listOf(owner, admin, member, owner.copy(userId = UserId("00000000-0000-4000-8000-000000000006"), role = TenantRole.Admin), outside)
+            val targets = listOf(owner.userId, admin.userId, member.userId, peerId, outside.userId)
             for (caller in callers) {
                 val local = active.filter { it.tenantId == caller.tenantId }
                 for (target in targets) {

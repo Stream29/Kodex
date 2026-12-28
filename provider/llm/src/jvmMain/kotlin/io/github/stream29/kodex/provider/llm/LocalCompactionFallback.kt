@@ -2,13 +2,13 @@ package io.github.stream29.kodex.provider.llm
 
 import io.github.stream29.kodex.agentstate.contract.ProviderUnavailableException
 import io.github.stream29.kodex.agentstate.contract.isProviderWriteOwnershipLost
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CommitType
 import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontierMismatchException
 import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
+import io.github.stream29.kodex.agentstorage.contract.TimelineHead
 import io.github.stream29.kodex.agentstorage.contract.TurnErrorAlreadyCommittedException
-import io.github.stream29.kodex.agentstorage.contract.getCommitsIn
+import io.github.stream29.kodex.agentstorage.contract.ext.modelWindowAt
 import io.github.stream29.kodex.agentturn.contract.TurnCancellingException
 import io.github.stream29.kodex.agentturn.contract.TurnInvalidException
 import io.github.stream29.kodex.agentturn.contract.TurnStoreException
@@ -121,11 +121,9 @@ internal class LocalCompactionFallback {
         }
         if (actual.mainTrackIndex > frontier.mainTrackIndex) {
             val committedCompaction = try {
-                host.storage.getCommitsIn(
-                    (frontier.mainTrackIndex + 1)..actual.mainTrackIndex,
-                    setOf(CommitType.CompactionPoint),
-                    frontier.revertClock,
-                ).isNotEmpty()
+                val head = TimelineHead(frontier.revertClock, actual.mainTrackIndex)
+                val latest = host.storage.modelWindowAt(head, emptySet()).checkpoint
+                latest != null && latest.commitIndex > frontier.mainTrackIndex
             } catch (readFailure: Exception) {
                 if (readFailure.isNonSwallowableCompactionControlFailure()) throw readFailure
                 failure.addSuppressed(readFailure)

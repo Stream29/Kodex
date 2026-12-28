@@ -30,7 +30,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableServerTool
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSpawnTerminal
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionCut
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionPoint
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTerminalExitedEvent
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableScriptRunExitedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableWebSearchCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SubagentHistoryCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.TurnAbortReason
@@ -53,6 +53,8 @@ import io.github.stream29.kodex.tool.awaitevent.AwaitEventInput
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventTrigger
 import io.github.stream29.kodex.tool.readmedia.MediaDetail
 import io.github.stream29.kodex.tool.readmedia.ReadMediaToolArguments
+import io.github.stream29.kodex.tool.spawnterminal.publicScriptEventId
+import io.github.stream29.kodex.tool.spawnterminal.terminalExitedEventId
 import kotlinx.coroutines.CancellationException
 import kotlinx.datetime.TimeZone
 import kotlinx.serialization.json.Json
@@ -86,13 +88,16 @@ public actual fun HistoryEventContent(
         }
         with(event) { when (this) {
             is SubagentHistoryCommit -> SubagentEventContent(this, renderer, elapsed)
-            is StableTerminalExitedEvent -> renderer.TerminalExit(
+            is StableScriptRunExitedEvent -> renderer.TerminalExit(
                 summary = terminalExitSummary(),
                 status = terminalExitHistoryStatus(),
                 expansionKey = this,
             ) {
                 renderer.Text(name, TextStyle.Dim)
-                renderer.Text("Terminal: ${terminalHistoryId()}", TextStyle.Dim)
+                renderer.Text("Script run: ${terminalHistoryId()}", TextStyle.Dim)
+                terminalId?.let {
+                    renderer.Text("Exit event: ${publicScriptEventId(terminalExitedEventId(it))}", TextStyle.Dim)
+                }
                 renderer.Text("Status: ${terminalExitOutcome()}", TextStyle.Dim)
                 renderer.Text(command, TextStyle.Normal)
             }
@@ -126,18 +131,18 @@ public actual fun HistoryEventContent(
     }
 }
 
-internal fun StableTerminalExitedEvent.terminalExitSummary(): String =
-    "$name (terminal ${terminalHistoryId()}: ${terminalExitOutcome()})"
+internal fun StableScriptRunExitedEvent.terminalExitSummary(): String =
+    "$name (script run ${terminalHistoryId()}: ${terminalExitOutcome()})"
 
-internal fun StableTerminalExitedEvent.terminalExitHistoryStatus(): String =
-    if (status == StableTerminalExitedEvent.Status.Exited && exitCode == 0) "" else "failed"
+internal fun StableScriptRunExitedEvent.terminalExitHistoryStatus(): String =
+    if (status == StableScriptRunExitedEvent.Status.Exited && exitCode == 0) "" else "failed"
 
-private fun StableTerminalExitedEvent.terminalHistoryId(): String = terminalId?.value ?: "#$sessionId"
+private fun StableScriptRunExitedEvent.terminalHistoryId(): String = terminalId?.value ?: "#$sessionId"
 
-private fun StableTerminalExitedEvent.terminalExitOutcome(): String = when (status) {
-    StableTerminalExitedEvent.Status.Killed -> "killed"
-    StableTerminalExitedEvent.Status.Disconnected -> "disconnected (exit code unknown)"
-    StableTerminalExitedEvent.Status.Exited -> exitCode?.let { "exit $it" } ?: "exited (exit code unknown)"
+private fun StableScriptRunExitedEvent.terminalExitOutcome(): String = when (status) {
+    StableScriptRunExitedEvent.Status.Killed -> "killed"
+    StableScriptRunExitedEvent.Status.Disconnected -> "disconnected (exit code unknown)"
+    StableScriptRunExitedEvent.Status.Exited -> exitCode?.let { "exit $it" } ?: "exited (exit code unknown)"
 }
 
 internal val LocalHistoryRenderer = staticCompositionLocalOf<HistoryContentRenderer> {
@@ -168,7 +173,7 @@ public actual fun HistoryEventContent(
             arguments.timeoutSeconds?.let { RecordedField("timeout", "$it seconds") }
             if (arguments.events.isNotEmpty()) RecordedField("events", arguments.events.joinToString("\n") { it.description() })
             arguments.eventIds?.takeIf(List<String>::isNotEmpty)?.let {
-                RecordedField("event_ids", it.joinToString("\n"))
+                RecordedField("event_ids", it.joinToString("\n") { id -> publicScriptEventId(id) })
             }
             timeoutAt?.let { RecordedField("deadline", it.formatHistoryTimestamp()) }
         }
@@ -179,7 +184,7 @@ public actual fun HistoryEventContent(
             status = "running",
             expansionKey = callId,
         ) {
-            LocalHistoryRenderer.current.RecordedMetadata("cmd:", TextStyle.Normal)
+            LocalHistoryRenderer.current.RecordedMetadata("script:", TextStyle.Normal)
             WrappedHistoryText(arguments.cmd)
         }
         is PendingSpawnTerminalAwait -> BuiltInToolEvent(
@@ -188,9 +193,10 @@ public actual fun HistoryEventContent(
             status = "running",
             expansionKey = callId,
         ) {
-            LocalHistoryRenderer.current.RecordedMetadata("cmd:", TextStyle.Normal)
+            LocalHistoryRenderer.current.RecordedMetadata("script:", TextStyle.Normal)
             WrappedHistoryText(arguments.cmd)
-            RecordedField("terminal_id", terminalId.value)
+            RecordedField("run_id", terminalId.value)
+            RecordedField("exited_event_id", publicScriptEventId(terminalExitedEventId(terminalId)))
             RecordedField("deadline", timeoutAt.formatHistoryTimestamp())
         }
 
@@ -428,7 +434,7 @@ private fun StableAwait.renderAwaitEvent() {
         if (arguments.events.isNotEmpty()) RecordedField("events", arguments.events.joinToString("\n") { it.description() })
         val eventIds = arguments.eventIds?.takeIf(List<String>::isNotEmpty)
             ?: (result as? StableAwaitEventResult.Output)?.value?.eventIds?.takeIf(List<String>::isNotEmpty)
-        eventIds?.let { RecordedField("event_ids", it.joinToString("\n")) }
+        eventIds?.let { RecordedField("event_ids", it.joinToString("\n") { id -> publicScriptEventId(id) }) }
         when (val outcome = result) {
             is StableAwaitEventResult.Output -> {
                 val value = outcome.value
@@ -437,19 +443,29 @@ private fun StableAwait.renderAwaitEvent() {
                 val eventId = value.eventId
                 when {
                     value.timedOut -> RecordedField("outcome", "timed_out")
-                    value.interrupted -> RecordedField("outcome", "interrupted")
+                    value.interrupted -> {
+                        RecordedField("outcome", "interrupted")
+                        eventId?.takeIf(String::isNotBlank)?.let {
+                            RecordedField("event_id", publicScriptEventId(it))
+                        }
+                    }
                     deliveryFailedReason != null -> {
                         RecordedErrorField("outcome", "delivery_failed")
+                        eventId?.takeIf(String::isNotBlank)?.let {
+                            RecordedField("event_id", publicScriptEventId(it))
+                        }
                         deliveryFailedReason.takeIf(String::isNotBlank)?.let { RecordedErrorField("reason", it) }
                     }
                     retiredReason != null -> {
                         RecordedField("outcome", "retired")
-                        eventId?.takeIf(String::isNotBlank)?.let { RecordedField("event_id", it) }
+                        eventId?.takeIf(String::isNotBlank)?.let {
+                            RecordedField("event_id", publicScriptEventId(it))
+                        }
                         retiredReason.takeIf(String::isNotBlank)?.let { RecordedField("reason", it) }
                     }
                     !eventId.isNullOrBlank() -> {
                         RecordedField("outcome", "occurred")
-                        RecordedField("event_id", eventId)
+                        RecordedField("event_id", publicScriptEventId(eventId))
                         value.occurredAt?.let { RecordedField("occurred_at", it.toString()) }
                     }
                     value.triggered.isNotEmpty() -> {
@@ -493,7 +509,7 @@ private fun PendingInvalidToolCall.renderInvalidToolCall() {
 }
 
 private fun invalidToolTitle(displayName: String, function: Boolean): String = when {
-    function && displayName in setOf("spawn_terminal", "exec_command", "await_event") ->
+    function && displayName in setOf("spawn_script", "spawn_terminal", "exec_command", "await_event") ->
         functionToolSummary(displayName, null, failed = false)
     else -> "Model emitted an invalid tool call"
 }
@@ -605,20 +621,20 @@ internal fun AwaitEventInput.description(): String = when (this) {
     AwaitEventInput.UserMessage -> "User message"
     AwaitEventInput.AskUserAnswered -> "Ask user answered"
     AwaitEventInput.ScheduleTriggered -> "Schedule triggered"
-    is AwaitEventInput.TerminalExited -> "Terminal ${terminalId?.value ?: "legacy session $sessionId"} exits"
+    is AwaitEventInput.ScriptRunExited -> "Script run ${terminalId?.value ?: "legacy session $sessionId"} exits"
     is AwaitEventInput.AgentStopped -> "Agent #$agentId stops"
     is AwaitEventInput.Timeout -> "Timeout after $durationMillis ms"
 }
 
 private fun AwaitEventTrigger.description(): String = when (this) {
-    is AwaitEventTrigger.TerminalExited -> {
+    is AwaitEventTrigger.ScriptRunExited -> {
         val outcome = when (status) {
-            AwaitEventTrigger.TerminalExited.Status.Exited ->
+            AwaitEventTrigger.ScriptRunExited.Status.Exited ->
                 exitCode?.let { "exited (exit $it)" } ?: "exited"
-            AwaitEventTrigger.TerminalExited.Status.Disconnected ->
+            AwaitEventTrigger.ScriptRunExited.Status.Disconnected ->
                 exitCode?.let { "disconnected (exit $it)" } ?: "disconnected"
         }
-        "Terminal ${terminalId.value} $outcome"
+        "Script run ${terminalId.value} $outcome"
     }
     is AwaitEventTrigger.AgentStopped -> "Agent #$agentId stopped"
 }
@@ -653,6 +669,7 @@ internal fun functionToolOngoingSummary(
     namespace: String?,
 ): String = when (qualifiedName(name, namespace)) {
     "await_event" -> "Waiting for events"
+    "spawn_script" -> "Running a script"
     "spawn_terminal", "exec_command", "shell.run" -> "Running a command"
 
     "write_stdin" -> "Interacting with a terminal session"

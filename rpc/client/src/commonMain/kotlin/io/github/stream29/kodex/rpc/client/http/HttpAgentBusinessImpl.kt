@@ -14,6 +14,8 @@ import io.github.stream29.kodex.rpc.contract.http.StatelessAgentRoutes as R
 import io.github.stream29.kodex.rpc.models.AgentControlStopRequest
 import io.github.stream29.kodex.rpc.models.AgentSnapshotQuery
 import io.github.stream29.kodex.rpc.models.StreamingCursor
+import io.github.stream29.kodex.rpc.models.SwitchResult
+import io.github.stream29.kodex.rpc.models.SwitchResultQuery
 import io.github.stream29.kodex.rpc.models.TurnControlAccepted
 import io.github.stream29.kodex.rpc.models.TurnControlRequests
 
@@ -36,12 +38,26 @@ private class HttpAgentBusinessAdapter(
         accept(R.submit, agentId, request, request.commandId)
     override suspend fun submitAskUserAnswer(agentId: AgentId, askId: AskId, request: B.SubmitAnswer) =
         client.unary(R.submitAskUserAnswer, P.Ask(agentId, askId), request)
-    override suspend fun resume(agentId: AgentId, request: TurnControlRequests.AtEpoch) =
+    override suspend fun resume(agentId: AgentId, request: TurnControlRequests.AtRevertClock) =
         accept(R.resume, agentId, request, request.commandId)
     override suspend fun compact(agentId: AgentId, request: TurnControlRequests.Compact) =
         accept(R.compact, agentId, request, request.commandId)
     override suspend fun switchLlm(agentId: AgentId, request: TurnControlRequests.SwitchLlm) =
         accept(R.switchLlm, agentId, request, request.commandId)
+    override suspend fun switchResult(agentId: AgentId, request: SwitchResultQuery): SwitchResult {
+        val result = client.unary(R.switchResult, P.Agent(agentId), request)
+        if (result.commandId != request.commandId) {
+            throw BusinessCallException(
+                BusinessCallFailure.Unconfirmed, R.switchResult.id, "Returned a different command ID",
+            )
+        }
+        if (result.revertClock != request.revertClock) {
+            throw BusinessCallException(
+                BusinessCallFailure.Unconfirmed, R.switchResult.id, "Returned a different revert clock",
+            )
+        }
+        return result
+    }
     override suspend fun revertTo(agentId: AgentId, request: TurnControlRequests.RevertTo) =
         accept(R.revertTo, agentId, request, request.commandId)
     override suspend fun stop(agentId: AgentId, request: AgentControlStopRequest) =

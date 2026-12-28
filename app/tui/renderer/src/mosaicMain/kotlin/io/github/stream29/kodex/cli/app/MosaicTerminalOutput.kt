@@ -344,11 +344,11 @@ private class TerminalCellLines(
             items.getOrNull(index) is TerminalOutputItem.Text &&
             (items.getOrNull(index - 1) as? TerminalOutputItem.Text)?.endsLine == false
 
-    private fun summaryOf(index: Int): TerminalPieceSummary {
+    private fun summaryOf(index: Int, offsets: MutableList<Int>? = null): TerminalPieceSummary {
         verified[index]?.let { return it }
         val item = items[index] as TerminalOutputItem.Text
         if (!isContinuation(index)) {
-            return computeAndRecord(index, item, incomingWidth = null)
+            return computeAndRecord(index, item, incomingWidth = null, offsets = offsets)
         }
         // Walk iteratively to the retained chain head or a predecessor already verified in this snapshot.
         var start = index
@@ -363,7 +363,12 @@ private class TerminalCellLines(
         lateinit var result: TerminalPieceSummary
         for (cursor in start..index) {
             val cursorItem = items[cursor] as TerminalOutputItem.Text
-            result = computeAndRecord(cursor, cursorItem, previousWidth)
+            result = computeAndRecord(
+                cursor,
+                cursorItem,
+                previousWidth,
+                offsets = if (cursor == index) offsets else null,
+            )
             previousWidth = result.outgoingWidth
         }
         return result
@@ -373,6 +378,7 @@ private class TerminalCellLines(
         index: Int,
         item: TerminalOutputItem.Text,
         incomingWidth: Int?,
+        offsets: MutableList<Int>? = null,
     ): TerminalPieceSummary {
         val sealed = index + 1 < items.size
         val inChain = incomingWidth != null ||
@@ -388,7 +394,7 @@ private class TerminalCellLines(
                 return cached
             }
         }
-        val computed = scanTextPiece(item.id, item.text, incomingWidth, width, offsets = null)
+        val computed = scanTextPiece(item.id, item.text, incomingWidth, width, offsets)
         verified[index] = computed
         if (sealed) summaryCache.put(computed)
         return computed
@@ -404,11 +410,15 @@ private class TerminalCellLines(
 
     private fun lineStarts(index: Int): IntArray {
         (lineCache[index] as? IntArray)?.let { return it }
-        val summary = summaryOf(index)
-        if (!summary.hasLineStart) return EmptyIntArray
-        val item = items[index] as TerminalOutputItem.Text
+        val verifiedSummary = verified[index]
+        if (verifiedSummary != null && !verifiedSummary.hasLineStart) return EmptyIntArray
         val offsets = ArrayList<Int>()
-        scanTextPiece(item.id, item.text, summary.incomingWidth, width, offsets)
+        val summary = verifiedSummary ?: summaryOf(index, offsets)
+        if (!summary.hasLineStart) return EmptyIntArray
+        if (offsets.isEmpty()) {
+            val item = items[index] as TerminalOutputItem.Text
+            scanTextPiece(item.id, item.text, summary.incomingWidth, width, offsets)
+        }
         return offsets.toIntArray().also { putCached(index, it) }
     }
 
@@ -440,13 +450,20 @@ private class TerminalCellLines(
         return best
     }
 
-    private fun advance(position: TerminalCellPosition, forward: Boolean): TerminalCellPosition? {
+    private fun advance(
+        position: TerminalCellPosition,
+        forward: Boolean,
+        collectLineStarts: Boolean = false,
+    ): TerminalCellPosition? {
         val (index, line) = position
         if (forward) {
             if (line < lineCount(index) - 1) return position.copy(line = line + 1)
             var next = index + 1
+            var inSameChain = collectLineStarts
             while (next <= lastIndex) {
-                if (hasLineStart(next)) return TerminalCellPosition(next, 0)
+                inSameChain = inSameChain && isContinuation(next)
+                val found = if (inSameChain) lineStarts(next).isNotEmpty() else hasLineStart(next)
+                if (found) return TerminalCellPosition(next, 0)
                 next++
             }
             return null
@@ -454,7 +471,8 @@ private class TerminalCellLines(
         if (line > 0) return position.copy(line = line - 1)
         var previous = index - 1
         while (previous >= 0) {
-            if (hasLineStart(previous)) return TerminalCellPosition(previous, lineCount(previous) - 1)
+            val count = lineCount(previous)
+            if (count > 0) return TerminalCellPosition(previous, count - 1)
             previous--
         }
         return null
@@ -462,8 +480,12 @@ private class TerminalCellLines(
 
     private fun terminalStart(height: Int): TerminalCellPosition {
         var tail = lastIndex
-        while (tail > 0 && !hasLineStart(tail)) tail--
-        var edge = TerminalCellPosition(tail, lineCount(tail) - 1)
+        var count = lineCount(tail)
+        while (tail > 0 && count == 0) {
+            tail--
+            count = lineCount(tail)
+        }
+        var edge = TerminalCellPosition(tail, count - 1)
         repeat((height - 1).coerceAtLeast(0)) { edge = advance(edge, false) ?: return edge }
         return edge
     }
@@ -480,15 +502,17 @@ private class TerminalCellLines(
         if (items[index] !is TerminalOutputItem.Text) {
             return minOf(TerminalCellPosition(index, saved.offset.coerceIn(0, lineCount(index) - 1)), end)
         }
-        if (hasLineStart(index)) {
-            val line = lineStartIndexAtOrBefore(lineStarts(index), saved.offset)
+        val offsets = lineStarts(index)
+        if (offsets.isNotEmpty()) {
+            val line = lineStartIndexAtOrBefore(offsets, saved.offset)
             if (line >= 0) return minOf(TerminalCellPosition(index, line), end)
         }
         var previous = index
         while (isContinuation(previous)) {
             previous--
-            if (hasLineStart(previous)) {
-                return minOf(TerminalCellPosition(previous, lineCount(previous) - 1), end)
+            val count = lineCount(previous)
+            if (count > 0) {
+                return minOf(TerminalCellPosition(previous, count - 1), end)
             }
         }
         return TerminalCellPosition(previous, 0)
@@ -507,9 +531,12 @@ private class TerminalCellLines(
         return TerminalLineAnchor(item.id, offset)
     }
 
-    private fun renderTextLine(from: TerminalCellPosition, next: TerminalCellPosition?): String {
+    private fun renderTextLine(
+        from: TerminalCellPosition,
+        next: TerminalCellPosition?,
+        startOffsets: IntArray,
+    ): String {
         val startItem = items[from.index] as TerminalOutputItem.Text
-        val startOffsets = lineStarts(from.index)
         val startOffset = startOffsets[from.line]
         if (from.line + 1 < startOffsets.size) {
             return startItem.text.substring(startOffset, startOffsets[from.line + 1])
@@ -543,10 +570,11 @@ private class TerminalCellLines(
     fun visible(from: TerminalCellPosition, height: Int): List<TerminalCellLine> = buildList {
         var position = from
         repeat(height) {
-            val next = advance(position, true)
             val item = items.getOrNull(position.index)
-            val rawText = if (item is TerminalOutputItem.Text) {
-                renderTextLine(position, next)
+            val startOffsets = if (item is TerminalOutputItem.Text) lineStarts(position.index) else null
+            val next = advance(position, true, collectLineStarts = true)
+            val rawText = if (startOffsets != null) {
+                renderTextLine(position, next, startOffsets)
             } else {
                 wrappedLines(position.index)[position.line]
             }

@@ -53,6 +53,7 @@ import io.github.stream29.kodex.app.backend.persistence.PostgresAuthTokenStore
 import io.github.stream29.kodex.app.backend.persistence.broadcastTenantDeletionInvalidation
 import io.github.stream29.kodex.app.backend.persistence.publishClusterInstanceHeartbeat
 import io.github.stream29.kodex.app.backend.persistence.PostgresDeviceAuthStore
+import io.github.stream29.kodex.app.backend.persistence.PostgresEmailAccountStore
 import io.github.stream29.kodex.app.backend.persistence.PostgresEnvironmentShellStore
 import io.github.stream29.kodex.app.backend.persistence.PostgresEnvironmentStore
 import io.github.stream29.kodex.app.backend.persistence.PostgresMcpAuthorizingObserver
@@ -75,6 +76,9 @@ import io.github.stream29.kodex.app.cloudbackend.cli.core.installCloudCliRoute
 import io.github.stream29.kodex.auth.AgentPrincipal
 import io.github.stream29.kodex.auth.AuthService
 import io.github.stream29.kodex.auth.AuthenticatedAgentCaller
+import io.github.stream29.kodex.auth.EmailVerificationMode
+import io.github.stream29.kodex.auth.EmailVerificationPolicy
+import io.github.stream29.kodex.auth.EmailVerificationService
 import io.github.stream29.kodex.backend.http.BusinessHttpPrefix
 import io.github.stream29.kodex.cli.server.core.CliMediaGateway
 import io.github.stream29.kodex.cli.server.core.DaemonCliMediaFiles
@@ -88,7 +92,6 @@ import io.github.stream29.kodex.cli.server.streaming.registerCliEventAwaitComman
 import io.github.stream29.kodex.cli.server.streaming.registerCliImageCommand
 import io.github.stream29.kodex.cli.server.streaming.registerCliOAuthCommands
 import io.github.stream29.kodex.cli.server.streaming.registerCliTerminalFollowCommand
-import io.github.stream29.kodex.cli.settings.SessionTitleSettings
 import io.github.stream29.kodex.env.protocol.AgentConnectWebSocketPath
 import io.github.stream29.kodex.env.protocol.DefaultEnvironmentMaxFrameBytes
 import io.github.stream29.kodex.env.protocol.EnvironmentControlJson
@@ -112,12 +115,16 @@ import io.github.stream29.kodex.provider.OpenAiSessionTitleGenerator
 import io.github.stream29.kodex.provider.OpenAiTitleResult
 import io.github.stream29.kodex.provider.ProviderManager
 import io.github.stream29.kodex.provider.ProviderOAuth
+import io.github.stream29.kodex.provider.SessionTitleExecutionTarget
+import io.github.stream29.kodex.provider.SessionTitleTarget
+import io.github.stream29.kodex.provider.TitleStructuredOutput
 import io.github.stream29.kodex.openai.modelcatalog.OpenAiModelCatalogStore
 import io.github.stream29.kodex.openai.modelcatalog.ProviderCatalogSnapshot
 import io.github.stream29.kodex.provider.llm.createLlmProvider
+import io.github.stream29.kodex.provider.llm.createStructuredOutput
 import io.github.stream29.kodex.provider.llm.acp.probeAcpConfigOptions
 import io.github.stream29.kodex.provider.llm.listModels
-import io.github.stream29.kodex.terminal.TerminalService
+import io.github.stream29.kodex.terminal.ScriptRunService
 import io.github.stream29.kodex.terminal.TerminalShellPort
 import io.github.stream29.kodex.utils.coroutines.CoroutineCloseable
 import io.github.stream29.kodex.utils.coroutines.cancelAndJoin
@@ -225,6 +232,7 @@ internal class CloudBackendAssembly(
     private var commitHints: CloudCommitHints? = null
     private var storage: CloudStorage? = null
     private var cliAssetService: CloudCliAssetService? = null
+    private var smtpDelivery: SmtpDelivery? = null
     private val subscriptionsRef = AtomicReference<CloudBusinessSubscriptions?>(null)
 
     fun beginDrain() {
@@ -267,7 +275,7 @@ internal class CloudBackendAssembly(
             { bridges?.close() }, { notificationSource.onFact = null }, { notifications?.closeAndJoin() },
             { webPush?.closeAndJoin() },
             { frontendHooks?.closeAndJoin() }, { manager?.close() }, { remoteService?.close() }, closeHub, closeApi,
-            { probe?.close() }, { terminalStore?.close() }, { cliAssetService?.close() },
+            { smtpDelivery?.close() }, { probe?.close() }, { terminalStore?.close() }, { cliAssetService?.close() },
             { storage?.closeAndDrain() }, { persistenceScope.cancelAndJoin() }, { notificationSource.close() },
             { providerManager?.close() }, { commitHints?.closeAndJoin() }, { owner.cancelAndJoin() }, { client?.close() }, { loginClient?.close() },
         )
@@ -310,7 +318,9 @@ internal class CloudBackendAssembly(
         val activeHub = EnvironmentConnectionHub(
             auth = environmentAuth,
             injector = CloudEnvironmentInjector(effectiveRegistry, config.environmentHub, resolvedBackendUrl::get, environmentAuth),
-            onRevoked = OnEnvironmentRevoked { caller, id -> environmentStore.revokeEnvironmentAndTokens(caller, id, tokenStore) },
+            onRevoked = OnEnvironmentRevoked { caller, owner, id ->
+                environmentStore.revokeEnvironmentAndTokens(caller, owner, id, tokenStore)
+            },
             environments = environmentStore,
             shellCatalog = shellCatalog,
             config = config.environmentHub,
@@ -336,7 +346,7 @@ internal class CloudBackendAssembly(
         activeHub.acp.bind(config.turnKeyPrefix)
         val environmentConnectStore = activeHub.channel.inventory
         val environmentTerminalStore = RedisEnvironmentTerminalStore(
-            redis = sharedRedis, bus = bus, namespace = "${config.turnKeyPrefix.trimEnd(':')}:env-terminal",
+            redis = sharedRedis, bus = bus, namespace = "${config.turnKeyPrefix.trimEnd(':')}:env-terminal:v30",
             inventory = environmentConnectStore,
             database = database,
             outputPullPort = activeHub.terminalOutputPullPort,
@@ -382,19 +392,19 @@ internal class CloudBackendAssembly(
         val runtimeFactory = execution?.let { llm ->
             val writer = checkNotNull(turnStreaming)
             val executionHooks = CloudExecutionReconfigureHooks(database::terminalAuthFloor, environmentBridge, acpBridges)
-            ownerBoundAgentRuntimeFactory(database::activeAgentOwner) { user, storage, isSubagent, loadAgentPath, readAgentState, readAcpHistoryBound ->
+            ownerBoundAgentRuntimeFactory(database::activeAgentOwner) { user, storage, isSubagent, loadAgentPath, readAgentState ->
                 ensureAdmission()
                 val contextSources = unified.read(user).contextSources()
                 buildMasterAgentRuntime(
                     storage = storage,
                     dependencies = KodexAgentDependencies(
                         llm = llm,
-                        contextSources = contextSources,
+                        contextSources = contextSources.settings,
+                        customContextRoots = contextSources.customRoots,
                         clock = clock,
                         turnStore = turnStore,
                         loadAgentPath = loadAgentPath,
                         readAgentState = readAgentState,
-                        readAcpHistoryBound = readAcpHistoryBound,
                         availableShellsProvider = { readAvailableShellNames(shellCatalog, it) },
                         toolSetFactory = { agentStorage, deps, invocation ->
                             environmentBridge.createRemoteToolSet(agentStorage, invocation, deps.clock)
@@ -536,15 +546,41 @@ internal class CloudBackendAssembly(
             currentCoroutineContext()[AuthenticatedAgentCaller]?.let { AuthenticatedCaller(it.agentId, it.invocationId) }
         }
         val environments = suspend { admission.read { environmentBridge.getEnvironments() } }
-        val titles = OpenAiSessionTitleGenerator(api) { providers.execution(currentUser()).resolveSessionTitleTarget() }
+        val titleStructuredOutput = TitleStructuredOutput { target, instructions, input, schemaName, schema, decode, beforeSend ->
+            createStructuredOutput(
+                client = api,
+                providerResolver = { id ->
+                    (target.executionTarget as? SessionTitleExecutionTarget.Responses)
+                        ?.target?.takeIf { it.providerId == id }
+                },
+                geminiProviderResolver = { id ->
+                    (target.executionTarget as? SessionTitleExecutionTarget.Gemini)
+                        ?.target?.takeIf { it.providerId == id }
+                },
+            ).structuredOutput(
+                config = target.config,
+                instructions = instructions,
+                input = input,
+                schemaName = schemaName,
+                schema = schema,
+                decode = decode,
+                beforeSend = beforeSend,
+            )
+        }
+        val titles = OpenAiSessionTitleGenerator(titleStructuredOutput) {
+            providers.execution(currentUser()).resolveSessionTitleTarget()
+        }
         val sessions = SessionOperations(
             repository, invocations,
             creation = AgentCreationResolver.withCreationDefaults(
-                defaults = { unified.bind(currentUser()).newSessionSettings() },
-                resolveCatalogWithIdentity = { providerId, responsesOnly ->
-                    // A null ID must not borrow a runner from a later settings revision.
-                    if (providerId == null) null
-                    else providers.execution(currentUser()).resolveCreationCatalogWithStore(providerId, responsesOnly)?.let {
+                defaults = {
+                    val user = currentUser()
+                    unified.bind(user).newSessionSettings { providerId ->
+                        providers.execution(user).resolveCreationCatalog(providerId)
+                    }
+                },
+                resolveCatalogWithIdentity = { providerId ->
+                    providers.execution(currentUser()).resolveCreationCatalogWithStore(providerId)?.let {
                         CreationCatalogHandle(it.entry, it.store)
                     }
                 },
@@ -564,19 +600,14 @@ internal class CloudBackendAssembly(
             titleGeneration = SessionTitleGenerationConfig(
                 backgroundScope = owner,
                 readControls = turnStore::listControlsWithVersion,
-                settings = {
-                    providers.execution(currentUser()).resolveSessionTitleTarget()?.selection?.let {
-                        SessionTitleSettings(it.providerId, it.model, it.reasoningEffort)
-                    } ?: SessionTitleSettings()
-                },
-                generator = SessionTitleGenerator { text, model, effort, expectedTarget ->
+                generator = SessionTitleGenerator { text, preparedTarget ->
+                    val prepared = (preparedTarget as? CloudPreparedSessionTitleTarget)?.target
+                        ?: return@SessionTitleGenerator SessionTitleGenerationResult.Rejected(
+                            "The prepared session title target is unavailable.",
+                        )
                     when (val result = titles.generateTitle(
                         userText = truncateSessionTitleInput(text),
-                        model = model,
-                        reasoningEffort = effort,
-                        expectedProviderId = expectedTarget?.providerId,
-                        expectedCatalogIdentity = expectedTarget?.catalogIdentity,
-                        expectedRowSource = expectedTarget?.rowSource,
+                        target = prepared,
                     )) {
                         is OpenAiTitleResult.Rejected -> SessionTitleGenerationResult.Rejected(result.reason)
                         is OpenAiTitleResult.Generated -> sanitizeGeneratedSessionTitle(result.title)
@@ -585,18 +616,7 @@ internal class CloudBackendAssembly(
                     }
                 },
                 resolveTarget = {
-                    providers.execution(currentUser()).resolveSessionTitleTarget()?.let { resolved ->
-                        val providerId = resolved.selection.providerId ?: return@let null
-                        val identity = resolved.catalogIdentity ?: return@let null
-                        val rowSource = resolved.rowSource ?: return@let null
-                        PreparedSessionTitleTarget(
-                            providerId = providerId,
-                            model = resolved.selection.model,
-                            reasoningEffort = resolved.selection.reasoningEffort,
-                            catalogIdentity = identity,
-                            rowSource = rowSource,
-                        )
-                    }
+                    providers.execution(currentUser()).resolveSessionTitleTarget()?.let(::CloudPreparedSessionTitleTarget)
                 },
                 sanitizeFailure = Throwable::forDiagnosticLog,
             ),
@@ -616,6 +636,15 @@ internal class CloudBackendAssembly(
                 require(protocolVersion.isNotBlank()) { "Business protocol version is required." }
                 controls.observeEnqueue = CloudTelemetry.active()?.controlObserver
                 val trustedProxies = validateTransportConfig(config)
+                val emailVerificationMode = config.smtpConfigPath?.let { path ->
+                    val smtpConfig = withContext(Dispatchers.IO) { loadSmtpConfig(path) }
+                    try {
+                        val delivery = SmtpDelivery(smtpConfig).also { smtpDelivery = it }
+                        EmailVerificationMode.Enabled(smtpConfig.macKey, delivery)
+                    } finally {
+                        smtpConfig.macKey.fill(0)
+                    }
+                } ?: EmailVerificationMode.Disabled
                 val commandAdmission = CloudCommandAdmission(sharedRedis, config.commandAdmissionNamespace)
                 val cliAssetService = CloudCliAssetService(
                     parentScope = owner,
@@ -625,12 +654,31 @@ internal class CloudBackendAssembly(
                 ).also { this@CloudBackendAssembly.cliAssetService = it }
                 val webAssets = withContext(Dispatchers.IO) { CloudWebAssetIndex.load(config) }
                 val configureConnector = cloudBackendConnector(config)
-                val invitations = cloudTenantInvitations(database, sharedRedis, namespace)
                 val auth = AuthService(
                     users, tokenStore, PostgresPasskeyStore(database), PostgresDeviceAuthStore(database),
                     activeHub.channel.backendInstanceId.value, RedisIpAttemptLimiter(sharedRedis, namespace, "password", 10, 5.minutes),
                 )
-                val terminalOperations = TerminalService(
+                val emailVerification = EmailVerificationService(
+                    mode = emailVerificationMode,
+                    accountStore = PostgresEmailAccountStore(database),
+                    auth = auth,
+                    sendIpLimiter = RedisIpAttemptLimiter(
+                        sharedRedis,
+                        namespace,
+                        EmailVerificationPolicy.SendIpBucket,
+                        EmailVerificationPolicy.SendIpMaxAttempts,
+                        EmailVerificationPolicy.SendIpWindowMinutes.minutes,
+                    ),
+                    verifyIpLimiter = RedisIpAttemptLimiter(
+                        sharedRedis,
+                        namespace,
+                        EmailVerificationPolicy.VerifyIpBucket,
+                        EmailVerificationPolicy.VerifyIpMaxAttempts,
+                        EmailVerificationPolicy.VerifyIpWindowMinutes.minutes,
+                    ),
+                )
+                val invitations = cloudTenantInvitations(database, sharedRedis, namespace, emailVerification)
+                val terminalOperations = ScriptRunService(
                     HubTerminalEnvironment(activeHub), TerminalShellPort(shellCatalog.resolver::lowerLaunch),
                     environmentTerminalStore, terminalEvents,
                 )
@@ -726,6 +774,8 @@ internal class CloudBackendAssembly(
                             auth = auth,
                             membership = membership,
                             invitations = invitations,
+                            admission = admission,
+                            commandAdmission = commandAdmission,
                             activeHub = activeHub,
                             oauthAttempts = oauthAttemptStore,
                             onBrowserSessionRevoked = { businessSubscriptions.revokeBrowser(it) },
@@ -743,6 +793,7 @@ internal class CloudBackendAssembly(
                         )
 
                         installCloudEnvironmentConnectRoutes(
+                            protocolVersion = protocolVersion,
                             config = config,
                             trustedProxies = trustedProxies,
                             connectStore = environmentConnectStore,
@@ -755,7 +806,7 @@ internal class CloudBackendAssembly(
                                 this, businessAuthentication, businessSubscriptions, commandAdmission, database,
                                 backendInstanceId = activeHub.channel.backendInstanceId.value,
                             )
-                            business.registerAccountAccessDomains(auth, tokenStore, environmentConnectStore, config, trustedProxies, membership, invitations) { id ->
+                            business.registerAccountAccessDomains(auth, tokenStore, environmentConnectStore, config, trustedProxies, membership, invitations, emailVerification, admission) { id ->
                                 businessSubscriptions.revokeDevice(id)
                                 backgroundScope.launch(CoroutineName("device-token-revocation-close")) {
                                     activeHub.channel.disconnectRevokedToken(id)
@@ -788,8 +839,8 @@ internal class CloudBackendAssembly(
                                     activeHub.channel.runAgentWebSocketSession(
                                         session = KtorEnvironmentFrameSession(this),
                                         tokenContext = agentPrincipal.tokenContext,
-                                        envOwner = agentPrincipal.owner,
                                         expectedProtocolVersion = protocolVersion,
+                                        refreshStdioForHandshake = configurations::refreshStdioForHandshake,
                                     )
                                 }
                                 get {
@@ -810,7 +861,10 @@ internal class CloudBackendAssembly(
                     // In all mode the mounted workspace still needs the live channel until turns finish.
                     if (!role.runsWorker) activeHub.channel.closeAdmission()
                     businessSubscriptions.stop()
-                    cliDrain.drain()
+                    coroutineScope {
+                        launch { cliDrain.drain() }
+                        smtpDelivery?.let { delivery -> launch { delivery.drain() } }
+                    }
                 }
                 closeApi = {
                     closeBackendResources(null,
@@ -907,6 +961,14 @@ internal class CloudBackendAssembly(
         return watchdog
     }
 }
+
+private class CloudPreparedSessionTitleTarget(
+    val target: SessionTitleTarget,
+) : PreparedSessionTitleTarget(
+    config = target.config,
+    catalogIdentity = target.catalogIdentity,
+    rowSource = target.rowSource,
+)
 
 private inline fun submitNotification(channel: String, fact: TurnFact, submit: () -> Unit) {
     try {

@@ -3,10 +3,7 @@ package io.github.stream29.kodex.rpc.models
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentcontext.contract.AgentContextCustomSource
 import io.github.stream29.kodex.agentcontext.contract.AgentContextSourceSettings
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
-import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
 import io.github.stream29.kodex.cli.settings.NewLineKey
-import io.github.stream29.kodex.cli.settings.SessionTitleSettings
 import io.github.stream29.kodex.mcp.contract.McpOAuthClient
 import io.github.stream29.kodex.mcp.contract.McpOAuthConfiguration
 import io.github.stream29.kodex.mcp.contract.McpSecret
@@ -29,8 +26,6 @@ val settingsModelsTest by testSuite {
         frontendErrorHooks: List<NotificationHook> = emptyList(),
     ) = BackendSettings(
         contextSources = AgentContextSourceSettings(),
-        newSession = KodexNewSessionSettings(),
-        sessionTitle = SessionTitleSettings(),
         mcpServers = emptyMap(),
         hooks = hooks,
         newLineKey = newLineKey,
@@ -54,11 +49,7 @@ val settingsModelsTest by testSuite {
             contextSources = AgentContextSourceSettings(
                 customSources = listOf(AgentContextCustomSource("/test/context")),
             ),
-            newSession = KodexNewSessionSettings(
-                defaultEnvironmentId = "env-remote",
-                providerConfig = AgentProviderConfig.Acp("client-1"),
-            ),
-            sessionTitle = SessionTitleSettings(),
+            defaultEnvironmentId = "env-remote",
             mcpServers = mapOf(
                 "test-http" to McpServerConfiguration.StreamableHttp(
                     url = "https://example.invalid/mcp",
@@ -89,8 +80,7 @@ val settingsModelsTest by testSuite {
             setOf(
                 "toolRouting",
                 "contextSources",
-                "newSession",
-                "sessionTitle",
+                "defaultEnvironmentId",
                 "mcpServers",
                 "hooks",
                 "newLineKey",

@@ -316,6 +316,7 @@ public interface ProviderStore {
     public suspend fun labelTaken(caller: UserContext, label: String): Boolean
     public suspend fun isCurrent(caller: UserContext, record: StoredProvider): Boolean
     public suspend fun requireWritableProvider(caller: UserContext, record: StoredProvider)
+    public suspend fun isWritableChatGptOAuthProvider(caller: UserContext, owner: ResourceOwner, id: String): Boolean
 
     public suspend fun createOAuth(
         caller: UserContext,

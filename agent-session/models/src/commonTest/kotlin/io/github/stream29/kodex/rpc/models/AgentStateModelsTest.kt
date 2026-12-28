@@ -1,6 +1,6 @@
 package io.github.stream29.kodex.rpc.models
 
-import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
+import io.github.stream29.kodex.tool.spawnterminal.ScriptRunRef
 
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingInvalidToolCall
@@ -32,7 +32,7 @@ val agentStateModelsTest by testSuite {
                     PendingSpawnTerminalAwait(
                         callId = "call-2",
                         arguments = SpawnTerminalArguments(cmd = "echo done", name = "fixture", timeout = 5),
-                        terminalId = EnvironmentTerminalRef("AAAAAAAAAAAAAAAAAAAAAA"),
+                        terminalId = ScriptRunRef("AAAAAAAAAAAAAAAAAAAAAA"),
                         startedAt = Instant.parse("2026-12-11T00:00:00Z"),
                         timeoutAt = Instant.parse("2026-12-11T00:00:05Z"),
                     ),

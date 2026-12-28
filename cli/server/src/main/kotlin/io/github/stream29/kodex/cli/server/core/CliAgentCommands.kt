@@ -9,11 +9,11 @@ import io.github.stream29.kodex.agentsession.contract.AgentCatalogQuery
 import io.github.stream29.kodex.agentsession.toAgentStateValue
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
-import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentturn.contract.StopResult
-import io.github.stream29.kodex.app.settings.contract.chooseGemini
-import io.github.stream29.kodex.app.settings.contract.chooseResponses
+import io.github.stream29.kodex.app.settings.contract.ProviderCapability
+import io.github.stream29.kodex.app.settings.contract.accepts
 import io.github.stream29.kodex.app.settings.contract.exactCatalogRow
+import io.github.stream29.kodex.app.settings.contract.resolveLegacyResponses
 import io.github.stream29.kodex.cli.usage.contract.CliCommandId
 import io.github.stream29.kodex.cli.server.contract.ParsedStaticArgs
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
@@ -25,6 +25,7 @@ import io.github.stream29.kodex.rpc.models.AgentControlStopRequest
 import io.github.stream29.kodex.rpc.models.AgentStateValue
 import io.github.stream29.kodex.rpc.models.SubagentSpawnRequest
 import io.github.stream29.kodex.rpc.models.SubagentSpawnResult
+import io.github.stream29.kodex.rpc.models.SwitchResultStatus
 import io.ktor.http.HttpStatusCode
 import kotlin.uuid.Uuid
 import kotlinx.serialization.builtins.ListSerializer
@@ -108,7 +109,6 @@ internal fun CliHandlers.registerAgentCommands(backend: CliCoreBackend) {
             val page = backend.readAgentCommits(
                 target, parsed.types, from = parsed.from, to = parsed.to,
                 first = parsed.first, last = parsed.last,
-                expectedEpoch = parsed.expectedEpoch?.let(::RevertClock),
             )
             buildJsonObject {
                 put("agent_id", target.value)
@@ -176,55 +176,80 @@ internal fun CliHandlers.registerAgentCommands(backend: CliCoreBackend) {
 
     command(CliCommandId.AgentConfigGet) { args ->
         val target = agentOrDefaultTarget(args)
-        val settings = backend.readAgentSnapshot(target).settings
-        val cwd = displayAgentCwd(backend.getEnvironmentsForCwdDisplay(), settings.cwd)
-        cliJson(JsonObject.serializer(), buildJsonObject {
-            put("agent_id", target.value)
-            put("cwd", cwd)
-            put("runner_kind", settings.runner.wireKind)
-            when (val runner = settings.runner) {
-                is AgentRunnerSettings.Responses -> put("responses", buildJsonObject {
-                    val config = runner.providerConfig
-                    put("provider_id", config.providerId)
-                    put("model", CliJson.encodeToJsonElement(OpenAiModelId.serializer(), config.model))
-                    put("reasoning_effort", CliJson.encodeToJsonElement(ReasoningEffortSerializer, config.reasoningEffort))
-                    put("service_tier", config.serviceTier.requestValue)
-                })
-                is AgentRunnerSettings.Gemini -> put("gemini", buildJsonObject {
-                    val config = runner.providerConfig
-                    put("provider_id", config.providerId)
-                    put("model", CliJson.encodeToJsonElement(OpenAiModelId.serializer(), config.model))
-                    put("reasoning_effort", config.reasoningEffort?.wireName)
-                })
-                is AgentRunnerSettings.Acp -> put("acp", buildJsonObject {
-                    put("client_config_id", runner.providerConfig.clientConfigId)
-                    put("config_overrides", buildJsonObject {
-                        runner.providerConfig.configOverrides.forEach { (key, value) -> put(key, value) }
-                    })
-                    runner.frozenDefaultModel?.let { put("frozen_default_model", it) }
-                    if (runner.lastKnownConfigOptions.isNotEmpty()) {
-                        put("config_options", CliJson.encodeToJsonElement(ListSerializer(AcpConfigOption.serializer()), runner.lastKnownConfigOptions))
+        executeSessionAgentEnvelope(agentId = target, initialPhase = "config_get") {
+            args.option("--command-id")?.let { commandId ->
+                if (commandId.isBlank() || '\u0000' in commandId) {
+                    cliUsage("--command-id must not be blank or contain NUL.")
+                }
+                val result = backend.readAgentSwitchResult(target, commandId)
+                return@executeSessionAgentEnvelope buildJsonObject {
+                    put("agent_id", target.value)
+                    put("command_id", result.commandId)
+                    put("revert_clock", result.revertClock.value)
+                    put("status", CliJson.encodeToJsonElement(SwitchResultStatus.serializer(), result.status))
+                    put("compacted", result.compacted)
+                    put("blocked", result.blocked)
+                    when (result.status) {
+                        SwitchResultStatus.Applied,
+                        SwitchResultStatus.Unchanged,
+                        -> {
+                            result.settingsIndex?.let { put("settings_index", it) }
+                            result.settings?.let { putAgentConfigFields(backend, it) }
+                        }
+                        SwitchResultStatus.Rejected -> {
+                            result.rejectionCode
+                                ?.takeIf { it.isNotBlank() && '\u0000' !in it }
+                                ?.let { put("rejection_code", it) }
+                        }
+                        SwitchResultStatus.Unknown -> Unit
                     }
-                })
+                }
             }
-        })
+            val settings = backend.readAgentSnapshot(target).settings
+            buildJsonObject {
+                put("agent_id", target.value)
+                putAgentConfigFields(backend, settings)
+            }
+        }
     }
     command(CliCommandId.AgentConfigSet) { args ->
         val target = agentOrDefaultTarget(args)
-        val parsed = parseSpawnArguments(args)
-        val overrides = buildMap<String, String?> {
-            for ((key, value) in parsed.acpConfigOverrides) put(key, value)
-            for (key in args.values("--unset-acp-config")) {
-                if (key.isBlank()) cliUsage("ACP config option ID must not be blank.")
-                if (get(key) != null) cliUsage("Cannot set and unset the same ACP config option.")
-                put(key, null)
-            }
+        val parsedStatic = args.requireParsed<ParsedStaticArgs.ConfigSet>()
+        val parsed = parseSpawnArguments(args, parsedStatic.acpOverrides)
+        if (parsed.cwd == null && !parsed.hasProviderOptions && !parsed.hasAcpOptions) {
+            cliUsage("Provide --cwd or a complete model/ACP configuration.")
         }
-        val change = CliAgentConfigChange(parsed.cwd, parsed.providerId, parsed.model, parsed.reasoningEffort,
-            parsed.serviceTier, parsed.acpClientConfigId, overrides)
-        val resume = args.requireParsed<ParsedStaticArgs.Resume>().value
         executeSessionAgentEnvelope(agentId = target, initialPhase = "preflight", successStatus = HttpStatusCode.Accepted) {
-            val receipt = backend.setAgentConfig(target, Uuid.generateV7().toString(), change, resume)
+            val providerConfig: LlmConfig? = when {
+                parsed.hasAcpOptions -> {
+                    val clientId = parsed.acpClientConfigId
+                        ?: cliUsage("--acp-client is required when specifying --acp-config.")
+                    LlmConfig.Acp(clientId, parsed.acpConfigOverrides)
+                }
+                parsed.hasProviderOptions -> {
+                    val providerId = parsed.providerId ?: cliUsage("--provider is required when specifying model options.")
+                    val model = parsed.model ?: cliUsage("--model is required when specifying --provider.")
+                    val explicitKind = parsed.llmKind
+                    if (explicitKind != null) {
+                        buildStructuredConfigForKind(explicitKind, providerId, model, parsed.reasoningEffort, parsed.serviceTier)
+                    } else {
+                        val entry = backend.getProviderCatalogs().firstOrNull { it.provider.id == providerId }
+                            ?: throw CliOperationRejected(
+                                "invalid_configuration",
+                                "Provider '$providerId' is not visible in your catalog. Specify --llm-kind codex|deepseek|gemini when targeting another user's private provider.",
+                            )
+                        if (ProviderCapability.Llm !in entry.provider.capabilities) {
+                            throw CliOperationRejected(
+                                "provider_unavailable",
+                                "Provider '$providerId' has LLM disabled.",
+                            )
+                        }
+                        buildStructuredConfig(entry.provider.protocol, entry.provider.id, model, parsed.reasoningEffort, parsed.serviceTier)
+                    }
+                }
+                else -> null
+            }
+            val receipt = backend.setAgentConfig(target, Uuid.generateV7().toString(), parsed.cwd, providerConfig, parsedStatic.resume)
             buildJsonObject {
                 put("agent_id", target.value)
                 put("command_id", receipt.commandId)
@@ -296,7 +321,7 @@ internal fun CliHandlers.registerAgentCommands(backend: CliCoreBackend) {
                         snapshot.pendingSnapshotIndex != null &&
                         snapshot.pendingSnapshotIndex > 0L
                     -> AgentControlStopRequest(
-                        epoch = snapshot.revertClock,
+                        revertClock = snapshot.revertClock,
                         pendingSnapshotIndex = snapshot.pendingSnapshotIndex,
                     )
 
@@ -398,7 +423,7 @@ internal fun CliHandlers.registerAgentCommands(backend: CliCoreBackend) {
         val target = args.requiredAgentId()
         val parsed = args.requireParsed<ParsedStaticArgs.AgentRevert>()
         executeSessionAgentEnvelope(agentId = target, initialPhase = "revert", successStatus = HttpStatusCode.Accepted) {
-            val accepted = backend.revertAgent(target, Uuid.generateV7().toString(), RevertClock(parsed.expectedEpoch), parsed.untilExclusive, parsed.resume)
+            val accepted = backend.revertAgent(target, Uuid.generateV7().toString(), parsed.untilExclusive, parsed.resume)
             buildJsonObject {
                 put("agent_id", target.value)
                 put("command_id", accepted.commandId)
@@ -408,60 +433,51 @@ internal fun CliHandlers.registerAgentCommands(backend: CliCoreBackend) {
     }
 }
 
+private val RecordedLlmConfigJsonSerializer =
+    Recorded.serializer(LlmConfig.serializer(), FixedLegacyResponses.serializer())
+
 private suspend fun buildAgentStatus(backend: CliCoreBackend, agentId: AgentId): CliAgentStatusOutput {
     val snapshot = backend.readAgentStatusSnapshot(agentId)
     val settings = snapshot.settings
-    val provider = settings.runner.providerConfig
-    val responses = provider as? AgentProviderConfig.Responses
-    val gemini = provider as? AgentProviderConfig.Gemini
-    val acp = provider as? AgentProviderConfig.Acp
-    val providerId = responses?.providerId ?: gemini?.providerId
-    val model = responses?.model ?: gemini?.model
+    val recorded = settings.runner.providerConfig
+    val (providerId, model, isResponses) = when (recorded) {
+        is Recorded.Current -> when (val config = recorded.value) {
+            is LlmConfig.Codex -> Triple(config.providerId, config.model, true)
+            is LlmConfig.DeepSeek -> Triple(config.providerId, config.model, true)
+            is LlmConfig.Gemini -> Triple(config.providerId, config.model, false)
+            is LlmConfig.Acp -> Triple(null, null, false)
+        }
+        is Recorded.Legacy -> Triple(recorded.value.providerId, recorded.value.model, true)
+    }
     val contextWindow = if (providerId != null && model != null) {
         val entry = backend.getProviderCatalogs().firstOrNull { it.provider.id == providerId }
-        val modelInfo = when {
-            entry == null -> null
-            responses != null -> {
-                val eligible = entry.chooseResponses(
-                    model = responses.model,
-                    reasoningEffort = responses.reasoningEffort,
-                    serviceTier = responses.serviceTier,
-                ) != null
-                if (eligible) entry.exactCatalogRow(model, applyOverrides = true)?.model else null
+        val modelInfo = entry?.takeIf {
+            when (recorded) {
+                is Recorded.Current -> it.accepts(recorded.value)
+                is Recorded.Legacy -> it.resolveLegacyResponses(recorded.value) != null
             }
-            gemini != null -> {
-                if (entry.chooseGemini(model, gemini.reasoningEffort) != null) {
-                    entry.exactCatalogRow(model, applyOverrides = true)?.model
-                } else null
-            }
-            else -> null
-        }
+        }?.exactCatalogRow(model, applyOverrides = true)?.model
         val effective = modelInfo?.effectiveContextWindow()?.takeIf { it > 0L }
+        val threshold = modelInfo?.compactionThreshold()
         val used = snapshot.tokenMeta?.totalTokens
+        val remaining = if (threshold != null && used != null) {
+            if (used >= threshold) 0L else threshold - used
+        } else null
         when {
-            effective != null -> {
-                val remaining = used?.let {
-                    modelInfo.contextWindowTokenStatus(it, settings.autoCompactionTokenLimit).tokensUntilCompaction
-                }
-                val percent = remaining?.let {
+            effective != null -> CliContextWindowSummary(
+                effectiveWindowTokens = effective,
+                usedTokens = used,
+                remainingTokens = remaining,
+                remainingPercent = remaining?.let {
                     (it.toBigInteger() * 100.toBigInteger() / effective.toBigInteger()).toInt().coerceIn(0, 100)
-                }
-                CliContextWindowSummary(
-                    effectiveWindowTokens = effective,
-                    usedTokens = used,
-                    remainingTokens = remaining,
-                    remainingPercent = percent,
-                )
-            }
-            responses != null && used != null -> {
-                val remaining = modelInfo?.contextWindowTokenStatus(used, settings.autoCompactionTokenLimit)?.tokensUntilCompaction
-                CliContextWindowSummary(
-                    effectiveWindowTokens = null,
-                    usedTokens = used,
-                    remainingTokens = remaining,
-                    remainingPercent = null,
-                )
-            }
+                },
+            )
+            isResponses && used != null -> CliContextWindowSummary(
+                effectiveWindowTokens = null,
+                usedTokens = used,
+                remainingTokens = remaining,
+                remainingPercent = null,
+            )
             else -> null
         }
     } else null
@@ -471,11 +487,7 @@ private suspend fun buildAgentStatus(backend: CliCoreBackend, agentId: AgentId):
         name = settings.name,
         cwd = displayAgentCwd(backend.getEnvironmentsForCwdDisplay(), settings.cwd),
         runnerKind = settings.runner.wireKind,
-        providerId = providerId,
-        clientConfigId = acp?.clientConfigId,
-        model = model,
-        reasoningEffort = responses?.reasoningEffort ?: gemini?.reasoningEffort,
-        serviceTier = responses?.serviceTier,
+        llmConfig = recorded,
         state = snapshot.state,
         turnClock = snapshot.turnClock,
         currentStopEventId = snapshot.currentStopEventId,
@@ -488,6 +500,20 @@ private suspend fun buildAgentStatus(backend: CliCoreBackend, agentId: AgentId):
         now = backend.clock.now().toString(),
         contextWindow = contextWindow,
     )
+}
+
+private suspend fun JsonObjectBuilder.putAgentConfigFields(backend: CliCoreBackend, settings: KodexAgentSettings) {
+    val cwd = displayAgentCwd(backend.getEnvironmentsForCwdDisplay(), settings.cwd)
+    val runner = settings.runner
+    put("cwd", cwd)
+    put("runner_kind", runner.wireKind)
+    put("llm_config", CliJson.encodeToJsonElement(RecordedLlmConfigJsonSerializer, runner.providerConfig))
+    if (runner is AgentRunnerSettings.Acp) {
+        runner.frozenDefaultModel?.let { put("frozen_default_model", it) }
+        if (runner.lastKnownConfigOptions.isNotEmpty()) {
+            put("config_options", CliJson.encodeToJsonElement(ListSerializer(AcpConfigOption.serializer()), runner.lastKnownConfigOptions))
+        }
+    }
 }
 
 private fun displayAgentCwd(environments: List<EnvironmentDescriptor>, cwd: AgentCwd): String =

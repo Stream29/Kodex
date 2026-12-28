@@ -1,6 +1,6 @@
 package io.github.stream29.kodex.rpc.contract.http
 
-import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
+import io.github.stream29.kodex.tool.spawnterminal.ScriptRunRef
 
 import io.github.stream29.kodex.acp.contract.AcpAccountUsageState
 import io.github.stream29.kodex.acp.contract.AcpClientConfig
@@ -50,6 +50,9 @@ public interface GlobalBusiness {
     public suspend fun listPasskeys(): List<AccessPasskey>
     public suspend fun deletePasskey(id: String): Boolean
     public suspend fun changeAccessPassword(request: ChangeAccessPassword): AccessPasswordChangeResult
+    public suspend fun accountEmail(): AccountEmailStatus
+    public suspend fun sendAccountEmailCode(request: AccountEmailCodeRequest): EmailCodeResult
+    public suspend fun confirmAccountEmail(request: ConfirmEmailRequest): EmailConfirmation
     public suspend fun logoutAllBrowserSessions()
     public suspend fun updateProfile(request: UpdateProfileRequest)
     public suspend fun getTenant(): TenantInfo
@@ -167,7 +170,7 @@ public interface GlobalBusiness {
         message: String? = null,
         enabled: Boolean? = null,
     ): ScheduleRecord
-    public suspend fun forkAgentHistory(agentId: AgentId, untilExclusive: Long, expectedCacheNonce: Long): AgentId
+    public suspend fun forkAgentHistory(agentId: AgentId, untilExclusive: Long, expectedRevertClock: Long): AgentId
     public suspend fun deleteSession(rootAgentId: AgentId): Boolean
     public suspend fun archiveSession(rootAgentId: AgentId): SessionArchiveReceipt
     public suspend fun unarchiveSession(rootAgentId: AgentId): SessionArchiveReceipt
@@ -180,8 +183,8 @@ public interface GlobalBusiness {
      * On a transient transport interruption, reopen at the last applied slice's `nextOffset`.
      */
     public fun followEnvironmentTerminalOutput(
-        ref: EnvironmentTerminalRef,
+        ref: ScriptRunRef,
         offset: ULong = 0uL,
     ): Flow<EnvironmentTerminalOutputFrame>
-    public suspend fun killEnvironmentTerminal(ref: EnvironmentTerminalRef)
+    public suspend fun killEnvironmentTerminal(ref: ScriptRunRef)
 }

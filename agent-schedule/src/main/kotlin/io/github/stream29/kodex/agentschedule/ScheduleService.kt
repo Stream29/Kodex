@@ -266,7 +266,7 @@ internal inline fun scheduleFire(
     val source = "schedule:${row.scheduleId}:fire:${nextSequence()}"
     val command = TurnControl.Steer(
         commandId = source,
-        targetEpoch = root.revertClock,
+        targetRevertClock = root.revertClock,
         events = listOf(StableScheduleEvent(row.scheduleId, row.description, row.message)),
         sourceEventId = source,
         ownerAgentId = root.rootAgentId,

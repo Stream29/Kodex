@@ -41,7 +41,7 @@ public data class AskUserAnswer(
     public val answeredAt: Instant,
     @OptIn(ExperimentalSerializationApi::class)
     @EncodeDefault(EncodeDefault.Mode.NEVER)
-    @SerialName("resolved_epoch")
+    @SerialName("resolved_revert_clock")
     public val resolvedRevertClock: RevertClock? = null,
 )
 
@@ -61,7 +61,7 @@ public sealed interface AskUserSource {
 /**
  * One agent-local `ask_user` interaction stored on the `ask_user` snapshot timeline in `agent_commits`.
  *
- * Fork copies only answered entries and strips `source` and `answer.resolved_epoch` (pending entries
+ * Fork copies only answered entries and strips `source` and `answer.resolved_revert_clock` (pending entries
  * are omitted and the source branch's answer event identity is not inherited).
  *
  * Leaving an active ACP continuation via `switch_llm` without reuse preserves pending

@@ -2,7 +2,11 @@ package io.github.stream29.kodex.acp.backend
 
 import io.github.stream29.kodex.acp.contract.AcpClientConfig
 import io.github.stream29.kodex.acp.contract.AcpConfigOption
+import io.github.stream29.kodex.acp.contract.AcpConfigOptionCandidate
 import io.github.stream29.kodex.acp.contract.AcpEnvironmentSummary
+import io.github.stream29.kodex.acp.contract.filterVisibleAcpOptions
+import io.github.stream29.kodex.acp.contract.projectAcpCandidateOptions
+import io.github.stream29.kodex.acp.contract.toReadOnlyCandidateView
 import io.github.stream29.kodex.agentruntime.contract.RecoverableTurnInterruptionException
 import io.github.stream29.kodex.env.protocol.AcpLocalProbeOutcome
 import io.github.stream29.kodex.env.protocol.CwdEnvironmentMatch
@@ -48,9 +52,7 @@ internal fun ResourceOwner.canBindEnvironment(environment: ResourceOwner): Boole
 internal fun AcpClientConfig.forCaller(caller: UserContext): AcpClientConfig? {
     val resource = owner ?: return null
     if (resource == ResourceOwner.Platform || !resource.isVisibleTo(caller)) return null
-    return if (resource.canWriteBy(caller)) this else copy(
-        readOnly = true, command = "", args = emptyList(), defaults = emptyMap(), cachedConfigOptions = emptyList(),
-    )
+    return if (resource.canWriteBy(caller)) this else toReadOnlyCandidateView()
 }
 
 /** Live environment lookup and credential-free probe gateway. */
@@ -245,4 +247,70 @@ public fun filterVisibleAcpConfigOptions(
     options: List<AcpConfigOption>,
     isAgy: Boolean,
 ): List<AcpConfigOption> =
-    if (isAgy) options.filterNot { it.id == "mode" } else options
+    filterVisibleAcpOptions(options, isAgy)
+
+/**
+ * Validates requested resource [defaults] against the locked [existing] profile and [nextLaunchKey].
+ *
+ * - New profiles (`existing == null`) only accept empty [defaults] until options are probed.
+ * - Removed keys (`existing.defaults.keys - defaults.keys`) are always allowed.
+ * - When the launch key changes, added or changed entries are rejected instead of borrowing the old
+ *   cache, and unchanged entries disabled by the new command (e.g. `mode` on `agy`) must be removed.
+ * - When the launch key is unchanged, added or changed entries must match a visible selectable option
+ *   and choice in [existing.cachedConfigOptions] after `agy` filtering. Untouched legacy entries stay
+ *   allowed so operators can inspect and remove them individually.
+ */
+public fun validateAcpClientDefaults(
+    existing: AcpClientConfig?,
+    nextLaunchKey: AcpLaunchKey,
+    defaults: Map<String, String>,
+) {
+    if (existing == null) {
+        require(defaults.isEmpty()) {
+            "Cannot set ACP client defaults before probing options; create the client with empty defaults and probe first."
+        }
+        return
+    }
+    val launchKeyChanged = existing.launchKey() != nextLaunchKey
+    val isNextAgy = isAgyCommand(nextLaunchKey.command)
+    val allowedOptionsById = if (launchKeyChanged) {
+        emptyMap()
+    } else {
+        buildMap<String, AcpConfigOptionCandidate> {
+            for (option in projectAcpCandidateOptions(existing.cachedConfigOptions, isNextAgy)) {
+                if (option.id !in this) put(option.id, option)
+            }
+        }
+    }
+    for ((key, value) in defaults) {
+        val isUnchanged = existing.defaults.containsKey(key) && existing.defaults[key] == value
+        if (isUnchanged) {
+            if (launchKeyChanged && isNextAgy && key == "mode") {
+                throw IllegalArgumentException(
+                    "Default option '$key' is disabled for agy clients; remove it before saving the new command.",
+                )
+            }
+            continue
+        }
+        require(key.isNotBlank()) { "ACP default option key must not be blank." }
+        require('\u0000' !in key && '\u0000' !in value) { "ACP default option '$key' must not contain NUL." }
+        if (launchKeyChanged) {
+            throw IllegalArgumentException(
+                "Cannot add or change ACP default '$key' while changing launch settings; save the new launch settings and probe options first.",
+            )
+        }
+        if (isNextAgy && key == "mode") {
+            throw IllegalArgumentException("ACP default option 'mode' is disabled for agy clients.")
+        }
+        val option = allowedOptionsById[key] ?: throw IllegalArgumentException(
+            if (allowedOptionsById.isEmpty()) {
+                "No cached selectable options are available for this ACP client; probe options before setting default '$key'."
+            } else {
+                "ACP default option '$key' is not in the client's cached selectable options."
+            },
+        )
+        require(option.options.any { it.value == value }) {
+            "Value '$value' for ACP default option '$key' is not in the client's cached choices."
+        }
+    }
+}

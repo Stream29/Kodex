@@ -2,7 +2,7 @@ package io.github.stream29.kodex.rpc.models
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmConfig
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import kotlinx.serialization.Serializable
 
@@ -14,7 +14,7 @@ public data class SessionSpawnSource(public val agentId: AgentId, public val inv
 @Serializable
 public data class SessionSpawnRequest(
     public val cwd: AgentCwd? = null,
-    public val providerConfig: AgentProviderSelection? = null,
+    public val providerConfig: LlmConfig? = null,
     public val source: SessionSpawnSource? = null,
     public val name: String? = null,
 )

@@ -16,6 +16,8 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
+import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.DraftProviderConflict
+import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.DraftProviderSelection
 import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.NewSessionViewModel
 import io.github.stream29.kodex.app.ui.browser.browserMonospaceFontFamily
 import io.github.stream29.kodex.app.web.renderer.ui.deepActiveElement
@@ -59,18 +61,45 @@ internal fun ComposeNewSessionScreen(
         ) {
             Text("Start a new session", style = MaterialTheme.typography.headlineMedium)
             val online = environments.hasOnlineEnvironment()
+            val draftSettings by viewModel.settings.collectAsState()
             val block by viewModel.submissionBlock.collectAsState()
+            val mismatch = (draftSettings.providerSelection as? DraftProviderSelection.Unavailable)?.conflict
+                as? DraftProviderConflict.AcpEnvironmentMismatch
             if (!online) {
                 Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    val cwd = viewModel.settings.collectAsState().value.cwd
+                    val cwd = draftSettings.cwd
                     if (cwd != null) {
-                        val name = environments.firstOrNull { it.environmentId.value == cwd.environmentId }?.displayName
+                        val name = environments.firstOrNull { it.environmentId.value == cwd.environmentId }
+                            ?.displayName?.takeIf(String::isNotBlank)
                         Text("Selected workspace: ${formatEnvironmentDirectory(name ?: UnknownEnvironmentLabel, cwd.path)}")
                     }
                     ComposeDaemonOnboarding(viewModel.daemonRegistrationCommand)
                 }
             } else {
-                block?.let { Text(it, color = MaterialTheme.colorScheme.onSurfaceVariant) }
+                block?.let { message ->
+                    if (mismatch != null) {
+                        Column(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            Text(message, color = MaterialTheme.colorScheme.error)
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                CompactTextButton(onClick = onBrowseWorkingDirectory) {
+                                    Text("Change workspace")
+                                }
+                                CompactTextButton(onClick = onOpenSettings) {
+                                    Text("Open settings")
+                                }
+                            }
+                        }
+                    } else {
+                        Text(message, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
             }
             val submitting by viewModel.submitting.collectAsState()
             val composer = viewModel.composer

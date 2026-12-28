@@ -167,6 +167,9 @@ public interface OpenAiResponsesTurnSession : AutoCloseable {
      * `turnState` and `requestId`, not the original handshake headers.
      * A `response.metadata` turn-state update or a WebSocket `error` frame's
      * `retry-after` publishes another complete snapshot.
+     *
+     * @param serviceTier Special Codex routing; `null` omits `service_tier`
+     * on both WebSocket and HTTP. DeepSeek requires `null`.
      */
     public suspend fun createResponse(
         model: OpenAiModelId,
@@ -179,7 +182,7 @@ public interface OpenAiResponsesTurnSession : AutoCloseable {
         parallelToolCalls: Boolean = false,
         reasoning: Reasoning = Reasoning(),
         include: Set<ResponseInclude> = emptySet(),
-        serviceTier: ServiceTier = ServiceTier.Default,
+        serviceTier: ServiceTier? = null,
         promptCacheKey: String? = null,
         text: TextControls = TextControls(),
         installationId: String? = null,
@@ -211,8 +214,8 @@ public interface OpenAiResponsesTurnSession : AutoCloseable {
  * propagate instead of becoming a successful payload. Responses operations
  * expose protocol events as a [Flow], not a synthesized response object.
  *
- * Responses operations preserve the explicitly requested service tier rather
- * than substituting another tier or omitting a non-default selection. For
+ * Responses operations omit `service_tier` for standard routing and preserve
+ * explicit special tiers without substitution. For
  * [ServiceTier.Ultrafast] on the Codex backend, ordinary generation and remote
  * compaction send `service_tier="ultrafast"` and
  * `x-codex-routing-hint: model=<request model>;tier=ultrafast`, derived from
@@ -285,8 +288,8 @@ public interface OpenAiClient : AutoCloseable {
      * @param parallelToolCalls Whether parallel tool calls are allowed.
      * @param reasoning Reasoning effort and summary controls.
      * @param include Optional response expansions.
-     * @param serviceTier Requested service tier, preserved for this operation
-     * without a client-side downgrade. It does not prove model/account access
+     * @param serviceTier Special Codex routing; `null` omits `service_tier`.
+     * DeepSeek requires `null`. A request does not prove model/account access
      * or the tier actually reported in a response.
      * @param promptCacheKey Optional prompt-cache affinity key.
      * @param text Text output controls.
@@ -316,7 +319,7 @@ public interface OpenAiClient : AutoCloseable {
         parallelToolCalls: Boolean = false,
         reasoning: Reasoning = Reasoning(),
         include: Set<ResponseInclude> = emptySet(),
-        serviceTier: ServiceTier = ServiceTier.Default,
+        serviceTier: ServiceTier? = null,
         promptCacheKey: String? = null,
         text: TextControls = TextControls(),
         installationId: String? = null,

@@ -41,8 +41,8 @@ private class GovernanceOwner(
         override suspend fun load(caller: UserContext) = Unit
 
         override suspend fun save(caller: UserContext, data: Unit, draft: String): GovernanceState<Unit, String> {
-            val name = draft.trim()
-            require('\u0000' !in name)
+            val name = normalizeDisplayName(draft)
+                ?: throw InvalidInput("Display name cannot be blank or contain control characters.")
             source.updateProfile(UpdateProfileRequest(name))
             publishIdentity(caller) { it.copy(displayName = name) }
             return GovernanceState(data = Unit)
@@ -56,7 +56,9 @@ private class GovernanceOwner(
             val self = people.single { it.userId == caller.userId }
             val info = tenant.await()
             check(info.tenantId == caller.tenantId)
-            publishIdentity(caller) { it.copy(tenantName = info.name, displayName = self.displayName, role = self.role) }
+            publishIdentity(caller) {
+                it.copy(tenantName = info.name, username = self.username, displayName = self.displayName, role = self.role)
+            }
             if (!caller.role.canManageTenant || !self.role.canManageTenant) {
                 return@coroutineScope TenantRoster(people, emptyList())
             }
@@ -76,7 +78,9 @@ private class GovernanceOwner(
             val updated = when (draft) {
                 is MemberEdit.Rename -> {
                     val name = draft.name.trim()
-                    require(name.isNotEmpty() && '\u0000' !in name)
+                    if (name.isEmpty() || '\u0000' in name) {
+                        throw InvalidInput("Tenant name cannot be blank or contain NUL characters.")
+                    }
                     source.updateTenantName(UpdateTenantNameRequest(name))
                     publishIdentity(caller) { it.copy(tenantName = name) }
                     data
@@ -254,10 +258,14 @@ private class GovernanceOwner(
     }
 }
 
+private class InvalidInput(override val message: String) : IllegalArgumentException(message)
+
 // A transport or decode error can contain the one-time link or a hook command.
 private fun Exception.governanceError(write: Boolean): String {
+    if (this is InvalidInput) return message
     val reported = (this as? BusinessCallException)?.reportedError
     return when (reported?.code) {
+        BusinessErrorCode.INVALID_REQUEST -> "Invalid input. Check the entered value and try again."
         BusinessErrorCode.LAST_OWNER_PROTECTED -> "The tenant owner cannot be modified or removed here. Transfer ownership first."
         BusinessErrorCode.FORBIDDEN -> "Permission denied. Refresh to check your role."
         BusinessErrorCode.RESOURCE_NAME_CONFLICT -> "A hook with this name already exists."

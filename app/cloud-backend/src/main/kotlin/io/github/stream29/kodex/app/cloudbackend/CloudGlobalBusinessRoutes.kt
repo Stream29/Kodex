@@ -17,6 +17,8 @@ import io.github.stream29.kodex.app.backend.persistence.PostgresUnifiedSettingsS
 import io.github.stream29.kodex.app.backend.persistence.PostgresUserNotificationHookStore
 import io.github.stream29.kodex.app.sessioncatalog.contract.CatalogInvalidation
 import io.github.stream29.kodex.auth.AuthService
+import io.github.stream29.kodex.auth.BusinessCredentialKey
+import io.github.stream29.kodex.auth.EmailVerificationService
 import io.github.stream29.kodex.auth.TenantInvitationService
 import io.github.stream29.kodex.auth.TenantMembershipService
 import io.github.stream29.kodex.backend.http.BusinessEffect
@@ -52,7 +54,9 @@ import io.github.stream29.kodex.rpc.contract.http.ResourceRef
 import io.github.stream29.kodex.rpc.models.AccessDeviceRole
 import io.github.stream29.kodex.rpc.models.AccessDeviceToken
 import io.github.stream29.kodex.rpc.models.AccessPasskey
+import io.github.stream29.kodex.rpc.models.AccessPasswordChangeResult
 import io.github.stream29.kodex.rpc.models.IssuedAccessDeviceToken
+import io.github.stream29.kodex.rpc.models.normalizeDisplayName
 import io.github.stream29.kodex.shell.ShellCatalogService
 import io.github.stream29.kodex.utils.rpcexception.AgentNotActive
 import io.github.stream29.kodex.utils.rpcexception.AgentNotFound
@@ -150,7 +154,7 @@ internal fun CloudBusinessRoutes.registerGlobalDomains(
         globalOutcome { admission.run { schedules.update(b.scheduleId, b.trigger, b.description, b.message, b.enabled) } }
     }
 
-    unary(G.forkAgentHistory) { p, b -> globalOutcome { sessions.forkAgentHistory(p.agentId, b.untilExclusive, b.expectedCacheNonce) } }
+    unary(G.forkAgentHistory) { p, b -> globalOutcome { sessions.forkAgentHistory(p.agentId, b.untilExclusive, b.expectedRevertClock) } }
     unary(G.deleteSession) { p, _ -> globalOutcome { sessions.deleteSession(p.rootAgentId) } }
     unary(G.archiveSession) { p, _ -> globalOutcome { sessions.archiveSession(p.rootAgentId) } }
     unary(G.unarchiveSession) { p, _ -> globalOutcome { sessions.unarchiveSession(p.rootAgentId) } }
@@ -164,6 +168,8 @@ internal fun CloudBusinessRoutes.registerAccountAccessDomains(
     proxies: TrustedProxyAllowlist,
     membership: TenantMembershipService,
     invitations: TenantInvitationService,
+    emailVerification: EmailVerificationService,
+    admission: CloudAdmission,
     onTokenRevoked: (String) -> Unit,
 ) {
     val io = tokenStore.ioDispatcher
@@ -173,7 +179,7 @@ internal fun CloudBusinessRoutes.registerAccountAccessDomains(
         ownerOnly: Boolean = false,
         handle: suspend CloudBusinessCall.(B) -> R,
     ) {
-        unary(spec) { _, body ->
+        unary(spec, operatorOnly = true) { _, body ->
             requireProjectionOperator()
             if (ownerOnly && identity.user.role != TenantRole.Owner) rejectBusiness(BusinessErrorCode.FORBIDDEN)
             if (managerOnly && !identity.user.role.canManageTenant) rejectBusiness(BusinessErrorCode.FORBIDDEN)
@@ -181,8 +187,8 @@ internal fun CloudBusinessRoutes.registerAccountAccessDomains(
         }
     }
     account(G.updateProfile) {
-        if ('\u0000' in it.displayName) rejectBusiness(BusinessErrorCode.INVALID_REQUEST)
-        membership.updateProfile(identity.user, it.displayName)
+        val displayName = normalizeDisplayName(it.displayName) ?: rejectBusiness(BusinessErrorCode.INVALID_REQUEST)
+        membership.updateProfile(identity.user, displayName)
     }
     account(G.getTenant) { membership.membership(identity.user).tenant }
     account(G.updateTenantName, managerOnly = true) {
@@ -231,15 +237,41 @@ internal fun CloudBusinessRoutes.registerAccountAccessDomains(
     } }
     account(G.deletePasskey) { request -> withContext(io) { auth.deletePasskey(identity.user, request.id) } }
     account(G.changeAccessPassword) { request ->
+        val browser = if (identity.caller == BusinessCaller.OperatorCookie) {
+            identity.credential?.key as? BusinessCredentialKey.Browser
+                ?: rejectBusiness(BusinessErrorCode.UNAUTHENTICATED)
+        } else {
+            null
+        }
         val rateLimitIp = clientIpRateLimitKey(requestCall, proxies)
         val current = request.currentPassword.toCharArray()
         val replacement = request.newPassword.toCharArray()
         try {
-            withContext(io) { auth.changePassword(identity.user, rateLimitIp, current, replacement) }
+            withContext(io) {
+                auth.changePassword(identity.user, rateLimitIp, current, replacement, browser = browser)
+            }.also { result ->
+                if (browser != null && result == AccessPasswordChangeResult.Changed) {
+                    recordSelfRevokedPasswordChange(browser)
+                }
+            }
         } finally {
             current.fill('\u0000')
             replacement.fill('\u0000')
         }
+    }
+    account(G.accountEmail) {
+        val caller = identity.user
+        admission.read { withContext(io) { emailVerification.accountEmail(caller) } }
+    }
+    account(G.sendAccountEmailCode) { request ->
+        val caller = identity.user
+        val rateLimitIp = clientIpRateLimitKey(requestCall, proxies)
+        admission.run { withContext(io) { emailVerification.sendAccountEmailCode(caller, rateLimitIp, request) } }
+    }
+    account(G.confirmAccountEmail) { request ->
+        val caller = identity.user
+        val rateLimitIp = clientIpRateLimitKey(requestCall, proxies)
+        admission.run { withContext(io) { emailVerification.confirmAccountEmail(caller, rateLimitIp, request) } }
     }
 
     account(G.logoutAllBrowserSessions) { withContext(io) { auth.logoutAllBrowserSessions(identity.user) } }
@@ -375,8 +407,13 @@ internal suspend fun executeResourceScopeTransfer(
                 ?: rejectBusiness(BusinessErrorCode.INVALID_REQUEST, "MCP server name must not be blank.")
             mcpStore.transferScope(caller, name, targetScope)
         }
+        is ResourceRef.McpServerById -> {
+            val id = resource.serverId.takeIf(String::isNotBlank)
+                ?: rejectBusiness(BusinessErrorCode.INVALID_REQUEST, "MCP server ID must not be blank.")
+            mcpStore.transferScopeById(caller, id, targetScope)
+        }
         is ResourceRef.AcpClient -> {
-            val id = resource.clientId.trim().takeIf(String::isNotEmpty)
+            val id = resource.clientId.takeIf(String::isNotBlank)
                 ?: rejectBusiness(BusinessErrorCode.INVALID_REQUEST, "ACP client ID must not be blank.")
             when (val result = acp.transferClientConfigScope(caller, id, targetScope)) {
                 is AcpClientScopeTransferResult.Transferred -> result.owner

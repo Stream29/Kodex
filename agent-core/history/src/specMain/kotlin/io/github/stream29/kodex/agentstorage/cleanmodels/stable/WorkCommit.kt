@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.agentstorage.cleanmodels.stable
 
+import io.github.stream29.kodex.tool.spawnterminal.publicScriptEventId
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonElement
@@ -30,7 +31,9 @@ public object Work {
             override val notice: String
                 get() = buildString {
                     append("Event wait timed out")
-                    if (eventIds.isNotEmpty()) append(" for ").append(eventIds.joinToString())
+                    if (eventIds.isNotEmpty()) {
+                        append(" for ").append(eventIds.joinToString(transform = ::publicScriptEventId))
+                    }
                     message?.takeIf { it.isNotBlank() }?.let { append(": ").append(it) }
                 }
         }

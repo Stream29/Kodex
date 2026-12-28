@@ -1,7 +1,9 @@
 // Resolve all public paths against this packaged asset, not against query parameters or <base>.
 const base = new URL("./", import.meta.url);
 let invitationToken = null;
+let invitationRecoveryEntry = false;
 if (location.pathname === new URL("invite", base).pathname) {
+    invitationRecoveryEntry = new URLSearchParams(location.search).get("kodex-recover") === "1";
     invitationToken = /^#token=([A-Za-z0-9_-]{1,512})$/.exec(location.hash)?.[1] ?? "";
     history.replaceState(history.state, "", base.pathname);
 }
@@ -200,16 +202,196 @@ let lastIssuedGeneration = 0;
 let pendingHandoff = null;
 let activeIdentity = null;
 
+const canonicalUuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const usernamePattern = /^[a-z0-9][a-z0-9._-]{0,63}$/;
+const emailLocalPartPattern = /^[a-z0-9_+%-]+(?:\.[a-z0-9_+%-]+)*$/;
+const emailDomainLabelPattern = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+// Exact character table from scripts/maintenance/v21-to-v22.sql:77-78 and LoginIdentity.kt.
+const displayNameWhitespaceSet = new Set(
+    "\u0009\u000A\u000B\u000C\u000D\u001C\u001D\u001E\u001F\u0020\u00A0\u1680" +
+    "\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200A\u2028\u2029\u202F\u205F\u3000",
+);
+const controlCharPattern = /[\u0000-\u001F\u007F-\u009F]/;
+const anonymousSubjectFields = [
+    "token_label",
+    "backend_instance_id",
+    "user_id",
+    "username",
+    "email",
+    "display_name",
+    "tenant_id",
+    "tenant_name",
+    "role",
+];
+const allowedBusinessEffects = new Set(["not_applied", "accepted", "partial", "unknown"]);
+const allowedEmailDeliveries = new Set(["Submitted", "DeliveryRejected", "DeliveryUnknown"]);
+const emailCodePattern = /^[0-9]{8}$/;
+const commandNoncePattern = /^(?:0|[1-9][0-9]{0,18})\.[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+const invitationWriteTimeoutMs = 30_000;
+const protocolVersionPattern = /^[^\s\p{Cc}]{1,128}$/u;
+
+function generateUuidV4() {
+    if (typeof globalThis.crypto?.randomUUID === "function") {
+        return globalThis.crypto.randomUUID().toLowerCase();
+    }
+    if (typeof globalThis.crypto?.getRandomValues === "function") {
+        const bytes = new Uint8Array(16);
+        globalThis.crypto.getRandomValues(bytes);
+        bytes[6] = (bytes[6] & 0x0f) | 0x40;
+        bytes[8] = (bytes[8] & 0x3f) | 0x80;
+        const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+        return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+    }
+    throw new DisplayError("Secure random generation is unavailable in this browser.", {
+        effect: "not_applied",
+        notSent: true,
+    });
+}
+
+function createCommandNonce() {
+    const timestamp = Math.max(0, Math.floor(Date.now()));
+    const nonce = `${timestamp}.${generateUuidV4()}`;
+    if (!commandNoncePattern.test(nonce)) {
+        throw new DisplayError("Could not generate a valid command nonce.", {
+            effect: "not_applied",
+            notSent: true,
+        });
+    }
+    return nonce;
+}
+
+function isCanonicalUuid(value) {
+    return typeof value === "string" && canonicalUuidPattern.test(value);
+}
+
+function trimOuterAsciiSpaces(input) {
+    let start = 0;
+    let end = input.length;
+    while (start < end && input.charCodeAt(start) === 0x20) start++;
+    while (end > start && input.charCodeAt(end - 1) === 0x20) end--;
+    return input.slice(start, end);
+}
+
+function parseLoginIdentity(input) {
+    if (typeof input !== "string") return null;
+    const trimmed = trimOuterAsciiSpaces(input);
+    if (trimmed.length < 1 || trimmed.length > 254) return null;
+    for (let i = 0; i < trimmed.length; i++) {
+        const code = trimmed.charCodeAt(i);
+        if (code < 0x21 || code > 0x7e) return null;
+    }
+    const value = trimmed.toLowerCase();
+    const at = value.indexOf("@");
+    if (at < 0) {
+        if (!usernamePattern.test(value) || canonicalUuidPattern.test(value)) return null;
+        return { kind: "username", value };
+    }
+    if (at < 1 || at > 64 || at !== value.lastIndexOf("@")) return null;
+    if (!emailLocalPartPattern.test(value.slice(0, at))) return null;
+    const labels = value.slice(at + 1).split(".");
+    if (labels.length < 2 || !labels.every((label) => emailDomainLabelPattern.test(label))) return null;
+    return { kind: "email", value };
+}
+
+function parseOptionalEmail(input) {
+    if (input == null) return { ok: true, value: null };
+    if (typeof input !== "string") return { ok: false, value: null };
+    if (trimOuterAsciiSpaces(input).length === 0) return { ok: true, value: null };
+    const parsed = parseLoginIdentity(input);
+    return parsed?.kind === "email" ? { ok: true, value: parsed.value } : { ok: false, value: null };
+}
+
+function normalizeDisplayName(raw) {
+    if (typeof raw !== "string") return null;
+    let start = 0;
+    let end = raw.length;
+    while (start < end && displayNameWhitespaceSet.has(raw[start])) start++;
+    while (end > start && displayNameWhitespaceSet.has(raw[end - 1])) end--;
+    const trimmed = raw.slice(start, end);
+    if (!trimmed || controlCharPattern.test(trimmed)) return null;
+    return trimmed;
+}
+
+function isValidNewPassword(password) {
+    if (typeof password !== "string" || password.length < 12 || password.length > 1024) return false;
+    for (let i = 0; i < password.length; i++) {
+        if (!displayNameWhitespaceSet.has(password[i])) return true;
+    }
+    return false;
+}
+
+function formatAccountLabel(identity) {
+    return `${identity.displayName} (${identity.username})`;
+}
+
+function validInvitationPreview(preview) {
+    return preview != null &&
+        typeof preview === "object" &&
+        !Array.isArray(preview) &&
+        typeof preview.tenantName === "string" &&
+        preview.tenantName.trim().length > 0 &&
+        ["owner", "admin", "member"].includes(preview.role) &&
+        typeof preview.expiresAt === "string" &&
+        preview.expiresAt.trim().length > 0 &&
+        Number.isFinite(Date.parse(preview.expiresAt)) &&
+        typeof preview.emailVerificationEnabled === "boolean";
+}
+
+function validEmailCodeResult(result) {
+    if (!result || typeof result !== "object" || Array.isArray(result)) return false;
+    if (result.status === "Rejected") {
+        return result.delivery == null && result.cooldownSeconds == null && result.expiresAt == null;
+    }
+    if (!allowedEmailDeliveries.has(result.status)) return false;
+    if (result.delivery !== result.status) return false;
+    if (!Number.isInteger(result.cooldownSeconds) || result.cooldownSeconds < 0) return false;
+    if (typeof result.expiresAt !== "string" || result.expiresAt.trim().length === 0) return false;
+    return Number.isFinite(Date.parse(result.expiresAt));
+}
+
 function sessionIdentity(result) {
-    if (!result.authenticated) return null;
+    if (!result.authenticated) {
+        if (anonymousSubjectFields.some((key) => result[key] != null)) {
+            throw new DisplayError("Anonymous session response must not include account identity fields.");
+        }
+        return null;
+    }
     const backendInstanceId = parseBackendInstanceId(result.backend_instance_id);
-    const { user_id: userId, display_name: displayName, tenant_id: tenantId, tenant_name: tenantName, role } = result;
-    if (!backendInstanceId || typeof userId !== "string" || !userId || userId.length > 128 || /[\s\p{Cc}]/u.test(userId) ||
-        typeof displayName !== "string" || typeof tenantId !== "string" || !tenantId.trim() ||
-        typeof tenantName !== "string" || !tenantName.trim() || !["owner", "admin", "member"].includes(role)) {
+    const {
+        user_id: userId,
+        username,
+        email,
+        display_name: displayName,
+        tenant_id: tenantId,
+        tenant_name: tenantName,
+        role,
+    } = result;
+    const parsedUsername = typeof username === "string" ? parseLoginIdentity(username) : null;
+    const validUsername = parsedUsername?.kind === "username" && parsedUsername.value === username;
+    let normalizedEmail = null;
+    if (email !== undefined && email !== null) {
+        const parsedEmail = typeof email === "string" ? parseLoginIdentity(email) : null;
+        if (parsedEmail?.kind !== "email" || parsedEmail.value !== email) {
+            throw new DisplayError("Invalid account identity in the session response.");
+        }
+        normalizedEmail = parsedEmail.value;
+    }
+    const validDisplayName = typeof displayName === "string" && normalizeDisplayName(displayName) === displayName;
+    if (!backendInstanceId || !isCanonicalUuid(userId) || !validUsername || !validDisplayName ||
+        !isCanonicalUuid(tenantId) || typeof tenantName !== "string" || !tenantName.trim() ||
+        !["owner", "admin", "member"].includes(role)) {
         throw new DisplayError("Invalid account identity in the session response.");
     }
-    return Object.freeze({ backendInstanceId, userId, displayName, tenantId, tenantName, role });
+    return Object.freeze({
+        backendInstanceId,
+        userId,
+        username,
+        email: normalizedEmail,
+        displayName,
+        tenantId,
+        tenantName,
+        role,
+    });
 }
 
 function sameIdentity(a, b) {
@@ -265,6 +447,8 @@ let recoverySaveState = "idle"; // "idle" | "saving" | "saved" | "unconfirmed" |
 
 let updateCheck = null;
 let developmentProtocol = null;
+let developmentProtocolPromise = null;
+let invitationResultUnconfirmed = false;
 let workspaceUpgradeRequired = false;
 let deferredSaveFailure = null;
 let bannerSaveNotice = null;
@@ -297,6 +481,11 @@ class DisplayError extends Error {
         protocol = null,
         releaseMismatch = false,
         protocolMismatch = false,
+        errorCode = null,
+        effect = null,
+        invalidResponse = false,
+        transportFailure = false,
+        notSent = false,
     } = {}) {
         super(message);
         this.httpStatus = httpStatus;
@@ -305,6 +494,11 @@ class DisplayError extends Error {
         this.protocol = protocol;
         this.releaseMismatch = releaseMismatch;
         this.protocolMismatch = protocolMismatch;
+        this.errorCode = errorCode;
+        this.effect = effect;
+        this.invalidResponse = invalidResponse;
+        this.transportFailure = transportFailure;
+        this.notSent = notSent;
     }
 }
 class TemporarySessionError extends DisplayError {}
@@ -312,13 +506,13 @@ class TemporarySessionError extends DisplayError {}
 const temporarySessionStatus = (status) => status === 502 || status === 503 || status === 504;
 const temporaryFetchError = (error) => ["TypeError", "TimeoutError", "AbortError"].includes(error?.name);
 
-const secretFields = /^(?:authorization|proxy[-_]?authorization|(?:set[-_])?cookie|kodex_session|(?:[a-z]+[-_])*(?:password|token|secret)|(?:access|refresh|device|enrollment|client|id|bearer|api)token|(?:client|cookie)secret|api[-_]?key|(?:authorization|bootstrap|device|user)[-_]?code|(?:pkce[-_]?)?code[-_]?verifier|challenge|credential|rawId|clientDataJSON|attestationObject|authenticatorData|signature|userHandle)$/i;
+const secretFields = /^(?:authorization|proxy[-_]?authorization|(?:set[-_])?cookie|kodex_session|(?:[a-z]+[-_])*(?:password|token|secret)|smtp[-_]?password|mac[-_]?key|(?:email|verification)[-_]?code|email(?:[-_]?address)?|(?:access|refresh|device|enrollment|client|id|bearer|api)token|(?:client|cookie)secret|api[-_]?key|(?:authorization|bootstrap|device|user)[-_]?code|(?:pkce[-_]?)?code[-_]?verifier|challenge|credential|rawId|clientDataJSON|attestationObject|authenticatorData|signature|userHandle)$/i;
 const diagnosticFields = /^(?:error(?:_description)?|message|detail[s]?|cause|reason|code|type|status|route|path|request_?id|diagnostic_?id|line|column|position)$/i;
 
 function secretValues(value, secrets, depth = 0) {
     if (!value || typeof value !== "object" || depth === 16) return;
     for (const [key, item] of Object.entries(value)) {
-        if (secretFields.test(key)) {
+        if (secretFields.test(key) || (key.toLowerCase() === "code" && typeof item === "string" && emailCodePattern.test(item))) {
             // A WebAuthn credential is nested; its type, transports and other metadata are not secrets.
             if (typeof item === "string" && item) secrets.add(item);
             else if (key === "credential" && item?.id) secrets.add(item.id);
@@ -342,10 +536,15 @@ function diagnosticText(text, secrets = new Set()) {
         .replace(/(\b(?:proxy-authorization|authorization|set-cookie|cookie)\s*:\s*)[^\r\n]+/gi, "$1[redacted]")
         .replace(/(\b(?:Bearer|Basic)\s+)[A-Za-z0-9._~+\/=-]+/gi, "$1[redacted]")
         .replace(/\bkdx_(?:cli_)?[A-Za-z0-9_-]{43}(?![A-Za-z0-9_-])/g, "[redacted]")
-        .replace(/([?&#](?:code|state|session_state|token|(?:access|refresh|id)_token|client_secret|code_verifier|device_code|user_code)=)[^&#\s"'<>]+/gi, "$1[redacted]")
+        .replace(/([?&#](?:code|state|session_state|token|(?:access|refresh|id)_token|client_secret|code_verifier|device_code|user_code|email[-_]?code|verification[-_]?code|email)=)[^&#\s"'<>]+/gi, "$1[redacted]")
         .replace(/(^|[^\w/-])("?(?:[\w-]+)"?|'[\w-]+')(\s*[:=]\s*)("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^,;}\s&]+)/g,
-            (match, before, label, assignment) => secretFields.test(label.replace(/["']/g, ""))
-                ? `${before}${label}${assignment}[redacted]` : match);
+            (match, before, label, assignment, rawValue) => {
+                const name = label.replace(/["']/g, "");
+                const unquoted = rawValue.replace(/^["']|["']$/g, "");
+                return secretFields.test(name) || (name.toLowerCase() === "code" && emailCodePattern.test(unquoted))
+                    ? `${before}${label}${assignment}[redacted]` : match;
+            })
+        .replace(/\b[A-Za-z0-9_+%-]+(?:\.[A-Za-z0-9_+%-]+)*@[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+\b/g, "[redacted]");
 }
 
 function errorDiagnostic(error, secrets) {
@@ -360,7 +559,7 @@ function errorDiagnostic(error, secrets) {
     return parts.join("\nCaused by: ");
 }
 
-function withDiagnostic(title, error, secrets) {
+function withDiagnostic(title, error, secrets, extraMeta) {
     const meta = error instanceof DisplayError ? {
         httpStatus: error.httpStatus,
         requestId: error.requestId,
@@ -368,7 +567,13 @@ function withDiagnostic(title, error, secrets) {
         protocol: error.protocol,
         releaseMismatch: error.releaseMismatch,
         protocolMismatch: error.protocolMismatch,
-    } : undefined;
+        errorCode: error.errorCode,
+        effect: error.effect,
+        invalidResponse: error.invalidResponse,
+        transportFailure: error.transportFailure,
+        notSent: error.notSent,
+        ...extraMeta,
+    } : extraMeta;
     return new DisplayError(
         `${title}\n${error instanceof DisplayError ? error.message : errorDiagnostic(error, secrets)}`,
         meta,
@@ -417,8 +622,8 @@ async function readBoundedJson(response, maxBytes, { sampleProxy = false, label 
         return JSON.parse(text);
     } catch (error) {
         const sample = sampleProxy && /^(text\/html|text\/plain)(?:;|$)/i.test(response.headers.get("Content-Type") || "") &&
-            !/\b(?:authorization|bearer|cookie|kodex_session|password|token|secret|verifier|api[_-]?key)\b|\bkdx_|\bsk-/i.test(text)
-            ? `\n${text.slice(0, 512)}` : "";
+            !/\b(?:authorization|bearer|cookie|kodex_session|password|token|secret|verifier|api[_-]?key|email[_-]?code|verification[_-]?code|mac[_-]?key|smtp)\b|\bkdx_|\bsk-/i.test(text)
+            ? `\n${diagnosticText(text.slice(0, 512))}` : "";
         // Some browser parsers include a verbatim source excerpt in SyntaxError.message.
         // Preserve grammar/position information, not the potentially credential-bearing excerpt.
         const reason = error.message.split(/,? (?:["'`]|.*? is not valid JSON)/)[0];
@@ -1098,20 +1303,162 @@ async function verifyProductionRelease(response, signal) {
     }
 }
 
-async function authRequest(path, body, failureMessage, { readJson = true, sessionProbe = false, workspace = false, signal } = {}) {
+function parseBusinessErrorMeta(result) {
+    if (!result || typeof result !== "object" || Array.isArray(result)) {
+        return { errorCode: null, effect: null };
+    }
+    const errorCode = typeof result.code === "string" && /^[A-Z][A-Z0-9_]{0,63}$/.test(result.code)
+        ? result.code : null;
+    const effect = typeof result.effect === "string" && allowedBusinessEffects.has(result.effect)
+        ? result.effect : null;
+    return { errorCode, effect };
+}
+
+async function readBoundedText(response, maxBytes, label) {
+    const reader = response.body?.getReader();
+    const decoder = new TextDecoder("utf-8", { fatal: true });
+    let text = "";
+    let size = 0;
+    if (reader) {
+        try {
+            while (true) {
+                const { value, done } = await reader.read();
+                if (done) break;
+                size += value.byteLength;
+                if (size > maxBytes) throw new DisplayError(`${label} response exceeds ${maxBytes} bytes.`);
+                text += decoder.decode(value, { stream: true });
+            }
+            text += decoder.decode();
+        } catch (error) {
+            void reader.cancel().catch(() => {});
+            throw error;
+        } finally {
+            reader.releaseLock();
+        }
+    }
+    return text;
+}
+
+async function loadDevelopmentProtocol() {
+    if (developmentProtocol) return developmentProtocol;
+    if (!developmentProtocolPromise) {
+        const versionUrl = new URL("version.txt", base);
+        developmentProtocolPromise = (async () => {
+            let response;
+            try {
+                response = await fetch(versionUrl, {
+                    ...staticFetchOptions,
+                    method: "GET",
+                    cache: "no-store",
+                    referrerPolicy: "strict-origin",
+                    headers: { Accept: "text/plain" },
+                    signal: AbortSignal.timeout?.(10_000),
+                });
+            } catch (error) {
+                throw withDiagnostic(
+                    "Could not load the development protocol version (version.txt). Rebuild or reload Kodex and try again.",
+                    error,
+                );
+            }
+            const mime = response.headers?.get?.("Content-Type")?.split(";")[0]?.trim()?.toLowerCase() ?? "";
+            if (response.status !== 200 || response.redirected || response.type === "opaque" ||
+                response.type === "opaqueredirect" || response.url !== versionUrl.href ||
+                (mime && mime !== "text/plain")) {
+                void response.body?.cancel?.().catch(() => {});
+                throw new DisplayError(
+                    `${versionUrl.pathname}: HTTP ${response.status}; could not load the development protocol version (version.txt).`,
+                );
+            }
+            const raw = await readBoundedText(response, 256, "Version");
+            const version = raw.replace(/\r?\n$/, "");
+            if (!protocolVersionPattern.test(version)) {
+                throw new DisplayError(
+                    `${versionUrl.pathname}: invalid development protocol version in version.txt.`,
+                );
+            }
+            if (developmentProtocol && developmentProtocol !== version) {
+                throw new DisplayError("Development protocol version mismatch between version.txt and app bundle.");
+            }
+            developmentProtocol = version;
+            if (updateCheck?.paused || workspaceUpgradeRequired) reconcileUpdate({ wake: true });
+            return version;
+        })().finally(() => {
+            developmentProtocolPromise = null;
+        });
+    }
+    return developmentProtocolPromise;
+}
+
+async function resolveProtocol(signal) {
+    if (shellManifest.corrupted) {
+        throw new DisplayError("Kodex shell manifest is invalid. Reload to continue.");
+    }
+    if (docProtocol) return docProtocol;
+    if (assetMode === "development" && !isProductionManifest) {
+        signal?.throwIfAborted?.();
+        const version = await loadDevelopmentProtocol();
+        signal?.throwIfAborted?.();
+        return version;
+    }
+    throw new DisplayError("Kodex shell protocol metadata is missing. Reload to continue.");
+}
+
+async function authRequest(path, body, failureMessage, {
+    method = "GET",
+    readJson = true,
+    sessionProbe = false,
+    workspace = false,
+    signal,
+    timeoutMs = sessionProbe ? 15_000 : 10_000,
+    commandNonce = null,
+} = {}) {
     const url = new URL(`api/v1/auth/${path}`, base);
-    const post = body !== undefined;
+    const hasJsonBody = body !== undefined && body !== null;
     const secrets = new Set();
     secretValues(body, secrets);
-    const timeout = AbortSignal.timeout?.(sessionProbe ? 15_000 : 10_000);
+    const timeout = AbortSignal.timeout?.(timeoutMs);
+    const requestSignal = signal && timeout && AbortSignal.any ? AbortSignal.any([signal, timeout]) : signal ?? timeout;
     const headers = { "Accept": "application/json" };
-    if (post) headers["Content-Type"] = "application/json";
-    const protocol = docProtocol ?? developmentProtocol;
-    if (post && protocol) headers["X-Kodex-Protocol"] = protocol;
+    if (hasJsonBody) headers["Content-Type"] = "application/json";
+    let protocol;
+    try {
+        protocol = await resolveProtocol(requestSignal);
+    } catch (error) {
+        if (error instanceof DisplayError) {
+            throw new DisplayError(error.message, {
+                httpStatus: error.httpStatus,
+                requestId: error.requestId,
+                release: error.release,
+                protocol: error.protocol,
+                releaseMismatch: error.releaseMismatch,
+                protocolMismatch: error.protocolMismatch,
+                errorCode: error.errorCode,
+                effect: error.effect ?? "not_applied",
+                invalidResponse: error.invalidResponse,
+                transportFailure: error.transportFailure,
+                notSent: true,
+            });
+        }
+        throw withDiagnostic(`${failureMessage()}\nCould not load protocol version.`, error, secrets, {
+            effect: "not_applied",
+            notSent: true,
+        });
+    }
+    headers["X-Kodex-Protocol"] = protocol;
+    if (commandNonce !== null) {
+        if (typeof commandNonce !== "string" || !commandNoncePattern.test(commandNonce)) {
+            throw new DisplayError("Invalid command nonce.", { effect: "not_applied", notSent: true });
+        }
+        // Keep the caller's single nonce untouched so any transparent keep-alive replay carries the same header.
+        headers["X-Kodex-Command-Nonce"] = commandNonce;
+    }
+    if (requestSignal?.aborted) {
+        throw new DisplayError("Request was canceled before sending.", { effect: "not_applied", notSent: true });
+    }
     let response;
     try {
         response = await fetch(url, {
-            method: post ? "POST" : "GET",
+            method,
             mode: "same-origin",
             credentials: "same-origin",
             cache: "no-store",
@@ -1119,11 +1466,16 @@ async function authRequest(path, body, failureMessage, { readJson = true, sessio
             // Send the same-origin POST Origin header, without disclosing the page path or device code.
             referrerPolicy: "strict-origin",
             headers,
-            body: post ? JSON.stringify(body) : undefined,
-            signal: signal && timeout && AbortSignal.any ? AbortSignal.any([signal, timeout]) : signal ?? timeout,
+            body: hasJsonBody ? JSON.stringify(body) : undefined,
+            signal: requestSignal,
         });
     } catch (error) {
-        const diagnostic = withDiagnostic(`${failureMessage()}\n${url.pathname}: request failed`, error, secrets);
+        const diagnostic = withDiagnostic(
+            `${failureMessage()}\n${url.pathname}: request failed`,
+            error,
+            secrets,
+            { transportFailure: true },
+        );
         if (sessionProbe && temporaryFetchError(error)) throw new TemporarySessionError(diagnostic.message);
         throw diagnostic;
     }
@@ -1139,10 +1491,12 @@ async function authRequest(path, body, failureMessage, { readJson = true, sessio
     }
     const requestId = response.headers.get("X-Request-Id");
     const errorMeta = { httpStatus: response.status, requestId };
-    const describe = (result) => {
-        const title = response.status === 429 ? "Too many attempts. Try again later." : failureMessage(response.status);
+    const describe = (resultText, errorCode = null) => {
+        const title = response.status === 429 && errorCode !== "BUSY"
+            ? "Too many attempts. Try again later."
+            : failureMessage(response.status, errorCode);
         const context = diagnosticText(`${url.pathname}: HTTP ${response.status}${requestId ? `; requestId: ${requestId}` : ""}`, secrets);
-        return [title, context, result].filter(Boolean).join("\n");
+        return [title, context, resultText].filter(Boolean).join("\n");
     };
     let result;
     try {
@@ -1168,15 +1522,20 @@ async function authRequest(path, body, failureMessage, { readJson = true, sessio
         if (sessionProbe && (temporarySessionStatus(response.status) || (response.ok && temporaryFetchError(error)))) {
             throw new TemporarySessionError(diagnostic, errorMeta);
         }
-        throw new DisplayError(diagnostic, { ...errorMeta, protocolMismatch: response.status === 426 });
+        throw new DisplayError(diagnostic, {
+            ...errorMeta,
+            protocolMismatch: response.status === 426,
+            invalidResponse: response.ok,
+        });
     }
     secretValues(result, secrets);
+    const { errorCode, effect } = response.ok ? { errorCode: null, effect: null } : parseBusinessErrorMeta(result);
+    const fullErrorMeta = { ...errorMeta, errorCode, effect };
     const detail = result == null ? "" : typeof result === "object" && !Array.isArray(result)
         ? responseDiagnostic(result, secrets) : "Expected a JSON object in the auth response.";
     if (sessionProbe) {
         if (response.status === 401) {
             return {
-                ...result,
                 authenticated: false,
                 httpStatus: 401,
                 protocol: "",
@@ -1196,20 +1555,20 @@ async function authRequest(path, body, failureMessage, { readJson = true, sessio
                 (typeof result.business_protocol !== "string" || !result.business_protocol.trim())) {
                 throw new DisplayError(
                     describe("Invalid session response: 'business_protocol' must be a non-empty string."),
-                    errorMeta,
+                    { ...errorMeta, invalidResponse: true },
                 );
             }
             if (workspace && result.authenticated && result.token_label != null && typeof result.token_label !== "string") {
                 throw new DisplayError(
                     describe("Invalid session response: 'token_label' must be a string or null."),
-                    errorMeta,
+                    { ...errorMeta, invalidResponse: true },
                 );
             }
             if (workspace && result.authenticated && result.backend_instance_id != null &&
                 typeof result.backend_instance_id !== "string") {
                 throw new DisplayError(
                     describe("Invalid session response: 'backend_instance_id' must be a string or null."),
-                    errorMeta,
+                    { ...errorMeta, invalidResponse: true },
                 );
             }
             const releaseCheck = await verifyProductionRelease(response);
@@ -1239,26 +1598,81 @@ async function authRequest(path, body, failureMessage, { readJson = true, sessio
             };
         }
         if (response.ok) {
-            throw new DisplayError(describe("Invalid session response: 'authenticated' must be a boolean."), errorMeta);
+            throw new DisplayError(
+                describe("Invalid session response: 'authenticated' must be a boolean."),
+                { ...errorMeta, invalidResponse: true },
+            );
         }
     } else if (response.ok) {
-        if ((path === "login/password" || path === "passkey/login/verify") &&
-            result?.authenticated !== true) {
-            throw new DisplayError(
-                describe(["Sign-in response did not confirm authentication.", detail].filter(Boolean).join("\n")),
-                errorMeta,
-            );
+        if (path === "invitations/email-code") {
+            if (!validEmailCodeResult(result)) {
+                throw new DisplayError(
+                    describe("Invalid verification code response."),
+                    { ...errorMeta, invalidResponse: true },
+                );
+            }
+            return result;
+        }
+        if (path === "invitations/accept") {
+            if (!result || typeof result !== "object" || Array.isArray(result) ||
+                (result.status !== "Accepted" && result.status !== "Rejected")) {
+                throw new DisplayError(
+                    describe("Invalid invitation acceptance response: 'status' must be 'Accepted' or 'Rejected'."),
+                    { ...errorMeta, invalidResponse: true },
+                );
+            }
+            if (result.status === "Rejected") {
+                if (result.session !== null && result.session !== undefined) {
+                    throw new DisplayError(
+                        describe("Invalid invitation acceptance response: rejected status must not include a session."),
+                        { ...errorMeta, invalidResponse: true },
+                    );
+                }
+                return result;
+            }
+            if (!result.session || typeof result.session !== "object" || Array.isArray(result.session) ||
+                result.session.authenticated !== true) {
+                throw new DisplayError(
+                    describe(["Invitation acceptance did not confirm authentication.", detail].filter(Boolean).join("\n")),
+                    { ...errorMeta, invalidResponse: true },
+                );
+            }
+            try {
+                sessionIdentity(result.session);
+            } catch (error) {
+                throw new DisplayError(
+                    describe(error instanceof DisplayError ? error.message : errorDiagnostic(error, secrets)),
+                    { ...errorMeta, invalidResponse: true },
+                );
+            }
+            return result;
+        }
+        if (path === "login/password" || path === "passkey/login/verify") {
+            if (result?.authenticated !== true) {
+                throw new DisplayError(
+                    describe(["Sign-in response did not confirm authentication.", detail].filter(Boolean).join("\n")),
+                    { ...errorMeta, invalidResponse: true },
+                );
+            }
+            try {
+                sessionIdentity(result);
+            } catch (error) {
+                throw new DisplayError(
+                    describe(error instanceof DisplayError ? error.message : errorDiagnostic(error, secrets)),
+                    { ...errorMeta, invalidResponse: true },
+                );
+            }
         }
         return result;
     }
     if (sessionProbe && temporarySessionStatus(response.status)) {
-        throw new TemporarySessionError(describe(detail), errorMeta);
+        throw new TemporarySessionError(describe(detail, errorCode), fullErrorMeta);
     }
-    throw new DisplayError(describe(detail), { ...errorMeta, protocolMismatch: response.status === 426 });
+    throw new DisplayError(describe(detail, errorCode), { ...fullErrorMeta, protocolMismatch: response.status === 426 });
 }
 
 function session(workspace = true) {
-    return authRequest("session", undefined, () => "Could not check the Kodex session.", { sessionProbe: true, workspace });
+    return authRequest("session", undefined, () => "Could not check the Kodex session.", { method: "GET", sessionProbe: true, workspace });
 }
 
 function invalidateHandoff() {
@@ -1360,7 +1774,16 @@ async function workspaceSession() {
             authenticated: status.authenticated,
             protocol: status.authenticated ? status.protocol : "",
             tokenLabel: status.authenticated ? status.tokenLabel : null,
-            ...(status.identity ?? { backendInstanceId: null, userId: null, displayName: null, tenantId: null, tenantName: null, role: null }),
+            ...(status.identity ?? {
+                backendInstanceId: null,
+                userId: null,
+                username: null,
+                email: null,
+                displayName: null,
+                tenantId: null,
+                tenantName: null,
+                role: null,
+            }),
             generation: gen,
             release: status.release,
             httpStatus: status.httpStatus,
@@ -1396,7 +1819,7 @@ async function workspaceSession() {
 }
 
 function post(path, body, failureMessage, options) {
-    return authRequest(path, body, failureMessage, options);
+    return authRequest(path, body, failureMessage, { ...options, method: "POST" });
 }
 
 function supportedPasskeys() {
@@ -1854,8 +2277,8 @@ function isAuthenticatedForPrewarm() {
 
 function updateAllowed() {
     return !hasDeviceParam && !recoveryBootPending() && !shellManifest.corrupted && !moduleFailure &&
-        !expiryCover && !rendererFailure && !pageHidden && !signingOut && !registering && !view?.busy &&
-        !gateHasUnsavedInput() &&
+        !expiryCover && !rendererFailure && !pageHidden && !signingOut && !registering && !view?.busy && !view?.sendBusy &&
+        !invitationResultUnconfirmed && !gateHasUnsavedInput() &&
         document.visibilityState === "visible" && (!veil || veil.hidden);
 }
 
@@ -2073,7 +2496,9 @@ async function probeReadyUpdate(task, signal) {
     if (signal.aborted || !currentUpdate(task) || body?.status !== "ready" ||
         typeof protocol !== "string" || !protocol.trim()) return;
     if (!isProductionManifest) {
-        return protocol !== developmentProtocol
+        const expectedProtocol = developmentProtocol;
+        if (!expectedProtocol) return;
+        return protocol !== expectedProtocol
             ? { state: "mismatch", protocol, release: null }
             : { state: "matched", protocol, release: null };
     }
@@ -2846,8 +3271,12 @@ function hideBfCacheVeil({ admit = true } = {}) {
     if (admit && veil) signalAppAdmission();
 }
 
-function revokeActiveWorkspace() {
-    if (expiryCover) return;
+function revokeActiveWorkspace(message = null) {
+    const hasMessage = typeof message === "string" && message.length > 0;
+    if (expiryCover) {
+        if (hasMessage) showBfCacheVeil(message);
+        return;
+    }
     expiryCover = { waitingForUi: false };
     workspaceHooks = null;
     activeBfCacheRecheck = null;
@@ -2860,7 +3289,7 @@ function revokeActiveWorkspace() {
     revokeSessionUi();
     hideUpdateBanner();
     projectRendererRecovery();
-    showBfCacheVeil("Session expired. Sign in again.");
+    showBfCacheVeil(hasMessage ? message : "Session expired. Sign in again.");
 }
 
 function releaseExpiryCover() {
@@ -2898,6 +3327,7 @@ function signalAppAdmission() {
 function removeGate() {
     view?.cancelSessionRetry?.();
     view?.conditional?.abort();
+    view?.cleanup?.();
     view = undefined;
     continueGatePending = false;
     shell.replaceChildren();
@@ -2905,6 +3335,8 @@ function removeGate() {
 }
 
 function handleVersionOrReleaseConflict(diagnostic, conflict = true) {
+    invitationToken = null;
+    invitationResultUnconfirmed = false;
     revokeSessionUi();
     cancelSpeculativeFonts();
     if (workspaceActive) {
@@ -3153,10 +3585,13 @@ function submitWith(gate, operation, pendingMessage = "") {
                     : withDiagnostic("Could not sign in. Try again.", error).message, true);
             }
         } finally {
-            gate.busy = false;
-            buttons.forEach((button) => { button.disabled = false; });
-            if (updateCheck?.paused || workspaceUpgradeRequired) {
-                reconcileUpdate({ wake: true });
+            if (gate === view) {
+                gate.busy = false;
+                buttons.forEach((button) => { button.disabled = false; });
+                gate.syncControls?.();
+                if (updateCheck?.paused || workspaceUpgradeRequired) {
+                    reconcileUpdate({ wake: true });
+                }
             }
         }
     })();
@@ -3178,7 +3613,7 @@ async function reviewDevice(gen, identity) {
         gate.card.querySelector("#auth-title").textContent = "Authorize device";
         gate.card.querySelector("#device-target").textContent = [
             `Code: ${deviceCode}`,
-            `Account: ${identity.userId}`,
+            `Account: ${formatAccountLabel(identity)}`,
             `Tenant: ${identity.tenantName}`,
             `Device: ${target.label}`, `Role: ${target.role}`,
             agent ? `Environment ID: ${target.environmentId}` : null,
@@ -3212,51 +3647,214 @@ async function reviewDevice(gen, identity) {
     }, "Checking device request…");
 }
 
-async function showInvitation(gen, status) {
-    const invalid = () => "This invitation is invalid, expired, or already used.";
-    const leave = () => { invitationToken = null; return probe(true); };
-    if (!invitationToken) {
-        renderGate(null, invalid(), { isError: true, retry: leave, retryLabel: "Open Kodex" });
-        return;
+function missingInvitationTokenMessage() {
+    return invitationRecoveryEntry
+        ? "The invitation token was lost during recovery. Reopen the original invite link to continue."
+        : "This invitation link is missing a valid token. Reopen the original invite link to continue.";
+}
+
+function isConfirmedNotAppliedError(error) {
+    return error instanceof DisplayError &&
+        !error.transportFailure &&
+        !error.invalidResponse &&
+        error.httpStatus != null &&
+        error.httpStatus >= 400 &&
+        error.httpStatus < 500 &&
+        error.effect === "not_applied";
+}
+
+function formatInvitationDetails(preview, emailVerificationEnabled) {
+    const verificationLine = emailVerificationEnabled
+        ? "Email verification: available"
+        : "Email verification: unavailable (email registration is disabled)";
+    return [
+        `Tenant: ${preview.tenantName} · Role: ${preview.role}`,
+        `Expires: ${preview.expiresAt}`,
+        verificationLine,
+    ].join("\n");
+}
+
+function invitationLookupFailure(status, errorCode = null) {
+    if (errorCode === "INVALID_INVITATION") {
+        return "This invitation is invalid, expired, or already used.";
     }
-    const preview = await post("invitations/lookup", { token: invitationToken }, invalid);
-    if (gen !== authGeneration) return;
-    if (!preview?.tenantId || !["owner", "admin", "member"].includes(preview.role)) throw new DisplayError(invalid());
-    const details = `Tenant: ${preview.tenantId} · Role: ${preview.role}\nExpires: ${preview.expiresAt}`;
-    if (status.authenticated) {
-        renderGate(null, `${details}\nSign out of ${status.identity.userId} to create a new account.`, {
-            retryLabel: "Sign out and continue",
-            retry: async () => {
+    if (status === 429) return "Too many attempts. Try again later.";
+    if (status === 403) return "Could not verify the invitation request origin. Check the link and try again.";
+    if (status === 426) return "A newer version of Kodex is required. Reload to continue.";
+    if (temporarySessionStatus(status)) return "Invitation service is temporarily unavailable. Try again.";
+    if (status >= 500) return "Could not check this invitation because the server encountered an error. Try again.";
+    return "Could not check this invitation. Try again.";
+}
+
+function invitationEmailCodeFailure(status, errorCode = null) {
+    if (errorCode === "EMAIL_VERIFICATION_DISABLED") {
+        return "Email verification is unavailable.";
+    }
+    if (errorCode === "BUSY") {
+        return "Verification code service is busy. Try again shortly.";
+    }
+    if (status === 429) return "Too many attempts. Try again later.";
+    if (status === 403) return "This verification code request is not allowed. Check your browser session and origin, then try again.";
+    if (status === 426) return "A newer version of Kodex is required. Reload to continue.";
+    if (temporarySessionStatus(status)) return "Verification code service is temporarily unavailable.";
+    if (status >= 500) return "Could not confirm whether a verification code was sent because the server encountered an error.";
+    if (status == null) return "Could not confirm whether a verification code was sent due to a network or timeout error.";
+    return "Could not confirm whether a verification code was sent.";
+}
+
+function invitationAcceptFailure(status, errorCode = null) {
+    if (errorCode === "INVALID_INVITATION") {
+        return "This invitation is invalid, expired, or already used.";
+    }
+    if (errorCode === "EMAIL_VERIFICATION_DISABLED") {
+        return "Email verification is unavailable.";
+    }
+    if (errorCode === "BUSY") {
+        return "Registration service is busy. Try again shortly.";
+    }
+    if (status === 429) return "Too many attempts. Try again later.";
+    if (status === 403) return "This registration request is not allowed. Check your browser session and origin, then try again.";
+    if (status === 426) return "A newer version of Kodex is required. Reload to continue.";
+    if (temporarySessionStatus(status)) return "Registration service is temporarily unavailable. Check your session and invitation status before retrying.";
+    if (status >= 500) return "Could not confirm registration because the server encountered an error. Check your session and invitation status before retrying.";
+    if (status == null) return "Could not confirm registration due to a network or timeout error. Check your session and invitation status before retrying.";
+    return "Could not complete registration. Check your session and invitation status before retrying.";
+}
+
+function emailCodeNotAppliedMessage(error) {
+    if (error.errorCode === "EMAIL_VERIFICATION_DISABLED") {
+        return "Email verification is unavailable. Clear the email field to register without an email address.";
+    }
+    if (error.errorCode === "RATE_LIMITED") {
+        return "Too many verification code requests. Wait before trying again.";
+    }
+    if (error.errorCode === "BUSY") {
+        return "Verification code service is busy. Try again shortly.";
+    }
+    if (error.errorCode === "INVALID_REQUEST") {
+        return "Enter a valid email address and try again.";
+    }
+    if (error.errorCode === "FORBIDDEN") {
+        return "This request is not allowed. Check your browser session and origin, then try again.";
+    }
+    return error.message;
+}
+
+function acceptNotAppliedMessage(error) {
+    if (error.errorCode === "EMAIL_VERIFICATION_DISABLED") {
+        return "Email verification is unavailable. Clear the email field to register without an email address.";
+    }
+    if (error.errorCode === "RESOURCE_NAME_CONFLICT") {
+        return "That username or email address is not available. Choose another and try again.";
+    }
+    if (error.errorCode === "INVALID_REQUEST") {
+        return "Check your username, optional email, verification code, display name, and password (12–1024 characters).";
+    }
+    if (error.errorCode === "RATE_LIMITED") {
+        return "Too many attempts. Wait a moment and try again.";
+    }
+    if (error.errorCode === "BUSY") {
+        return "Registration service is busy. Try again shortly.";
+    }
+    if (error.errorCode === "FORBIDDEN") {
+        return "This request is not allowed. Check your browser session and origin, then try again.";
+    }
+    return error.message;
+}
+
+function renderSignedInInvitationGate(identity, preview, notice = "") {
+    const leave = () => {
+        invitationToken = null;
+        invitationResultUnconfirmed = false;
+        return probe(true);
+    };
+    const header = preview
+        ? `${formatInvitationDetails(preview, preview.emailVerificationEnabled === true)}\n`
+        : "";
+    const message = `${header}${notice || `Sign out of ${formatAccountLabel(identity)} to create a new account.`}`;
+    renderGate(null, message, {
+        retryLabel: "Sign out and continue",
+        retry: async () => {
+            try {
                 await logout();
-                return probe(true);
-            },
-        });
-        return;
-    }
-    const gate = renderGate(null, details, { retry: leave, retryLabel: "Back to sign in" });
-    gate.card.querySelector("#auth-title").textContent = "Join Kodex";
-    const form = gate.card.querySelector("#invite-registration");
-    form.hidden = false;
-    form.addEventListener("submit", (event) => {
-        event.preventDefault();
-        if (view !== gate || gen !== authGeneration || !invitationToken) return;
-        void submitWith(gate, async () => {
-            // AcceptTenantInvitationRequest uses the model's property names, unlike PasswordLoginRequest.
-            const { user_id: userId, display_name: displayName, password } = Object.fromEntries(new FormData(form));
-            await post("invitations/accept", { token: invitationToken, userId, displayName, password },
-                () => "Could not join. Check your invitation, user ID and password.", { readJson: false });
-            invitationToken = null;
-            form.reset();
-            if (view !== gate || gen !== authGeneration) return;
-            return probe(false, "Account created. Sign in to continue.");
-        });
+            } catch (error) {
+                if (error?.httpStatus === 426 || error?.protocolMismatch) {
+                    handleVersionOrReleaseConflict(error.message);
+                    return;
+                }
+                throw error;
+            }
+            return probe(true);
+        },
+        secondaryLabel: "Back to sign in",
+        secondaryRetry: leave,
     });
 }
 
-async function confirmedLogin(result) {
-    if (result?.authenticated !== true) throw new DisplayError("Sign-in response did not confirm authentication.");
-    pendingQuestion = null;
-    announceSessionChange();
+function renderSessionConfirmationGate(identity, message, { allowSignOutAndCheckInvite = false } = {}) {
+    const clearInviteAndSignIn = () => {
+        invitationToken = null;
+        invitationResultUnconfirmed = false;
+        return probe(false);
+    };
+    const continueAsSession = () => {
+        invitationToken = null;
+        invitationResultUnconfirmed = false;
+        return confirmSpecificIdentity(identity);
+    };
+    const secondaryAction = allowSignOutAndCheckInvite && invitationToken
+        ? async () => {
+            try {
+                await logout();
+            } catch (error) {
+                if (error?.httpStatus === 426 || error?.protocolMismatch) {
+                    handleVersionOrReleaseConflict(error.message);
+                    return;
+                }
+                throw error;
+            }
+            return recheckUnconfirmedInvitation();
+        }
+        : async () => {
+            try {
+                await logout();
+            } catch (error) {
+                if (error?.httpStatus === 426 || error?.protocolMismatch) {
+                    handleVersionOrReleaseConflict(error.message);
+                    return;
+                }
+                throw error;
+            }
+            return clearInviteAndSignIn();
+        };
+    const gate = renderGate(null, message, {
+        retryLabel: `Continue as ${formatAccountLabel(identity)}`,
+        retry: continueAsSession,
+        secondaryLabel: allowSignOutAndCheckInvite && invitationToken ? "Sign out and check invitation" : "Sign out and sign in",
+        secondaryRetry: secondaryAction,
+    });
+    gate.card.querySelector("#auth-title").textContent = "Confirm account";
+    return gate;
+}
+
+function renderUnconfirmedInviteGate(message, isError = true) {
+    const goToSignIn = () => {
+        invitationToken = null;
+        invitationResultUnconfirmed = false;
+        return probe(true);
+    };
+    const gate = renderGate(null, message, {
+        isError,
+        retryLabel: "Check session and invitation",
+        retry: () => recheckUnconfirmedInvitation(),
+        secondaryLabel: "Go to sign in",
+        secondaryRetry: goToSignIn,
+    });
+    gate.card.querySelector("#auth-title").textContent = "Registration result unconfirmed";
+    return gate;
+}
+
+async function confirmSpecificIdentity(expectedIdentity) {
     const gen = advanceAuthGeneration();
     pendingHandoff = null;
     cancelSpeculativeFonts();
@@ -3265,7 +3863,10 @@ async function confirmedLogin(result) {
         status = await session(true);
     } catch (error) {
         if (gen !== authGeneration) return;
-        if (error?.httpStatus === 426) return handleVersionOrReleaseConflict(error.message);
+        if (error?.httpStatus === 426 || error?.protocolMismatch) {
+            handleVersionOrReleaseConflict(error.message);
+            return;
+        }
         if (error instanceof TemporarySessionError) requestUpdateCheck();
         throw error;
     }
@@ -3276,13 +3877,1001 @@ async function confirmedLogin(result) {
         return;
     }
     if (!status.authenticated) {
+        renderGate(status, "No browser session is active. Sign in to continue.");
+        return;
+    }
+    if (status.protocolMismatch) {
+        handleVersionOrReleaseConflict(status.protocolDiagnostic);
+        return;
+    }
+    if (!sameIdentity(status.identity, expectedIdentity)) {
+        pendingQuestion = null;
+        renderSessionConfirmationGate(
+            status.identity,
+            `The active browser session changed to ${formatAccountLabel(status.identity)}. Confirm before continuing.`,
+        );
+        return;
+    }
+    issueHandoffAndAdmit(gen, status);
+}
+
+async function confirmAcceptedInvitation(confirmGate, acceptedResult, { announce = true } = {}) {
+    const acceptedIdentity = sessionIdentity(acceptedResult);
+    const goToSignIn = () => {
+        invitationToken = null;
+        invitationResultUnconfirmed = false;
+        return probe(false);
+    };
+    const showConfirmFailure = (text) => {
+        const nextGate = renderGate(null, text, {
+            isError: true,
+            retryLabel: "Check session again",
+            retry: () => enterAcceptedConfirmation(acceptedResult, { announce: false }),
+            secondaryLabel: "Go to sign in",
+            secondaryRetry: goToSignIn,
+        });
+        nextGate.card.querySelector("#auth-title").textContent = "Account created";
+    };
+    try {
+        await confirmedLogin(acceptedResult, {
+            announce,
+            onUnauthenticated: (status) => {
+                if (view !== confirmGate) return;
+                showConfirmFailure([
+                    "Your account was created, but no browser session was confirmed. Make sure cookies are enabled, then sign in.",
+                    status.diagnostic,
+                ].filter(Boolean).join("\n"));
+            },
+            onMismatch: (status) => {
+                if (view !== confirmGate) return;
+                renderSessionConfirmationGate(
+                    status.identity,
+                    `Your account was created (${formatAccountLabel(acceptedIdentity)}), but the active browser session is ${formatAccountLabel(status.identity)}. Confirm which account to use before continuing.`,
+                );
+            },
+            onTemporaryError: (error) => {
+                if (view !== confirmGate) return;
+                showConfirmFailure([
+                    "Your account was created, but the session check temporarily failed. Check your session again or go to sign in.",
+                    error.message,
+                ].filter(Boolean).join("\n"));
+            },
+        });
+    } catch (error) {
+        if (view !== confirmGate) return;
+        if (error?.httpStatus === 426 || error?.protocolMismatch) {
+            handleVersionOrReleaseConflict(error.message);
+            return;
+        }
+        showConfirmFailure([
+            "Your account was created, but the session check failed.",
+            error instanceof DisplayError ? error.message : withDiagnostic("Could not confirm your session.", error).message,
+        ].filter(Boolean).join("\n"));
+    }
+}
+
+function enterAcceptedConfirmation(acceptedResult, { announce = true } = {}) {
+    invitationToken = null;
+    invitationResultUnconfirmed = false;
+    advanceAuthGeneration();
+    const confirmGate = renderGate(null, "Account created. Confirming your session…", {
+        retry: null,
+    });
+    confirmGate.card.querySelector("#auth-title").textContent = "Account created";
+    void submitWith(
+        confirmGate,
+        () => confirmAcceptedInvitation(confirmGate, acceptedResult, { announce }),
+        "Account created. Confirming your session…",
+    );
+}
+
+async function recheckUnconfirmedInvitation() {
+    const gen = advanceAuthGeneration();
+    let status;
+    try {
+        status = await session(true);
+    } catch (error) {
+        if (gen !== authGeneration) return;
+        if (error?.httpStatus === 426 || error?.protocolMismatch) {
+            handleVersionOrReleaseConflict(error.message);
+            return;
+        }
+        if (error instanceof TemporarySessionError) requestUpdateCheck();
+        renderUnconfirmedInviteGate([
+            "Could not check the current browser session. The registration result is still unconfirmed.",
+            error instanceof DisplayError ? error.message : withDiagnostic("Could not reach the Kodex backend.", error).message,
+        ].filter(Boolean).join("\n"));
+        return;
+    }
+    if (gen !== authGeneration) return;
+    checkQuestionIdentity(status.authenticated ? status.identity : null);
+    if (status.releaseMismatch || status.releaseState === "proof-failed") {
+        handleVersionOrReleaseConflict(status.releaseDiagnostic, status.releaseMismatch || status.protocolMismatch);
+        return;
+    }
+    if (status.authenticated && status.protocolMismatch) {
+        handleVersionOrReleaseConflict(status.protocolDiagnostic);
+        return;
+    }
+    if (status.authenticated) {
+        renderSessionConfirmationGate(
+            status.identity,
+            `A browser session is active as ${formatAccountLabel(status.identity)}. This does not prove the invitation request created it. Confirm before continuing, or sign out to check the invitation.`,
+            { allowSignOutAndCheckInvite: Boolean(invitationToken) },
+        );
+        return;
+    }
+    if (!invitationToken) {
+        invitationResultUnconfirmed = false;
+        renderGate(
+            null,
+            "No browser session is active, and the invitation token is no longer in memory. Reopen the original invite link, or sign in with the credentials you set.",
+            { isError: true, retryLabel: "Go to sign in", retry: () => probe(true) },
+        );
+        return;
+    }
+    let preview;
+    try {
+        preview = await post("invitations/lookup", { token: invitationToken }, invitationLookupFailure);
+    } catch (error) {
+        if (gen !== authGeneration) return;
+        if (error?.httpStatus === 426 || error?.protocolMismatch) {
+            handleVersionOrReleaseConflict(error.message);
+            return;
+        }
+        if (isConfirmedNotAppliedError(error) && error.errorCode === "INVALID_INVITATION") {
+            invitationToken = null;
+            invitationResultUnconfirmed = false;
+            renderGate(
+                null,
+                "This invitation is no longer active (it may have been used, expired, or revoked). If you just created your account, sign in with the username or email you chose.",
+                { isError: true, retryLabel: "Go to sign in", retry: () => probe(true) },
+            );
+            return;
+        }
+        renderUnconfirmedInviteGate([
+            "No browser session is active, and the invitation status could not be confirmed. Do not resubmit blindly.",
+            error instanceof DisplayError ? error.message : withDiagnostic("Could not check the invitation.", error).message,
+        ].filter(Boolean).join("\n"));
+        return;
+    }
+    if (gen !== authGeneration) return;
+    if (!validInvitationPreview(preview)) {
+        renderUnconfirmedInviteGate("No browser session is active, and the invitation lookup returned an invalid response. Do not resubmit blindly.");
+        return;
+    }
+    invitationResultUnconfirmed = false;
+    renderInvitationForm(
+        gen,
+        preview,
+        "Session check returned signed out and the invitation is still pending. You can submit a new registration, or go back to sign in.",
+    );
+}
+
+function bindInvitationFormFeedback(form, { isEmailVerificationEnabled, onEmailTargetChange }) {
+    form.noValidate = true;
+    const usernameInput = form.elements.namedItem("username");
+    const emailInput = form.elements.namedItem("email");
+    const emailCodeInput = form.elements.namedItem("email_code");
+    const displayNameInput = form.elements.namedItem("display_name");
+    const passwordInput = form.elements.namedItem("password");
+    let lastEmailTarget = null;
+    const setHint = (id, text) => {
+        const el = form.querySelector(`#${id}`);
+        if (el) el.textContent = text;
+    };
+    const clearEmailCode = () => {
+        emailCodeInput.value = "";
+        emailCodeInput.setCustomValidity("");
+        emailCodeInput.removeAttribute("aria-invalid");
+        setHint("invite-email-code-hint", "Enter the 8-digit code sent to this email address (including leading zeros).");
+    };
+    const syncEmailTarget = (nextTarget) => {
+        if (nextTarget === lastEmailTarget) return false;
+        const previousTarget = lastEmailTarget;
+        lastEmailTarget = nextTarget;
+        clearEmailCode();
+        onEmailTargetChange?.(nextTarget, previousTarget);
+        return true;
+    };
+    const currentNormalizedEmail = () => {
+        const parsed = parseOptionalEmail(emailInput.value);
+        return parsed.ok ? parsed.value : null;
+    };
+    const updateUsername = () => {
+        const raw = usernameInput.value;
+        if (!raw) {
+            usernameInput.setCustomValidity("");
+            usernameInput.removeAttribute("aria-invalid");
+            setHint("invite-username-hint", "1–64 ASCII characters (a–z, 0–9, ., _, -), starting with a letter or digit; not a UUID. Outer spaces are trimmed.");
+            return null;
+        }
+        const parsed = parseLoginIdentity(raw);
+        if (parsed?.kind !== "username") {
+            const msg = "Use a 1–64 character lowercase-compatible ASCII username (a–z, 0–9, ., _, -), starting with a letter or digit, not a UUID or email.";
+            usernameInput.setCustomValidity(msg);
+            usernameInput.setAttribute("aria-invalid", "true");
+            setHint("invite-username-hint", msg);
+            return null;
+        }
+        usernameInput.setCustomValidity("");
+        usernameInput.removeAttribute("aria-invalid");
+        setHint(
+            "invite-username-hint",
+            parsed.value !== raw ? `Will be saved as username: ${parsed.value}.` : "Valid username.",
+        );
+        return parsed.value;
+    };
+    const updateEmail = () => {
+        const raw = emailInput.value;
+        const enabled = isEmailVerificationEnabled();
+        const parsed = parseOptionalEmail(raw);
+        syncEmailTarget(parsed.ok ? parsed.value : null);
+        if (!raw || (parsed.ok && parsed.value === null)) {
+            emailInput.setCustomValidity("");
+            emailInput.removeAttribute("aria-invalid");
+            if (!enabled) {
+                setHint(
+                    "invite-email-hint",
+                    "Email verification is unavailable. Leave email blank to register without an email address.",
+                );
+            } else {
+                setHint(
+                    "invite-email-hint",
+                    raw
+                        ? "Optional; will be left blank."
+                        : "Optional, up to 254 characters. Outer spaces are trimmed. Verification code is required if provided.",
+                );
+            }
+            return parsed;
+        }
+        if (!enabled) {
+            const msg = "Email verification is unavailable. Clear the email field to register without an email address.";
+            emailInput.setCustomValidity(msg);
+            emailInput.setAttribute("aria-invalid", "true");
+            setHint("invite-email-hint", msg);
+            return parsed;
+        }
+        if (!parsed.ok) {
+            const msg = "Enter a valid email address (up to 254 characters), or leave it blank.";
+            emailInput.setCustomValidity(msg);
+            emailInput.setAttribute("aria-invalid", "true");
+            setHint("invite-email-hint", msg);
+            return parsed;
+        }
+        emailInput.setCustomValidity("");
+        emailInput.removeAttribute("aria-invalid");
+        setHint(
+            "invite-email-hint",
+            parsed.value !== raw
+                ? `Will be saved as email: ${parsed.value}. Verification code required.`
+                : "Valid optional email. Verification code required.",
+        );
+        return parsed;
+    };
+    const updateEmailCode = () => {
+        const raw = emailCodeInput.value;
+        if (!raw) {
+            emailCodeInput.setCustomValidity("");
+            emailCodeInput.removeAttribute("aria-invalid");
+            setHint("invite-email-code-hint", "Enter the 8-digit code sent to this email address (including leading zeros).");
+            return null;
+        }
+        if (!emailCodePattern.test(raw)) {
+            const msg = "Verification code must be exactly 8 digits (0–9, including leading zeros).";
+            emailCodeInput.setCustomValidity(msg);
+            emailCodeInput.setAttribute("aria-invalid", "true");
+            setHint("invite-email-code-hint", msg);
+            return null;
+        }
+        emailCodeInput.setCustomValidity("");
+        emailCodeInput.removeAttribute("aria-invalid");
+        setHint("invite-email-code-hint", "Valid 8-digit code format.");
+        return raw;
+    };
+    const updateDisplayName = () => {
+        const raw = displayNameInput.value;
+        if (!raw) {
+            displayNameInput.setCustomValidity("");
+            displayNameInput.removeAttribute("aria-invalid");
+            setHint("invite-display-name-hint", "Required. Outer whitespace is trimmed; control characters are not allowed.");
+            return null;
+        }
+        const normalized = normalizeDisplayName(raw);
+        if (normalized === null) {
+            const msg = "Display name cannot be blank or contain control characters.";
+            displayNameInput.setCustomValidity(msg);
+            displayNameInput.setAttribute("aria-invalid", "true");
+            setHint("invite-display-name-hint", msg);
+            return null;
+        }
+        displayNameInput.setCustomValidity("");
+        displayNameInput.removeAttribute("aria-invalid");
+        setHint(
+            "invite-display-name-hint",
+            normalized !== raw ? "Outer whitespace will be trimmed." : "Valid display name.",
+        );
+        return normalized;
+    };
+    const updatePassword = () => {
+        const raw = passwordInput.value;
+        if (!raw) {
+            passwordInput.setCustomValidity("");
+            passwordInput.removeAttribute("aria-invalid");
+            setHint("invite-password-hint", "12–1024 characters; not trimmed and not blank.");
+            return false;
+        }
+        if (!isValidNewPassword(raw)) {
+            const msg = "Password must be 12–1024 characters and not blank.";
+            passwordInput.setCustomValidity(msg);
+            passwordInput.setAttribute("aria-invalid", "true");
+            setHint("invite-password-hint", msg);
+            return false;
+        }
+        passwordInput.setCustomValidity("");
+        passwordInput.removeAttribute("aria-invalid");
+        setHint("invite-password-hint", `Length: ${raw.length} characters (not trimmed).`);
+        return true;
+    };
+    usernameInput.addEventListener("input", updateUsername);
+    emailInput.addEventListener("input", updateEmail);
+    emailCodeInput.addEventListener("input", updateEmailCode);
+    displayNameInput.addEventListener("input", updateDisplayName);
+    passwordInput.addEventListener("input", updatePassword);
+    return {
+        usernameInput,
+        emailInput,
+        emailCodeInput,
+        displayNameInput,
+        passwordInput,
+        clearEmailCode,
+        currentNormalizedEmail,
+        updateUsername,
+        updateEmail,
+        updateEmailCode,
+        updateDisplayName,
+        updatePassword,
+    };
+}
+
+function renderInvitationForm(gen, preview, notice = "") {
+    const leave = () => {
+        invitationToken = null;
+        invitationResultUnconfirmed = false;
+        return probe(true);
+    };
+    const gate = renderGate(null, notice, {
+        retry: leave,
+        retryLabel: "Back to sign in",
+        secondaryLabel: "Check invitation",
+        secondaryRetry: () => probe(true),
+    });
+    gate.card.querySelector("#auth-title").textContent = "Join Kodex";
+    const form = gate.card.querySelector("#invite-registration");
+    const previewMeta = form.querySelector("#invite-preview-meta");
+    const emailLabelText = form.querySelector("#invite-email-label-text");
+    const verificationBox = form.querySelector("#invite-email-verification");
+    const sendCodeButton = form.querySelector("#invite-send-code");
+    const countdownEl = form.querySelector("#invite-code-countdown");
+    const codeStatusEl = form.querySelector("#invite-code-status");
+    const emailCodeLabel = form.querySelector("#invite-email-code-label");
+    const submitButton = form.querySelector('button[type="submit"]');
+    form.hidden = false;
+
+    const activeToken = invitationToken;
+    let emailVerificationEnabled = preview.emailVerificationEnabled === true;
+    let codeSendState = "idle";
+    let codeSendTarget = null;
+    let codeExpiresAt = null;
+    let sendEpoch = 0;
+    let sendController = null;
+    let sendBusy = false;
+    let cooldownTimer = null;
+    let formDisposed = false;
+    const cooldownByEmail = new Map();
+
+    const setCodeStatus = (text, isError = false) => {
+        if (!text) {
+            codeStatusEl.textContent = "";
+            codeStatusEl.hidden = true;
+            codeStatusEl.setAttribute("role", "status");
+            return;
+        }
+        codeStatusEl.setAttribute("role", isError ? "alert" : "status");
+        codeStatusEl.textContent = text;
+        codeStatusEl.hidden = false;
+    };
+
+    const remainingCooldownSeconds = (email) => {
+        if (!email) return 0;
+        const until = cooldownByEmail.get(email) ?? 0;
+        return Math.max(0, Math.ceil((until - Date.now()) / 1000));
+    };
+
+    const updatePreviewMeta = () => {
+        previewMeta.textContent = formatInvitationDetails(preview, emailVerificationEnabled);
+        previewMeta.hidden = false;
+        if (emailLabelText) {
+            emailLabelText.textContent = emailVerificationEnabled
+                ? "Email (optional)"
+                : "Email (optional — verification unavailable)";
+        }
+    };
+
+    const stopCooldownTimer = () => {
+        if (cooldownTimer !== null) {
+            clearInterval(cooldownTimer);
+            cooldownTimer = null;
+        }
+    };
+
+    const syncInvitationControls = () => {
+        if (formDisposed) return;
+        const hasRawEmail = trimOuterAsciiSpaces(fields.emailInput.value).length > 0;
+        const currentEmail = fields.currentNormalizedEmail();
+        const remaining = emailVerificationEnabled ? remainingCooldownSeconds(currentEmail) : 0;
+        gate.sendBusy = sendBusy;
+        verificationBox.hidden = !emailVerificationEnabled || !hasRawEmail;
+        emailCodeLabel.hidden = !emailVerificationEnabled || !currentEmail;
+        fields.emailCodeInput.disabled = !emailVerificationEnabled || !currentEmail;
+        sendCodeButton.disabled = gate.busy || sendBusy || !emailVerificationEnabled || !currentEmail || remaining > 0;
+        const resentEligible = codeSendTarget === currentEmail &&
+            ["submitted", "delivery-rejected", "delivery-unknown", "unknown"].includes(codeSendState);
+        sendCodeButton.textContent = sendBusy
+            ? "Sending…"
+            : remaining > 0
+                ? `Resend in ${remaining}s`
+                : resentEligible ? "Resend verification code" : "Send verification code";
+        countdownEl.hidden = !emailVerificationEnabled || remaining <= 0;
+        countdownEl.textContent = remaining > 0 ? `Resend available in ${remaining}s.` : "";
+        if (remaining <= 0) stopCooldownTimer();
+        submitButton.disabled = gate.busy || sendBusy;
+    };
+
+    const startCooldownTimer = () => {
+        syncInvitationControls();
+        if (formDisposed || !emailVerificationEnabled) return;
+        const currentEmail = fields.currentNormalizedEmail();
+        if (remainingCooldownSeconds(currentEmail) <= 0) return;
+        stopCooldownTimer();
+        cooldownTimer = setInterval(() => {
+            if (formDisposed || view !== gate || gen !== authGeneration) {
+                stopCooldownTimer();
+                return;
+            }
+            syncInvitationControls();
+        }, 1000);
+    };
+
+    const clearFormValues = () => {
+        fields.usernameInput.value = "";
+        fields.emailInput.value = "";
+        fields.clearEmailCode();
+        fields.displayNameInput.value = "";
+        fields.passwordInput.value = "";
+        form.reset();
+    };
+
+    const fields = bindInvitationFormFeedback(form, {
+        isEmailVerificationEnabled: () => emailVerificationEnabled,
+        onEmailTargetChange: () => {
+            sendEpoch++;
+            sendController?.abort();
+            sendController = null;
+            sendBusy = false;
+            codeSendState = emailVerificationEnabled ? "idle" : "disabled";
+            codeSendTarget = null;
+            codeExpiresAt = null;
+            setCodeStatus("", false);
+            startCooldownTimer();
+            syncInvitationControls();
+        },
+    });
+
+    gate.syncControls = syncInvitationControls;
+    gate.cleanup = () => {
+        if (formDisposed) return;
+        formDisposed = true;
+        sendEpoch++;
+        sendController?.abort();
+        sendController = null;
+        sendBusy = false;
+        gate.sendBusy = false;
+        stopCooldownTimer();
+        cooldownByEmail.clear();
+        codeSendState = "idle";
+        codeSendTarget = null;
+        codeExpiresAt = null;
+        setCodeStatus("", false);
+        clearFormValues();
+    };
+    gate.clearTransientInputs = () => {
+        if (formDisposed || view !== gate) return;
+        if (gate.acceptInFlight) {
+            invitationResultUnconfirmed = true;
+            gate.cleanup?.();
+            form.remove();
+            return;
+        }
+        gate.cleanup?.();
+    };
+    gate.onSessionChanged = (diagnostic) => {
+        if (formDisposed || view !== gate) return;
+        if (gate.acceptInFlight) {
+            gate.cleanup?.();
+            form.remove();
+            invitationResultUnconfirmed = true;
+            advanceAuthGeneration();
+            renderUnconfirmedInviteGate(
+                `${diagnostic}\nThe registration request may or may not have completed. Check your current session and invitation status before retrying.`,
+            );
+            return;
+        }
+        gate.cleanup?.();
+        advanceAuthGeneration();
+        void probe(true, diagnostic, true);
+    };
+
+    updatePreviewMeta();
+    fields.updateEmail();
+    fields.updateEmailCode();
+    syncInvitationControls();
+
+    sendCodeButton.addEventListener("click", () => {
+        if (formDisposed || view !== gate || gen !== authGeneration || !invitationToken ||
+            invitationToken !== activeToken || gate.busy || sendBusy || gate.acceptSubmitted) return;
+        if (!emailVerificationEnabled) {
+            syncInvitationControls();
+            setGateMessage(
+                gate,
+                "Email verification is unavailable. Clear the email field to register without an email address.",
+                true,
+            );
+            fields.emailInput.focus();
+            return;
+        }
+        const emailResult = fields.updateEmail();
+        if (!emailResult.ok || emailResult.value === null) {
+            syncInvitationControls();
+            setCodeStatus("Enter a valid email address before requesting a verification code.", true);
+            fields.emailInput.focus();
+            return;
+        }
+        const targetEmail = emailResult.value;
+        if (remainingCooldownSeconds(targetEmail) > 0) {
+            syncInvitationControls();
+            return;
+        }
+
+        // Generate exactly one nonce per explicit click; any transparent keep-alive replay reuses this header.
+        let commandNonce;
+        try {
+            commandNonce = createCommandNonce();
+        } catch (err) {
+            setCodeStatus(err instanceof DisplayError ? err.message : "Could not prepare verification code request.", true);
+            syncInvitationControls();
+            return;
+        }
+
+        const mySendEpoch = ++sendEpoch;
+        sendController?.abort();
+        const controller = sendController = new AbortController();
+        sendBusy = true;
+        codeSendState = "sending";
+        codeSendTarget = targetEmail;
+        codeExpiresAt = null;
+        setCodeStatus("Sending verification code…", false);
+        setGateMessage(gate, "");
+        syncInvitationControls();
+
+        void (async () => {
+            const isCurrentSend = () => !formDisposed && view === gate && gen === authGeneration &&
+                invitationToken === activeToken && mySendEpoch === sendEpoch && !controller.signal.aborted;
+            try {
+                const result = await post(
+                    "invitations/email-code",
+                    { token: activeToken, email: targetEmail },
+                    invitationEmailCodeFailure,
+                    {
+                        timeoutMs: invitationWriteTimeoutMs,
+                        commandNonce,
+                        signal: controller.signal,
+                    },
+                );
+                if (!isCurrentSend()) return;
+                if (fields.currentNormalizedEmail() !== targetEmail) return;
+                if (result.status === "Rejected") {
+                    codeSendState = "rejected";
+                    codeExpiresAt = null;
+                    setCodeStatus(
+                        "Could not send a verification code for this invitation and email address. Wait before trying again, check that the address is valid, or confirm the invitation is still active.",
+                        true,
+                    );
+                    return;
+                }
+                codeExpiresAt = result.expiresAt;
+                if (result.cooldownSeconds > 0) {
+                    cooldownByEmail.set(targetEmail, Date.now() + result.cooldownSeconds * 1000);
+                }
+                if (result.status === "Submitted") {
+                    codeSendState = "submitted";
+                    setCodeStatus(
+                        `Verification code submitted to the mail server (delivery is not guaranteed). Enter the 8-digit code when it arrives. Expires at ${result.expiresAt}.`,
+                        false,
+                    );
+                } else if (result.status === "DeliveryRejected") {
+                    codeSendState = "delivery-rejected";
+                    setCodeStatus(
+                        `A verification code was issued, but the mail server rejected delivery. If a code still arrives, you can enter it below (expires at ${result.expiresAt}); otherwise wait for the cooldown to resend.`,
+                        true,
+                    );
+                } else {
+                    codeSendState = "delivery-unknown";
+                    setCodeStatus(
+                        `A verification code was issued, but mail delivery could not be confirmed. Check your inbox and enter the code if it arrives (expires at ${result.expiresAt}), or wait for the cooldown to resend.`,
+                        true,
+                    );
+                }
+            } catch (error) {
+                if (!isCurrentSend()) return;
+                if (error?.httpStatus === 426 || error?.protocolMismatch) {
+                    gate.cleanup?.();
+                    form.remove();
+                    handleVersionOrReleaseConflict(error.message);
+                    return;
+                }
+                if (error?.notSent === true) {
+                    codeSendState = "idle";
+                    codeSendTarget = null;
+                    codeExpiresAt = null;
+                    setCodeStatus(error.message, true);
+                    return;
+                }
+                if (isConfirmedNotAppliedError(error)) {
+                    if (error.errorCode === "EMAIL_VERIFICATION_DISABLED") {
+                        emailVerificationEnabled = false;
+                        codeSendState = "disabled";
+                        codeSendTarget = null;
+                        codeExpiresAt = null;
+                        fields.clearEmailCode();
+                        updatePreviewMeta();
+                        fields.updateEmail();
+                        setCodeStatus("", false);
+                        setGateMessage(
+                            gate,
+                            "Email verification is unavailable. Clear the email field to register without an email address.",
+                            true,
+                        );
+                        return;
+                    }
+                    codeSendState = "idle";
+                    codeExpiresAt = null;
+                    setCodeStatus(emailCodeNotAppliedMessage(error), true);
+                    return;
+                }
+                // Disconnect, timeout, 5xx, invalid 200, or unknown effect. Never auto-retry; keep code input usable.
+                codeSendState = "unknown";
+                codeExpiresAt = null;
+                const diagnostic = error instanceof DisplayError ? error.message
+                    : withDiagnostic("Could not confirm whether a verification code was sent.", error).message;
+                setCodeStatus(
+                    `${diagnostic}\nDo not resend immediately. If a code arrives, you can enter it below. Wait before manually requesting another code.`,
+                    true,
+                );
+            } finally {
+                if (sendController === controller) sendController = null;
+                if (!formDisposed && view === gate && mySendEpoch === sendEpoch) {
+                    sendBusy = false;
+                    startCooldownTimer();
+                    syncInvitationControls();
+                }
+            }
+        })();
+    });
+
+    form.addEventListener("submit", (event) => {
+        event.preventDefault();
+        if (formDisposed || view !== gate || gen !== authGeneration || !invitationToken ||
+            invitationToken !== activeToken || gate.busy || sendBusy || gate.acceptSubmitted) return;
+
+        const username = fields.updateUsername();
+        if (!username) {
+            setGateMessage(gate, "Enter a valid username (1–64 ASCII characters, not a UUID or email).", true);
+            fields.usernameInput.focus();
+            return;
+        }
+        const emailResult = fields.updateEmail();
+        if (!emailResult.ok) {
+            setGateMessage(gate, "Enter a valid email address (up to 254 characters), or leave it blank.", true);
+            fields.emailInput.focus();
+            return;
+        }
+        let emailCode = null;
+        if (emailResult.value !== null) {
+            if (!emailVerificationEnabled) {
+                setGateMessage(
+                    gate,
+                    "Email verification is unavailable. Clear the email field to register without an email address.",
+                    true,
+                );
+                fields.emailInput.focus();
+                return;
+            }
+            emailCode = fields.updateEmailCode();
+            if (!emailCode) {
+                setGateMessage(
+                    gate,
+                    "Enter the 8-digit verification code sent to this email address (including leading zeros).",
+                    true,
+                );
+                fields.emailCodeInput.focus();
+                return;
+            }
+        } else {
+            // Never carry a stale verification code when registering without an email address.
+            fields.clearEmailCode();
+        }
+        const displayName = fields.updateDisplayName();
+        if (displayName === null) {
+            setGateMessage(gate, "Enter a valid display name without control characters.", true);
+            fields.displayNameInput.focus();
+            return;
+        }
+        const password = fields.passwordInput.value;
+        if (!fields.updatePassword()) {
+            setGateMessage(gate, "Password must be 12–1024 characters and not blank.", true);
+            fields.passwordInput.focus();
+            return;
+        }
+
+        const payload = { token: activeToken, username, displayName, password };
+        if (emailResult.value !== null) {
+            payload.email = emailResult.value;
+            payload.emailCode = emailCode;
+        }
+        // Generate exactly one nonce per explicit submission; any transparent keep-alive replay reuses this header.
+        let commandNonce;
+        try {
+            commandNonce = createCommandNonce();
+        } catch (err) {
+            setGateMessage(gate, err instanceof DisplayError ? err.message : "Could not prepare request.", true);
+            return;
+        }
+        gate.acceptSubmitted = true;
+        gate.acceptInFlight = true;
+
+        void submitWith(gate, async () => {
+            let accepted;
+            try {
+                accepted = await post(
+                    "invitations/accept",
+                    payload,
+                    invitationAcceptFailure,
+                    {
+                        timeoutMs: invitationWriteTimeoutMs,
+                        commandNonce,
+                    },
+                );
+            } catch (error) {
+                const sameViewToken = view === gate && invitationToken === activeToken;
+                const isCurrent = sameViewToken && gen === authGeneration && !formDisposed;
+                if (error?.httpStatus === 426 || error?.protocolMismatch) {
+                    gate.cleanup?.();
+                    form.remove();
+                    if (isCurrent) handleVersionOrReleaseConflict(error.message);
+                    return;
+                }
+                if (error?.notSent === true) {
+                    gate.acceptSubmitted = false;
+                    if (isCurrent) throw error;
+                    return;
+                }
+                if (isConfirmedNotAppliedError(error)) {
+                    if (error.errorCode === "EMAIL_VERIFICATION_DISABLED") {
+                        gate.acceptSubmitted = false;
+                        if (!isCurrent) return;
+                        emailVerificationEnabled = false;
+                        codeSendState = "disabled";
+                        codeSendTarget = null;
+                        codeExpiresAt = null;
+                        fields.clearEmailCode();
+                        updatePreviewMeta();
+                        fields.updateEmail();
+                        setCodeStatus("", false);
+                        syncInvitationControls();
+                        throw new DisplayError(acceptNotAppliedMessage(error), {
+                            httpStatus: error.httpStatus,
+                            requestId: error.requestId,
+                            errorCode: error.errorCode,
+                            effect: error.effect,
+                        });
+                    }
+                    if (error.errorCode === "INVALID_INVITATION") {
+                        gate.cleanup?.();
+                        form.remove();
+                        if (invitationToken === activeToken) invitationToken = null;
+                        invitationResultUnconfirmed = false;
+                        if (isCurrent) {
+                            renderGate(null, "This invitation is invalid, expired, or already used.", {
+                                isError: true,
+                                retry: leave,
+                                retryLabel: "Open Kodex",
+                            });
+                        }
+                        return;
+                    }
+                    if (error.errorCode === "FORBIDDEN") {
+                        if (!isCurrent) return;
+                        let currentStatus;
+                        try {
+                            currentStatus = await session(true);
+                        } catch (probeError) {
+                            if (view !== gate || gen !== authGeneration || formDisposed) return;
+                            if (probeError?.httpStatus === 426 || probeError?.protocolMismatch) {
+                                gate.cleanup?.();
+                                form.remove();
+                                handleVersionOrReleaseConflict(probeError.message);
+                                return;
+                            }
+                            gate.acceptSubmitted = false;
+                            throw error;
+                        }
+                        if (view !== gate || gen !== authGeneration || formDisposed) return;
+                        if (currentStatus.releaseMismatch || currentStatus.releaseState === "proof-failed") {
+                            gate.cleanup?.();
+                            form.remove();
+                            handleVersionOrReleaseConflict(
+                                currentStatus.releaseDiagnostic,
+                                currentStatus.releaseMismatch || currentStatus.protocolMismatch,
+                            );
+                            return;
+                        }
+                        if (currentStatus.authenticated) {
+                            gate.cleanup?.();
+                            form.remove();
+                            if (currentStatus.protocolMismatch) {
+                                handleVersionOrReleaseConflict(currentStatus.protocolDiagnostic);
+                                return;
+                            }
+                            renderSignedInInvitationGate(currentStatus.identity, preview);
+                            return;
+                        }
+                        gate.acceptSubmitted = false;
+                        throw new DisplayError(acceptNotAppliedMessage(error), {
+                            httpStatus: error.httpStatus,
+                            requestId: error.requestId,
+                            errorCode: error.errorCode,
+                            effect: error.effect,
+                        });
+                    }
+                    gate.acceptSubmitted = false;
+                    if (isCurrent) {
+                        throw new DisplayError(acceptNotAppliedMessage(error), {
+                            httpStatus: error.httpStatus,
+                            requestId: error.requestId,
+                            errorCode: error.errorCode,
+                            effect: error.effect,
+                        });
+                    }
+                    return;
+                }
+                // Case 3: disconnect, timeout, 5xx, bad 200, or unknown effect.
+                // Immediately unmount form and wipe sensitive fields; retain token only in memory for explicit AU01+AU14 check.
+                gate.cleanup?.();
+                form.remove();
+                if (sameViewToken) invitationResultUnconfirmed = true;
+                if (!isCurrent) return;
+                advanceAuthGeneration();
+                const diagnostic = error instanceof DisplayError ? error.message
+                    : withDiagnostic("Could not confirm invitation registration.", error).message;
+                renderUnconfirmedInviteGate([
+                    diagnostic,
+                    "The registration request may or may not have completed. Check your current session and invitation status before retrying, or try signing in with the username or email you chose.",
+                ].filter(Boolean).join("\n"));
+                return;
+            } finally {
+                gate.acceptInFlight = false;
+            }
+            if (accepted.status === "Rejected") {
+                gate.acceptSubmitted = false;
+                if (formDisposed || view !== gate || gen !== authGeneration || invitationToken !== activeToken) return;
+                throw new DisplayError(
+                    "Could not create the account with these details. Check your username, email, verification code, display name, password, and invitation status, then try again.",
+                    { httpStatus: 200, effect: "not_applied" },
+                );
+            }
+            // Case 2: valid 200 Accepted with authenticated session. Immediately unmount form and wipe sensitive fields and token.
+            gate.cleanup?.();
+            form.remove();
+            if (invitationToken === activeToken) invitationToken = null;
+            invitationResultUnconfirmed = false;
+            if (view !== gate || gen !== authGeneration) return;
+            enterAcceptedConfirmation(accepted.session);
+        }, "Creating account…");
+    });
+}
+
+async function showInvitation(gen, status) {
+    const leave = () => {
+        invitationToken = null;
+        invitationResultUnconfirmed = false;
+        return probe(true);
+    };
+    if (invitationResultUnconfirmed) {
+        renderUnconfirmedInviteGate(
+            "A previous registration attempt has an unconfirmed result. Check your current session and invitation status before retrying, or sign in with the username or email you chose.",
+        );
+        return;
+    }
+    if (!invitationToken) {
+        renderGate(null, missingInvitationTokenMessage(), { isError: true, retry: leave, retryLabel: "Open Kodex" });
+        return;
+    }
+    const preview = await post("invitations/lookup", { token: invitationToken }, invitationLookupFailure);
+    if (gen !== authGeneration) return;
+    if (!validInvitationPreview(preview)) {
+        throw new DisplayError("The invitation lookup returned an invalid response.", { invalidResponse: true });
+    }
+    if (status.authenticated) {
+        renderSignedInInvitationGate(status.identity, preview);
+        return;
+    }
+    renderInvitationForm(gen, preview);
+}
+
+async function confirmedLogin(result, {
+    announce = true,
+    onUnauthenticated = null,
+    onMismatch = null,
+    onTemporaryError = null,
+} = {}) {
+    if (result?.authenticated !== true) throw new DisplayError("Sign-in response did not confirm authentication.");
+    const expectedIdentity = sessionIdentity(result);
+    pendingQuestion = null;
+    if (announce) announceSessionChange();
+    const gen = advanceAuthGeneration();
+    pendingHandoff = null;
+    cancelSpeculativeFonts();
+    let status;
+    try {
+        status = await session(true);
+    } catch (error) {
+        if (gen !== authGeneration) return;
+        if (error?.httpStatus === 426 || error?.protocolMismatch) {
+            handleVersionOrReleaseConflict(error.message);
+            return;
+        }
+        if (error instanceof TemporarySessionError) {
+            requestUpdateCheck();
+            if (onTemporaryError) {
+                onTemporaryError(error, expectedIdentity);
+                return;
+            }
+        }
+        throw error;
+    }
+    if (gen !== authGeneration) return;
+    checkQuestionIdentity(status.authenticated ? status.identity : null);
+    if (status.releaseMismatch || status.releaseState === "proof-failed") {
+        handleVersionOrReleaseConflict(status.releaseDiagnostic, status.releaseMismatch || status.protocolMismatch);
+        return;
+    }
+    if (!status.authenticated) {
+        if (onUnauthenticated) {
+            onUnauthenticated(status, expectedIdentity);
+            return;
+        }
         throw new DisplayError([
             "Sign-in could not be confirmed. Make sure cookies are enabled and try again.",
             status.diagnostic,
         ].filter(Boolean).join("\n"));
     }
-    if (!sameIdentity(status.identity, sessionIdentity(result))) {
+    if (!sameIdentity(status.identity, expectedIdentity)) {
         pendingQuestion = null;
+        if (onMismatch) {
+            onMismatch(status, expectedIdentity);
+            return;
+        }
         return probe(false, "The signed-in account changed. Check your account before continuing.");
     }
     if (status.protocolMismatch) {
@@ -3292,13 +4881,14 @@ async function confirmedLogin(result) {
     issueHandoffAndAdmit(gen, status);
 }
 
-const passwordFailure = (status) => status === 401 ? "The user ID or password is incorrect."
+const passwordFailure = (status) => status === 401 ? "The username, email, or password is incorrect."
+    : status === 429 ? "Too many attempts. Try again later."
     : status === 503 ? "Authentication service is busy. Try again shortly."
     : "Password sign-in failed.";
 const passkeyFailure = () => "Passkey sign-in failed. Try again or use your password.";
 
 async function getPasskey({ mediation, signal } = {}) {
-    const options = await post("passkey/login/options", {}, passkeyFailure);
+    const options = await post("passkey/login/options", undefined, passkeyFailure);
     if (signal?.aborted) return null;
     try {
         const publicKey = credentialOptions({ ...options, allowCredentials: [] }, false);
@@ -3340,6 +4930,8 @@ function renderGate(status, message = "", {
     isError = false,
     retry = () => probe(true),
     retryLabel = "Check session again",
+    secondaryRetry = null,
+    secondaryLabel = null,
     continuePending = false,
     keepQuestion = false,
 } = {}) {
@@ -3361,6 +4953,16 @@ function renderGate(status, message = "", {
         gate.cancelSessionRetry?.();
         return submitWith(gate, retry);
     });
+    if (secondaryRetry && secondaryLabel) {
+        const secondaryButton = document.createElement("button");
+        secondaryButton.type = "button";
+        secondaryButton.textContent = secondaryLabel;
+        secondaryButton.addEventListener("click", () => {
+            gate.cancelSessionRetry?.();
+            return submitWith(gate, secondaryRetry);
+        });
+        card.append(secondaryButton);
+    }
 
     if (status && !status.authenticated) {
         const password = find("password-login");
@@ -3370,13 +4972,40 @@ function renderGate(status, message = "", {
 
         password.addEventListener("submit", (event) => {
             event.preventDefault();
-            const body = Object.fromEntries(new FormData(password));
-            void submitWith(gate, async () => confirmedLogin(await post("login/password", body, passwordFailure)));
+            if (view !== gate || gate.busy) return;
+            const loginInput = password.elements.namedItem("login");
+            const passwordInput = password.elements.namedItem("password");
+            const login = loginInput?.value ?? "";
+            const secret = passwordInput?.value ?? "";
+            if (trimOuterAsciiSpaces(login).length === 0) {
+                setGateMessage(gate, "Enter your username or email address.", true);
+                loginInput?.focus?.();
+                return;
+            }
+            void submitWith(gate, async () => {
+                try {
+                    await confirmedLogin(await post("login/password", { login, password: secret }, passwordFailure));
+                } catch (error) {
+                    if (view === gate && (error?.httpStatus === 426 || error?.protocolMismatch)) {
+                        handleVersionOrReleaseConflict(error.message);
+                        return;
+                    }
+                    throw error;
+                }
+            });
         });
         passkey.addEventListener("click", () => submitWith(gate, async () => {
-            const assertion = await getPasskey();
-            if (!assertion) throw new DisplayError("No passkey was selected.");
-            await verifyPasskey(assertion);
+            try {
+                const assertion = await getPasskey();
+                if (!assertion) throw new DisplayError("No passkey was selected.");
+                await verifyPasskey(assertion);
+            } catch (error) {
+                if (view === gate && (error?.httpStatus === 426 || error?.protocolMismatch)) {
+                    handleVersionOrReleaseConflict(error.message);
+                    return;
+                }
+                throw error;
+            }
         }));
     }
     shell.append(card);
@@ -3388,12 +5017,26 @@ function renderGate(status, message = "", {
     return gate;
 }
 
-async function probe(useExistingSession, notice, isError = false, retryDelay = 1_000) {
+async function probe(useExistingSession, notice, isError = false, retryDelay = 1_000, options = {}) {
+    const {
+        dropNoticeIfAuthenticated = false,
+        announceIfUnauthenticated = false,
+    } = options;
     if (shellManifest.corrupted) {
         const diagnostic = "Kodex shell manifest is invalid. Reload to continue.";
         if (!bootGuard?.recoverOnce?.("corrupted-manifest", diagnostic)) {
             handleVersionOrReleaseConflict(diagnostic);
         }
+        return;
+    }
+    if (invitationResultUnconfirmed) {
+        renderUnconfirmedInviteGate(
+            [
+                notice,
+                "A previous registration attempt has an unconfirmed result. Check your current session and invitation status before retrying, or sign in with the username or email you chose.",
+            ].filter(Boolean).join("\n"),
+            true,
+        );
         return;
     }
     const gen = advanceAuthGeneration();
@@ -3427,8 +5070,11 @@ async function probe(useExistingSession, notice, isError = false, retryDelay = 1
             issueHandoffAndAdmit(gen, status);
         } else if (status.authenticated) {
             cancelSpeculativeFonts();
-            renderGate(status, notice || "A browser session is available.", {
-                isError,
+            const authenticatedNotice = dropNoticeIfAuthenticated
+                ? "A browser session is available."
+                : (notice || "A browser session is available.");
+            renderGate(status, authenticatedNotice, {
+                isError: dropNoticeIfAuthenticated ? false : isError,
                 retry: () => probe(true),
                 retryLabel: "Continue to Kodex",
                 continuePending: true,
@@ -3436,19 +5082,30 @@ async function probe(useExistingSession, notice, isError = false, retryDelay = 1
             });
         } else {
             cancelSpeculativeFonts();
+            if (announceIfUnauthenticated) announceSessionChange();
             renderGate(status, [notice, status.diagnostic].filter(Boolean).join("\n"), { isError });
         }
     } catch (error) {
         if (gen !== authGeneration) return;
         cancelSpeculativeFonts();
-        if (error?.httpStatus === 426) {
+        if (error?.httpStatus === 426 || error?.protocolMismatch) {
             handleVersionOrReleaseConflict([notice, error.message].filter(Boolean).join("\n"));
+            return;
+        }
+        if (invitationToken !== null && isConfirmedNotAppliedError(error) && error.errorCode === "INVALID_INVITATION") {
+            invitationToken = null;
+            invitationResultUnconfirmed = false;
+            renderGate(null, [notice, error.message].filter(Boolean).join("\n"), {
+                isError: true,
+                retry: () => probe(true),
+                retryLabel: "Open Kodex",
+            });
             return;
         }
         const gate = renderGate(null, [notice, error instanceof DisplayError ? error.message
             : withDiagnostic("Could not reach the Kodex backend.", error).message].filter(Boolean).join("\n"), {
             isError: true,
-            retry: () => probe(useExistingSession, notice, isError),
+            retry: () => probe(useExistingSession, notice, isError, 1_000, options),
             keepQuestion: error instanceof TemporarySessionError,
         });
         if (error instanceof TemporarySessionError) {
@@ -3457,7 +5114,7 @@ async function probe(useExistingSession, notice, isError = false, retryDelay = 1
                 gate.cancelSessionRetry?.();
                 if (view === gate && gen === authGeneration) {
                     void submitWith(gate, () =>
-                        probe(useExistingSession, notice, isError, Math.min(retryDelay * 2, 15_000)));
+                        probe(useExistingSession, notice, isError, Math.min(retryDelay * 2, 15_000), options));
                 }
             };
             const timer = setTimeout(wake, retryDelay);
@@ -3484,13 +5141,17 @@ function announceSessionChange() {
 }
 
 async function logout() {
-    await post("logout", {}, () => "Sign-out request failed.", { readJson: false });
+    await post("logout", undefined, () => "Sign-out request failed.", { readJson: false });
     announceSessionChange();
 }
 
 function invalidateWorkspaceIdentity(diagnostic) {
     pendingQuestion = null;
     if (signingOut || expiryCover) return;
+    if (view?.onSessionChanged) {
+        view.onSessionChanged(diagnostic);
+        return;
+    }
     const notify = workspaceHooks?.onBfCacheSession;
     if (!notify && !activeIdentity && !pendingHandoff) return;
     advanceAuthGeneration();
@@ -3614,6 +5275,7 @@ function handlePageHide() {
     cancelSpeculativeFonts();
     view?.cancelSessionRetry?.();
     view?.conditional?.abort();
+    view?.clearTransientInputs?.();
     cancelBfCacheRetry?.();
     cancelBfCacheRetry = null;
     activeBfCacheRecheck = null;
@@ -3635,6 +5297,15 @@ function handlePageShow(event) {
     }
     if (rendererFailure && !(shell && !shell.hidden)) {
         projectRendererRecovery();
+        return;
+    }
+    if (invitationResultUnconfirmed) {
+        if (!view || view.busy || !view.card?.querySelector?.("#auth-retry") ||
+            view.card.querySelector("#invite-registration")) {
+            renderUnconfirmedInviteGate(
+                "The registration request was interrupted before a result was confirmed. Check your current session and invitation status before retrying, or sign in with the username or email you chose.",
+            );
+        }
         return;
     }
     if (handedOffToKotlin) {
@@ -3681,8 +5352,11 @@ globalThis.kodexBrowserAuth = {
     pushAdmitted,
     registerWorkspaceFrame,
     registerProtocol: (protocol) => {
-        if (isProductionManifest || typeof protocol !== "string" || !protocol.trim()) return;
-        developmentProtocol = protocol;
+        if (isProductionManifest || typeof protocol !== "string") return;
+        const trimmed = protocol.trim();
+        if (!protocolVersionPattern.test(trimmed)) return;
+        if (developmentProtocol && developmentProtocol !== trimmed) return;
+        developmentProtocol = trimmed;
         if (updateCheck?.paused || workspaceUpgradeRequired) reconcileUpdate({ wake: true });
     },
     requestUpdateCheck: (conflict) => requestUpdateCheck(conflict === true),
@@ -3729,9 +5403,14 @@ globalThis.kodexBrowserAuth = {
         hideUpdateBanner();
         revokePasskeyAndSlot();
     },
-    onSessionRevoked: (interruptedBeforeMount = false) => {
-        if (workspaceActive) revokeActiveWorkspace();
-        else revokeSessionUi({ keepQuestion: interruptedBeforeMount });
+    onSessionRevoked: (interruptedBeforeMount = false, message = null) => {
+        if (workspaceActive) revokeActiveWorkspace(message);
+        else {
+            if (expiryCover && typeof message === "string" && message.length > 0) {
+                showBfCacheVeil(message);
+            }
+            revokeSessionUi({ keepQuestion: interruptedBeforeMount });
+        }
     },
     captureWorkspaceExit,
     commitNonWorkspaceUi,
@@ -3805,7 +5484,7 @@ globalThis.kodexBrowserAuth = {
             return error instanceof DisplayError ? error.message : errorDiagnostic(error);
         }
     },
-    waitForSignIn: (reason) => {
+    waitForSignIn: (reason, isError, clearNoticeIfAuthenticated = false, announceIfUnauthenticated = false) => {
         if (!signInWaiter) {
             cancelUpdateCheck();
             invalidateNavigationLock();
@@ -3821,7 +5500,11 @@ globalThis.kodexBrowserAuth = {
             renderGate(null, "Checking Kodex session…", { retry: null, keepQuestion: true });
             if (expiryCover) releaseExpiryCover();
             else hideBfCacheVeil({ admit: false });
-            void probe(false, reason || "", Boolean(reason));
+            const alert = isError === undefined ? Boolean(reason) : Boolean(isError);
+            void probe(false, reason || "", alert, 1_000, {
+                dropNoticeIfAuthenticated: clearNoticeIfAuthenticated === true,
+                announceIfUnauthenticated: announceIfUnauthenticated === true,
+            });
         }
         return signInWaiter.promise;
     },

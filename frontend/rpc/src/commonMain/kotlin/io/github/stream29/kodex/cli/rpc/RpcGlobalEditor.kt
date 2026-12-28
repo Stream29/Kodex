@@ -50,18 +50,12 @@ public actual class RpcGlobalEditor actual constructor(
     actual override fun dismissOperationFailure() { global.dismissOperationFailure() }
 
     actual override suspend fun transferResourceScope(
-        target: SettingsTransferTarget,
+        target: ResourceRef.Selected,
         targetScope: ResourceScope,
-    ): ResourceOwner {
-        val ref = when (target) {
-            is SettingsTransferTarget.Provider -> ResourceRef.Provider(target.providerId)
-            is SettingsTransferTarget.Environment -> ResourceRef.Environment(target.environmentId)
-            is SettingsTransferTarget.McpServer -> ResourceRef.McpServer(target.serverName)
-            is SettingsTransferTarget.AcpClient -> ResourceRef.AcpClient(target.clientId)
-        }
-        return rpc.transferResourceScope(ref, targetScope).also {
-            if (target is SettingsTransferTarget.AcpClient) {
-                global.refreshAcpClientsAsync(rpc)
+    ): ResourceOwner = rpc.transferResourceScope(target, targetScope).also { transferredOwner ->
+        if (target is ResourceRef.AcpClient) {
+            global.refreshAcpClientsAsync(rpc) {
+                providersSettings.beginAcpTransferRefresh(target.clientId, transferredOwner)
             }
         }
     }
@@ -162,7 +156,7 @@ public actual class RpcGlobalEditor actual constructor(
                 defaults: Map<String, String>,
                 scope: ResourceScope,
             ): AcpClientConfig = rpc.upsertAcpClientConfig(id, name, environmentId, command, args, defaults, scope).also { saved ->
-                global.applySavedAcpClient(saved)
+                global.applySavedAcpClient(saved, requestedId = id)
                 global.refreshAcpClientsAsync(rpc)
             }
 

@@ -9,6 +9,7 @@ import io.github.stream29.kodex.env.protocol.ConnectionGeneration
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.OsPlatform
 import io.github.stream29.kodex.env.protocol.normalizeOptionalEnvironmentDisplayName
+import io.github.stream29.kodex.environment.host.EnvironmentHandshakeRegistration
 import io.github.stream29.kodex.environment.host.EnvironmentScopeTransferResult
 import io.github.stream29.kodex.environment.host.EnvironmentStore
 import io.github.stream29.kodex.environment.host.PersistedEnvironmentRecord
@@ -62,10 +63,14 @@ internal fun ResultRow.environmentOwner(): ResourceOwner = with(OwnedEnvironment
 }
 
 /** Lock the user before the environment, then check that the locked row still has the same owner. */
-internal fun JdbcTransaction.writableEnvironment(caller: UserContext, id: EnvironmentId): ResultRow? {
+internal fun JdbcTransaction.writableEnvironment(
+    caller: UserContext,
+    id: EnvironmentId,
+    expected: ResourceOwner?,
+): ResultRow? {
     val env = OwnedEnvironments
     val active = (env.environmentId eq id.value) and env.revokedAt.isNull() and (env.tenantId eq caller.tenantId.value)
-    val owner = env.select(env.ownerKind, env.tenantId, env.userId).where { active }
+    val owner = expected ?: env.select(env.ownerKind, env.tenantId, env.userId).where { active }
         .singleOrNull()?.environmentOwner()?.takeIf { it.canWriteBy(caller) } ?: return null
     requireResourceWrite(caller, owner)
     return env.selectAll().where { active }.forUpdate().singleOrNull()?.takeIf { it.environmentOwner() == owner }
@@ -89,7 +94,7 @@ public class PostgresEnvironmentStore(
         hostname: String,
         discoveredShells: List<AutoDetectedShell>,
         hostDefaultShell: String?,
-    ): ConnectionGeneration? {
+    ): EnvironmentHandshakeRegistration? {
         val name = displayName.trim()
         val host = hostname.trim()
         require(name.isNotEmpty()) { "Environment displayName must not be blank." }
@@ -102,9 +107,10 @@ public class PostgresEnvironmentStore(
             val shells = if (discoveredShells.isNotEmpty() || hostDefaultShell != null) {
                 row.shellState(environmentId, osPlatform).withDetectedShells(discoveredShells, hostDefaultShell)
             } else null
-            env.updateReturning(listOf(env.nextConnectionGeneration), where = {
-                (env.environmentId eq environmentId.value) and env.revokedAt.isNull()
-            }) {
+            env.updateReturning(
+                listOf(env.nextConnectionGeneration, env.ownerKind, env.tenantId, env.userId),
+                where = { (env.environmentId eq environmentId.value) and env.revokedAt.isNull() },
+            ) {
                 it[env.displayName] = name
                 it[env.osPlatform] = osPlatform.name
                 it[env.hostname] = host
@@ -114,7 +120,12 @@ public class PostgresEnvironmentStore(
                     it[env.hostDefaultShell] = shells.hostDefaultShell
                 }
                 it[env.nextConnectionGeneration] = env.nextConnectionGeneration + 1L
-            }.singleOrNull()?.let { ConnectionGeneration(it[env.nextConnectionGeneration]) }
+            }.singleOrNull()?.let {
+                EnvironmentHandshakeRegistration(
+                    generation = ConnectionGeneration(it[env.nextConnectionGeneration]),
+                    owner = it.environmentOwner(),
+                )
+            }
         }
     }
 
@@ -125,10 +136,15 @@ public class PostgresEnvironmentStore(
         throw IllegalArgumentException("Environment name is already in use.")
     }
 
-    override fun renameEnvironment(caller: UserContext, environmentId: EnvironmentId, displayName: String): Boolean {
+    override fun renameEnvironment(
+        caller: UserContext,
+        expectedOwner: ResourceOwner,
+        environmentId: EnvironmentId,
+        displayName: String,
+    ): Boolean {
         val name = requireNotNull(normalizeOptionalEnvironmentDisplayName(displayName))
         return namedEnvironmentTransaction {
-            writableEnvironment(caller, environmentId) ?: return@namedEnvironmentTransaction false
+            writableEnvironment(caller, environmentId, expectedOwner) ?: return@namedEnvironmentTransaction false
             env.update({
                 (env.environmentId eq environmentId.value) and env.revokedAt.isNull()
             }) {
@@ -195,7 +211,7 @@ public class PostgresEnvironmentStore(
     }
 
     /** Lists revoked and active environments visible to [caller] without taking a user row lock. */
-    public fun listVisibleEnvironments(caller: UserContext): List<PersistedEnvironmentRecord> = database.transaction {
+    override fun listVisibleEnvironments(caller: UserContext): List<PersistedEnvironmentRecord> = database.transaction {
         env.select(fields).where {
             (env.tenantId eq caller.tenantId.value) and ((env.userId eq caller.userId.value) or env.userId.isNull())
         }.orderBy(env.createdAt to SortOrder.ASC, env.environmentId to SortOrder.ASC).map(::record)
@@ -216,10 +232,13 @@ public class PostgresEnvironmentStore(
     }
 
     public fun revokeEnvironmentAndTokens(
-        caller: UserContext, environmentId: EnvironmentId, tokens: PostgresAuthTokenStore,
+        caller: UserContext,
+        expectedOwner: ResourceOwner?,
+        environmentId: EnvironmentId,
+        tokens: PostgresAuthTokenStore,
     ): Pair<Boolean, List<String>> =
         database.transaction {
-            writableEnvironment(caller, environmentId) ?: return@transaction false to emptyList<String>()
+            writableEnvironment(caller, environmentId, expectedOwner) ?: return@transaction false to emptyList<String>()
             val now = clock.now()
             val updated = env.update({ (env.environmentId eq environmentId.value) and env.revokedAt.isNull() }) {
                 it[revokedAt] = now

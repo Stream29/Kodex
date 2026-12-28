@@ -64,11 +64,11 @@ internal class HttpBoundAgent(
     val timelineControls = createAgentTimelineControls(owner, subscriptions, publishedCore) { command ->
         when (command) {
             is TurnControl.Revert -> runtime.revertTo(agentId, TurnControlRequests.RevertTo(
-                command.commandId, command.targetEpoch, command.untilExclusive, command.resume,
+                command.commandId, command.targetRevertClock, command.untilExclusive, command.resume,
             ))
             is TurnControl.Compact ->
                 runtime.compact(agentId, TurnControlRequests.Compact(
-                    command.commandId, command.targetEpoch, command.resume,
+                    command.commandId, command.targetRevertClock, command.resume,
                 ))
             else -> error("Not a timeline command.")
         }
@@ -78,7 +78,7 @@ internal class HttpBoundAgent(
         var priorTurn = core.lastActiveTurnClock.value
         core.observeCommand({ commandId, before ->
             priorTurn = core.lastActiveTurnClock.value
-            runtime.resume(agentId, TurnControlRequests.AtEpoch(commandId, before.revertClock))
+            runtime.resume(agentId, TurnControlRequests.AtRevertClock(commandId, before.revertClock))
         }, extraObservation = core.lastActiveTurnClock) { obs ->
             if (obs.head.revertClock != obs.before.revertClock) return@observeCommand AgentCommandSettlement.Unknown
             val resumed = core.lastActiveTurnClock.value?.let { it != priorTurn } == true ||
@@ -93,7 +93,7 @@ internal class HttpBoundAgent(
         if (active != null) return AgentControlStopRequest(expectedLeaseId = active.leaseId)
         val snapshot = core.parkedStopSnapshot.value ?: return null
         return AgentControlStopRequest(
-            epoch = snapshot.head.revertClock,
+            revertClock = snapshot.head.revertClock,
             pendingSnapshotIndex = checkNotNull(snapshot.core.pendingSnapshotIndex),
         )
     }
@@ -107,6 +107,6 @@ internal class HttpBoundAgent(
         runtime.submitAskUserAnswer(agentId, askId, request)
 
     suspend fun admitSubmit(request: TurnControlRequests.Submit): TurnControlAccepted = core.admit {
-        runtime.submit(agentId, request.copy(targetEpoch = request.targetEpoch ?: subscriptions.head.value.revertClock))
+        runtime.submit(agentId, request.copy(targetRevertClock = request.targetRevertClock ?: subscriptions.head.value.revertClock))
     }
 }

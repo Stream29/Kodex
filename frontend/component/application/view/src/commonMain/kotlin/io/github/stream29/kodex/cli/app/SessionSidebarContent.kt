@@ -26,7 +26,7 @@ public actual fun SessionSidebarContent(
     val history = tool == ToolWindowId.HistoryIndex
     renderer.Frame(
         side,
-        header = { renderer.Header(side, if (history) "History Index" else "Terminal sessions", onToggleExpanded) },
+        header = { renderer.Header(side, if (history) "History Index" else "Script Runs", onToggleExpanded) },
         body = {
             when {
                 selectedAgent == null -> renderer.NoAgent()
@@ -37,16 +37,18 @@ public actual fun SessionSidebarContent(
                     val observation = selectedAgent.terminals.loadState
                     val loadState = key(observation) { observation.collectAsState().value }
                     when (loadState) {
-                        AgentTerminalsLoadState.Loading -> renderer.ShellStatus("Loading terminal sessions…", false, null)
+                        AgentTerminalsLoadState.Loading -> renderer.ShellStatus("Loading script runs…", false, null)
                         is AgentTerminalsLoadState.Failed -> renderer.ShellStatus(
                             loadState.detail, failed = true,
                             onRetry = (observation as? TerminalSessionsRetry)?.let { retry -> { retry.retry(loadState) } },
                         )
                         AgentTerminalsLoadState.Loaded -> {
                             val entries = terminalEntries(selectedAgent)
-                            if (entries.isEmpty()) renderer.ShellStatus("No terminal sessions", false, null)
+                            if (entries.isEmpty()) renderer.ShellStatus("No script runs", false, null)
                             else renderer.Shells(entries) { row ->
-                                terminalRow(side, row.terminal, row.lifecycle, renderer)
+                                key(ApplicationChildKey(row.terminal)) {
+                                    terminalRow(side, row.terminal, row.lifecycle, renderer)
+                                }
                             }
                         }
                     }
@@ -59,7 +61,9 @@ public actual fun SessionSidebarContent(
 @Composable
 public actual fun ShellSessionSidebarContent(
     side: SessionSidebarSide, session: AgentTerminal, renderer: SidebarShellRenderer,
-): Unit = terminalRow(side, session, session.lifecycle.collectAsState().value, renderer)
+): Unit = key(ApplicationChildKey(session)) {
+    terminalRow(side, session, session.lifecycle.collectAsState().value, renderer)
+}
 
 @Composable
 private fun terminalRow(
@@ -79,7 +83,9 @@ private fun terminalEntries(agent: AgentViewModel): List<SidebarTerminalEntry> {
         val sessions = agent.terminals.terminals.collectAsState().value
         val rows = sessions.values.sortedWith(compareByDescending<AgentTerminal> { it.createdAt }.thenBy { it.id.value })
             .map { terminal ->
-                key(terminal.id) { SidebarTerminalEntry.Row(terminal, terminal.lifecycle.collectAsState().value) }
+                key(terminal.id, ApplicationChildKey(terminal)) {
+                    SidebarTerminalEntry.Row(terminal, terminal.lifecycle.collectAsState().value)
+                }
             }
         val (running, recent) = rows.partition { it.lifecycle == TerminalLifecycle.Running }
         buildList {
@@ -98,14 +104,24 @@ public actual fun SidebarShellHoverContent(
     val current = interaction ?: return
     if (!current.isPlaced || !renderer.canShowHover) return
     val session = terminal ?: return
+    key(ApplicationChildKey(session)) {
+        SidebarShellHoverBody(current, session, renderer, onHoverChanged)
+    }
+}
+
+@Composable
+private fun SidebarShellHoverBody(
+    current: SidebarShellInteraction, session: AgentTerminal, renderer: SidebarShellRenderer,
+    onHoverChanged: (Boolean) -> Unit,
+) {
     var visible by remember(current) { mutableStateOf(false) }
     LaunchedEffect(current) { delay(300.milliseconds); visible = true }
-    if (!visible) return
-
-    val reader = remember(current) { TerminalOutputReader(session) }
-    LaunchedEffect(reader) { reader.observe() }
-    val preview = session.preview(session.lifecycle.collectAsState().value)
-    renderer.ShellHover(current, preview, reader.state, onHoverChanged)
+    if (visible) {
+        val reader = remember(current) { TerminalOutputReader(session) }
+        LaunchedEffect(reader) { reader.observe() }
+        val preview = session.preview(session.lifecycle.collectAsState().value)
+        renderer.ShellHover(current, preview, reader.state, onHoverChanged)
+    }
 }
 
 @Composable
@@ -115,25 +131,28 @@ public actual fun SidebarShellMenuContent(
 ) {
     val current = opening ?: return
     val session = terminal ?: return
-    val lifecycle by session.lifecycle.collectAsState()
-    fun canUseMenu(): Boolean = canAct() && current.interaction.isPlaced
-    renderer.ShellMenu(
-        current, session.preview(lifecycle), onDismiss,
-        onKill = if (lifecycle == TerminalLifecycle.Running) {
-            { if (canUseMenu() && session.lifecycle.value == TerminalLifecycle.Running) { onDismiss(); session.kill() } }
-        } else null,
-        onViewOutput = onViewOutput?.let { open -> { if (canUseMenu()) open() } },
-    )
+    key(ApplicationChildKey(session)) {
+        val lifecycle by session.lifecycle.collectAsState()
+        fun canUseMenu(): Boolean = canAct() && current.interaction.isPlaced
+        renderer.ShellMenu(
+            current, session.preview(lifecycle), onDismiss,
+            onKill = if (lifecycle == TerminalLifecycle.Running) {
+                { if (canUseMenu() && session.lifecycle.value == TerminalLifecycle.Running) { onDismiss(); session.kill() } }
+            } else null,
+            onViewOutput = onViewOutput?.let { open -> { if (canUseMenu()) open() } },
+        )
+    }
 }
 
+@Composable
 private fun AgentTerminal.preview(state: TerminalLifecycle): SidebarTerminalPreview =
-    SidebarTerminalPreview(terminalIntentTitle(), id, environmentName, state, cwd, shell, command)
+    SidebarTerminalPreview(terminalIntentTitle(), id, environmentName.collectAsState().value, state, cwd, shell, command)
 
 public actual fun AgentTerminal.terminalIntentTitle(): String = buildString {
     for (ch in name.ifBlank { command }) append(
         if (ch.isISOControl() || ch == '\u2028' || ch == '\u2029') ' ' else ch,
     )
-}.trim().ifBlank { "Terminal" }
+}.trim().ifBlank { "Script run" }
 
 public actual fun TerminalLifecycle.sidebarStatusLabel(): String = when (this) {
     TerminalLifecycle.Running -> "running"
@@ -151,7 +170,7 @@ public actual fun terminalOutputStatus(phase: TerminalOutputPhase, hasOutput: Bo
     TerminalOutputPhase.Reading -> if (hasOutput) "" else "Waiting for output…"
     is TerminalOutputPhase.Complete -> if (hasOutput) "Exit code ${phase.exitCode}" else "Exit code ${phase.exitCode} (no output)"
     TerminalOutputPhase.Killed -> if (hasOutput) "Killed" else "Killed (no output)"
-    TerminalOutputPhase.Removed -> "Terminal no longer registered. See History for the command result."
+    TerminalOutputPhase.Removed -> "Script run no longer registered. See History for the script result."
     TerminalOutputPhase.OutputLost -> if (hasOutput) "Output no longer retained. Showing captured output." else "Output is no longer retained."
     TerminalOutputPhase.Unavailable -> if (hasOutput) "Output temporarily unavailable. Showing captured output." else "Output temporarily unavailable. Reopen the inspector to try again."
     TerminalOutputPhase.SessionInactive -> "Session is inactive. Showing only the last captured output."

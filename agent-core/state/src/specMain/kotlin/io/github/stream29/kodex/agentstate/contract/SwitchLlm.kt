@@ -15,7 +15,6 @@ public sealed interface SwitchLlmResult {
 }
 
 public enum class SwitchLlmRejection {
-    StaleEpoch,
     FrontierChanged,
     InvalidState,
     TargetUnavailable,

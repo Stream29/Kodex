@@ -67,7 +67,7 @@ public suspend fun KodexAgentStorage.readBindingForObservation(key: AcpBridgeKey
             1L..frontier.mainTrackIndex, setOf(CommitType.SnapshotLlmSettings), limit = 1, expectedRevertClock = frontier.revertClock,
         ).lastOrNull()?.commit as? KodexAgentSettings ?: return null
         val runner = settings.runner as? AgentRunnerSettings.Acp ?: return null
-        if (settings.cwd != key.cwd || runner.providerConfig.clientConfigId != key.clientConfigId) return null
+        if (settings.cwd != key.cwd || runner.providerConfig.value.clientConfigId != key.clientConfigId) return null
         val active = latestActiveContinuationWithIndex(frontier.revertClock.value, frontier.mainTrackIndex)?.cursor
         val cursor = (active as? Continuation.Acp)?.takeIf { it.clientConfigId == key.clientConfigId && it.cwd == key.cwd }
         return AcpObservedBinding(runner, cursor)

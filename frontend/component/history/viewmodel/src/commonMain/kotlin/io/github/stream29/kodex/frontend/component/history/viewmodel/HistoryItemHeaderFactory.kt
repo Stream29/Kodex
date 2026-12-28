@@ -93,7 +93,7 @@ private fun ExpandableToolCommit.historyToolSummary(
     is StableAwait -> arguments.displayMessage
     is StableInvalidToolCall -> when (val call = invocation) {
         is InvalidToolInvocation.Function -> when (val tool = qualifiedToolName(call.name, call.namespace)) {
-            "spawn_terminal", "exec_command", "await_event" -> functionToolSummary(tool, null, failed = false)
+            "spawn_script", "spawn_terminal", "exec_command", "await_event" -> functionToolSummary(tool, null, failed = false)
             else -> "Model emitted an invalid tool call"
         }
         is InvalidToolInvocation.Custom -> "Model emitted an invalid tool call"
@@ -196,6 +196,7 @@ public actual fun functionToolSummary(
     val qualifiedName = qualifiedToolName(name, namespace)
     if (!failed) return when (qualifiedName) {
         "await_event" -> "Wait for events"
+        "spawn_script" -> "Run a script"
         "spawn_terminal", "exec_command", "shell.run" -> "Run a command"
         "write_stdin" -> "Interact with a terminal session"
         "read_media" -> "Read media"
@@ -217,6 +218,7 @@ public actual fun functionToolSummary(
     }
     return when (qualifiedName) {
         "await_event" -> "Failed to wait for events"
+        "spawn_script" -> "Failed to run a script"
         "spawn_terminal", "exec_command", "shell.run" -> "Failed to run a command"
         "write_stdin" -> "Failed to interact with a terminal session"
         "read_media" -> "Failed to read media"

@@ -200,7 +200,7 @@ val inMemoryTurnStoreTest by testSuite(
             assertTrue(markerWakes.isEmpty(), "an idempotent duplicate does not wake again")
             assertEquals(
                 ControlAdmission.PayloadConflict,
-                store.enqueueControl(agent, command.copy(targetEpoch = RevertClock(1))),
+                store.enqueueControl(agent, command.copy(targetRevertClock = RevertClock(1))),
             )
             assertTrue(markerWakes.isEmpty(), "conflict did not wake")
 
@@ -237,7 +237,7 @@ val inMemoryTurnStoreTest by testSuite(
             assertEquals(ControlAdmission.AlreadyAccepted, store.enqueueControl(agent, command))
             assertTrue(wakes.isEmpty(), "an idempotent duplicate does not wake again")
             store.clearWakeup(agent)
-            assertEquals(ControlAdmission.PayloadConflict, store.enqueueControl(agent, command.copy(targetEpoch = RevertClock(1))))
+            assertEquals(ControlAdmission.PayloadConflict, store.enqueueControl(agent, command.copy(targetRevertClock = RevertClock(1))))
             assertTrue(wakes.isEmpty(), "conflict did not wake")
             assertEquals(ControlAdmission.AlreadyAccepted, store.enqueueControl(agent, command))
             assertTrue(wakes.isEmpty(), "an idempotent duplicate does not wake again")
@@ -276,13 +276,13 @@ val inMemoryTurnStoreTest by testSuite(
         }
     }
 
-    val owner = UserContext(UserId("u"), TenantId("t"), TenantRole.Owner)
+    val owner = UserContext(UserId("00000000-0000-4000-8000-000000000001"), TenantId("00000000-0000-4000-8000-000000000011"), TenantRole.Owner)
 
     test("error feeds partition by tenant and user, independently of role and collection order") {
         coroutineScope {
             val store = InMemoryTurnStore()
             val feed = store.subscribeTurnErrors()
-            val users = listOf(owner, owner.copy(userId = UserId("peer")), owner.copy(tenantId = TenantId("other")))
+            val users = listOf(owner, owner.copy(userId = UserId("00000000-0000-4000-8000-000000000002")), owner.copy(tenantId = TenantId("00000000-0000-4000-8000-000000000012")))
             val feeds = users.map { user ->
                 async(userContextElement(user), start = CoroutineStart.UNDISPATCHED) { feed.toList() }
             }

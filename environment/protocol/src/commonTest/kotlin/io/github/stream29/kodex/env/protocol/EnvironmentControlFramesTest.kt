@@ -2,7 +2,7 @@ package io.github.stream29.kodex.env.protocol
 
 import io.github.stream29.kodex.agentcontext.contract.AgentContextSourceSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
+import io.github.stream29.kodex.tool.spawnterminal.ScriptRunRef
 import io.github.stream29.kodex.utils.shellclient.AutoDetectedShell
 import io.github.stream29.kodex.utils.shellclient.ResolvedShellSpec
 import io.github.stream29.kodex.utils.shellclient.ShellKind
@@ -134,7 +134,7 @@ class EnvironmentControlFramesTest {
                 generation = gen,
                 agentId = AgentId(7),
                 operation = EnvironmentOperation.SpawnTerminal(
-                    terminalId = EnvironmentTerminalRef("AAAAAAAAAAAAAAAAAAAAAA"),
+                    terminalId = ScriptRunRef("AAAAAAAAAAAAAAAAAAAAAA"),
                     dispatchTicket = "frame-ticket",
                     command = "git status",
                     workingDirectory = "/home/user/repo",
@@ -209,7 +209,7 @@ class EnvironmentControlFramesTest {
 
     @Test
     fun coreEnvironmentOperationsRoundTripThroughJson() {
-        val terminalRef = EnvironmentTerminalRef("BBBBBBBBBBBBBBBBBBBBBA")
+        val terminalRef = ScriptRunRef("BBBBBBBBBBBBBBBBBBBBBA")
         val operations: List<EnvironmentOperation> = listOf(
             EnvironmentOperation.SpawnTerminal(
                 terminalId = terminalRef,
@@ -242,6 +242,16 @@ class EnvironmentControlFramesTest {
             EnvironmentOperation.ScanEnvironmentContext(
                 workingDirectory = "/repo",
                 sources = AgentContextSourceSettings(codexHomeEnabled = false),
+            ),
+            EnvironmentOperation.ScanEnvironmentContext(
+                workingDirectory = null,
+                sources = AgentContextSourceSettings(
+                    agentsHomeEnabled = false,
+                    kodexHomeEnabled = false,
+                    codexHomeEnabled = false,
+                    gitRootEnabled = false,
+                    workingDirectoryEnabled = false,
+                ),
             ),
             EnvironmentOperation.InvokeEnvironmentHook(
                 hookName = "on_turn_finished",
@@ -293,6 +303,20 @@ class EnvironmentControlFramesTest {
                         content = "# Rules",
                     ),
                 ),
+                workingDirectoryStatus = ContextWorkingDirectoryStatus.Available,
+            ),
+            EnvironmentOperationResult.EnvironmentContextScanned(
+                canonicalWorkingDirectory = null,
+                files = listOf(
+                    DiscoveredContextFile(
+                        path = "/custom/dir /AGENTS.md",
+                        scope = "user",
+                        kind = "agents_md",
+                        content = "# Custom",
+                        customRootIndex = 0,
+                    ),
+                ),
+                workingDirectoryStatus = null,
             ),
             EnvironmentOperationResult.HookInvoked(exitCode = 0),
         )
@@ -317,18 +341,65 @@ class EnvironmentControlFramesTest {
     }
 
     @Test
-    fun contextScanWithoutWorkingDirectoryStatusDecodesAsAvailable() {
-        val legacyWire = """{"frame_type":"environment_context_scanned","canonicalWorkingDirectory":"/repo","files":[]}"""
-        val available = EnvironmentOperationResult.EnvironmentContextScanned("/repo", emptyList())
-
-        assertEquals(ContextWorkingDirectoryStatus.Available, available.workingDirectoryStatus)
-        assertEquals(available, EnvironmentControlJson.decodeFromString<EnvironmentOperationResult>(legacyWire))
+    fun contextScanEnforcesCwdStatusBijectionAndCustomRootIndexRules() {
+        val customOnly = EnvironmentOperationResult.EnvironmentContextScanned(files = emptyList())
+        assertEquals(null, customOnly.canonicalWorkingDirectory)
+        assertEquals(null, customOnly.workingDirectoryStatus)
+        val customOnlyWire = EnvironmentControlJson.encodeToString<EnvironmentOperationResult>(customOnly)
+        assertEquals(customOnly, EnvironmentControlJson.decodeFromString<EnvironmentOperationResult>(customOnlyWire))
         assertEquals(
-            available,
+            customOnly,
             EnvironmentControlJson.decodeFromString<EnvironmentOperationResult>(
-                EnvironmentControlJson.encodeToString<EnvironmentOperationResult>(available),
+                """{"frame_type":"environment_context_scanned","canonicalWorkingDirectory":null,"files":[],"workingDirectoryStatus":null}""",
             ),
         )
+
+        val trailingSpaceOp = EnvironmentOperation.ScanEnvironmentContext(workingDirectory = "/repo ")
+        val trailingSpaceWire = EnvironmentControlJson.encodeToString<EnvironmentOperation>(trailingSpaceOp)
+        assertEquals(
+            trailingSpaceOp,
+            EnvironmentControlJson.decodeFromString<EnvironmentOperation>(trailingSpaceWire),
+        )
+        assertEquals(JsonPrimitive("/repo "), fields(trailingSpaceWire)["workingDirectory"])
+
+        for (invalidCwd in listOf("", "   ", "/repo\u0000bad")) {
+            assertFailsWith<IllegalArgumentException> {
+                EnvironmentOperation.ScanEnvironmentContext(workingDirectory = invalidCwd)
+            }
+            val encodedCwd = EnvironmentControlJson.encodeToString(invalidCwd)
+            assertFailsWith<IllegalArgumentException> {
+                EnvironmentControlJson.decodeFromString<EnvironmentOperation>(
+                    """{"frame_type":"scan_environment_context","workingDirectory":$encodedCwd}""",
+                )
+            }
+        }
+
+        assertFailsWith<IllegalArgumentException> {
+            DiscoveredContextFile("/a/AGENTS.md", "user", "agents_md", "# Rules", customRootIndex = -1)
+        }
+        assertFailsWith<IllegalArgumentException> {
+            DiscoveredContextFile("/a/AGENTS.md", "project", "agents_md", "# Rules", customRootIndex = 0)
+        }
+        assertFailsWith<IllegalArgumentException> {
+            EnvironmentControlJson.decodeFromString<EnvironmentOperationResult>(
+                """{"frame_type":"environment_context_scanned","canonicalWorkingDirectory":"/repo","files":[]}""",
+            )
+        }
+        assertFailsWith<IllegalArgumentException> {
+            EnvironmentControlJson.decodeFromString<EnvironmentOperationResult>(
+                """{"frame_type":"environment_context_scanned","canonicalWorkingDirectory":null,"files":[],"workingDirectoryStatus":"Available"}""",
+            )
+        }
+        assertFailsWith<IllegalArgumentException> {
+            EnvironmentControlJson.decodeFromString<EnvironmentOperationResult>(
+                """{"frame_type":"environment_context_scanned","canonicalWorkingDirectory":null,"files":[{"path":"/a/AGENTS.md","scope":"user","kind":"agents_md","content":"x"}],"workingDirectoryStatus":null}""",
+            )
+        }
+        assertFailsWith<IllegalArgumentException> {
+            EnvironmentControlJson.decodeFromString<EnvironmentOperationResult>(
+                """{"frame_type":"environment_context_scanned","canonicalWorkingDirectory":"/repo/missing","files":[{"path":"/a/AGENTS.md","scope":"project","kind":"agents_md","content":"x"}],"workingDirectoryStatus":"MissingOrNotDirectory"}""",
+            )
+        }
     }
 
     @Test
@@ -453,19 +524,8 @@ class EnvironmentControlFramesTest {
         )
         assertEquals(req, EnvironmentControlJson.decodeFromString<TerminalReportRequest>(EnvironmentControlJson.encodeToString(req)))
 
-        val resp = TerminalReportResponse(acceptedOffset = 1030uL, leaseSeconds = 60L)
-        assertEquals(resp, EnvironmentControlJson.decodeFromString<TerminalReportResponse>(EnvironmentControlJson.encodeToString(resp)))
-
-        val conflict = TerminalReportConflictResponse(error = "offset ahead", expectedOffset = 512uL)
-        assertEquals(
-            conflict,
-            EnvironmentControlJson.decodeFromString<TerminalReportConflictResponse>(EnvironmentControlJson.encodeToString(conflict)),
-        )
-
         assertEquals("X-Kodex-Terminal-Offset", TerminalReportOffsetHeader)
         assertEquals("X-Kodex-Terminal-Exit-Code", TerminalReportExitCodeHeader)
-        assertEquals(262_144, MaxTerminalReportWireBodyBytes)
-        assertEquals(131_072, MaxTerminalReportDecodedBytes)
     }
 
     @Test

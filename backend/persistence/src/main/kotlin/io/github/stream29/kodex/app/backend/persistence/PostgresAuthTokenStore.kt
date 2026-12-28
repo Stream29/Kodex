@@ -387,6 +387,24 @@ public class PostgresAuthTokenStore(
                     "Periodic authentication cleanup failed."
                 }
             }
+            try {
+                cleanupEmailVerificationBatches(database) { batchSize -> deleteExpiredEmailChallengesBatch(batchSize) }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                logger.warn(credentialFailure("Pruning expired email verification challenges", failure)) {
+                    "Periodic email challenge cleanup failed."
+                }
+            }
+            try {
+                cleanupEmailVerificationBatches(database) { batchSize -> deleteExpiredEmailSendLimitsBatch(batchSize) }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                logger.warn(credentialFailure("Pruning expired email send limits", failure)) {
+                    "Periodic email send limit cleanup failed."
+                }
+            }
         }
     }
 

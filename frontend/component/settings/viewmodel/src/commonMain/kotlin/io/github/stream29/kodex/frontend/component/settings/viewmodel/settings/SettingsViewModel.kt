@@ -40,13 +40,16 @@ private class SettingsViewModelImpl(
     }
 
     private fun activate(state: SettingsNavState, user: UserContext) {
+        shared.setContext(state, user)
         global.providersSettings.setContext(state, user)
         global.environmentSettings.setContext(state, user)
         global.mcpSettings.setContext(state, user)
-        if (state.section == SettingsSectionId.Profile) access.showPage(user)
+        if (state.section == SettingsSectionId.Profile) access.showPage(user, null)
         if (state.section == SettingsSectionId.Resources) when (state.resourcesTab) {
             ResourcesTab.Providers, ResourcesTab.Acp -> global.providersSettings.showPage()
-            ResourcesTab.Environments -> if (state.scope == SettingsScope.User || user.role.canManageTenant) access.showPage(user)
+            ResourcesTab.Environments -> if (state.scope == SettingsScope.User || user.role.canManageTenant) {
+                access.showPage(user, managedEnvironmentProjection(global.environmentSettings.allEnvironments.value))
+            }
             ResourcesTab.Mcp -> Unit
         }
     }

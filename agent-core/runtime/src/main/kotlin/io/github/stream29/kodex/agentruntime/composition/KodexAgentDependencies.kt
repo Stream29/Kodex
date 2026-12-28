@@ -1,8 +1,8 @@
 package io.github.stream29.kodex.agentruntime.composition
 
-import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 
+import io.github.stream29.kodex.agentcontext.contract.AgentContextCustomSource
 import io.github.stream29.kodex.agentcontext.contract.AgentContextSourceSettings
 import io.github.stream29.kodex.agentcontext.contract.RemoteContextDocument
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
@@ -23,9 +23,9 @@ import kotlin.time.Clock
 public data class KodexAgentDependencies(
     public val llm: LlmProvider,
     /**
-     * Context sources bound when this runtime is constructed.
-     * Callers must not mutate [AgentContextSourceSettings.customSources] in place; the bound daemon
-     * resolves all directories on each scan.
+     * Built-in context source flags bound when this runtime is constructed.
+     * Keep [AgentContextSourceSettings.customSources] empty when [customContextRoots] carries
+     * environment-qualified roots; callers must not mutate either list in place.
      */
     public val contextSources: AgentContextSourceSettings,
     public val clock: Clock = Clock.System,
@@ -39,8 +39,9 @@ public data class KodexAgentDependencies(
     public val readAgentState: (suspend (AgentId) -> AgentState?)? = null,
     /** Reads the currently available shell names for a bound environment without triggering daemon RPCs. */
     public val availableShellsProvider: (suspend (environmentId: String) -> List<String>)? = null,
-    public val readAcpHistoryBound: (suspend (AgentId, MainTrackFrontier) -> Long)? = null,
     public val workspaceMount: (() -> WorkspaceMount?)? = null,
+    /** Ordered environment-qualified custom context roots captured from the same settings snapshot as [contextSources]. */
+    public val customContextRoots: List<AgentCwd> = emptyList(),
 )
 
 /** Host-provided mounted workspace used by the runtime to observe and scan remote environments. */
@@ -54,6 +55,16 @@ public interface WorkspaceMount {
         cwd: AgentCwd,
         sources: AgentContextSourceSettings,
         expectedGeneration: Long?,
+        customRootIndices: List<Int> = emptyList(),
+        environmentName: String? = null,
+    ): WorkspaceScan
+    public suspend fun scanCustomRoots(
+        agentId: AgentId,
+        environmentId: String,
+        customSources: List<AgentContextCustomSource>,
+        customRootIndices: List<Int>,
+        expectedGeneration: Long?,
+        environmentName: String? = null,
     ): WorkspaceScan
 }
 
@@ -73,4 +84,5 @@ public data class WorkspaceOwner(
 public data class WorkspaceScan(
     public val documents: List<RemoteContextDocument>?,
     public val offlineBeforeDispatch: Boolean = false,
+    public val truncated: Boolean = false,
 )

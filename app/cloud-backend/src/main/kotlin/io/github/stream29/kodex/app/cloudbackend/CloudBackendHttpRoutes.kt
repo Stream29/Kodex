@@ -1,19 +1,26 @@
 package io.github.stream29.kodex.app.cloudbackend
 
 import io.github.oshai.kotlinlogging.KotlinLogging
+import io.github.stream29.kodex.agentsession.BackendStopping
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
+import io.github.stream29.kodex.app.backend.persistence.BusinessCommandAdmission
+import io.github.stream29.kodex.app.backend.persistence.CloudCommandAdmission
 import io.github.stream29.kodex.app.backend.persistence.CloudMcpOAuthCallbackPath
 import io.github.stream29.kodex.app.backend.persistence.PostgresAuthTokenStore
 import io.github.stream29.kodex.app.backend.persistence.PostgresOAuthAttemptStore
 import io.github.stream29.kodex.app.backend.persistence.RedisIpAttemptLimiter
 import io.github.stream29.kodex.auth.AuthService
 import io.github.stream29.kodex.auth.AuthenticatedPrincipal
+import io.github.stream29.kodex.auth.BrowserAuthMethod
 import io.github.stream29.kodex.auth.EffectiveRequestOrigin
 import io.github.stream29.kodex.auth.PasskeyRelyingParty
 import io.github.stream29.kodex.auth.TenantInvitationService
 import io.github.stream29.kodex.auth.TenantMembershipService
 import io.github.stream29.kodex.auth.VerifiedDeviceToken
+import io.github.stream29.kodex.auth.isValidAuthority
 import io.github.stream29.kodex.auth.originsMatch
+import io.github.stream29.kodex.backend.http.BusinessCommandNonceHeader
+import io.github.stream29.kodex.backend.http.BusinessEffect
 import io.github.stream29.kodex.backend.http.BusinessError
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.BusinessJson
@@ -27,8 +34,16 @@ import io.github.stream29.kodex.env.protocol.TokenRole
 import io.github.stream29.kodex.identity.UserContext
 import io.github.stream29.kodex.rpc.contract.http.AuthRoutes
 import io.github.stream29.kodex.rpc.contract.http.BusinessHttpRoute
+import io.github.stream29.kodex.rpc.contract.http.BusinessRecovery
+import io.github.stream29.kodex.rpc.contract.http.SubjectHeader
+import io.github.stream29.kodex.rpc.contract.http.encodeExpectedSubject
 import io.github.stream29.kodex.rpc.contract.http.encodeValue
+import io.github.stream29.kodex.rpc.contract.http.requiresExpectedSubject
+import io.github.stream29.kodex.rpc.models.AcceptTenantInvitationRequest
 import io.github.stream29.kodex.rpc.models.AuthSession
+import io.github.stream29.kodex.rpc.models.EmailCodeResult
+import io.github.stream29.kodex.rpc.models.InvitationAcceptance
+import io.github.stream29.kodex.rpc.models.InviteEmailCodeRequest
 import io.github.stream29.kodex.rpc.models.TenantInvitationPreview
 import io.github.stream29.kodex.utils.redis.SharedRedisClient
 import io.github.stream29.kodex.utils.redis.awaitRedisCancellable
@@ -49,6 +64,7 @@ import io.ktor.server.routing.get
 import io.ktor.server.routing.route
 import io.ktor.server.sessions.get
 import io.ktor.server.sessions.sessions
+import io.ktor.util.AttributeKey
 import io.ktor.util.toMap
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.minutes
@@ -166,36 +182,177 @@ internal fun Routing.installCloudHealthRoutes(
     }
 }
 
+private val AuthBeforeSuccessWriteKey = AttributeKey<() -> Unit>("kodex.auth.before-success-write")
+
+/**
+ * Admits one non-replayable command after protocol, origin, subject, and bounded body checks.
+ * Fails with `BackendStopping.beforeOperation()` before touching Redis when the host is stopping,
+ * then enforces a single valid, first-seen `X-Kodex-Command-Nonce` (rejecting transparent retries).
+ */
+internal suspend fun RoutingCall.admitFirstCommand(
+    admission: CloudAdmission,
+    commandAdmission: BusinessCommandAdmission,
+) {
+    try {
+        admission.ensureAdmission()
+    } catch (failure: BackendStopping) {
+        throw failure.beforeOperation()
+    }
+    commandAdmission.requireFirst(request.headers.getAll(BusinessCommandNonceHeader))
+}
+
 internal fun <B, R> Route.authEndpoint(
-    spec: BusinessHttpRoute<Unit, B, R>, handleRequest: suspend RoutingCall.(B) -> R,
+    protocolVersion: String,
+    spec: BusinessHttpRoute<Unit, B, R>,
+    handleRequest: suspend RoutingCall.(B) -> R,
+) = authEndpoint(protocolVersion, spec, prepare = { Unit }) { _, body -> handleRequest(body) }
+
+internal fun <C, B, R> Route.authEndpoint(
+    protocolVersion: String,
+    spec: BusinessHttpRoute<Unit, B, R>,
+    prepare: suspend RoutingCall.() -> C,
+    admitCommand: (suspend RoutingCall.() -> Unit)? = null,
+    handleRequest: suspend RoutingCall.(C, B) -> R,
 ) {
     route(spec.pathTemplate, HttpMethod.parse(spec.method.name)) {
         install(NoStoreHeadersPlugin)
         handle {
-            val result = try {
+            call.trackBusinessDisconnect()
+            val requestId = call.publicFailure().requestId
+            val unknownOnUnexpected = if (spec.recovery == BusinessRecovery.NeverReplay) BusinessEffect.Unknown else null
+
+            var readingBody = false
+            var admittingCommand = false
+            val (prepared, body) = try {
                 translateAuthRejection {
-                    val body = call.readBody(spec.requestSerializer, spec.requestBytes)
-                    call.handleRequest(body)
+                    // Reject missing, duplicate, or wrong protocol headers before auth or reading the body.
+                    call.requireProtocolHeader(protocolVersion)
+                    val context = call.prepare()
+                    readingBody = true
+                    val decoded = call.readBody(spec.requestSerializer, spec.requestBytes)
+                    readingBody = false
+                    if (admitCommand != null) {
+                        admittingCommand = true
+                        admitCommand(call)
+                    }
+                    context to decoded
                 }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
             } catch (failure: BusinessRejected) {
-                val details = failure.retryAfterSeconds?.let { seconds ->
-                    call.response.header(HttpHeaders.RetryAfter, seconds.toString())
-                    buildJsonObject { put("retry_after_seconds", seconds) }
+                call.respondAuthRejection(spec.id, requestId, failure)
+                return@handle
+            } catch (failure: BackendStopping) {
+                val effect = if (failure.operationNotStarted) BusinessEffect.NotApplied else unknownOnUnexpected
+                call.respondAuthRejection(
+                    spec.id, requestId, BusinessRejected(BusinessErrorCode.UNAVAILABLE, effect, cause = failure),
+                )
+                return@handle
+            } catch (failure: Exception) {
+                if (readingBody && (call.isDisconnectedRead(failure) || failure.isClosedBusinessTransport())) {
+                    httpRoutesLogger.debug(failure.forDiagnosticLog()) {
+                        "Auth request read interrupted for ${spec.id} (requestId=$requestId)"
+                    }
+                    return@handle
                 }
-                // Never include a decoder diagnostic, a credential, or a database error in a public rejection.
-                val error = BusinessError(failure.code, call.publicFailure().requestId, failure.effect, details)
-                call.respondText(
-                    BusinessJson.encode(BusinessError.serializer(), error), ContentType.Application.Json,
-                    HttpStatusCode.fromValue(error.code.status),
+                val effect = if (admittingCommand) unknownOnUnexpected else BusinessEffect.NotApplied
+                httpRoutesLogger.error(failure.forDiagnosticLog()) {
+                    "Auth preflight failed for ${spec.id} (requestId=$requestId, effect=$effect)"
+                }
+                call.respondAuthErrorSafe(
+                    spec.id, requestId, BusinessError(BusinessErrorCode.INTERNAL, requestId, effect),
                 )
                 return@handle
             }
+
+            val payload = try {
+                val result = translateAuthRejection { call.handleRequest(prepared, body) }
+                if (spec.successStatus == HttpStatusCode.NoContent.value) null else spec.encodeValue(result)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: BusinessRejected) {
+                call.respondAuthRejection(spec.id, requestId, failure)
+                return@handle
+            } catch (failure: BackendStopping) {
+                val effect = if (failure.operationNotStarted) BusinessEffect.NotApplied else unknownOnUnexpected
+                call.respondAuthRejection(
+                    spec.id, requestId, BusinessRejected(BusinessErrorCode.UNAVAILABLE, effect, cause = failure),
+                )
+                return@handle
+            } catch (failure: Exception) {
+                httpRoutesLogger.error(failure.forDiagnosticLog()) {
+                    "Auth handler or encoding failed for ${spec.id} (requestId=$requestId, effect=$unknownOnUnexpected)"
+                }
+                call.respondAuthErrorSafe(
+                    spec.id, requestId, BusinessError(BusinessErrorCode.INTERNAL, requestId, unknownOnUnexpected),
+                )
+                return@handle
+            }
+
             val status = HttpStatusCode.fromValue(spec.successStatus)
-            if (status == HttpStatusCode.NoContent) call.respond(status)
-            else call.respondText(spec.encodeValue(result), ContentType.Application.Json, status)
+            try {
+                if (payload == null) {
+                    call.respond(status)
+                } else {
+                    if (call.peerClosed()) return@handle
+                    call.attributes.getOrNull(AuthBeforeSuccessWriteKey)?.invoke()
+                    call.respondText(payload, ContentType.Application.Json, status)
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (writeFailure: Exception) {
+                if (call.response.isCommitted || call.isDisconnectedWrite(writeFailure) || writeFailure.isClosedBusinessTransport()) {
+                    httpRoutesLogger.debug(writeFailure.forDiagnosticLog()) {
+                        "Auth response write interrupted for ${spec.id} (requestId=$requestId)"
+                    }
+                    return@handle
+                }
+                httpRoutesLogger.error(writeFailure.forDiagnosticLog()) {
+                    "Auth response write failed for ${spec.id} (requestId=$requestId, effect=$unknownOnUnexpected)"
+                }
+                call.respondAuthErrorSafe(
+                    spec.id, requestId, BusinessError(BusinessErrorCode.INTERNAL, requestId, unknownOnUnexpected),
+                )
+            }
         }
     }
 }
+
+private suspend fun RoutingCall.respondAuthRejection(operationId: String, requestId: String, failure: BusinessRejected) {
+    if (failure.code == BusinessErrorCode.INTERNAL) {
+        httpRoutesLogger.error((failure.cause ?: failure).forDiagnosticLog()) {
+            "Auth endpoint internal failure for $operationId (requestId=$requestId, effect=${failure.effect})"
+        }
+    }
+    if (response.isCommitted || peerClosed()) return
+    val details = failure.retryAfterSeconds?.let { seconds ->
+        response.header(HttpHeaders.RetryAfter, seconds.toString())
+        buildJsonObject { put("retry_after_seconds", seconds) }
+    }
+    // Never include a decoder diagnostic, a credential, or a database error in a public rejection.
+    respondAuthErrorSafe(operationId, requestId, BusinessError(failure.code, requestId, failure.effect, details))
+}
+
+private suspend fun RoutingCall.respondAuthErrorSafe(operationId: String, requestId: String, error: BusinessError) {
+    if (response.isCommitted || peerClosed()) return
+    try {
+        respondText(
+            BusinessJson.encode(BusinessError.serializer(), error),
+            ContentType.Application.Json,
+            HttpStatusCode.fromValue(error.code.status),
+        )
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (writeFailure: Exception) {
+        if (!response.isCommitted && !isDisconnectedWrite(writeFailure) && !writeFailure.isClosedBusinessTransport()) {
+            httpRoutesLogger.error(writeFailure.forDiagnosticLog()) {
+                "Auth endpoint could not write error response for $operationId (requestId=$requestId)"
+            }
+        }
+    }
+}
+
+private class IssuedBrowserLogin(val sessionId: String, val session: AuthSession)
 
 internal class CloudAuthFacade(
     private val root: Route,
@@ -208,59 +365,192 @@ internal class CloudAuthFacade(
     val auth: AuthService,
     private val membership: TenantMembershipService,
     private val backendId: String,
+    private val admission: CloudAdmission,
+    private val commandAdmission: CloudCommandAdmission,
 ) {
+    suspend fun buildSession(origin: EffectiveRequestOrigin, current: UserContext?, label: String?): AuthSession {
+        val passkeyAvailable = PasskeyRelyingParty.from(origin) != null
+        if (current == null) return AuthSession(false, protocolVersion, passkeyAvailable = passkeyAvailable)
+        val profile = membership.sessionProfile(current)
+            ?.takeIf { it.user == current }
+            ?: rejectBusiness(BusinessErrorCode.UNAUTHENTICATED)
+        return AuthSession(
+            authenticated = true,
+            businessProtocol = protocolVersion,
+            tokenLabel = label,
+            backendInstanceId = backendId,
+            passkeyAvailable = passkeyAvailable,
+            userId = profile.user.userId,
+            username = profile.username,
+            email = profile.email,
+            displayName = profile.displayName,
+            tenantId = profile.user.tenantId,
+            tenantName = profile.tenantName,
+            role = profile.user.role,
+        )
+    }
+
+    suspend fun verifyIssuedLogin(origin: EffectiveRequestOrigin, id: String): AuthSession = try {
+        val verified = withContext(database.ioDispatcher) { auth.verifyBrowserSession(id) }
+            ?: throw IllegalStateException("Committed browser session could not be verified.")
+        buildSession(origin, verified.user, verified.token?.label)
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (failure: Exception) {
+        throw BusinessRejected(BusinessErrorCode.INTERNAL, BusinessEffect.Unknown, cause = failure)
+    }
+
     inner class Request(val call: RoutingCall, val origin: EffectiveRequestOrigin, val principal: AuthenticatedPrincipal?) {
         val ip: String get() = clientIpRateLimitKey(call, proxies)
         val user: UserContext get() = principal?.user ?: rejectBusiness(BusinessErrorCode.UNAUTHENTICATED)
 
-        suspend fun session(current: UserContext?, label: String?): AuthSession {
-            val passkeyAvailable = PasskeyRelyingParty.from(origin) != null
-            if (current == null) return AuthSession(false, protocolVersion, passkeyAvailable = passkeyAvailable)
-            val snapshot = membership.membership(current)
-            val member = snapshot.members.singleOrNull { it.userId == current.userId && it.role == current.role }
-                ?: rejectBusiness(BusinessErrorCode.UNAUTHENTICATED)
-            return AuthSession(
-                authenticated = true, businessProtocol = protocolVersion, tokenLabel = label, backendInstanceId = backendId,
-                passkeyAvailable = passkeyAvailable, userId = current.userId, displayName = member.displayName,
-                tenantId = current.tenantId, tenantName = snapshot.tenant.name, role = current.role,
-            )
+        suspend fun session(current: UserContext?, label: String?): AuthSession =
+            buildSession(origin, current, label)
+
+        fun applySessionCookie(id: String) {
+            val maxAgeSeconds = config.sessionTtlSeconds.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+            call.attributes.put(AuthBeforeSuccessWriteKey) {
+                call.appendBrowserSessionCookie(id, maxAgeSeconds, origin.isSecure)
+            }
         }
 
         suspend fun finishLogin(id: String): AuthSession {
-            val verified = withContext(database.ioDispatcher) { auth.verifyBrowserSession(id) }
-                ?: rejectBusiness(BusinessErrorCode.UNAUTHENTICATED)
-            val result = session(verified.user, verified.token?.label)
-            call.appendBrowserSessionCookie(id, config.sessionTtlSeconds.coerceAtMost(Int.MAX_VALUE.toLong()).toInt(), origin.isSecure)
+            val result = verifyIssuedLogin(origin, id)
+            applySessionCookie(id)
             return result
         }
     }
 
-    suspend fun request(call: RoutingCall, requireOrigin: Boolean, resolveSession: Boolean): Request {
-        val origin = resolveEffectiveOrigin(call, config, proxies)
+    private fun resolveRequestOrigin(call: RoutingCall, requireOrigin: Boolean): EffectiveRequestOrigin {
+        if (!config.publicBaseUrl.isNullOrBlank()) return resolveEffectiveOrigin(call, config, proxies)
+        val hosts = call.request.headers.getAll(HttpHeaders.Host)
+        val authority = call.businessHttp2Authority()
+        if (hosts != null && hosts.singleOrNull()?.let(::isValidAuthority) != true) {
+            rejectBusiness(BusinessErrorCode.FORBIDDEN)
+        }
+        if (authority?.let(::isValidAuthority) == false) {
+            rejectBusiness(BusinessErrorCode.FORBIDDEN)
+        }
+        if ((requireOrigin || call.request.headers.getAll(HttpHeaders.Origin) != null) && hosts == null && authority == null) {
+            rejectBusiness(BusinessErrorCode.FORBIDDEN)
+        }
+        val origin = try {
+            resolveObservedOrigin(call, config, proxies, http2Authority = authority)
+        } catch (_: IllegalArgumentException) {
+            rejectBusiness(BusinessErrorCode.FORBIDDEN)
+        }
+        if (hosts != null && authority != null) {
+            val scheme = origin.scheme
+            if (!originsMatch("$scheme://${hosts.single()}", "$scheme://$authority")) {
+                rejectBusiness(BusinessErrorCode.FORBIDDEN)
+            }
+        }
+        return origin
+    }
+
+    suspend fun request(
+        call: RoutingCall,
+        requireOrigin: Boolean,
+        resolveSession: Boolean,
+        rejectExplicitAuthorization: Boolean = false,
+        rejectAuthenticatedSession: Boolean = false,
+    ): Request {
+        val origin = resolveRequestOrigin(call, requireOrigin)
         val supplied = call.request.headers.getAll(HttpHeaders.Origin)
         if ((requireOrigin || supplied != null) && supplied?.singleOrNull()?.let { originsMatch(it, origin.origin) } != true) {
             rejectBusiness(BusinessErrorCode.FORBIDDEN)
         }
-        val explicit = call.request.headers[HttpHeaders.Authorization] != null
+        val explicit = call.request.headers.getAll(HttpHeaders.Authorization)?.isNotEmpty() == true
+        if (rejectExplicitAuthorization && explicit) {
+            rejectBusiness(BusinessErrorCode.FORBIDDEN)
+        }
         val principal = if (resolveSession || explicit) call.resolveOptionalSessionPrincipal(database, tokens, registry) else null
         if (explicit && principal == null) rejectBusiness(BusinessErrorCode.UNAUTHENTICATED)
+        if (rejectAuthenticatedSession && principal != null) rejectBusiness(BusinessErrorCode.FORBIDDEN)
         if (principal != null && principal.role != TokenRole.FrontendClient) rejectBusiness(BusinessErrorCode.FORBIDDEN)
         return Request(call, origin, principal)
     }
 
     fun <B, R> endpoint(
-        spec: BusinessHttpRoute<Unit, B, R>, requireOrigin: Boolean = false, action: suspend Request.(B) -> R,
+        spec: BusinessHttpRoute<Unit, B, R>,
+        requireOrigin: Boolean = false,
+        rejectExplicitAuthorization: Boolean = false,
+        rejectAuthenticatedSession: Boolean = false,
+        admitCommand: Boolean = false,
+        action: suspend Request.(B) -> R,
     ) {
-        val authenticated = spec in AuthRoutes.authenticated
-        root.authEndpoint(spec) { body ->
-            val context = this@CloudAuthFacade.request(this, requireOrigin, authenticated || spec == AuthRoutes.session)
-            if (authenticated && context.principal == null) rejectBusiness(BusinessErrorCode.UNAUTHENTICATED)
-            if (authenticated && context.principal?.viaCookie == true && request.headers[HttpHeaders.Origin] == null) {
-                rejectBusiness(BusinessErrorCode.FORBIDDEN)
-            }
+        require(!admitCommand || spec.recovery == BusinessRecovery.NeverReplay) {
+            "Command admission requires a NeverReplay route: ${spec.id}"
+        }
+        val authenticated = spec in AuthRoutes.authenticated || spec.requiresExpectedSubject
+        val resolveSession = authenticated || spec == AuthRoutes.session || rejectAuthenticatedSession
+        root.authEndpoint(
+            protocolVersion = protocolVersion,
+            spec = spec,
+            prepare = {
+                val context = this@CloudAuthFacade.request(
+                    this,
+                    requireOrigin = requireOrigin,
+                    resolveSession = resolveSession,
+                    rejectExplicitAuthorization = rejectExplicitAuthorization,
+                    rejectAuthenticatedSession = rejectAuthenticatedSession,
+                )
+                if (authenticated && context.principal == null) rejectBusiness(BusinessErrorCode.UNAUTHENTICATED)
+                if (authenticated && context.principal?.viaCookie == true && request.headers[HttpHeaders.Origin] == null) {
+                    rejectBusiness(BusinessErrorCode.FORBIDDEN)
+                }
+                if (spec.requiresExpectedSubject) {
+                    val expected = request.headers.getAll(SubjectHeader)?.singleOrNull()
+                    val subjectUser = context.principal?.user ?: rejectBusiness(BusinessErrorCode.UNAUTHENTICATED)
+                    if (expected != encodeExpectedSubject(backendId, subjectUser.userId, subjectUser.tenantId)) {
+                        rejectBusiness(BusinessErrorCode.UNAUTHENTICATED)
+                    }
+                }
+                context
+            },
+            admitCommand = if (admitCommand) {
+                { admitFirstCommand(admission, commandAdmission) }
+            } else {
+                null
+            },
+        ) { context, body ->
             context.action(body)
         }
     }
+}
+
+private suspend fun runHostLookupInvitation(
+    admission: CloudAdmission,
+    invitations: TenantInvitationService,
+    ip: String,
+    token: String,
+): TenantInvitationPreview = admission.runAnonymous(cancelWithCaller = true) {
+    invitations.lookup(ip, token)
+}
+
+private suspend fun runHostSendInvitationEmailCode(
+    admission: CloudAdmission,
+    invitations: TenantInvitationService,
+    ip: String,
+    input: InviteEmailCodeRequest,
+): EmailCodeResult = admission.runAnonymous(cancelWithCaller = false) {
+    invitations.sendEmailCode(ip, input)
+}
+
+private suspend fun runHostAcceptInvitation(
+    admission: CloudAdmission,
+    facade: CloudAuthFacade,
+    tokens: PostgresAuthTokenStore,
+    invitations: TenantInvitationService,
+    sessionTtlSeconds: Long,
+    ip: String,
+    origin: EffectiveRequestOrigin,
+    input: AcceptTenantInvitationRequest,
+): IssuedBrowserLogin? = admission.runAnonymous(cancelWithCaller = false) {
+    val accepted = invitations.accept(ip, input) {
+        tokens.issueSession(this, BrowserAuthMethod.Password, sessionTtlSeconds)
+    } ?: return@runAnonymous null
+    IssuedBrowserLogin(accepted.issued, facade.verifyIssuedLogin(origin, accepted.issued))
 }
 
 internal fun Routing.installCloudHttpRoutes(
@@ -281,6 +571,8 @@ internal fun Routing.installCloudHttpRoutes(
     checkTurnWakeupWorkerReady: (suspend () -> Boolean)?,
     webAssets: CloudWebAssetIndex = CloudWebAssetIndex.load(config),
     isDraining: () -> Boolean = { false },
+    admission: CloudAdmission,
+    commandAdmission: CloudCommandAdmission,
 ) {
     // Ktor reuses these route nodes when the handlers are registered. Parent validators
     // run before the nested bearer authentication and only once per HTTP handshake.
@@ -313,7 +605,7 @@ internal fun Routing.installCloudHttpRoutes(
 
     val facade = CloudAuthFacade(
         this, protocolVersion, config, trustedProxies, database, tokenStore, agentCliRegistry,
-        auth, membership, activeHub.channel.backendInstanceId.value,
+        auth, membership, activeHub.channel.backendInstanceId.value, admission, commandAdmission,
     )
     with(facade) {
         endpoint(AuthRoutes.session) {
@@ -345,12 +637,46 @@ internal fun Routing.installCloudHttpRoutes(
             }
             call.appendBrowserSessionCookie(value = "", maxAgeSeconds = 0, secure = origin.isSecure)
         }
-        endpoint(AuthRoutes.lookupTenantInvitation) { input ->
-            val invite = invitations.lookup(ip, input.token)
-            TenantInvitationPreview(invite.tenantId, invite.role, invite.expiresAt)
+        endpoint(AuthRoutes.lookupTenantInvitation, requireOrigin = true) { input ->
+            val requestIp = ip
+            val token = input.token
+            call.withClientDisconnectCancellation {
+                runHostLookupInvitation(admission, invitations, requestIp, token)
+            }
         }
-        endpoint(AuthRoutes.acceptTenantInvitation) { input ->
-            invitations.accept(ip, input)
+        endpoint(
+            AuthRoutes.sendInvitationEmailCode,
+            requireOrigin = true,
+            rejectExplicitAuthorization = true,
+            rejectAuthenticatedSession = true,
+            admitCommand = true,
+        ) { input ->
+            val requestIp = ip
+            call.withClientDisconnectCancellation {
+                runHostSendInvitationEmailCode(admission, invitations, requestIp, input)
+            }
+        }
+        endpoint(
+            AuthRoutes.acceptTenantInvitation,
+            requireOrigin = true,
+            rejectExplicitAuthorization = true,
+            rejectAuthenticatedSession = true,
+            admitCommand = true,
+        ) { input ->
+            val requestIp = ip
+            val requestOrigin = origin
+            val issued = call.withClientDisconnectCancellation {
+                runHostAcceptInvitation(
+                    admission, facade, tokenStore, invitations, config.sessionTtlSeconds,
+                    requestIp, requestOrigin, input,
+                )
+            }
+            if (issued == null) {
+                InvitationAcceptance()
+            } else {
+                applySessionCookie(issued.sessionId)
+                InvitationAcceptance(issued.session)
+            }
         }
     }
 

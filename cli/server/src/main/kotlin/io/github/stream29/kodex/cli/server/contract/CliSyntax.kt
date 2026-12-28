@@ -3,6 +3,7 @@ package io.github.stream29.kodex.cli.server.contract
 import io.github.stream29.kodex.cli.usage.contract.CliCommandId
 import io.github.stream29.kodex.cli.usage.contract.CliNamespace
 import io.github.stream29.kodex.cli.usage.contract.cliTopLevelNamespaces
+import io.github.stream29.kodex.cli.usage.contract.retiredCliTopLevelNames
 
 import com.github.ajalt.clikt.core.BaseCliktCommand
 import com.github.ajalt.clikt.core.Context
@@ -166,7 +167,8 @@ private val localAndLauncherTopLevelNames: Set<String> = cliTopLevelNamespaces
 internal val staticCommandSummaries: List<CliCommandSummary> =
     staticLeaves.map { CliCommandSummary(it.id, it.summary) }.sortedBy { it.id.path.joinToString(" ") }
 
-internal fun isDynamicCandidate(name: String): Boolean = isMountableMcpServerName(name)
+internal fun isDynamicCandidate(name: String): Boolean =
+    name !in retiredCliTopLevelNames && isMountableMcpServerName(name)
 
 internal fun projectDynamicCommands(commands: List<DynamicMcpCommand>): List<DynamicMcpCommand> {
     val filtered = commands.filter { isDynamicCandidate(it.name) }.distinctBy { it.name }

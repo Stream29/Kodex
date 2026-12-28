@@ -11,11 +11,11 @@ internal object OpenAiResponses : ResponsesPolicy {
 
     override fun supports(runner: AgentRunnerSettings.Responses, tools: List<ToolSpec>) = true
 
-    override fun project(commits: List<AgentCommit>, model: OpenAiModelId, agentId: AgentId?, epoch: Long) =
-        ModelHistoryProjection(agentId, epoch).project(commits)
+    override fun project(commits: List<AgentCommit>, model: OpenAiModelId, agentId: AgentId?, revertClock: Long) =
+        ModelHistoryProjection(agentId, revertClock).project(commits)
 
-    override fun estimateSuffix(prepared: List<AgentCommit>, agentId: AgentId?, epoch: Long) =
-        estimateHistoryItemsTokens(ModelHistoryProjection(agentId, epoch).project(prepared))
+    override fun estimateSuffix(prepared: List<AgentCommit>, agentId: AgentId?, revertClock: Long) =
+        estimateHistoryItemsTokens(ModelHistoryProjection(agentId, revertClock).project(prepared))
 
     override fun canReplayPruned(candidate: CompactionPoint.Pruned, model: OpenAiModelId) = true
 

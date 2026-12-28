@@ -104,7 +104,7 @@ val scheduleServiceTest by testSuite {
         assertEquals(first.command.sourceEventId, replay.command.commandId)
         assertEquals("schedule:42:fire:9", next.command.sourceEventId)
         assertEquals(next.command.sourceEventId, next.command.commandId)
-        assertEquals(RevertClock(4L), next.command.targetEpoch)
+        assertEquals(RevertClock(4L), next.command.targetRevertClock)
         assertEquals(root.rootAgentId, next.command.ownerAgentId)
         assertEquals(StableScheduleEvent(42L, "label", "edited"), next.command.events.single())
     }

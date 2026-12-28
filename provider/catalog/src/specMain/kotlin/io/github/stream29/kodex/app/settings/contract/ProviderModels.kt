@@ -2,6 +2,8 @@
 
 package io.github.stream29.kodex.app.settings.contract
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.FixedLegacyResponses
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmConfig
 import io.github.stream29.kodex.identity.ResourceOwner
 import io.github.stream29.kodex.identity.ResourceScope
 import io.github.stream29.kodex.openai.CatalogModelRow
@@ -13,12 +15,10 @@ import io.github.stream29.kodex.openai.ModelCatalogStatus
 import io.github.stream29.kodex.openai.ModelInfo
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.OpenAiResponsesProtocol
-import io.github.stream29.kodex.openai.ReasoningEffort
-import io.github.stream29.kodex.openai.ServiceTier
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.openai.OpenAiSubscriptionPlan
 import io.github.stream29.kodex.openai.ProviderModelOverrideRule
+import io.github.stream29.kodex.openai.ReasoningEffort
+import io.github.stream29.kodex.openai.ServiceTier
 import io.github.stream29.kodex.openai.enumerateCatalogModels
 import io.github.stream29.kodex.openai.exactCatalogModelOrNull
 import io.github.stream29.kodex.openai.validateExtraModelIds
@@ -206,14 +206,11 @@ public fun ModelCatalogStatus.webSearchUnavailableReason(): String {
     }
 }
 
-/** Only an automatic selection (null) may use the first LLM provider. */
-public fun List<ProviderCatalogEntry>.llmProviderFor(providerId: String?): ProviderCatalogEntry? =
-    firstOrNull { (providerId == null || it.provider.id == providerId) && ProviderCapability.Llm in it.provider.capabilities }
+public fun List<ProviderCatalogEntry>.llmProviderFor(providerId: String): ProviderCatalogEntry? =
+    firstOrNull { it.provider.id == providerId && ProviderCapability.Llm in it.provider.capabilities }
 
-public fun List<ProviderCatalogEntry>.responsesProviderFor(providerId: String?): ProviderCatalogEntry? = firstOrNull {
-    (providerId == null || it.provider.id == providerId) &&
-        ProviderCapability.Llm in it.provider.capabilities && it.provider.protocol.responsesProtocol != null
-}
+public fun List<ProviderCatalogEntry>.responsesProviderFor(providerId: String): ProviderCatalogEntry? =
+    llmProviderFor(providerId)?.takeIf { it.provider.protocol.responsesProtocol != null }
 
 /** True when this snapshot represents a connected LLM provider with an active catalog store. */
 public val ProviderCatalogEntry.isLlmCatalogConnected: Boolean
@@ -276,7 +273,7 @@ public class ProviderModelPickerRow internal constructor(
     public val tiers: List<ServiceTier>,
 ) {
     public val selectable: Boolean
-        get() = provider.protocol == ProviderProtocol.GeminiInteractions || (efforts.isNotEmpty() && tiers.isNotEmpty())
+        get() = provider.protocol == ProviderProtocol.GeminiInteractions || efforts.isNotEmpty()
 }
 
 /** Preserves [baseCatalogRows] order, including unselectable rows needed for runtime labels. */
@@ -285,19 +282,25 @@ public expect fun ProviderCatalogEntry.modelPickerRows(): List<ProviderModelPick
 /** Runtime hint: the exact new-session Responses choice's effort, or Gemini's remote metadata default. */
 public expect val ProviderModelPickerRow.defaultEffort: ReasoningEffort?
 
-public expect fun ProviderCatalogEntry.chooseGemini(
-    model: OpenAiModelId? = null,
-    reasoningEffort: ReasoningEffort? = null,
-): AgentProviderConfig.Gemini?
+/** Checks a complete selection against this exact snapshot. ACP is not a cloud catalog member. */
+public expect fun ProviderCatalogEntry.accepts(config: LlmConfig): Boolean
 
-/** Returns null if an explicit choice is invalid or no valid default exists. Null patch fields are omitted. */
-public expect fun ProviderCatalogEntry.chooseResponses(
-    old: AgentProviderSelection.Responses? = null,
-    model: OpenAiModelId? = null,
-    reasoningEffort: ReasoningEffort? = null,
-    serviceTier: ServiceTier? = null,
-    forTitle: Boolean = false,
-): AgentProviderSelection.Responses?
+/** Suggests a remote selection only. Never use as a fallback for an unavailable selection. */
+public expect fun ProviderCatalogEntry.recommend(forTitle: Boolean = false): LlmConfig.Structured?
+
+/** Read a legacy settings reference after resolving its layer and rejecting unset fields.
+ * Null effort requests the original purpose's default on this row; null tier means standard routing.
+ */
+public expect fun ProviderCatalogEntry.resolveLegacyResponses(
+    providerId: String,
+    model: OpenAiModelId,
+    effort: ReasoningEffort?,
+    tier: ServiceTier?,
+    forTitle: Boolean,
+): LlmConfig.Responses?
+
+/** Fixed history has no inherited fields. Only this provider's protocol can identify its family. */
+public expect fun ProviderCatalogEntry.resolveLegacyResponses(legacy: FixedLegacyResponses): LlmConfig.Responses?
 
 /** Global cloud tool routing configuration (`null` means disabled). */
 @Serializable

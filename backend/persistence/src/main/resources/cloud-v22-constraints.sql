@@ -36,6 +36,16 @@ BEGIN
     IF current_setting('transaction_isolation') = 'repeatable read' THEN
         RAISE EXCEPTION 'Provider label changes require READ COMMITTED or SERIALIZABLE';
     END IF;
+    -- Same-tenant non-platform scope transfers keep the label key and partition unchanged.
+    IF TG_OP = 'UPDATE' THEN
+        IF OLD.id = NEW.id
+           AND OLD.tenant_id = NEW.tenant_id
+           AND OLD.label = NEW.label
+           AND ((OLD.owner_kind = 'user' AND NEW.owner_kind = 'tenant')
+                OR (OLD.owner_kind = 'tenant' AND NEW.owner_kind = 'user')) THEN
+            RETURN NEW;
+        END IF;
+    END IF;
     PERFORM pg_advisory_xact_lock(TG_RELID::integer, hashtext(NEW.label));
     IF EXISTS (SELECT FROM cloud_providers p WHERE p.label = NEW.label
                AND (TG_OP = 'INSERT' OR p.id <> OLD.id)

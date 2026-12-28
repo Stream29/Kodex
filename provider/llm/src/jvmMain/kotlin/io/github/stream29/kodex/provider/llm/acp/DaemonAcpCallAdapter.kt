@@ -15,6 +15,7 @@ import io.github.stream29.kodex.acp.contract.AcpV1PromptResult
 import io.github.stream29.kodex.acp.contract.AcpV1SessionUpdate
 import io.github.stream29.kodex.agentruntime.contract.RecoverableTurnInterruptionException
 import io.github.stream29.kodex.agentstate.contract.isProviderWriteOwnershipLost
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.env.protocol.AcpCallBinding
 import io.github.stream29.kodex.env.protocol.AcpCallIdentity
@@ -26,7 +27,9 @@ import io.github.stream29.kodex.env.protocol.AcpLocalConfigOutcome
 import io.github.stream29.kodex.env.protocol.AcpLocalLeaseOrigin
 import io.github.stream29.kodex.env.protocol.AcpLocalStageOutcome
 import io.github.stream29.kodex.env.protocol.AcpLocalTarget
+import io.github.stream29.kodex.env.protocol.AcpStreamMaxLineBytes
 import io.github.stream29.kodex.env.protocol.MaxAcpLocalOperationTimeoutMillis
+import io.github.stream29.kodex.env.protocol.MaxAcpLocalStagePayloadBytes
 import io.github.stream29.kodex.mcp.contract.formatMcpDiagnostic
 import io.github.stream29.kodex.mcp.contract.redactMcpDiagnostic
 import java.util.UUID
@@ -46,6 +49,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
@@ -54,8 +58,71 @@ private val AdapterLogger = KotlinLogging.logger {}
 private const val AdapterCancelTotalBudgetMs = 8_000L
 private const val AdapterCancelWriteTimeoutMs = 3_000L
 private const val AdapterCancelNotReadyRetryMs = 25L
+private const val WorstCasePromptRpcId: Int = Int.MAX_VALUE
+private const val DefaultMaxTrackedAttachments: Int = 4_096
 private val AdapterFastCancelBackoffMs = longArrayOf(0L, 100L, 600L, 1_800L)
 private val AdapterSteadyCancelBackoffMs = longArrayOf(0L, 1_200L, 3_500L)
+
+internal data class AcpAttachmentKey(
+    val agentId: AgentId,
+    val environmentId: String,
+    val connectionGeneration: Long,
+    val invocationId: String,
+    val bridgeId: String,
+    val clientId: String,
+    val cwd: String,
+    val launchHash: String,
+    val externalSessionId: String,
+    val attachmentGeneration: Long,
+) {
+    fun matches(binding: AcpCallBinding): Boolean =
+        agentId == binding.call.agentId &&
+            environmentId == binding.call.environmentId.value &&
+            connectionGeneration == binding.call.generation.value &&
+            invocationId == binding.call.invocationId &&
+            bridgeId == binding.call.bridgeId &&
+            clientId == binding.call.clientId &&
+            cwd == binding.call.cwd &&
+            externalSessionId == binding.externalSessionId &&
+            attachmentGeneration == binding.attachmentGeneration
+}
+
+/**
+ * In-memory, bounded per-attachment fingerprints of confirmed complete remote-context deliveries.
+ * Never persisted: release, quarantine, compact, restart, or replica switch forces a fresh sync.
+ */
+internal class AcpRemoteContextRegistry(
+    private val maxEntries: Int = DefaultMaxTrackedAttachments,
+) {
+    private val lock = Any()
+    private val delivered = object : LinkedHashMap<AcpAttachmentKey, String>(128, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<AcpAttachmentKey, String>?): Boolean =
+            size > maxEntries
+    }
+
+    fun get(key: AcpAttachmentKey): String? = synchronized(lock) { delivered[key] }
+
+    fun recordDelivered(key: AcpAttachmentKey, fingerprint: String) {
+        synchronized(lock) {
+            delivered.keys.removeIf { it.agentId == key.agentId && it != key }
+            delivered[key] = fingerprint
+        }
+    }
+
+    fun invalidate(key: AcpAttachmentKey) {
+        synchronized(lock) { delivered.remove(key) }
+    }
+
+    fun invalidate(binding: AcpCallBinding) {
+        synchronized(lock) { delivered.keys.removeIf { it.matches(binding) } }
+    }
+
+    fun invalidateAgent(agentId: AgentId) {
+        synchronized(lock) { delivered.keys.removeIf { it.agentId == agentId } }
+    }
+}
+
+internal val DefaultAcpRemoteContextRegistry: AcpRemoteContextRegistry = AcpRemoteContextRegistry()
 
 internal class LiveConfigWrites {
     val changed: MutableList<String> = mutableListOf()
@@ -76,6 +143,19 @@ internal class HeldLocalAcpSession(
     @Volatile var nativeCompact: Boolean = nativeCompact
     val launchHash: String =
         AcpLaunchKey(client.environmentId, client.command, client.args).projectionHash()
+
+    val attachmentKey: AcpAttachmentKey = AcpAttachmentKey(
+        agentId = binding.call.agentId,
+        environmentId = binding.call.environmentId.value,
+        connectionGeneration = binding.call.generation.value,
+        invocationId = binding.call.invocationId,
+        bridgeId = binding.call.bridgeId,
+        clientId = binding.call.clientId,
+        cwd = binding.call.cwd,
+        launchHash = launchHash,
+        externalSessionId = binding.externalSessionId,
+        attachmentGeneration = binding.attachmentGeneration,
+    )
 
     fun knownConfigValue(id: String): String? =
         configOptions.lastOrNull { it.id == id }?.currentValue?.takeIf(String::isNotBlank)
@@ -106,6 +186,7 @@ internal class HeldLocalAcpSession(
 internal class DaemonAcpCallAdapter(
     private val client: AcpLocalCallClient,
     private val timeSource: TimeSource.WithComparableMarks = TimeSource.Monotonic,
+    private val remoteContextRegistry: AcpRemoteContextRegistry = DefaultAcpRemoteContextRegistry,
 ) {
     suspend fun acquire(target: AcpLocalTarget, mode: AcpLocalAcquireMode): AcpLocalAcquireOutcome =
         client.acquire(target, mode)
@@ -327,11 +408,19 @@ internal class DaemonAcpCallAdapter(
         val writes = LiveConfigWrites()
         var decision = AcpConfigCommit.NotCommitted
         var retireAfterUse = false
+        val oldOptions = previous.recoverableOptions()
+        val targetOptions = target.recoverableOptions()
         try {
+            if (oldOptions.keys != targetOptions.keys) {
+                retireAfterUse = true
+                throw IllegalArgumentException(
+                    "Cannot prewrite ACP config options when recoverable option key sets differ.",
+                )
+            }
             applyConfigPlan(
                 held = held,
                 operation = "reconfigure",
-                configOverrides = target.providerConfig.configOverrides,
+                configOverrides = target.providerConfig.value.overrides,
                 frozenDefaultModel = target.frozenDefaultModel,
                 includeDefaults = false,
                 includeAgyFixedMode = false,
@@ -357,14 +446,12 @@ internal class DaemonAcpCallAdapter(
                     if (decision == AcpConfigCommit.NotCommitted && writes.pending == null &&
                         currentCoroutineContext().isActive && isEnvStillOnline()
                     ) {
-                        val old = previous.providerConfig.configOverrides.toMutableMap()
-                        previous.frozenDefaultModel?.let { old.putIfAbsent("model", it) }
-                        if (old.keys.containsAll(writes.changed)) {
+                        if (oldOptions.keys.containsAll(writes.changed)) {
                             beforeWrite()
                             applyConfigPlan(
                                 held = held,
                                 operation = "reconfigure_restore",
-                                configOverrides = old.filterKeys { it in writes.changed },
+                                configOverrides = oldOptions.filterKeys { it in writes.changed },
                                 frozenDefaultModel = null,
                                 includeDefaults = false,
                                 includeAgyFixedMode = false,
@@ -375,7 +462,7 @@ internal class DaemonAcpCallAdapter(
                                 isEnvStillOnline = isEnvStillOnline,
                             )
                             restored = currentCoroutineContext().isActive && isEnvStillOnline() &&
-                                writes.changed.all { id -> held.knownConfigValue(id) == old.getValue(id) }
+                                writes.changed.all { id -> held.knownConfigValue(id) == oldOptions.getValue(id) }
                         }
                     }
                 } catch (failure: Exception) {
@@ -581,6 +668,7 @@ internal class DaemonAcpCallAdapter(
                             }
                         }
                     }
+                    if (terminal == null) remoteContextRegistry.invalidate(binding)
                     client.release(binding.call, binding.attachmentGeneration, retireAfterUse = terminal == null)
                 }
                 throw cancelled
@@ -588,6 +676,7 @@ internal class DaemonAcpCallAdapter(
         }
         if (timedOut && terminal == null) {
             withContext(NonCancellable) {
+                remoteContextRegistry.invalidate(binding)
                 client.release(binding.call, binding.attachmentGeneration, retireAfterUse = true)
             }
             return AcpPromptOutcome.TimedOut(
@@ -700,29 +789,102 @@ internal class DaemonAcpCallAdapter(
     }
 
     suspend fun release(binding: AcpCallBinding, retireAfterUse: Boolean = false) {
+        if (retireAfterUse) remoteContextRegistry.invalidate(binding)
         client.release(binding.call, binding.attachmentGeneration, retireAfterUse)
     }
 
     suspend fun clearSettledCall(call: AcpCallIdentity): Boolean =
         client.clearSettledCall(call)
 
+    /**
+     * Checks both [MaxAcpLocalStagePayloadBytes] (staged JSON array) and [AcpStreamMaxLineBytes]
+     * (worst-case Daemon `session/prompt` JSON-RPC line including [reservedPrefixParts]).
+     */
+    fun fitsPromptBudget(
+        externalSessionId: String,
+        reservedPrefixParts: List<AcpPromptPart>,
+        candidateParts: List<AcpPromptPart>,
+        maxStageBytes: Int = MaxAcpLocalStagePayloadBytes,
+        maxLineBytes: Int = AcpStreamMaxLineBytes,
+    ): Boolean {
+        if (candidateParts.isEmpty()) return false
+        val remaining = remainingPromptPartBytes(
+            externalSessionId = externalSessionId,
+            reservedPrefixParts = reservedPrefixParts,
+            fixedParts = candidateParts.subList(0, candidateParts.size - 1),
+            maxStageBytes = maxStageBytes,
+            maxLineBytes = maxLineBytes,
+        )
+        return remaining >= 0L && encodedPromptPartBytes(candidateParts.last()).toLong() <= remaining
+    }
+
+    /**
+     * Returns the remaining encoded UTF-8 JSON bytes available for one additional prompt part after
+     * reserving [reservedPrefixParts] and [fixedParts], or `-1` when fixed content already exceeds
+     * [maxStageBytes] or [maxLineBytes].
+     */
+    fun remainingPromptPartBytes(
+        externalSessionId: String,
+        reservedPrefixParts: List<AcpPromptPart>,
+        fixedParts: List<AcpPromptPart>,
+        maxStageBytes: Int = MaxAcpLocalStagePayloadBytes,
+        maxLineBytes: Int = AcpStreamMaxLineBytes,
+    ): Long {
+        val stageBudget = maxStageBytes.toLong()
+        val lineBudget = maxLineBytes.toLong()
+        var stageBytes = 2L + fixedParts.size.toLong()
+        if (stageBytes > stageBudget) return -1L
+        var lineBytes = basePromptRequestBytes(externalSessionId) +
+            (reservedPrefixParts.size + fixedParts.size).toLong()
+        if (lineBytes > lineBudget) return -1L
+        for (part in reservedPrefixParts) {
+            lineBytes += encodedPromptPartBytes(part).toLong()
+            if (lineBytes > lineBudget) return -1L
+        }
+        for (part in fixedParts) {
+            val partBytes = encodedPromptPartBytes(part).toLong()
+            stageBytes += partBytes
+            if (stageBytes > stageBudget) return -1L
+            lineBytes += partBytes
+            if (lineBytes > lineBudget) return -1L
+        }
+        return minOf(stageBudget - stageBytes, lineBudget - lineBytes)
+    }
+
+    private fun basePromptRequestBytes(externalSessionId: String): Long {
+        val baseRequest = buildJsonObject {
+            put("jsonrpc", "2.0")
+            put("id", WorstCasePromptRpcId)
+            put("method", "session/prompt")
+            put("params", buildJsonObject {
+                put("sessionId", externalSessionId)
+                put("prompt", JsonArray(emptyList()))
+            })
+        }
+        return AcpContractJson.encodeToString(JsonObject.serializer(), baseRequest)
+            .encodeToByteArray().size.toLong()
+    }
+
+    private fun encodePromptPartJson(part: AcpPromptPart): JsonObject = buildJsonObject {
+        when (part) {
+            is AcpPromptPart.Text -> {
+                put("type", "text")
+                put("text", part.text)
+            }
+            is AcpPromptPart.Image -> {
+                put("type", "image")
+                put("data", part.dataBase64)
+                put("mimeType", part.mimeType)
+            }
+        }
+    }
+
+    internal fun encodedPromptPartBytes(part: AcpPromptPart): Int =
+        AcpContractJson.encodeToString(JsonObject.serializer(), encodePromptPartJson(part)).encodeToByteArray().size
+
     private fun encodePromptParts(parts: List<AcpPromptPart>): ByteArray {
         val array: JsonArray = buildJsonArray {
-            for (part in parts) {
-                add(buildJsonObject {
-                    when (part) {
-                        is AcpPromptPart.Text -> {
-                            put("type", "text")
-                            put("text", part.text)
-                        }
-                        is AcpPromptPart.Image -> {
-                            put("type", "image")
-                            put("data", part.dataBase64)
-                            put("mimeType", part.mimeType)
-                        }
-                    }
-                })
-            }
+            for (part in parts) add(encodePromptPartJson(part))
         }
         return AcpContractJson.encodeToString(JsonArray.serializer(), array).encodeToByteArray()
     }

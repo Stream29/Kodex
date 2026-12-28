@@ -3,6 +3,9 @@
 package io.github.stream29.kodex.agentstorage.cleanmodels.stable
 
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
+import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.MessageRole
 import io.github.stream29.kodex.openai.OpenAiModelId
@@ -29,6 +32,58 @@ import kotlin.test.assertNotEquals
 import kotlin.test.assertTrue
 
 val agentCommitSerializationTest by testSuite {
+    test("local window slots survive encoding without equating identical occurrences or bindings") {
+        val user = StableUserMessage(listOf(ContentItem.InputText("x")), AgentId(1), "A")
+        val ask = StableSubagentAskEvent(AgentId(2), AskId(3), RevertClock(0))
+        val cwd = AgentCwd("env", "/")
+        val prefix = listOf<CompactionRetainedItem>(
+            user, AssistantMessage.Commentary(emptyList()), AssistantMessage.Final(emptyList()),
+            ToolIntentTitle("sample"), ask, StableSubagentCompletedEvent(AgentId(2)), user,
+        )
+        val boundary = CompactionPoint.Handoff(9, 7, prefix)
+        val active = listOf<AgentCommit>(user, ask, StableAcpToolCall("b", "x"), StableAcpToolCall("a", "y"))
+        val state = CompactionWindowState(
+            v = 1, anchor = 0,
+            groups = listOf(
+                CompactionGroup(0, 1, CompactionRole.Inbound, CompactionDelivery.Pending),
+                CompactionGroup(2, 4, CompactionRole.Generation, CompactionDelivery.Unknown,
+                    callIds = listOf("b", "a"), providerId = "original", requestedModel = "m"),
+            ),
+            privateBinding = CompactionPrivateBinding("responses", "current", "n", cwd, "epoch"),
+            acp = CompactionAcpState("client", cwd, "session", CompactionAcpState.Origin.Handover,
+                false, true, false, setOf(AskId(3)), Resume(ResumeReason.Recovery)),
+        )
+        val point = CompactionPoint.Pruned(listOf(boundary) + active, state)
+        val decoded = assertIs<CompactionPoint.Pruned>(CommitType.CompactionPoint.decodePayloadJson(point.encodePayloadJson()))
+        assertEquals(point, decoded)
+        assertEquals(ExpandedCompaction(prefix, CompactionPoint.Handoff(9, 7), active, state, false), decoded.expandWindow())
+        val historicalAsk = assertIs<ResponseItem.Message>(ask.toCompactionRetainedResponseHistoryItems().single())
+        assertFalse(ask.askAddress in assertIs<ContentItem.InputText>(historicalAsk.content.single()).text)
+        val legacy = CompactionPoint.Repaired(listOf(user, CompactionPoint.Pruned(listOf(boundary, user))))
+        assertEquals(listOf(user) + prefix, legacy.expandWindow().history)
+        assertEquals(listOf<AgentCommit>(user), legacy.expandWindow().active)
+        assertTrue(CompactionPoint.Pruned(listOf(boundary, boundary)).expandWindow().ambiguous)
+    }
+
+    test("window versions and slot coordinates reject malformed values rather than falling back to legacy") {
+        val user = """{"type":"IndexEvent.Steer.UserMessage","content":[]}"""
+        fun group(end: Int) = """{"first":0,"end":$end,"role":"inbound","status":"pending"}"""
+        for (state in listOf(
+            """{}""", """{"v":2}""", """{"v":1,"anchor":0}""",
+            """{"v":1,"groups":[${group(1)},${group(1)}]}""",
+            """{"v":1,"groups":[${group(2)}]}""",
+        )) {
+            assertFailsWith<IllegalArgumentException> {
+                CommitType.CompactionPoint.decodePayloadJson(
+                    """{"type":"CompactionPoint.Pruned","items":[$user],"window_state":$state}""",
+                )
+            }
+        }
+        assertFailsWith<IllegalArgumentException> {
+            CompactionPoint.Pruned(listOf(CompactionPoint.Summary("x", windowState = CompactionWindowState(1))))
+        }
+    }
+
     test("retained progress distinguishes plain notes from system notices without changing the observation track") {
         val plain = IndexEvent.NoSteer.ProgressNote("Note")
         val system = plain.copy(systemNotice = true)
@@ -65,9 +120,9 @@ val agentCommitSerializationTest by testSuite {
             AssistantMessage.Commentary(emptyList()), AssistantMessage.Final(listOf(ContentItem.OutputText("ok"))),
             CompactionPoint.Summary("summary"), Continuation.Invalid("revert", 0L), Completed.Success,
             Completed.Failure("failure"), Resume(ResumeReason.Handoff), StableAcpToolCall("id", "title"),
-            StableTerminalExitedEvent(37, "Run fixture", "fixture", 7), StableReasoning(ResponseItem.Reasoning()),
+            StableScriptRunExitedEvent(37, "Run fixture", "fixture", 7), StableReasoning(ResponseItem.Reasoning()),
             UnknownWork(JsonObject(emptyMap())), KodexAgentSettings(cwd = AgentCwd("env", "/"),
-                runner = AgentRunnerSettings.Acp(AgentProviderConfig.Acp("client"))),
+                runner = AgentRunnerSettings.fresh(LlmConfig.Acp("client", emptyMap()))),
             Snapshot.PendingTools(emptyList()), Snapshot.AskUser(emptyList()), LlmRequestMeta.Usage(2L), StableRetry(1, "retry"),
         )
         for (record in records) {
@@ -124,7 +179,7 @@ val agentCommitSerializationTest by testSuite {
             assertFailsWith<IllegalArgumentException> { OpenAiJsonCodec.decodeFromString(AgentCommit.Steerable.serializer(), invalid) }
         }
         val input = old + ""","name":"Run fixture"}"""
-        val terminal = StableTerminalExitedEvent(37, name = "Run fixture", command = "fixture", exitCode = 0)
+        val terminal = StableScriptRunExitedEvent(37, name = "Run fixture", command = "fixture", exitCode = 0)
         assertEquals(terminal, type.decodePayloadJson(input))
         assertEquals(terminal, OpenAiJsonCodec.decodeFromString(AgentCommit.Steerable.serializer(), input))
         assertEquals(terminal, type.decodePayloadJson(terminal.encodePayloadJson()))
@@ -141,7 +196,7 @@ val agentCommitSerializationTest by testSuite {
         for (rawCwd in listOf("/workspace/project", "C:\\", "\\\\server\\share\\repo", "//server/share/repo", "/dir with spaces/a")) {
             val settings = KodexAgentSettings(
                 cwd = AgentCwd("env-local", rawCwd),
-                runner = AgentRunnerSettings.Responses(AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("test-model"))),
+                runner = AgentRunnerSettings.fresh(LlmConfig.Codex("test-provider", OpenAiModelId("test-model"), ReasoningEffort.Medium)),
             )
             val encoded = OpenAiJsonCodec
                 .encodeToJsonElement(KodexAgentSettings.serializer(), settings)
@@ -160,9 +215,7 @@ val agentCommitSerializationTest by testSuite {
         val acpSettings = KodexAgentSettings(
             cwd = AgentCwd("env-mac", "/repo"),
             name = "ACP Task",
-            runner = AgentRunnerSettings.Acp(
-                providerConfig = AgentProviderConfig.Acp("agy-mac", mapOf("model" to "claude")),
-            ),
+            runner = AgentRunnerSettings.fresh(LlmConfig.Acp("agy-mac", mapOf("model" to "claude"))),
         )
         val encodedAcp = OpenAiJsonCodec.encodeToJsonElement(KodexAgentSettings.serializer(), acpSettings)
         val acpRunner = encodedAcp.jsonObject.getValue("runner").jsonObject
@@ -183,7 +236,7 @@ val agentCommitSerializationTest by testSuite {
         val frozenAcpSettings = KodexAgentSettings(
             cwd = AgentCwd("env-mac", "/repo"),
             runner = AgentRunnerSettings.Acp(
-                providerConfig = AgentProviderConfig.Acp("agy-mac"),
+                providerConfig = Recorded.Current(LlmConfig.Acp("agy-mac", emptyMap())),
                 frozenDefaultModel = "gemini-4-neon",
             ),
         )
@@ -215,49 +268,176 @@ val agentCommitSerializationTest by testSuite {
         }
     }
 
-    test("responses runner retains reasoning medium defaults and serializes service tiers") {
-        for ((effortField, expectedEffort) in listOf(
-            "" to ReasoningEffort.Medium,
-            ""","reasoningEffort":"low"""" to ReasoningEffort.Low,
-        )) {
-            val source = """{"cwd":{"environmentId":"env-1","path":"."},"runner":{"type":"responses","providerConfig":{"providerId":"test-provider","model":"test-model"$effortField}}}"""
-            val settings = OpenAiJsonCodec.decodeFromString(KodexAgentSettings.serializer(), source)
-            val encoded = OpenAiJsonCodec.encodeToJsonElement(KodexAgentSettings.serializer(), settings)
-            val runnerObj = encoded.jsonObject["runner"]!!.jsonObject
-            val runner = assertIs<AgentRunnerSettings.Responses>(settings.runner)
-            assertEquals(expectedEffort, runner.reasoning.effort)
-            assertEquals(
-                JsonPrimitive(if (expectedEffort == ReasoningEffort.Low) "low" else "medium"),
-                runnerObj["providerConfig"]!!.jsonObject["reasoningEffort"],
-            )
-            assertEquals(settings, OpenAiJsonCodec.decodeFromJsonElement(KodexAgentSettings.serializer(), encoded))
-        }
-
-        val codecs = listOf(OpenAiJsonCodec, Json(OpenAiJsonCodec) { encodeDefaults = false })
-        for (codec in codecs) {
-            for ((tier, wireValue) in listOf(
-                ServiceTier.Default to "default",
-                ServiceTier.Fast to "priority",
-                ServiceTier.Flex to "flex",
-                ServiceTier.Ultrafast to "ultrafast",
-            )) {
-                val settings = KodexAgentSettings(
-                    cwd = AgentCwd("env-1", "."),
-                    runner = AgentRunnerSettings.Responses(
-                        AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("original"), serviceTier = tier),
-                    ),
-                )
-                val encoded = codec.encodeToJsonElement(KodexAgentSettings.serializer(), settings)
-                if (tier != ServiceTier.Default) {
-                    val provider = encoded.jsonObject.getValue("runner").jsonObject.getValue("providerConfig").jsonObject
-                    assertEquals(JsonPrimitive(wireValue), provider["serviceTier"])
+    test("old columns and untagged inner configs agree without resolving the provider or reviving a session limit") {
+        val model = OpenAiModelId("fixture-model")
+        val id = "deleted-provider"
+        val compact = """"providerId":"$id","model":"fixture-model""""
+        val medium = Recorded.Legacy(FixedLegacyResponses(id, model, ReasoningEffort.Medium, null))
+        val cases = listOf<Triple<String, String, RecordedLlmConfig>>(
+            Triple("responses", compact, medium),
+            Triple("responses", """$compact,"reasoningEffort":"medium","serviceTier":"default"""", medium),
+            Triple(
+                "responses", """$compact,"reasoningEffort":"high","serviceTier":"priority"""",
+                Recorded.Legacy(FixedLegacyResponses(id, model, ReasoningEffort.High, ServiceTier.Fast)),
+            ),
+            Triple(
+                "responses", """$compact,"reasoningEffort":"custom","serviceTier":"flex"""",
+                Recorded.Legacy(FixedLegacyResponses(id, model, ReasoningEffort.Custom("custom"), ServiceTier.Flex)),
+            ),
+            Triple(
+                "gemini_interactions", """$compact,"reasoningEffort":"low"""",
+                Recorded.Current(LlmConfig.Gemini(id, model, ReasoningEffort.Low)),
+            ),
+            Triple("acp", """"clientConfigId":"client"""", Recorded.Current(LlmConfig.Acp("client", emptyMap()))),
+            Triple(
+                "acp", """"clientConfigId":"client","configOverrides":{"mode":"plan"}""",
+                Recorded.Current(LlmConfig.Acp("client", mapOf("mode" to "plan"))),
+            ),
+        )
+        for ((kind, fields, expected) in cases) {
+            val column = OpenAiJsonCodec.decodeFromString(RecordedLlmConfigSerializer, """{"type":"$kind",$fields}""")
+            assertEquals(expected, column)
+            val written = OpenAiJsonCodec.encodeToJsonElement(RecordedLlmConfigSerializer, column)
+            assertEquals(column, Json.decodeFromJsonElement(RecordedLlmConfigSerializer, written))
+            val settingsByLimit = listOf("", "null", "50000", "300000").map { limit ->
+                val extra = when (limit) {
+                    "" -> ""
+                    "null" -> ""","autoCompactionTokenLimit":null,"previousWindowId":null,"goal":null"""
+                    else -> ""","autoCompactionTokenLimit":$limit"""
                 }
-                assertEquals(settings, codec.decodeFromJsonElement(KodexAgentSettings.serializer(), encoded))
+                val source = """{"type":"Snapshot.LlmSettings","cwd":{"environmentId":"env","path":"."},"runner":{"type":"$kind","providerConfig":{$fields}}$extra}"""
+                val settings = assertIs<KodexAgentSettings>(CommitType.SnapshotLlmSettings.decodePayloadJson(source, Json))
+                assertEquals(expected, settings.runner.providerConfig)
+                if (expected is Recorded.Legacy) {
+                    assertEquals(expected.value.effort, assertIs<AgentRunnerSettings.Responses>(settings.runner).reasoning.effort)
+                }
+                val encoded = settings.encodePayloadJsonElement().jsonObject
+                assertFalse("autoCompactionTokenLimit" in encoded)
+                val inner = encoded.getValue("runner").jsonObject.getValue("providerConfig").jsonObject
+                assertEquals(written.jsonObject - "type", inner)
+                assertFalse("family" in inner)
+                assertEquals(settings, CommitType.SnapshotLlmSettings.decodePayloadJson(encoded.toString()))
+                settings
             }
-            val decoded = codec.decodeFromString<KodexAgentSettings>(
-                """{"cwd":{"environmentId":"env-1","path":"."},"runner":{"type":"responses","providerConfig":{"providerId":"test-provider","model":"fixture"}}}""",
-            )
-            assertEquals(ServiceTier.Default, assertIs<AgentRunnerSettings.Responses>(decoded.runner).providerConfig.serviceTier)
+            assertEquals(1, settingsByLimit.distinct().size)
+        }
+        val nullFields = """{"type":"Snapshot.LlmSettings","cwd":{"environmentId":"env","path":"."},"runner":{"type":"responses","providerConfig":{$compact,"reasoningEffort":"medium","serviceTier":"default"},"text":{"format":null},"promptCacheKey":null,"installationId":null,"sessionId":null},"previousWindowId":null,"autoCompactionTokenLimit":null,"goal":null}"""
+        val baseline = """{"type":"Snapshot.LlmSettings","cwd":{"environmentId":"env","path":"."},"runner":{"type":"responses","providerConfig":{$compact,"reasoningEffort":"medium","serviceTier":"default"}}}"""
+        assertEquals(
+            CommitType.SnapshotLlmSettings.decodePayloadJson(baseline, Json),
+            CommitType.SnapshotLlmSettings.decodePayloadJson(nullFields, Json),
+        )
+        val compactColumn = OpenAiJsonCodec.decodeFromString(RecordedLlmConfigSerializer, """{"type":"responses",$compact}""")
+        assertEquals(compactColumn, Json.decodeFromString(RecordedLlmConfigSerializer, Json.encodeToString(RecordedLlmConfigSerializer, compactColumn)))
+    }
+
+    test("current selections round trip through their exact runner and column family") {
+        val model = OpenAiModelId("fixture")
+        val codex = LlmConfig.Codex("p", model, ReasoningEffort.High)
+        val configs = listOf(
+            Triple(codex, "responses", "codex"),
+            Triple(codex.copy(tier = ServiceTier.Fast), "responses", "codex"),
+            Triple(codex.copy(tier = ServiceTier.Flex), "responses", "codex"),
+            Triple(codex.copy(tier = ServiceTier.Ultrafast), "responses", "codex"),
+            Triple(LlmConfig.DeepSeek("p", model, ReasoningEffort.Low), "responses", "deepseek"),
+            Triple(LlmConfig.Gemini("p", model), "gemini_interactions", null),
+            Triple(LlmConfig.Acp("client", mapOf("mode" to "plan")), "acp", null),
+        )
+        for ((config, kind, family) in configs) {
+            val settings = KodexAgentSettings(cwd = AgentCwd("env", "."), runner = AgentRunnerSettings.fresh(config))
+            val recorded = settings.runner.providerConfig
+            assertEquals(Recorded.Current(config), recorded)
+            assertEquals(kind, settings.runner.wireKind)
+            if (config is LlmConfig.Responses) {
+                assertEquals(config.effort, assertIs<AgentRunnerSettings.Responses>(settings.runner).reasoning.effort)
+            }
+            for (codec in listOf(OpenAiJsonCodec, Json(OpenAiJsonCodec) { encodeDefaults = false })) {
+                val column = codec.encodeToJsonElement(RecordedLlmConfigSerializer, recorded).jsonObject
+                assertEquals(JsonPrimitive(kind), column["type"])
+                assertEquals(family?.let { JsonPrimitive(it) }, column["family"])
+                if (config is LlmConfig.Structured) assertEquals(JsonPrimitive("p"), column["providerId"])
+                if (config is LlmConfig.Acp) assertEquals(JsonPrimitive("client"), column["clientConfigId"])
+                val tier = when ((config as? LlmConfig.Codex)?.tier) {
+                    null -> null
+                    ServiceTier.Fast -> "priority"
+                    ServiceTier.Flex -> "flex"
+                    ServiceTier.Ultrafast -> "ultrafast"
+                }
+                assertEquals(tier?.let { JsonPrimitive(it) }, column["tier"])
+                assertEquals(recorded, codec.decodeFromJsonElement(RecordedLlmConfigSerializer, column))
+                val snapshot = settings.encodePayloadJsonElement(codec).jsonObject
+                assertEquals(column - "type", snapshot.getValue("runner").jsonObject.getValue("providerConfig").jsonObject)
+                assertEquals(settings, CommitType.SnapshotLlmSettings.decodePayloadJson(snapshot.toString(), codec))
+            }
+        }
+    }
+
+    test("recorded projections preserve the current or fixed historical branch") {
+        val model = OpenAiModelId("model")
+        val serializer = Recorded.serializer(LlmConfig.serializer(), FixedLegacyResponses.serializer())
+        for (record in listOf<RecordedLlmConfig>(
+            Recorded.Current(LlmConfig.DeepSeek("p", model, ReasoningEffort.High)),
+            Recorded.Legacy(FixedLegacyResponses("p", model, ReasoningEffort.High, null)),
+        )) {
+            assertEquals(record, Json.decodeFromString(serializer, Json.encodeToString(serializer, record)))
+        }
+    }
+
+    test("invalid current tags and setting choices cannot fall back to fixed history") {
+        val base = """"providerId":"p","model":"m""""
+        for (invalid in listOf(
+            """"family":null""",
+            """"family":"unknown"""",
+            """"family":"codex"""",
+            """"family":"codex","effort":"custom"""",
+            """"family":"codex","effort":"high","tier":"default"""",
+            """"family":"codex","effort":"high","reasoningEffort":"high"""",
+            """"family":"deepseek","effort":"high","tier":"priority"""",
+            """"family":"deepseek","effort":"high","tier":null""",
+            """"family":"gemini_interactions"""",
+            """"family":"acp"""",
+            """"effort":"high"""",
+            """"tier":"priority"""",
+            """"serviceTier":"unknown"""",
+            """"reasoningEffort":{"type":"default"}""",
+            """"serviceTier":{"type":"unset"}""",
+        )) {
+            assertFailsWith<SerializationException> {
+                OpenAiJsonCodec.decodeFromString(RecordedLlmConfigSerializer, """{"type":"responses",$base,$invalid}""")
+            }
+        }
+        for (invalidColumn in listOf(
+            """{$base}""",
+            """"responses"""",
+            """[]""",
+            """null""",
+            """{"type":"current","value":{"type":"codex",$base,"effort":"high"}}""",
+            """{"type":"legacy","value":{$base}}""",
+            """{"type":"codex",$base,"effort":"high"}""",
+            """{"type":"gemini_interactions",$base,"reasoningEffort":"custom"}""",
+            """{"type":"gemini_interactions",$base,"reasoningEffort":"low","thinkingLevel":"high"}""",
+            """{"type":"gemini_interactions",$base,"family":"gemini_interactions"}""",
+            """{"type":"acp","clientConfigId":"a","configOverrides":{"k":"v"},"overrides":{}}""",
+            """{"type":"acp","clientConfigId":"a","overrides":null}""",
+        )) {
+            assertFailsWith<SerializationException> {
+                OpenAiJsonCodec.decodeFromString(RecordedLlmConfigSerializer, invalidColumn)
+            }
+        }
+        assertFailsWith<SerializationException> {
+            OpenAiJsonCodec.decodeFromString(AgentRunnerSettings.serializer(), """{"type":"responses","providerConfig":{"type":"gemini_interactions",$base}}""")
+        }
+        assertFailsWith<SerializationException> {
+            Json.decodeFromString(LlmConfig.Structured.serializer(), """{"type":"acp","clientConfigId":"a","overrides":{}}""")
+        }
+        assertFailsWith<SerializationException> {
+            Json.decodeFromString(LlmConfig.serializer(), """{"type":"responses",$base}""")
+        }
+        assertFailsWith<SerializationException> {
+            Json.decodeFromString(LlmConfig.serializer(), """{"type":"codex",$base,"effort":"high","tier":"default"}""")
+        }
+        assertFailsWith<SerializationException> {
+            Json.decodeFromString(LlmConfig.serializer(), """{"type":"acp","clientConfigId":"a"}""")
         }
     }
 
@@ -290,14 +470,8 @@ val agentCommitSerializationTest by testSuite {
         val settings = KodexAgentSettings(
             cwd = AgentCwd("env-mac", "/repo"),
             name = "Visible Title",
-            runner = AgentRunnerSettings.Responses(
-                providerConfig = AgentProviderConfig.Responses(
-                    providerId = "provider-a",
-                    model = OpenAiModelId("gpt-5"),
-                ),
-            ),
+            runner = AgentRunnerSettings.fresh(LlmConfig.Codex("provider-a", OpenAiModelId("gpt-5"), ReasoningEffort.Medium)),
             previousWindowId = null,
-            autoCompactionTokenLimit = null,
             goal = null,
         )
         val records = listOf(
@@ -311,7 +485,7 @@ val agentCommitSerializationTest by testSuite {
             Completed.Failure("failure"),
             Resume(ResumeReason.Handoff),
             StableAcpToolCall("id", "title"),
-            StableTerminalExitedEvent(37, "Run fixture", "fixture", 7),
+            StableScriptRunExitedEvent(37, "Run fixture", "fixture", 7),
             StableReasoning(ResponseItem.Reasoning()),
             UnknownWork(buildJsonObject { put("flag", true); put("count", 3) }),
             settings,
@@ -329,6 +503,9 @@ val agentCommitSerializationTest by testSuite {
         assertFalse("name" in settingsObj)
         assertFalse("previousWindowId" in settingsObj)
         assertFalse("autoCompactionTokenLimit" in settingsObj)
+        assertFalse("privateInvalidThrough" in settingsObj)
+        val bounded = settings.copy(name = "", privateInvalidThrough = HistoryPosition(3, 1))
+        assertEquals(bounded, CommitType.SnapshotLlmSettings.decodePayloadJson(bounded.encodePayloadJson()))
         assertFalse("goal" in settingsObj)
         assertEquals(JsonPrimitive(0L), settingsObj["windowNumber"])
         assertEquals(JsonPrimitive(""), settingsObj["instructions"])
@@ -339,8 +516,9 @@ val agentCommitSerializationTest by testSuite {
         assertFalse("sessionId" in runnerObj)
         assertEquals(JsonPrimitive(false), runnerObj["parallelToolCalls"])
         val providerObj = runnerObj.getValue("providerConfig").jsonObject
-        assertEquals(JsonPrimitive("medium"), providerObj["reasoningEffort"])
-        assertEquals(JsonPrimitive("default"), providerObj["serviceTier"])
+        assertEquals(JsonPrimitive("codex"), providerObj["family"])
+        assertEquals(JsonPrimitive("medium"), providerObj["effort"])
+        assertFalse("tier" in providerObj)
         assertFalse(containsJsonNull(settingsObj))
     }
 
@@ -418,7 +596,7 @@ val agentCommitSerializationTest by testSuite {
         val settingsWithNul = KodexAgentSettings(
             cwd = AgentCwd("env\u00001", "/repo/path\\u0000"),
             name = "ignored\u0000name",
-            runner = AgentRunnerSettings.Acp(AgentProviderConfig.Acp("client", mapOf("k\u0000" to "v\u0000"))),
+            runner = AgentRunnerSettings.fresh(LlmConfig.Acp("client", mapOf("k\u0000" to "v\u0000"))),
             instructions = "inst\u0000\\u0000",
         )
         val settingsWithNulElement = assertIs<JsonObject>(settingsWithNul.encodePayloadJsonElement())
@@ -428,7 +606,7 @@ val agentCommitSerializationTest by testSuite {
         assertEquals(JsonPrimitive("/repo/path\\u0000"), settingsWithNulElement.getValue("cwd").jsonObject["path"])
         val overrides = settingsWithNulElement.getValue("runner").jsonObject
             .getValue("providerConfig").jsonObject
-            .getValue("configOverrides").jsonObject
+            .getValue("overrides").jsonObject
         assertEquals(JsonPrimitive("v\uFFFD"), overrides["k\uFFFD"])
     }
 

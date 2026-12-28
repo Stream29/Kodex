@@ -31,6 +31,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.distinctUntilChangedBy
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.isActive
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
 
@@ -40,6 +41,7 @@ import io.github.stream29.kodex.acp.contract.AcpContextUsage
 import io.github.stream29.kodex.acp.contract.AcpAttachFailure
 import io.github.stream29.kodex.acp.contract.AcpPromptNotAttemptedException
 import io.github.stream29.kodex.acp.contract.AcpRpcException
+import io.github.stream29.kodex.acp.contract.AcpSystemPromptDelivery
 import io.github.stream29.kodex.acp.contract.AcpTransportClosedException
 import io.github.stream29.kodex.acp.contract.AcpV1PromptResult
 import io.github.stream29.kodex.acp.contract.AcpV1SessionUpdate
@@ -48,6 +50,7 @@ import io.github.stream29.kodex.acp.contract.withoutAcpNul
 import io.github.stream29.kodex.agentcontext.prefix.render.renderAcp
 import io.github.stream29.kodex.agentruntime.contract.AcpBridgeKey
 import io.github.stream29.kodex.agentruntime.contract.RecoverableTurnInterruptionException
+import io.github.stream29.kodex.agentstate.contract.AcpRemoteSnapshot
 import io.github.stream29.kodex.agentstate.contract.AgentContextPrefixSource
 import io.github.stream29.kodex.provider.llm.AcpOutputSealMode
 import io.github.stream29.kodex.provider.llm.LlmProtocol
@@ -82,7 +85,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableScheduleEv
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentAskEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCompletedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Resume
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTerminalExitedEvent
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableScriptRunExitedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAcpToolCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
@@ -93,7 +96,10 @@ import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontierMismatchE
 import io.github.stream29.kodex.agentstorage.contract.PendingRecordMismatchException
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
+import io.github.stream29.kodex.agentstorage.contract.CommitGroupPageDirection
 import io.github.stream29.kodex.agentstorage.contract.TimelineHead
+import io.github.stream29.kodex.agentstorage.contract.ext.ModelWindow
+import io.github.stream29.kodex.agentstorage.contract.ext.modelWindowAt
 import io.github.stream29.kodex.agentstorage.contract.filterPendingAcpNativeAsks
 import io.github.stream29.kodex.agentstorage.contract.getAskUsersAt
 import io.github.stream29.kodex.agentstorage.contract.getCommitsIn
@@ -130,6 +136,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
@@ -201,10 +208,10 @@ internal class AcpLlmProvider(
     private val callClient: AcpLocalCallClient,
     private val activeOwner: suspend (AgentId) -> UserContext?,
     private val injectKodexSystemPrompt: Boolean = true,
-    private val readHistoryBound: (suspend (AgentId, MainTrackFrontier) -> Long)? = null,
     private val timeSource: TimeSource.WithComparableMarks = TimeSource.Monotonic,
+    private val remoteContextRegistry: AcpRemoteContextRegistry = DefaultAcpRemoteContextRegistry,
 ) : LlmProtocol {
-    private val adapter = DaemonAcpCallAdapter(callClient, timeSource)
+    private val adapter = DaemonAcpCallAdapter(callClient, timeSource, remoteContextRegistry)
     private var agyAlertRetries = 0
 
     override val replay: SwitchCodec get() = AcpSwitchCodec
@@ -236,20 +243,23 @@ internal class AcpLlmProvider(
         requireActiveTurn()
         val client = resolveClient(key)
         val envId = client.environmentId
-        if (envProvider.resolveEnvironmentById(envId)?.online == true) {
+        val initialEnvironment = envProvider.resolveEnvironmentById(envId)
+        if (initialEnvironment?.online == true) {
             return AcpEnvironmentWaitResult.AlreadyOnline
         }
         val baseline = baselineControlsVersion ?: currentControlsVersion()
         return coroutineScope {
             val outcome = CompletableDeferred<AcpEnvironmentWaitResult>()
-            val catalogSignals = Channel<Long?>(Channel.CONFLATED)
+            val catalogSignals = Channel<Unit>(Channel.CONFLATED)
             val deletionHook = configService.onClientDeleted { deletedId ->
-                if (deletedId == key.clientConfigId) catalogSignals.trySend(null)
+                if (deletedId == key.clientConfigId) catalogSignals.trySend(Unit)
             }
             val envWatcher = launch(start = CoroutineStart.UNDISPATCHED) {
                 envProvider.observeEnvironments()
                     .map { list -> list.firstOrNull { it.environmentId == envId } }
-                    .distinctUntilChangedBy { desc -> desc?.let { it.online to it.generation } }
+                    .onStart { emit(initialEnvironment) }
+                    .distinctUntilChangedBy { desc -> desc?.let { Triple(it.owner, it.online, it.generation) } }
+                    .drop(1)
                     .collect { desc ->
                         if (desc?.online == true) {
                             try {
@@ -261,6 +271,8 @@ internal class AcpLlmProvider(
                             } catch (failure: Exception) {
                                 outcome.completeExceptionally(failure)
                             }
+                        } else {
+                            catalogSignals.trySend(Unit)
                         }
                     }
             }
@@ -270,10 +282,14 @@ internal class AcpLlmProvider(
                 }
             }
             val catalogWatcher = launch(start = CoroutineStart.UNDISPATCHED) {
-                configService.streamCatalogNonce().drop(1).collect { catalogSignals.trySend(it) }
+                configService.streamCatalogNonce().drop(1).collect { catalogSignals.trySend(Unit) }
             }
             val verifier = launch(start = CoroutineStart.UNDISPATCHED) {
-                for (ignored in catalogSignals) {
+                while (isActive) {
+                    if (withTimeoutOrNull(40.seconds) { catalogSignals.receiveCatching().isClosed } == true) {
+                        return@launch
+                    }
+                    ensureActive()
                     try {
                         resolveClient(key)
                     } catch (unavailable: AcpClientUnavailableException) {
@@ -308,6 +324,25 @@ internal class AcpLlmProvider(
         }
     }
 
+    private suspend fun resolveRemoteSnapshotWithChecks(
+        host: ModelRequest,
+        client: AcpClientConfig,
+        expectedGeneration: Long,
+        prefix: AgentContextPrefixSource,
+        settings: KodexAgentSettings,
+    ): AcpRemoteSnapshot? {
+        currentCoroutineContext().ensureActive()
+        host.requireActiveTurn()
+        requireExpectedGeneration(client, expectedGeneration)
+        if (host.hasValidPreemptingControl()) return null
+        val snapshot = prefix.resolveAcpRemote(settings)
+        currentCoroutineContext().ensureActive()
+        host.requireActiveTurn()
+        requireExpectedGeneration(client, expectedGeneration)
+        if (host.hasValidPreemptingControl()) return null
+        return snapshot
+    }
+
     private fun requireExpectedGeneration(client: AcpClientConfig, expectedGeneration: Long?): Long {
         val env = envProvider.requireOnlineEnvironment(client.environmentId)
         val gen = env.generation ?: error("Online environment '${client.environmentId}' is missing connection generation.")
@@ -330,7 +365,7 @@ internal class AcpLlmProvider(
         ) return commit {}
         val old = previous.acpRunner
         val next = target.acpRunner
-        if (old.providerConfig.configOverrides == next.providerConfig.configOverrides) return commit {}
+        if (old.recoverableOptions() == next.recoverableOptions()) return commit {}
         val key = target.bridgeKey()
         val client = resolveClient(key)
         val env = envProvider.resolveEnvironmentById(client.environmentId)
@@ -400,9 +435,9 @@ internal class AcpLlmProvider(
     }
 
     private data class ColdStartInputs(
+        val prefix: AcpColdPrefix,
         val directParts: List<AcpPromptPart>,
-        val historyInstruction: String?,
-        val directRangeLeftExclusive: Long,
+        val rollbackTarget: HistoryPosition?,
     )
 
     private class AttachRecoveryActivity(
@@ -531,7 +566,6 @@ internal class AcpLlmProvider(
         expectedGeneration: Long,
         settings: KodexAgentSettings,
         expectedExternalSessionId: String?,
-        historyPrompt: String?,
         systemPromptAppend: String,
         checkPreemption: Boolean,
         activity: AttachRecoveryActivity,
@@ -579,7 +613,7 @@ internal class AcpLlmProvider(
                             val freshTarget = AcpLocalTarget(freshCall, client.command, client.args, systemPromptArg)
                             adapter.acquire(
                                 freshTarget,
-                                AcpLocalAcquireMode.Open(expectedExternalSessionId, historyPrompt, MaxAcpCredentialTtlMillis),
+                                AcpLocalAcquireMode.Open(expectedExternalSessionId, null, MaxAcpCredentialTtlMillis),
                             )
                         } else reused
                     } else {
@@ -592,7 +626,7 @@ internal class AcpLlmProvider(
                         val freshTarget = AcpLocalTarget(freshCall, client.command, client.args, systemPromptArg)
                         adapter.acquire(
                             freshTarget,
-                            AcpLocalAcquireMode.Open(expectedExternalSessionId, historyPrompt, MaxAcpCredentialTtlMillis),
+                            AcpLocalAcquireMode.Open(expectedExternalSessionId, null, MaxAcpCredentialTtlMillis),
                         )
                     }
 
@@ -606,12 +640,15 @@ internal class AcpLlmProvider(
                                 configRev = acquireResult.configRev,
                                 nativeCompact = acquireResult.nativeCompact,
                             )
+                            if (acquireResult.origin != AcpLocalLeaseOrigin.Reused) {
+                                remoteContextRegistry.invalidateAgent(agentId)
+                            }
                             heldForCleanup = held
                             val includeDefaults = acquireResult.origin == AcpLocalLeaseOrigin.Created
                             adapter.applyConfigPlan(
                                 held = held,
                                 operation = operation,
-                                configOverrides = settings.acpRunner.providerConfig.configOverrides,
+                                configOverrides = settings.acpRunner.providerConfig.value.overrides,
                                 frozenDefaultModel = settings.acpRunner.frozenDefaultModel,
                                 includeDefaults = includeDefaults,
                                 includeAgyFixedMode = isAgy && includeDefaults,
@@ -629,11 +666,13 @@ internal class AcpLlmProvider(
                             }
                             held.toAttachResult(acquireResult) to held
                         }
-                        AcpLocalAcquireOutcome.ExternalMissing ->
+                        AcpLocalAcquireOutcome.ExternalMissing -> {
+                            remoteContextRegistry.invalidateAgent(agentId)
                             AcpAttachResult.ExternalMissing(
                                 expectedExternalSessionId.orEmpty(),
                                 AcpRpcException("-32002", "Session not found: $expectedExternalSessionId"),
                             ) to null
+                        }
                         AcpLocalAcquireOutcome.EmptyAgyCatalog -> throw buildEmptyModelCatalogFailure(
                             operation, client, expectedExternalSessionId, listModels(null), retryable = true,
                         )
@@ -721,45 +760,50 @@ internal class AcpLlmProvider(
                 }
             }
 
-            suspend fun readInboundRange(
-                leftExclusive: Long,
-                rightInclusive: Long,
-                revertClock: RevertClock,
-            ): List<AgentCommit.Steerable> {
-                require(leftExclusive in 0L..rightInclusive) {
-                    "Invalid inbound lower bound $leftExclusive for upper bound $rightInclusive."
+            fun requireSafeAcpWindow(reduction: AcpWindowReduction, forColdStart: Boolean) {
+                check(!reduction.watermarkUncertain) {
+                    "ACP group watermark is uncertain for same-group commits; stopping automatic redelivery."
                 }
-                if (leftExclusive == rightInclusive) return emptyList()
-                return host.storage.getCommitsIn(
-                    (leftExclusive + 1)..rightInclusive,
-                    setOf(CommitType.IndexEventSteer, CommitType.WorkEvent),
-                    revertClock,
-                ).mapNotNull { it.commit as? AgentCommit.Steerable }
+                if (forColdStart) {
+                    check(reduction.expanded?.ambiguous != true) {
+                        "ACP compaction checkpoint is ambiguous; stopping automatic dispatch."
+                    }
+                    check(!reduction.activeWorkUncertain) {
+                        "ACP checkpoint active work delivery state is uncertain; stopping automatic redelivery."
+                    }
+                    check(!reduction.activeWorkDispatchPending) {
+                        "ACP checkpoint active work has an unconfirmed dispatch; stopping automatic redelivery."
+                    }
+                }
             }
 
-            suspend fun planColdStart(frozenFrontier: MainTrackFrontier): ColdStartInputs {
-                val upper = readHistoryBound?.invoke(agentId, frozenFrontier)
-                    ?: host.storage.acpHistoryUpperBound(frozenFrontier)
+            fun planColdStart(frozenFrontier: MainTrackFrontier, reduction: AcpWindowReduction): ColdStartInputs {
+                requireSafeAcpWindow(reduction, forColdStart = true)
+                val owedParts = renderAcpActiveWorkParts(reduction.activeWorkOwed)
+                val inboundParts = formatSteerAsPromptParts(
+                    reduction.directInbound.mapNotNull { it.commit as? AgentCommit.Steerable },
+                )
                 return ColdStartInputs(
-                    directParts = formatSteerAsPromptParts(readInboundRange(upper, frozenFrontier.mainTrackIndex, frozenFrontier.revertClock)),
-                    historyInstruction = if (upper > 0L) renderAcpHistoryReadInstruction(agentId, upper, frozenFrontier.revertClock) else null,
-                    directRangeLeftExclusive = upper,
+                    prefix = buildAcpColdPrefix(reduction, agentId, frozenFrontier.revertClock),
+                    directParts = owedParts + inboundParts,
+                    rollbackTarget = reduction.watermark,
                 )
             }
 
             var frozenFrontier = initialFrontier
-            var coldPlan: ColdStartInputs? = if (hotActive == null) planColdStart(frozenFrontier) else null
+            var windowReduction = host.storage.readAcpWindow(frozenFrontier, settings)
+            requireSafeAcpWindow(windowReduction, forColdStart = hotActive == null)
+            var coldPlan: ColdStartInputs? = if (hotActive == null) planColdStart(frozenFrontier, windowReduction) else null
             var businessParts: List<AcpPromptPart> = if (hotActive != null) {
-                val w = checkNotNull(hotActive.cursor.lastDispatchedCommitIndex)
                 val inboundParts = formatSteerAsPromptParts(
-                    readInboundRange(w, frozenFrontier.mainTrackIndex, frozenFrontier.revertClock),
+                    windowReduction.directInbound.mapNotNull { it.commit as? AgentCommit.Steerable },
                 )
                 buildBusinessParts(inboundParts, turn) ?: return RequestFinish.Skipped
             } else {
                 buildBusinessParts(checkNotNull(coldPlan).directParts, turn)
                     ?: return RequestFinish.Skipped
             }
-            val promptBoundaryIndex = host.storage.resolveAcpPromptRecoveryBoundaryIndex(frozenFrontier)
+            val promptBoundaryIndex = resolveAcpPromptRecoveryBoundaryIndex(windowReduction.window)
             val promptScope = acpPromptRecoveryScope(promptBoundaryIndex)
             var currentRecoveryState = host.storage.readAcpScopedRecoveryState(
                 frontier = frozenFrontier,
@@ -795,6 +839,13 @@ internal class AcpLlmProvider(
             if (host.hasValidPreemptingControl()) return RequestFinish.Deferred
 
             val systemPromptAppend = prefix.resolve(settings, includeWorkspaceDocs = false).renderAcp()
+            val remoteSnapshot = resolveRemoteSnapshotWithChecks(
+                host = host,
+                client = client,
+                expectedGeneration = expectedGeneration,
+                prefix = prefix,
+                settings = settings,
+            ) ?: return RequestFinish.Deferred
             val isAgy = isAgyCommand(client.command)
             val activity = AttachRecoveryActivity(client = client, timeSource = timeSource, isAgy = isAgy)
 
@@ -806,7 +857,6 @@ internal class AcpLlmProvider(
                     expectedGeneration = expectedGeneration,
                     settings = settings,
                     expectedExternalSessionId = hotActive.cursor.externalSessionId,
-                    historyPrompt = null,
                     systemPromptAppend = systemPromptAppend,
                     checkPreemption = true,
                     activity = activity,
@@ -852,7 +902,6 @@ internal class AcpLlmProvider(
                         expectedGeneration = expectedGeneration,
                         settings = settings,
                         expectedExternalSessionId = null,
-                        historyPrompt = checkNotNull(coldPlan).historyInstruction,
                         systemPromptAppend = systemPromptAppend,
                         checkPreemption = true,
                         activity = activity,
@@ -865,7 +914,9 @@ internal class AcpLlmProvider(
                     host.requireActiveTurn()
                     requireExpectedGeneration(client, expectedGeneration)
                     if (host.hasValidPreemptingControl()) return RequestFinish.Deferred
-                    val refreshedCold = planColdStart(frozenFrontier)
+                    val refreshedSettings = host.storage.acpSettingsAt(frozenFrontier)
+                    windowReduction = host.storage.readAcpWindow(frozenFrontier, refreshedSettings)
+                    val refreshedCold = planColdStart(frozenFrontier, windowReduction)
                     coldPlan = refreshedCold
                     businessParts = buildBusinessParts(refreshedCold.directParts, turn)
                         ?: return RequestFinish.Skipped
@@ -875,7 +926,6 @@ internal class AcpLlmProvider(
                         expectedGeneration = expectedGeneration,
                         settings = settings,
                         expectedExternalSessionId = null,
-                        historyPrompt = refreshedCold.historyInstruction,
                         systemPromptAppend = systemPromptAppend,
                         checkPreemption = true,
                         activity = activity,
@@ -892,32 +942,29 @@ internal class AcpLlmProvider(
             var settledCallForCleanup = false
             try {
                 val (expectedModelTarget, expectedModelSource) = resolveExpectedAcpModel(
-                    configOverrides = settings.acpRunner.providerConfig.configOverrides,
+                    configOverrides = settings.acpRunner.providerConfig.value.overrides,
                     frozenDefaultModel = settings.acpRunner.frozenDefaultModel,
                     clientDefaults = client.defaults,
                     allowRuntimeDefault = created,
                 )
                 val previousWatermark = hotActive?.cursor?.lastDispatchedCommitIndex
-                val hasNewInboundForWatermark = if (created) {
-                    true
-                } else {
-                    val prevW = checkNotNull(previousWatermark)
-                    prevW < frozenFrontier.mainTrackIndex &&
-                        host.storage.countCommitsIn(
-                            (prevW + 1)..frozenFrontier.mainTrackIndex,
-                            setOf(CommitType.IndexEventSteer, CommitType.WorkEvent),
-                            frozenFrontier.revertClock,
-                        ) > 0
-                }
+                val hasNewInboundForWatermark = created || windowReduction.directInbound.isNotEmpty()
                 val nextWatermark = if (created || hasNewInboundForWatermark) {
                     frozenFrontier.mainTrackIndex
                 } else {
                     checkNotNull(previousWatermark)
                 }
                 val rollbackTargetWatermark = if (created) {
-                    checkNotNull(coldPlan).directRangeLeftExclusive
+                    checkNotNull(coldPlan).rollbackTarget.toPersistedGroupWatermark()
                 } else {
-                    checkNotNull(previousWatermark)
+                    val prevW = checkNotNull(previousWatermark)
+                    val checkpointPos = windowReduction.checkpoint?.position
+                    val hotTarget = when {
+                        prevW == 0L -> null
+                        checkpointPos != null && prevW == checkpointPos.commitIndex -> checkpointPos
+                        else -> HistoryPosition(prevW, Int.MAX_VALUE)
+                    }
+                    hotTarget.toPersistedGroupWatermark()
                 }
                 val cursor = Continuation.Acp(
                     clientConfigId = client.id,
@@ -927,14 +974,74 @@ internal class AcpLlmProvider(
                     waitingForAskIds = emptySet(),
                 )
                 val continuation = cursor
-                val parts = buildList<AcpPromptPart> {
+                val coldParts = buildList<AcpPromptPart> {
+                    if (created && coldPlan != null) {
+                        val coldPrefix = checkNotNull(coldPlan).prefix
+                        coldPrefix.staticInstruction?.let { add(AcpPromptPart.Text(it)) }
+                        addAll(coldPrefix.prefixParts)
+                        coldPrefix.retrievalHint?.let { add(AcpPromptPart.Text(it)) }
+                    }
+                }
+                val trailingBusinessParts = buildList<AcpPromptPart> {
                     addAll(businessParts)
                     // ACP has no zero-input continuation API. A cold history handoff already
                     // tells the model to continue; a hot cursor without business input does not.
                     if (businessParts.isEmpty() && turn.resumeRequested &&
-                        !(created && coldPlan?.historyInstruction != null)
+                        !(created && coldPlan?.prefix?.retrievalHint != null)
                     ) add(AcpPromptPart.Text("Continue."))
                 }
+                val attachOrigin = when (attached) {
+                    is AcpAttachResult.Created -> AcpLocalLeaseOrigin.Created
+                    is AcpAttachResult.Resumed -> AcpLocalLeaseOrigin.Restored
+                    is AcpAttachResult.Reused -> AcpLocalLeaseOrigin.Reused
+                    is AcpAttachResult.ExternalMissing -> error("Unexpected ExternalMissing after attach.")
+                }
+                val systemPromptDelivery = when (attached) {
+                    is AcpAttachResult.Created -> attached.systemPromptDelivery
+                    is AcpAttachResult.Resumed -> attached.systemPromptDelivery
+                    is AcpAttachResult.Reused -> attached.systemPromptDelivery
+                    is AcpAttachResult.ExternalMissing -> AcpSystemPromptDelivery.Disabled
+                }
+                val reservedPrefixParts = if (
+                    injectKodexSystemPrompt &&
+                    systemPromptAppend.isNotBlank() &&
+                    systemPromptDelivery == AcpSystemPromptDelivery.FallbackRequired
+                ) {
+                    listOf(AcpPromptPart.Text(systemPromptAppend))
+                } else {
+                    emptyList()
+                }
+                val deliveredFingerprint = if (attachOrigin == AcpLocalLeaseOrigin.Reused) {
+                    remoteContextRegistry.get(held.attachmentKey)
+                } else {
+                    null
+                }
+                var cachedRemainingBytes: Long? = null
+                val remoteContextPlan = planAcpRemoteContext(
+                    snapshot = remoteSnapshot,
+                    origin = attachOrigin,
+                    deliveredFingerprint = deliveredFingerprint,
+                    fitsBudget = { candidate ->
+                        val remaining = cachedRemainingBytes ?: adapter.remainingPromptPartBytes(
+                            externalSessionId = attached.externalSessionId,
+                            reservedPrefixParts = reservedPrefixParts,
+                            fixedParts = coldParts + trailingBusinessParts,
+                        ).also { cachedRemainingBytes = it }
+                        remaining >= 0L && adapter.encodedPromptPartBytes(candidate).toLong() <= remaining
+                    },
+                )
+                if (remoteContextPlan.budgetDropped) {
+                    if (remoteContextPlan.part == null) {
+                        AcpProviderLogger.warn {
+                            "Dropping ACP remote context segment for agent=${agentId.value} because it exceeded prompt byte budget."
+                        }
+                    } else {
+                        AcpProviderLogger.warn {
+                            "Trimming tail entries from ACP remote context segment for agent=${agentId.value} because it exceeded prompt byte budget."
+                        }
+                    }
+                }
+                val parts = coldParts + listOfNotNull(remoteContextPlan.part) + trailingBusinessParts
                 currentCoroutineContext().ensureActive()
                 host.requireActiveTurn()
                 requireExpectedGeneration(client, expectedGeneration)
@@ -957,7 +1064,6 @@ internal class AcpLlmProvider(
                             expectedGeneration = expectedGeneration,
                             settings = settings,
                             expectedExternalSessionId = continuation.externalSessionId,
-                            historyPrompt = null,
                             systemPromptAppend = systemPromptAppend,
                             checkPreemption = true,
                             activity = AttachRecoveryActivity(client, timeSource, isAgy),
@@ -990,6 +1096,8 @@ internal class AcpLlmProvider(
                             recoveryScope = promptScope,
                             initialRecoveryState = currentRecoveryState,
                             resumeAfterAlert = priorAlert,
+                            remoteContextRegistry = remoteContextRegistry,
+                            remoteContextPlan = if (priorAlert == null) remoteContextPlan else AcpRemoteContextPlan.NoOp,
                         ).execute(
                             if (priorAlert == null) parts
                             else listOf(AcpPromptPart.Text(AcpInterruptedWorkContinuationPrompt)),
@@ -1066,6 +1174,8 @@ internal class AcpLlmProvider(
         private val recoveryScope: String,
         private val initialRecoveryState: AcpScopedRecoveryState,
         private val resumeAfterAlert: String?,
+        private val remoteContextRegistry: AcpRemoteContextRegistry,
+        private val remoteContextPlan: AcpRemoteContextPlan,
     ) {
         private sealed interface PendingAlert {
             // Can still be ordinary text if this message continues.
@@ -1113,6 +1223,7 @@ internal class AcpLlmProvider(
 
         private suspend fun durablyQuarantine() {
             quarantineStarted = true
+            remoteContextRegistry.invalidate(held.attachmentKey)
             outputWriteMutex.withLock {
                 if (cursorQuarantined) return
                 val invalidated = host.invalidateAcpContinuationIfCurrent(
@@ -1217,6 +1328,9 @@ internal class AcpLlmProvider(
                                 preemptingControlChanges = host.observePreemptingControl(),
                                 onWireSendEntered = {
                                     sendEntered = true
+                                    if (remoteContextPlan.part != null || remoteContextPlan.invalidatesReuse) {
+                                        remoteContextRegistry.invalidate(held.attachmentKey)
+                                    }
                                     onWireSendEntered()
                                 },
                                 onUpdate = { updates.trySend(it) },
@@ -1322,6 +1436,16 @@ internal class AcpLlmProvider(
                                         }
                                     }
                                 }
+                            }
+                        }
+                        if (remoteContextPlan.shouldRecordComplete &&
+                            n == 0 &&
+                            !needsDirtyQuarantine &&
+                            !urgentPlannedClose &&
+                            (finishOutcome is FinishPromptOutcome.Completed || finishOutcome is FinishPromptOutcome.AwaitingNativeAsk)
+                        ) {
+                            remoteContextPlan.fingerprint?.let { fingerprint ->
+                                remoteContextRegistry.recordDelivered(held.attachmentKey, fingerprint)
                             }
                         }
                         when (finishOutcome) {
@@ -1512,7 +1636,7 @@ internal class AcpLlmProvider(
         private suspend fun hasUnwithdrawnNativeAsks(cursorCoord: AcpCommittedCursorCoordinate): Boolean {
             val frontier = host.currentFrontier()
             val settings = host.storage.acpSettingsAt(frontier)
-            val active = host.storage.latestNonCompactionAcpContinuationWithIndex(settings, frontier) ?: return false
+            val active = host.storage.activeAcpContinuationWithIndex(settings, frontier) ?: return false
             if (active.commitIndex != cursorCoord.commitIndex ||
                 active.partIndex != cursorCoord.partIndex ||
                 active.cursor != cursor
@@ -2398,7 +2522,21 @@ internal class AcpLlmProvider(
             val elapsed = result.elapsedNanoseconds
             if (measureAgyResponse && result.stopReason == "end_turn" && output != null && elapsed != null) {
                 val previous = if (usage == null) {
-                    host.storage.latestAcpCommit(host.currentFrontier(), setOf(CommitType.LogProviderRequest, CommitType.CompactionPoint)) as? LlmRequestMeta
+                    val currentFrontier = host.currentFrontier()
+                    val head = TimelineHead(currentFrontier.revertClock, currentFrontier.mainTrackIndex)
+                    val checkpoint = host.storage.readCommitParts(
+                        head,
+                        setOf(CommitType.CompactionPoint),
+                        limit = 1,
+                        direction = CommitGroupPageDirection.Last,
+                    ).singleOrNull()
+                    host.storage.readCommitParts(
+                        head,
+                        setOf(CommitType.LogProviderRequest),
+                        afterExclusive = checkpoint?.position,
+                        limit = 1,
+                        direction = CommitGroupPageDirection.Last,
+                    ).singleOrNull()?.commit as? LlmRequestMeta
                 } else null
                 val context = usage?.used ?: previous?.totalTokens
                 if (context != null) return LlmRequestMeta.Response(
@@ -2454,7 +2592,24 @@ internal class AcpLlmProvider(
             val active = host.storage.activeAcpContinuationWithIndex(settings, frontier)?.cursor
                 ?.takeIf { it.lastDispatchedCommitIndex != null }
             val headIndex = host.storage.headIndexAt(frontier)
-            val checkpoint = host.storage.acpSummaryAt(headIndex, frontier.revertClock)
+            check(headIndex > 0L && frontier.mainTrackIndex > 0L) {
+                "Cannot compact an empty ACP timeline."
+            }
+            val writeWindowState = false
+            suspend fun buildCompactPlan(atHead: Long): AcpCompactionPlan {
+                val window = host.storage.modelWindowAt(TimelineHead(frontier.revertClock, atHead), AcpWindowTypes)
+                val reduction = host.storage.resolveAcpWindow(window, frontier.copy(mainTrackIndex = atHead), settings)
+                val acpState = reduceAcpContinuationState(window, settings)?.toCompactionAcpState()
+                return planAcpCompaction(
+                    reduction = reduction,
+                    headIndex = atHead,
+                    acpState = acpState,
+                    writeWindowState = writeWindowState,
+                    commandId = host.compactionCommandId,
+                )
+            }
+            val initialPlan = buildCompactPlan(headIndex)
+            val checkpoint = initialPlan.checkpoint
             val nextSettings = settings.copy(
                 windowNumber = settings.windowNumber + 1,
                 previousWindowId = settings.windowId,
@@ -2465,12 +2620,25 @@ internal class AcpLlmProvider(
                 usage: AcpContextUsage? = null,
                 invalidationReason: String = CompactionSummaryInvalidationReason,
             ): Long =
-                host.storage.commitAcpSummary(checkpoint, listOfNotNull(
-                    nextSettings, usage?.let { LlmRequestMeta.Usage(it.used, it.normalizedContextWindowTokens()) },
-                    cursor
-                        ?: Continuation.Invalid(invalidationReason, active?.lastDispatchedCommitIndex),
-                    Resume().takeIf { trigger == CompactionTrigger.Auto },
-                ), headIndex, frontier.revertClock) { batch, through -> host.commit(frontier, batch, replayThrough = through) }
+                host.storage.commitAcpSummary(
+                    initial = checkpoint,
+                    tail = listOfNotNull(
+                        nextSettings,
+                        usage?.let { LlmRequestMeta.Usage(it.used, it.normalizedContextWindowTokens()) },
+                        cursor ?: Continuation.Invalid(invalidationReason, active?.lastDispatchedCommitIndex),
+                        Resume().takeIf { trigger == CompactionTrigger.Auto },
+                    ),
+                    through = headIndex,
+                    revertClock = frontier.revertClock,
+                    rebuildSummary = { atHead -> buildCompactPlan(atHead).checkpoint },
+                ) { batch, through -> host.commit(frontier, batch, replayThrough = through) }
+
+            fun requireSafeCursorInvalidation() {
+                val state = initialPlan.acpState ?: return
+                check(state.terminated && state.waitingForAskIds.isNullOrEmpty() && state.unconsumedResume == null) {
+                    "Cannot drop active ACP continuation state (open dispatch, pending ask handover, or unconsumed resume) without window_state."
+                }
+            }
 
             if (active == null) return commitCheckpoint(null)
             val systemPromptAppend = prefix.resolve(settings, includeWorkspaceDocs = false).renderAcp()
@@ -2493,7 +2661,6 @@ internal class AcpLlmProvider(
                     expectedGeneration = expectedGeneration,
                     settings = settings,
                     expectedExternalSessionId = active.externalSessionId,
-                    historyPrompt = null,
                     systemPromptAppend = systemPromptAppend,
                     checkPreemption = false,
                     activity = activity,
@@ -2501,11 +2668,18 @@ internal class AcpLlmProvider(
                 ) ?: error("Compaction attach unexpectedly deferred.")
                 heldForCompact = held
                 if (attached is AcpAttachResult.ExternalMissing) {
+                    remoteContextRegistry.invalidateAgent(agentId)
                     attached.logMissing()
                     attached.keepCause {
                         commitCheckpoint(null, invalidationReason = ExternalMissing)
                     }
                 } else if (held != null && held.nativeCompact) {
+                    if (!writeWindowState && initialPlan.acpState != null) {
+                        retireCompact = true
+                        throw IllegalStateException(
+                            "Cannot run in-place ACP /compact while window_state writing is disabled because CompactionAcpState cannot be preserved losslessly.",
+                        )
+                    }
                     currentCoroutineContext().ensureActive()
                     host.requireActiveTurn()
                     requireExpectedGeneration(client, expectedGeneration)
@@ -2539,6 +2713,7 @@ internal class AcpLlmProvider(
                     }
                     when (compactOutcome) {
                         is NativeCompactOutcome.Completed -> {
+                            remoteContextRegistry.invalidate(held.attachmentKey)
                             check(compactOutcome.result.stopReason == "end_turn") {
                                 "ACP /compact stopped with reason: ${compactOutcome.result.stopReason.withoutNul()}"
                             }
@@ -2552,6 +2727,7 @@ internal class AcpLlmProvider(
                     }
                 } else {
                     retireCompact = true
+                    requireSafeCursorInvalidation()
                     commitCheckpoint(null)
                 }
             } catch (failure: Exception) {
@@ -2618,7 +2794,7 @@ internal class AcpLlmProvider(
         }
     }
 
-    private fun KodexAgentSettings.bridgeKey() = AcpBridgeKey(agentId, cwd, acpRunner.providerConfig.clientConfigId)
+    private fun KodexAgentSettings.bridgeKey() = AcpBridgeKey(agentId, cwd, acpRunner.providerConfig.value.clientConfigId)
 
     public companion object {
         public fun continuationPrompt(
@@ -2722,21 +2898,9 @@ internal sealed interface AcpBoundedRecoveryDecision {
     ) : AcpBoundedRecoveryDecision
 }
 
-internal fun acpPromptRecoveryScope(boundaryCommitIndex: Long): String = "acp-prompt:$boundaryCommitIndex"
-
 internal fun acpCompactRecoveryScope(commandId: String?, frontier: MainTrackFrontier): String =
     commandId?.takeIf(String::isNotBlank)?.let { "acp-compact:$it" }
         ?: "acp-compact:${frontier.revertClock.value}:${frontier.mainTrackIndex}"
-
-internal fun isAcpPromptRecoveryBoundaryCommit(commit: AgentCommit): Boolean = when (commit) {
-    is IndexEvent.Steer,
-    is StableTerminalExitedEvent,
-    is Work.Event,
-    is CompactionPoint,
-    -> true
-    is Resume -> commit.reason != ResumeReason.Recovery
-    else -> false
-}
 
 internal fun reduceAcpScopedRecoveryState(
     scope: String,
@@ -2844,30 +3008,9 @@ internal fun decideAcpWatermarkRollback(
     }
 }
 
-private val AcpRecoveryBoundaryCommitTypes: Set<CommitType> = setOf(
-    CommitType.IndexEventSteer,
-    CommitType.WorkEvent,
-    CommitType.CompactionPoint,
-    CommitType.Resume,
-)
-
-internal suspend fun KodexAgentStorage.resolveAcpPromptRecoveryBoundaryIndex(
-    frontier: MainTrackFrontier,
-): Long {
-    var through = frontier.mainTrackIndex
-    while (through > 0L) {
-        val page = getLastCommitsIn(
-            1L..through,
-            AcpRecoveryBoundaryCommitTypes,
-            limit = 8,
-            expectedRevertClock = frontier.revertClock,
-        )
-        if (page.isEmpty()) break
-        val boundary = page.lastOrNull { isAcpPromptRecoveryBoundaryCommit(it.commit) }
-        if (boundary != null) return boundary.commitIndex
-        through = page.first().commitIndex - 1L
-    }
-    return 0L
+internal fun resolveAcpPromptRecoveryBoundaryIndex(window: ModelWindow): Long {
+    val boundary = window.suffix.lastOrNull { isAcpPromptRecoveryBoundaryCommit(it.commit) }
+    return boundary?.commitIndex ?: window.checkpoint?.commitIndex ?: 0L
 }
 
 internal suspend fun KodexAgentStorage.readAcpScopedRecoveryState(
@@ -3035,12 +3178,20 @@ internal fun formatSteerAsPromptParts(events: List<AgentCommit.Steerable>): List
             is StableScheduleEvent -> add(AcpPromptPart.Text(event.promptText))
             is StableSubagentCompletedEvent -> add(AcpPromptPart.Text("[${event.notice}]"))
             is StableSubagentAskEvent -> add(AcpPromptPart.Text("[${event.notice}]"))
-            is StableTerminalExitedEvent -> add(AcpPromptPart.Text("[${event.notice}]"))
+            is StableScriptRunExitedEvent -> {
+                val message = event.toResponseHistoryItems().single() as ResponseItem.Message
+                val text = message.content.single() as ContentItem.InputText
+                add(AcpPromptPart.Text("[${text.text}]"))
+            }
             is StableAgentMessage -> {
                 val text = event.content.filterIsInstance<AgentMessageInputContent.InputText>().joinToString("\n") { it.text }
                 if (text.isNotEmpty()) add(AcpPromptPart.Text(text))
             }
-            is Work.Event -> add(AcpPromptPart.Text("[${event.notice}]"))
+            is Work.Event -> {
+                val message = event.toResponseHistoryItems().single() as ResponseItem.Message
+                val text = message.content.single() as ContentItem.InputText
+                add(AcpPromptPart.Text("[${text.text}]"))
+            }
             is IndexEvent.Steer.TurnAborted -> add(AcpPromptPart.Text("[Turn aborted: ${event.message ?: event.abortReason}]"))
         }
     }

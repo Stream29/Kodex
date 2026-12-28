@@ -2,7 +2,7 @@ package io.github.stream29.kodex.tool.awaitevent
 
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.openai.jsoncodec.OpenAiJsonCodec
-import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
+import io.github.stream29.kodex.tool.spawnterminal.ScriptRunRef
 import kotlinx.schema.json.ObjectPropertyDefinition
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -90,12 +90,12 @@ val awaitEventToolsTest by testSuite {
         assertNull(args.eventIds)
         assertEquals("Wait for work", args.message)
         assertNull(args.timeoutSeconds)
-        val terminal = EnvironmentTerminalRef("AAAAAAAAAAAAAAAAAAAAAA")
+        val terminal = ScriptRunRef("AAAAAAAAAAAAAAAAAAAAAA")
         assertEquals(listOf(
             AwaitEventInput.UserMessage, AwaitEventInput.UserMessage,
             AwaitEventInput.ScheduleTriggered, AwaitEventInput.AskUserAnswered,
-            AwaitEventInput.TerminalExited(7),
-            AwaitEventInput.TerminalExited(terminal), AwaitEventInput.TerminalExited(terminal),
+            AwaitEventInput.ScriptRunExited(7),
+            AwaitEventInput.ScriptRunExited(terminal), AwaitEventInput.ScriptRunExited(terminal),
             AwaitEventInput.AgentStopped(3, 1), AwaitEventInput.AgentStopped(3, 2),
             AwaitEventInput.Timeout(5000), AwaitEventInput.Timeout(250),
         ), args.events)
@@ -232,11 +232,11 @@ val awaitEventToolsTest by testSuite {
         assertFalse(output.timedOut)
         assertEquals(
             listOf(
-                AwaitEventTrigger.TerminalExited(
-                    EnvironmentTerminalRef("AAAAAAAAAAAAAAAAAAAAAA"), AwaitEventTrigger.TerminalExited.Status.Exited, 0,
+                AwaitEventTrigger.ScriptRunExited(
+                    ScriptRunRef("AAAAAAAAAAAAAAAAAAAAAA"), AwaitEventTrigger.ScriptRunExited.Status.Exited, 0,
                 ),
-                AwaitEventTrigger.TerminalExited(
-                    EnvironmentTerminalRef("AAAAAAAAAAAAAAAAAAAAAQ"), AwaitEventTrigger.TerminalExited.Status.Disconnected, null,
+                AwaitEventTrigger.ScriptRunExited(
+                    ScriptRunRef("AAAAAAAAAAAAAAAAAAAAAQ"), AwaitEventTrigger.ScriptRunExited.Status.Disconnected, null,
                 ),
                 AwaitEventTrigger.AgentStopped(3, 42),
             ),

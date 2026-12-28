@@ -20,6 +20,7 @@ import kotlinx.serialization.encoding.encodeStructure
 // The retained prefix cannot contain checkpoints. Never resolve AgentCommit.serializer() here:
 // its sealed dispatch needs both of these descriptors during initialization.
 private val retainedItemsSerializer = ListSerializer(CompactionRetainedItem.serializer())
+private val stateSerializer = CompactionWindowState.serializer().nullable
 
 @Suppress("EXPECT_ACTUAL_CLASSIFIERS_ARE_IN_BETA_WARNING")
 internal actual object SummaryPointSerializer : KSerializer<CompactionPoint.Summary> {
@@ -27,6 +28,7 @@ internal actual object SummaryPointSerializer : KSerializer<CompactionPoint.Summ
         element<String>(SummaryField)
         element(RetainedItemsField, retainedItemsSerializer.descriptor, isOptional = true)
         element(CommandIdField, String.serializer().nullable.descriptor, isOptional = true)
+        element(WindowStateField, stateSerializer.descriptor, isOptional = true)
     }
 
     actual override fun serialize(encoder: Encoder, value: CompactionPoint.Summary) {
@@ -38,6 +40,7 @@ internal actual object SummaryPointSerializer : KSerializer<CompactionPoint.Summ
             if (value.commandId != null || shouldEncodeElementDefault(descriptor, 2)) {
                 encodeNullableSerializableElement(descriptor, 2, String.serializer(), value.commandId)
             }
+            value.windowState?.let { encodeSerializableElement(descriptor, 3, stateSerializer, it) }
         }
     }
 
@@ -45,6 +48,7 @@ internal actual object SummaryPointSerializer : KSerializer<CompactionPoint.Summ
         var summary: String? = null
         var retainedItems = emptyList<CompactionRetainedItem>()
         var commandId: String? = null
+        var state: CompactionWindowState? = null
         decoder.decodeStructure(descriptor) {
             while (true) {
                 when (val index = decodeElementIndex(descriptor)) {
@@ -52,12 +56,13 @@ internal actual object SummaryPointSerializer : KSerializer<CompactionPoint.Summ
                     0 -> summary = decodeStringElement(descriptor, 0)
                     1 -> retainedItems = decodeSerializableElement(descriptor, 1, retainedItemsSerializer, retainedItems)
                     2 -> commandId = decodeNullableSerializableElement(descriptor, 2, String.serializer().nullable)
+                    3 -> state = decodeSerializableElement(descriptor, 3, stateSerializer)
                     else -> throw SerializationException("Unexpected $SummaryTag field index: $index")
                 }
             }
         }
         return CompactionPoint.Summary(
-            summary ?: throw MissingFieldException(SummaryField, SummaryTag), retainedItems, commandId,
+            summary ?: throw MissingFieldException(SummaryField, SummaryTag), retainedItems, commandId, state,
         )
     }
 }
@@ -68,6 +73,7 @@ internal actual object HandoffPointSerializer : KSerializer<CompactionPoint.Hand
         element<Long>(ThroughCommitField)
         element<Int>(ThroughPartField)
         element(RetainedItemsField, retainedItemsSerializer.descriptor, isOptional = true)
+        element(WindowStateField, stateSerializer.descriptor, isOptional = true)
     }
 
     actual override fun serialize(encoder: Encoder, value: CompactionPoint.Handoff) {
@@ -77,6 +83,7 @@ internal actual object HandoffPointSerializer : KSerializer<CompactionPoint.Hand
             if (value.retainedItems.isNotEmpty() || shouldEncodeElementDefault(descriptor, 2)) {
                 encodeSerializableElement(descriptor, 2, retainedItemsSerializer, value.retainedItems)
             }
+            value.windowState?.let { encodeSerializableElement(descriptor, 3, stateSerializer, it) }
         }
     }
 
@@ -84,6 +91,7 @@ internal actual object HandoffPointSerializer : KSerializer<CompactionPoint.Hand
         var commit: Long? = null
         var part: Int? = null
         var retainedItems = emptyList<CompactionRetainedItem>()
+        var state: CompactionWindowState? = null
         decoder.decodeStructure(descriptor) {
             while (true) {
                 when (val index = decodeElementIndex(descriptor)) {
@@ -91,6 +99,7 @@ internal actual object HandoffPointSerializer : KSerializer<CompactionPoint.Hand
                     0 -> commit = decodeLongElement(descriptor, 0)
                     1 -> part = decodeIntElement(descriptor, 1)
                     2 -> retainedItems = decodeSerializableElement(descriptor, 2, retainedItemsSerializer, retainedItems)
+                    3 -> state = decodeSerializableElement(descriptor, 3, stateSerializer)
                     else -> throw SerializationException("Unexpected $HandoffTag field index: $index")
                 }
             }
@@ -99,6 +108,7 @@ internal actual object HandoffPointSerializer : KSerializer<CompactionPoint.Hand
             commit ?: throw MissingFieldException(ThroughCommitField, HandoffTag),
             part ?: throw MissingFieldException(ThroughPartField, HandoffTag),
             retainedItems,
+            state,
         )
     }
 }

@@ -1,7 +1,8 @@
 package io.github.stream29.kodex.agentstorage.cleanmodels.unstable
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SpawnScriptToolName
 import io.github.stream29.kodex.openai.ResponseItemId
-import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
+import io.github.stream29.kodex.tool.spawnterminal.ScriptRunRef
 import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalArguments
 import kotlinx.serialization.EncodeDefault
 import kotlinx.serialization.ExperimentalSerializationApi
@@ -20,7 +21,7 @@ public data class PendingSpawnTerminal(
     @OptIn(ExperimentalSerializationApi::class)
     @EncodeDefault(EncodeDefault.Mode.NEVER)
     @SerialName("terminal_id")
-    public val terminalId: EnvironmentTerminalRef? = null,
+    public val terminalId: ScriptRunRef? = null,
     @OptIn(ExperimentalSerializationApi::class)
     @EncodeDefault(EncodeDefault.Mode.NEVER)
     @SerialName("dispatch_ticket")
@@ -35,6 +36,6 @@ public data class PendingSpawnTerminal(
         }
     }
 
-    override val toolName: String get() = "spawn_terminal"
+    override val toolName: String get() = SpawnScriptToolName
     override val toolNamespace: String? get() = null
 }

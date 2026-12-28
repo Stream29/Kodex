@@ -2,6 +2,7 @@ package io.github.stream29.kodex.cli.server.contract
 
 import io.github.stream29.kodex.cli.usage.contract.CliNamespace
 import io.github.stream29.kodex.cli.usage.contract.cliTopLevelNamespaces
+import io.github.stream29.kodex.cli.usage.contract.retiredCliTopLevelNames
 
 import com.github.ajalt.clikt.core.CliktError
 import com.github.ajalt.clikt.core.PrintHelpMessage
@@ -9,7 +10,6 @@ import com.github.ajalt.clikt.core.UsageError
 import com.github.ajalt.clikt.parsers.CommandInvocation
 import com.github.ajalt.clikt.parsers.CommandLineParser
 import com.github.ajalt.clikt.parsers.flatten
-import io.github.stream29.kodex.mcp.contract.isMountableMcpServerName
 
 internal sealed interface RawCliParse {
     data class Help(
@@ -63,12 +63,17 @@ internal fun parseCliSyntax(root: CliSyntax, args: List<String>): RawCliParse {
         }
         return RawCliParse.UsageError(CliParseResult.UsageError(message, namespace = topNamespace, exitCode = 2))
     }
+    if (top != null && top in retiredCliTopLevelNames) {
+        return RawCliParse.UsageError(
+            CliParseResult.UsageError(retiredCommandUsageMessage(args), namespace = null, exitCode = 2),
+        )
+    }
     val isConfirmedDynamicTop = top != null && root.registeredSubcommands().any {
         it.commandName == top && it.dynamic != null
     }
     val cliktArgs = if (isConfirmedDynamicTop) listOf("--") + args else args
     val namespace = root.registeredSubcommands().firstOrNull { it.commandName == top }?.namespace
-        ?: top?.takeIf(::isMountableMcpServerName)?.let { CliNamespace.DynamicMcp }
+        ?: top?.takeIf(::isDynamicCandidate)?.let { CliNamespace.DynamicMcp }
     val parse = CommandLineParser.parse(root, cliktArgs)
     return try {
         val lastInvocation = parse.invocation.flatten().use { it.last() }
@@ -169,6 +174,30 @@ internal fun renderDynamicToolHelp(server: String, tool: DynamicMcpTool): String
     val usageEnd = rendered.indexOf('\n', startIndex = programStart + programName.length)
         .let { if (it < 0) rendered.length else it }
     return rendered.substring(0, usageEnd) + " -- " + formatPosixCliWord(tool.name) + rendered.substring(usageEnd)
+}
+
+private fun retiredCommandUsageMessage(args: List<String>): String {
+    val top = args[0]
+    val sub = args.getOrNull(1)
+    return when (top) {
+        "shell" -> when (sub) {
+            "list", "refresh", "add", "update", "remove" ->
+                "Error: 'kodex shell $sub' has been removed. Use 'kodex script $sub' instead."
+            else ->
+                "Error: 'kodex shell' has been removed. Use 'kodex script (list | refresh | add | update | remove)' instead."
+        }
+        "terminal" -> when (sub) {
+            "spawn" ->
+                "Error: 'kodex terminal spawn' has been removed. Use 'kodex script spawn' instead (use --interpreter instead of --shell)."
+            "list" ->
+                "Error: 'kodex terminal list' has been removed. Use 'kodex script runs' instead."
+            "details", "read", "write", "kill" ->
+                "Error: 'kodex terminal $sub' has been removed. Use 'kodex script $sub' instead."
+            else ->
+                "Error: 'kodex terminal' has been removed. Use 'kodex script (spawn | runs | details | read | write | kill)' instead."
+        }
+        else -> "Error: 'kodex $top' has been removed. Use 'kodex script' instead."
+    }
 }
 
 private fun formatPosixCliWord(word: String): String =

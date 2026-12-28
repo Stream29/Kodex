@@ -53,7 +53,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableReadMedia
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableReadMediaResult
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTerminalExitedEvent
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableScriptRunExitedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.app.history.contract.item.ContextCompactionHistoryItemViewModel
@@ -239,7 +239,7 @@ private class ComposeHistoryItemRenderer(
             is ReasoningHistoryItemViewModel -> item.summary.isNotBlank()
             is ContextCompactionHistoryItemViewModel -> !item.summary.isNullOrBlank()
             is ProgressNoteHistoryItemViewModel -> item.state.collectAsState().value != ProgressNoteHistoryItemState.Leaf
-            is WorkEventHistoryItemViewModel -> item.event is StableTerminalExitedEvent
+            is WorkEventHistoryItemViewModel -> item.event is StableScriptRunExitedEvent
             is SubagentEventHistoryItemViewModel -> when (val event = item.event) {
                 is IndexEvent.NoSteer.SubagentCreated -> event.prompt.isNotBlank() || hasSubagentNav
                 else -> hasSubagentNav

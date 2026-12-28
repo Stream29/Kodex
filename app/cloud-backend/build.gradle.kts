@@ -380,6 +380,9 @@ dependencies {
     implementation(libs.opentelemetry.exporter.otlp)
     implementation(libs.opentelemetry.extension.kotlin)
     implementation(libs.zstd.jni)
+    implementation(libs.jakarta.mail.api)
+    implementation(libs.angus.smtp)
+    runtimeOnly(libs.angus.activation)
 }
 
 private fun ShadowJar.configureCloudBackendFatJar(classifier: String, releaseVersion: Provider<String>) {

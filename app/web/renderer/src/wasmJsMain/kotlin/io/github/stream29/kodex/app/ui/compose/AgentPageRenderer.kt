@@ -297,7 +297,7 @@ private class ComposeAgentPageScope(
     @Composable
     override fun UserInput(viewModel: RequestUserInputViewModel, state: RequestUserInputState.Pending) {
         val scene = LocalSceneFocusScope.current
-        val ask = remember(viewModel, state.askId, state.expectedEpoch, state.instanceId, scene) {
+        val ask = remember(viewModel, state.askId, state.expectedRevertClock, state.instanceId, scene) {
             WebAskFocus(scene) { viewModel.state.value }
         }
         DisposableEffect(ask) {

@@ -29,12 +29,28 @@ public data class SkillSource(
  *
  * @property name Canonical skill name.
  * @property description Human-readable skill description.
- * @property path Path to the skill's `SKILL.md` file.
+ * @property path Logical path to the skill's `SKILL.md` file, never prefixed with an environment name.
  * @property source Discovery scope and filesystem authority.
+ * @property environmentId Stable source environment ID, or `null` when omitted by legacy or unattributed callers.
+ * @property environmentName Source environment display label resolved for display, or `null` when omitted or unavailable.
+ * @property customRootIndex Post-merge 0-based global index into the ordered custom roots list (not a device-reported request-local index); `null` for built-in user roots, repository skills, and legacy unattributed skills.
+ * @throws IllegalArgumentException if [customRootIndex] is negative or attached to a non-[SkillScope.User] skill.
  */
 public data class AvailableSkill(
     public val name: String,
     public val description: String,
     public val path: Path,
     public val source: SkillSource,
-)
+    public val environmentId: String? = null,
+    public val environmentName: String? = null,
+    public val customRootIndex: Int? = null,
+) {
+    init {
+        require(customRootIndex == null || customRootIndex >= 0) {
+            "AvailableSkill.customRootIndex must be non-negative when present."
+        }
+        require(customRootIndex == null || source.scope == SkillScope.User) {
+            "Only user-scoped skills may carry customRootIndex."
+        }
+    }
+}

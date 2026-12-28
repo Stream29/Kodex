@@ -181,8 +181,8 @@ internal suspend fun executeCliConfigCommand(
                         source = sourceLabel,
                         configPath = configPath.toString(),
                         filePresent = filePresent,
-                        userId = session?.userId?.value,
-                        tenantId = session?.tenantId?.value,
+                        displayName = session?.displayName,
+                        username = session?.username,
                         tenantName = session?.tenantName,
                         role = session?.role?.name?.lowercase(),
                     ),
@@ -282,7 +282,7 @@ internal suspend fun executeCliDaemonEnrollCommand(
 private suspend fun LocalCliCommand.loginOptions(): CliDeviceLoginOptions =
     CliDeviceLoginOptions(
         password = arguments.flag("--password"),
-        userId = arguments.option("--user-id"),
+        login = arguments.option("--login"),
         filePassword = arguments.option("--file")?.let { readPasswordFile(it) },
     )
 

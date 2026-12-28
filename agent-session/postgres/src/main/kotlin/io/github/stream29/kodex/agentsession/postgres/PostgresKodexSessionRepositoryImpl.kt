@@ -4,7 +4,6 @@ import io.github.stream29.kodex.agentstorage.contract.AgentCallerVerifier
 import io.github.stream29.kodex.agentstorage.contract.AgentDerivationSource
 import io.github.stream29.kodex.agentstorage.contract.AgentWriteDenied
 import io.github.stream29.kodex.agentstorage.contract.AgentAccessDecision
-import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.TimelineHead
 
@@ -16,7 +15,6 @@ import io.github.stream29.kodex.agentstorage.postgres.readAgentState
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.agentruntime.contract.AgentRuntimeFactory
 import io.github.stream29.kodex.agentsession.contract.getAgentAncestry
-import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
 import io.github.stream29.kodex.agentruntime.contract.AgentRuntime
 import io.github.stream29.kodex.agentsession.contract.AgentCatalogPage
 import io.github.stream29.kodex.agentsession.contract.AgentCatalogQuery
@@ -63,7 +61,8 @@ import io.github.stream29.kodex.eventbus.postgres.suspendTransactionRetryingDrif
 import io.github.stream29.kodex.agentstorage.postgres.touchAgentTimestamps
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Recorded
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
@@ -378,7 +377,7 @@ public class PostgresKodexSessionRepository internal constructor(
         if (initial !is TurnControl.Steer || initial.commandId != initialCommandId(agentId) || initial.events.isEmpty()) {
             return true
         }
-        if (initial.targetEpoch?.let { it.value < revertClock } == true) return false
+        if (initial.targetRevertClock?.let { it.value < revertClock } == true) return false
         return notAfterMs == null || !turnStore.hasControlAdmission(agentId, initial, ControlDeduplicationScope.System)
     }
 
@@ -445,12 +444,12 @@ public class PostgresKodexSessionRepository internal constructor(
                         jdbc.rollback()
                         null
                     } else {
-                        val currentEpoch = control.targetEpoch?.let { it.value == revertClock } ?: true
+                        val currentRevertClock = control.targetRevertClock?.let { it.value == revertClock } ?: true
                         val admission = withTimeout(remaining) {
                             currentCoroutineContext().ensureActive()
                             admit()
                         }
-                        val unarchived = interactive && target.isRoot && admission == ControlAdmission.Accepted && currentEpoch &&
+                        val unarchived = interactive && target.isRoot && admission == ControlAdmission.Accepted && currentRevertClock &&
                             jdbc.unarchiveAgentIfArchived(agentId)
                         jdbc.commit()
                         InteractiveControlAdmissionResult(admission = admission, unarchivedSession = unarchived)
@@ -643,7 +642,7 @@ public class PostgresKodexSessionRepository internal constructor(
 
     public override suspend fun create(
         cwd: AgentCwd,
-        providerConfig: AgentProviderConfig,
+        providerConfig: LlmConfig,
         name: String?,
     ): AgentId = projections.withLockOnDispatcher {
         requireOpen()
@@ -653,7 +652,7 @@ public class PostgresKodexSessionRepository internal constructor(
             val owner = originalAgentCaller()
             if (source == null) lockActiveUser()
             else lockAgentAccess(source.agentId, AgentAction.Derive) ?: throw AgentWriteDenied()
-            createRoot(cwd, providerConfig, name, owner)
+            createRoot(cwd, Recorded.Current(providerConfig), name, owner)
         }
         publishCatalogChange()
         id
@@ -686,47 +685,11 @@ public class PostgresKodexSessionRepository internal constructor(
                 isSubagent = record.parentAgentId != null,
                 loadAgentPath = this::getAgentAncestry,
                 readAgentState = ::readAgentState,
-                readAcpHistoryBound = ::readAcpHistoryBound,
             )
         } catch (_: NoSuchElementException) {
             null
         }
     }
-
-    private suspend fun readAcpHistoryBound(agentId: AgentId, frontier: MainTrackFrontier): Long =
-        database.suspendTransaction(dispatcher) {
-                val jdbc = connection.connection as Connection
-                // The discriminator is finer than commit_type. Do not let another leaf mask a prior watermark.
-                jdbc.prepareStatement(
-                    """
-                    SELECT a.revert_clock, coalesce(max(latest.bound), 0)
-                    FROM agents a CROSS JOIN (VALUES
-                        ('Continuation', 'Continuation.Invalid', 'historyUpperBound'),
-                        ('Continuation', 'Continuation.Acp', 'lastDispatchedCommitIndex'),
-                        ('CompactionPoint', 'CompactionPoint.Handoff', 'through_commit_index'),
-                        ('AssistantMessage.Final', NULL, NULL), ('AssistantMessage.Commentary', NULL, NULL),
-                        ('Work.CompletedTool', NULL, NULL), ('Work.Reasoning', NULL, NULL), ('Work.Unknown', NULL, NULL)
-                    ) AS k(family, leaf, field)
-                    LEFT JOIN LATERAL (
-                        SELECT CASE WHEN k.field IS NULL THEN c.commit_index ELSE (c.payload->>k.field)::bigint END AS bound
-                        FROM agent_commits c WHERE c.agent_id = a.agent_id AND c.commit_type = k.family
-                            AND c.commit_index <= ? AND (k.leaf IS NULL OR c.payload->>'type' = k.leaf)
-                        ORDER BY c.commit_index DESC, c.part_index DESC LIMIT 1
-                    ) AS latest ON true
-                    WHERE a.agent_id = ? AND a.tenant_id = ? GROUP BY a.agent_id, a.revert_clock
-                    """.trimIndent(),
-                ).use { query ->
-                    query.setLong(1, frontier.mainTrackIndex)
-                    query.setInt(2, agentId.value)
-                    query.setString(3, currentUser().tenantId.value)
-                    query.executeQuery().use { result ->
-                        check(result.next()) { "Agent $agentId disappeared before ACP dispatch." }
-                        val epoch = RevertClock(result.getLong(1))
-                        if (epoch != frontier.revertClock) throw RevertClockMismatchException(frontier.revertClock, epoch)
-                        result.getLong(2)
-                    }
-                }
-        }
 
     public override suspend fun delete(rootAgentId: AgentId): Boolean {
         val caller = currentCoroutineContext()

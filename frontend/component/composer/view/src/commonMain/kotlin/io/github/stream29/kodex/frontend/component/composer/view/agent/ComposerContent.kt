@@ -11,7 +11,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAskUserEve
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableScheduleEvent
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTerminalExitedEvent
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableScriptRunExitedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCompletedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentAskEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
@@ -118,15 +118,15 @@ private fun AgentCommit.Steerable.previewText(): String = when (this) {
     is StableScheduleEvent -> "Schedule #$scheduleId: ${description.singleLine()}"
     is StableSubagentCompletedEvent -> notice
     is StableSubagentAskEvent -> notice
-    is StableTerminalExitedEvent -> {
+    is StableScriptRunExitedEvent -> {
         val id = terminalId?.value ?: "legacy session $sessionId"
         val outcome = when (status) {
-            StableTerminalExitedEvent.Status.Exited -> exitCode?.let { "exited with code $it" }
+            StableScriptRunExitedEvent.Status.Exited -> exitCode?.let { "exited with code $it" }
                 ?: "exited (exit code unknown)"
-            StableTerminalExitedEvent.Status.Killed -> "was killed"
-            StableTerminalExitedEvent.Status.Disconnected -> "disconnected (exit code unknown)"
+            StableScriptRunExitedEvent.Status.Killed -> "was killed"
+            StableScriptRunExitedEvent.Status.Disconnected -> "disconnected (exit code unknown)"
         }
-        "Terminal $id ($name) $outcome: ${command.singleLine()}"
+        "Script run $id ($name) $outcome: ${command.singleLine()}"
     }
 }.ifBlank { "[empty message]" }
 

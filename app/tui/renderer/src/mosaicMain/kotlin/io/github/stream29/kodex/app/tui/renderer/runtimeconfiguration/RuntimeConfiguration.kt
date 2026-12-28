@@ -4,7 +4,7 @@ package io.github.stream29.kodex.app.tui.renderer.runtimeconfiguration
 
 import io.github.stream29.kodex.frontend.component.agent.view.runtimeconfiguration.RuntimeConfigurationMenu
 import io.github.stream29.kodex.frontend.component.agent.view.runtimeconfiguration.RuntimeConfigurationMenuContent
-import io.github.stream29.kodex.frontend.component.agent.view.runtimeconfiguration.RuntimeMenuEntry
+import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeMenuEntry
 import io.github.stream29.kodex.frontend.component.agent.view.runtimeconfiguration.runtimeConfigurationMenu
 
 import androidx.compose.runtime.Composable
@@ -74,6 +74,7 @@ internal fun RuntimeConfigurationState.withExecutionUnavailable(
         is RuntimeRunnerConfiguration.Acp ->
             if (current.unavailableReason != null || reason !is ExecutionUnavailableReason.AcpClientUnavailable) this
             else copy(runner = current.copy(unavailableReason = reason))
+        is RuntimeRunnerConfiguration.LegacyResponses -> this
         is RuntimeRunnerConfiguration.Unselected -> this
     }
 }

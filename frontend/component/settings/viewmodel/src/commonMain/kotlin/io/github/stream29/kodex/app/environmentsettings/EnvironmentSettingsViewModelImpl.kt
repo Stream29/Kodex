@@ -195,7 +195,7 @@ private class DefaultEnvironmentSettingsViewModel(
                     if (route is EnvironmentSettingsRoute.Detail && route.environmentId == environmentId) {
                         route.copy(
                             loadingShells = false,
-                            shellError = failure.settingsDiagnostic("Could not load shells"),
+                            shellError = failure.settingsDiagnostic("Could not load scripts"),
                         )
                     } else {
                         route
@@ -501,7 +501,7 @@ private class DefaultEnvironmentSettingsViewModel(
                     if (route is EnvironmentSettingsRoute.Detail && route.environmentId == environmentId) {
                         route.copy(
                             refreshingShells = false,
-                            shellError = failure.settingsDiagnostic("Could not refresh shells"),
+                            shellError = failure.settingsDiagnostic("Could not refresh scripts"),
                         )
                     } else {
                         route
@@ -572,17 +572,17 @@ private class DefaultEnvironmentSettingsViewModel(
         val draft = current.draft
         val name = draft.name.trim()
         val validationError = when {
-            name.isEmpty() -> "Shell name cannot be blank."
+            name.isEmpty() -> "Script name cannot be blank."
             current.originalName == null && current.catalog.shells.any { it.name == name } ->
-                "Shell '$name' already exists."
-            draft.base.isBlank() -> "Select a base shell."
-            draft.base !in current.catalog.baseShellNames -> "Select a detected shell as the base."
+                "Script '$name' already exists."
+            draft.base.isBlank() -> "Select a base interpreter."
+            draft.base !in current.catalog.baseShellNames -> "Select a detected built-in interpreter as the base."
             draft.script.isBlank() -> "Script cannot be blank."
             else -> try {
                 ShellName(name)
                 null
             } catch (failure: IllegalArgumentException) {
-                failure.message ?: "Invalid shell name."
+                failure.message ?: "Invalid script name."
             }
         }
         if (validationError != null) {
@@ -641,7 +641,7 @@ private class DefaultEnvironmentSettingsViewModel(
                     if (dialog is EnvironmentSettingsDialog.EditingShell && dialog.token == token) {
                         dialog.copy(
                             saving = false,
-                            error = failure.settingsDiagnostic("Could not save shell"),
+                            error = failure.settingsDiagnostic("Could not save script"),
                         )
                     } else {
                         dialog
@@ -713,7 +713,7 @@ private class DefaultEnvironmentSettingsViewModel(
                     if (dialog is EnvironmentSettingsDialog.DeletingShell && dialog.token == token) {
                         dialog.copy(
                             deleting = false,
-                            error = failure.settingsDiagnostic("Could not delete shell"),
+                            error = failure.settingsDiagnostic("Could not delete script"),
                         )
                     } else {
                         dialog

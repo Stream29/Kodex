@@ -21,7 +21,6 @@ public enum class SessionRejectionReason {
     AGENT_NOT_INITIALIZED,
     ASK_ALREADY_ANSWERED,
     ASK_UNAVAILABLE,
-    CACHE_NONCE_MISMATCH,
     CONTROL_PAYLOAD_CONFLICT,
     FORBIDDEN,
     FORK_NOT_ALLOWED,
@@ -38,13 +37,13 @@ public class AgentOperationRejected(
     message: String,
 ) : IllegalArgumentException(message)
 
-internal suspend inline fun <T> mapRevertMismatch(
-    code: SessionRejectionReason = SessionRejectionReason.REVERT_CLOCK_MISMATCH,
-    block: () -> T,
-): T = try {
+internal suspend inline fun <T> mapRevertMismatch(block: () -> T): T = try {
     block()
 } catch (failure: RevertClockMismatchException) {
-    throw AgentOperationRejected(code, checkNotNull(failure.message)).apply { initCause(failure) }
+    throw AgentOperationRejected(
+        SessionRejectionReason.REVERT_CLOCK_MISMATCH,
+        checkNotNull(failure.message),
+    ).apply { initCause(failure) }
 }
 
 /**

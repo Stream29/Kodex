@@ -20,26 +20,21 @@ internal fun List<AgentCommit>.renderHandoffs(agentId: AgentId?, revertClock: Lo
     }
 }
 
-/** The retention selector carries progress separately. */
+/** Remote projection of closed history only. Filtering invalidates local state coordinates. */
 internal fun List<AgentCommit>.withoutStructuredProgress(): List<AgentCommit> = mapNotNull { commit ->
+    fun history(point: CompactionPoint) = point.retainedItems.filterNot { it is IndexEvent.NoSteer.ProgressNote }
     when (commit) {
         is IndexEvent.NoSteer.ProgressNote -> null
-        is CompactionPoint.Summary -> commit.copy(retainedItems = commit.retainedItems.filterNot {
-            it is IndexEvent.NoSteer.ProgressNote
-        })
-        is CompactionPoint.Native -> commit.copy(retainedItems = commit.retainedItems.filterNot {
-            it is IndexEvent.NoSteer.ProgressNote
-        })
-        is CompactionPoint.Handoff -> commit.copy(retainedItems = commit.retainedItems.filterNot {
-            it is IndexEvent.NoSteer.ProgressNote
-        })
-        is CompactionPoint.Pruned -> commit.copy(items = commit.items.withoutStructuredProgress())
-        is CompactionPoint.Repaired -> commit.copy(items = commit.items.withoutStructuredProgress())
+        is CompactionPoint.Summary -> commit.copy(retainedItems = history(commit), windowState = null)
+        is CompactionPoint.Native -> commit.copy(retainedItems = history(commit), windowState = null)
+        is CompactionPoint.Handoff -> commit.copy(retainedItems = history(commit), windowState = null)
+        is CompactionPoint.Pruned -> CompactionPoint.Pruned(commit.items.withoutStructuredProgress())
+        is CompactionPoint.Repaired -> CompactionPoint.Repaired(commit.items.withoutStructuredProgress())
         else -> commit
     }
 }
 
-/** Deterministic plaintext recovery for Gemini. */
+/** Compatibility only until GeminiRecovery consumes the shared window split. */
 internal fun buildDeterministicPlaintextSummary(commits: List<AgentCommit>): String {
     if (commits.isEmpty()) return "Previous conversation history was compacted."
     val lines = mutableListOf<String>()

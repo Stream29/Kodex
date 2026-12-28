@@ -15,7 +15,7 @@ import io.github.stream29.kodex.env.protocol.TerminalOutputPullError
 import io.github.stream29.kodex.env.protocol.TerminalOutputPullStatus
 import io.github.stream29.kodex.env.protocol.encodeTerminalOutputChunk
 import io.github.stream29.kodex.tool.applypatch.applyWith
-import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
+import io.github.stream29.kodex.tool.spawnterminal.ScriptRunRef
 import io.github.stream29.kodex.utils.applypatch.UpdateFileHunk
 import io.github.stream29.kodex.utils.applypatch.parsePatch
 import io.github.stream29.kodex.utils.coroutines.supervisorChildScope
@@ -94,7 +94,7 @@ public actual class DefaultClientAgentExecutor internal constructor(
 
     private val processMutex: Mutex = Mutex()
     private val transientCalls = linkedMapOf<ExecutionCallId, Job>()
-    private val activeTerminals: MutableMap<EnvironmentTerminalRef, ManagedTerminal> = linkedMapOf()
+    private val activeTerminals: MutableMap<ScriptRunRef, ManagedTerminal> = linkedMapOf()
     internal val terminalOutputs = TerminalOutputRegistry(ownerScope)
 
     @Volatile
@@ -278,7 +278,7 @@ public actual class DefaultClientAgentExecutor internal constructor(
     }
 
     private suspend fun handOffTerminal(
-        terminalId: EnvironmentTerminalRef,
+        terminalId: ScriptRunRef,
         process: ProcessSession,
         dispatch: TerminalDispatch?,
         metadataTransport: TerminalMetadataTransport?,
@@ -442,23 +442,7 @@ public actual class DefaultClientAgentExecutor internal constructor(
         val envId = terminalReporting?.environmentId
             ?: return EnvironmentOperationResult.TerminalOutputChunk(status = TerminalOutputPullStatus.NotRetained)
         val snapshot = try {
-            if (operation.observedTotal == null || operation.limit == 0u) {
-                terminalOutputs.snapshot(
-                    environmentId = envId,
-                    ref = operation.terminalId,
-                    dispatchTicket = operation.dispatchTicket,
-                    offset = operation.offset,
-                    limit = operation.limit,
-                )
-            } else {
-                terminalOutputs.follow(
-                    environmentId = envId,
-                    ref = operation.terminalId,
-                    dispatchTicket = operation.dispatchTicket,
-                    offset = operation.offset,
-                    observedTotal = operation.observedTotal,
-                )
-            }
+            terminalOutputs.read(envId, operation)
         } catch (_: IllegalArgumentException) {
             throw ClientAgentToolException(
                 code = TerminalOutputPullError.InvalidCursor,
@@ -748,7 +732,7 @@ private class TerminalMetadataBinding(
 )
 
 private class ManagedTerminal(
-    val terminalId: EnvironmentTerminalRef,
+    val terminalId: ScriptRunRef,
     val process: ProcessSession,
     val dispatch: TerminalDispatch?,
 ) {

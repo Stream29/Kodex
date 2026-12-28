@@ -135,7 +135,7 @@ public suspend fun openCloudStorage(
             clock = clock,
             // The session repository shares its read/write model with execution. API processes
             // never call newRuntime; fail closed if a future caller crosses that boundary.
-            runtimeFactory = runtimeFactory ?: AgentRuntimeFactory { _, _, _, _, _ ->
+            runtimeFactory = runtimeFactory ?: AgentRuntimeFactory { _, _, _, _ ->
                 error("Turn execution is unavailable on a query-only cloud backend.")
             },
             dispatcher = dispatcher,
@@ -557,7 +557,9 @@ public class CloudStorage internal constructor(
                     pending != null && !pending.isEmpty -> pending
                     else -> null
                 }
-                if (carry != null) sawChangedSinceCalibration = true
+                if (carry != null && carry.affectsCalibrationSnapshot()) {
+                    sawChangedSinceCalibration = true
+                }
                 collectors.toList() to carry
             }
             snapshot.forEach { q ->
@@ -591,7 +593,7 @@ public class CloudStorage internal constructor(
                     }
                     return
                 }
-                if (event is CatalogInvalidation.Changed || event is CatalogInvalidation.ResyncAll) {
+                if (event.affectsCalibrationSnapshot()) {
                     sawChangedSinceCalibration = true
                 }
                 collectors.toList()
@@ -804,6 +806,13 @@ public class CloudStorage internal constructor(
                     withTimeout(sampleTimeout) {
                         catalog.resolveCatalogHintBatch(batch.keys, activeSnapshot.keys)
                     }
+                } catch (timeout: TimeoutCancellationException) {
+                    currentCoroutineContext().ensureActive()
+                    persistenceLogger.warn {
+                        "Scoped catalog hint batch resolution timed out; requesting resync."
+                    }
+                    activeSnapshot.values.forEach { it.emit(CatalogInvalidation.ResyncAll) }
+                    continue
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (failure: Throwable) {
@@ -848,6 +857,24 @@ public class CloudStorage internal constructor(
                 }
             }
         }
+    }
+
+    private suspend fun sampleOwnerCatalogOnce(owner: UserContext): Result<OwnerCatalogSnapshot?> = try {
+        withTimeout(sampleTimeout) {
+            val activeCandidates = turnStore.listActiveAgents(null)
+            val onlineEnvIds = environments().asSequence()
+                .filter { it.status == EnvironmentStatus.Online }
+                .map { it.environmentId.value }
+                .toSet()
+            Result.success(catalog.sampleOwnerCatalog(owner, activeCandidates, onlineEnvIds))
+        }
+    } catch (timeout: TimeoutCancellationException) {
+        currentCoroutineContext().ensureActive()
+        Result.failure(timeout)
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (failure: Throwable) {
+        Result.failure(failure)
     }
 
     private suspend fun runScopeObserver(observer: ScopeObserver, owner: UserContext) {
@@ -900,20 +927,7 @@ public class CloudStorage internal constructor(
             var lastSnapshot: OwnerCatalogSnapshot? = null
             var failureAttempt = 0
             while (currentCoroutineContext().isActive && lastSnapshot == null) {
-                val sample = try {
-                    withTimeout(sampleTimeout) {
-                        val activeCandidates = turnStore.listActiveAgents(null)
-                        val onlineEnvIds = environments().asSequence()
-                            .filter { it.status == EnvironmentStatus.Online }
-                            .map { it.environmentId.value }
-                            .toSet()
-                        Result.success(catalog.sampleOwnerCatalog(owner, activeCandidates, onlineEnvIds))
-                    }
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (failure: Throwable) {
-                    Result.failure(failure)
-                }
+                val sample = sampleOwnerCatalogOnce(owner)
                 if (sample.isSuccess) {
                     val snap = sample.getOrNull()
                     if (snap == null) {
@@ -942,20 +956,7 @@ public class CloudStorage internal constructor(
                 nextCalibration = TimeSource.Monotonic.markNow() + calibrationInterval
                 val sawChanged = observer.sawChangedSinceCalibration
                 observer.sawChangedSinceCalibration = false
-                val outcome = try {
-                    withTimeout(sampleTimeout) {
-                        val activeCandidates = turnStore.listActiveAgents(null)
-                        val onlineEnvIds = environments().asSequence()
-                            .filter { it.status == EnvironmentStatus.Online }
-                            .map { it.environmentId.value }
-                            .toSet()
-                        Result.success(catalog.sampleOwnerCatalog(owner, activeCandidates, onlineEnvIds))
-                    }
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (failure: Throwable) {
-                    Result.failure(failure)
-                }
+                val outcome = sampleOwnerCatalogOnce(owner)
                 if (outcome.isSuccess) {
                     val snap = outcome.getOrNull()
                     if (snap == null) {
@@ -1239,6 +1240,10 @@ private const val MaxCatalogBackoffMillis: Long = 5_000L
 
 private fun ResourceOwner?.isVisibleToCatalogOwner(owner: UserContext): Boolean =
     this != null && this != ResourceOwner.Platform && isVisibleTo(owner)
+
+private fun CatalogInvalidation.affectsCalibrationSnapshot(): Boolean =
+    this === CatalogInvalidation.ResyncAll ||
+        (this is CatalogInvalidation.Changed && hasCatalogChange)
 
 private fun isPermanentCatalogObservationFailure(error: Throwable): Boolean = when (error) {
     is CatalogOwnerMissingSlotsException, is BackendStopping -> true

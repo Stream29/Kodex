@@ -9,7 +9,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.encodePayloadJso
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
 import io.github.stream29.kodex.openai.jsoncodec.OpenAiJsonCodec
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventInput
-import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
+import io.github.stream29.kodex.tool.spawnterminal.ScriptRunRef
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
@@ -18,7 +18,7 @@ import kotlin.time.Instant
 val awaitEventCompatibilityTest by testSuite {
     test("historical integer and new opaque terminal identifiers decode in pending and stable history") {
         val stableType = CommitType.WorkCompletedTool
-        val ref = EnvironmentTerminalRef("AAAAAAAAAAAAAAAAAAAAAA")
+        val ref = ScriptRunRef("AAAAAAAAAAAAAAAAAAAAAA")
         for ((id, legacy) in listOf("\"session_id\":7" to true, "\"terminal_id\":\"${ref.value}\"" to false)) {
             val args = """{"name":"Wait for terminal","events":[{"type":"terminal_exited",$id}]}"""
             val pending = OpenAiJsonCodec.decodeFromString(
@@ -28,7 +28,7 @@ val awaitEventCompatibilityTest by testSuite {
                 """{"type":"Work.CompletedTool.AwaitEvent","call_id":"fixture","arguments":$args,"result":{"type":"output","value":{"timestamp":"2026-12-06T00:00:00Z"}}}""",
             ))
             assertEquals(pending.arguments, stable.arguments)
-            val target = assertIs<AwaitEventInput.TerminalExited>(pending.arguments.events.single())
+            val target = assertIs<AwaitEventInput.ScriptRunExited>(pending.arguments.events.single())
             assertEquals(if (legacy) 7 else null, target.sessionId)
             assertEquals(if (legacy) emptySet() else setOf(ref), pending.arguments.terminalIds)
             assertEquals(stable, stableType.decodePayloadJson(stable.encodePayloadJson()))
@@ -59,7 +59,7 @@ val awaitEventCompatibilityTest by testSuite {
             """{"type":"Snapshot.PendingTools","items":[{"type":"await_event",$pendingFields}]}""",
         ))
 
-        val exit = AwaitEventInput.TerminalExited(EnvironmentTerminalRef("AAAAAAAAAAAAAAAAAAAAAA"))
+        val exit = AwaitEventInput.ScriptRunExited(ScriptRunRef("AAAAAAAAAAAAAAAAAAAAAA"))
         assertEquals(
             List(3) { AwaitEventInput.UserMessage } + listOf(exit, exit, AwaitEventInput.Timeout(5000), AwaitEventInput.Timeout(250)),
             pending.arguments.events,

@@ -2,7 +2,11 @@ package io.github.stream29.kodex.app.sessioncatalog.contract
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycleKind
+import io.github.stream29.kodex.backend.http.BusinessJson
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.boolean
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -191,5 +195,107 @@ class CatalogInvalidationAlgebraTest {
             val encoded = json.encodeToString(CatalogInvalidation.serializer(), frame)
             assertEquals(frame, json.decodeFromString(CatalogInvalidation.serializer(), encoded))
         }
+    }
+
+    @Test
+    fun acpClientsChangedFlagPreservesAlgebraAndWireOmissionRules() {
+        val serializer = CatalogInvalidation.serializer()
+        val empty = CatalogInvalidation.Changed()
+        val acpOnly = CatalogInvalidation.Changed(acpClientsChanged = true)
+        val nonAcp = CatalogInvalidation.Changed(
+            catalogChanged = true,
+            taskLifecycles = setOf(SessionLifecycleKind.Active, SessionLifecycleKind.Scheduled, SessionLifecycleKind.Archived),
+            schedulesChanged = true,
+            parentAgentIds = setOf(AgentId(1)),
+            tabAgentIds = setOf(AgentId(2)),
+        )
+
+        assertTrue(empty.isEmpty)
+        assertFalse(empty.hasCatalogChange)
+        assertFalse(acpOnly.isEmpty)
+        assertFalse(acpOnly.hasCatalogChange)
+        assertFalse(nonAcp.isEmpty)
+        assertTrue(nonAcp.hasCatalogChange)
+
+        assertTrue(CatalogScope.AcpClients.matches(acpOnly))
+        assertFalse(CatalogScope.Sessions.matches(acpOnly))
+        assertFalse(CatalogScope.Tasks(includeArchived = true, includeScheduled = true).matches(acpOnly))
+        assertFalse(CatalogScope.Schedules.matches(acpOnly))
+        assertFalse(CatalogScope.Subagents(AgentId(1)).matches(acpOnly))
+        assertFalse(acpOnly.affectsTab(AgentId(1), parentAgentId = AgentId(2)))
+
+        assertFalse(CatalogScope.AcpClients.matches(nonAcp))
+        assertFalse(CatalogScope.AcpClients.matches(CatalogInvalidation.Changed(catalogChanged = true)))
+        assertFalse(CatalogScope.AcpClients.matches(CatalogInvalidation.Changed(taskLifecycles = setOf(SessionLifecycleKind.Active))))
+        assertFalse(CatalogScope.AcpClients.matches(CatalogInvalidation.Changed(schedulesChanged = true)))
+        assertFalse(CatalogScope.AcpClients.matches(CatalogInvalidation.Changed(parentAgentIds = setOf(AgentId(1)))))
+        assertFalse(CatalogScope.AcpClients.matches(CatalogInvalidation.Changed(tabAgentIds = setOf(AgentId(2)))))
+
+        assertEquals(empty, empty.merge(empty))
+        assertEquals(acpOnly, acpOnly.merge(empty))
+        assertEquals(acpOnly, empty.merge(acpOnly))
+        assertEquals(acpOnly, acpOnly.merge(acpOnly))
+
+        val mixedLeft = assertIs<CatalogInvalidation.Changed>(acpOnly.merge(nonAcp))
+        val mixedRight = assertIs<CatalogInvalidation.Changed>(nonAcp.merge(acpOnly))
+        assertEquals(mixedLeft, mixedRight)
+        assertTrue(mixedLeft.acpClientsChanged)
+        assertTrue(mixedLeft.hasCatalogChange)
+        assertEquals(mixedLeft, mixedLeft.merge(mixedLeft))
+        assertEquals(mixedLeft, mixedLeft.merge(empty))
+        assertEquals(mixedLeft, empty.merge(mixedLeft))
+        val extra = CatalogInvalidation.Changed(parentAgentIds = setOf(AgentId(3)))
+        assertEquals(
+            assertIs<CatalogInvalidation.Changed>(acpOnly.merge(nonAcp)).merge(extra),
+            acpOnly.merge(assertIs<CatalogInvalidation.Changed>(nonAcp.merge(extra))),
+        )
+
+        val fullParents = CatalogInvalidation.Changed(
+            parentAgentIds = (1..MaxCatalogHintKeys).map(::AgentId).toSet(),
+        )
+        val mergedAtBound = assertIs<CatalogInvalidation.Changed>(fullParents.merge(acpOnly))
+        assertTrue(mergedAtBound.acpClientsChanged)
+        assertEquals(
+            CatalogInvalidation.ResyncAll,
+            fullParents.merge(CatalogInvalidation.Changed(parentAgentIds = setOf(AgentId(MaxCatalogHintKeys + 1)), acpClientsChanged = true)),
+        )
+        val fullTabs = CatalogInvalidation.Changed(
+            tabAgentIds = (1..MaxCatalogHintKeys).map(::AgentId).toSet(),
+        )
+        assertEquals(
+            CatalogInvalidation.ResyncAll,
+            fullTabs.merge(CatalogInvalidation.Changed(tabAgentIds = setOf(AgentId(MaxCatalogHintKeys + 1)), acpClientsChanged = true)),
+        )
+        assertEquals(
+            CatalogInvalidation.ResyncAll,
+            mergePendingCatalogInvalidation(
+                null,
+                CatalogInvalidation.Changed(
+                    parentAgentIds = (1..(MaxCatalogHintKeys + 1)).map(::AgentId).toSet(),
+                    acpClientsChanged = true,
+                ),
+            ),
+        )
+        assertEquals(acpOnly, mergePendingCatalogInvalidation(null, acpOnly))
+
+        val encodedTrue = BusinessJson.encode(serializer, acpOnly)
+        val trueObj = Json.parseToJsonElement(encodedTrue).jsonObject
+        assertEquals(true, trueObj["acpClientsChanged"]?.jsonPrimitive?.boolean)
+        assertEquals(acpOnly, BusinessJson.decode(serializer, encodedTrue))
+
+        val encodedFalse = BusinessJson.encode(serializer, empty)
+        val falseObj = Json.parseToJsonElement(encodedFalse).jsonObject
+        assertFalse("acpClientsChanged" in falseObj)
+        assertEquals(empty, BusinessJson.decode(serializer, encodedFalse))
+
+        val encodedMixedFalse = BusinessJson.encode(serializer, nonAcp)
+        assertFalse("acpClientsChanged" in Json.parseToJsonElement(encodedMixedFalse).jsonObject)
+        assertEquals(nonAcp, BusinessJson.decode(serializer, encodedMixedFalse))
+
+        assertEquals(empty, BusinessJson.decode(serializer, """{"type":"changed"}"""))
+        assertEquals(
+            CatalogInvalidation.Changed(catalogChanged = true, acpClientsChanged = false),
+            BusinessJson.decode(serializer, """{"type":"changed","catalogChanged":true}"""),
+        )
     }
 }

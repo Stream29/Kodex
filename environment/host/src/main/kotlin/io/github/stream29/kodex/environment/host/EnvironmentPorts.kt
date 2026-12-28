@@ -52,12 +52,27 @@ public data class PersistedEnvironmentRecord(
     @SerialName("created_at") public val createdAt: Instant,
 )
 
+/** Generation and owner returned from the same `cloud_environments` registration row. */
+public data class EnvironmentHandshakeRegistration(
+    public val generation: ConnectionGeneration,
+    public val owner: ResourceOwner,
+) {
+    init {
+        require(owner != ResourceOwner.Platform) { "Registered environment owner must not be Platform." }
+    }
+}
+
 public interface EnvironmentStore {
     public val ioDispatcher: CoroutineDispatcher
     /** Infrastructure snapshot for daemon inventory reconciliation, not a user catalog. */
     public fun listEnvironments(): List<PersistedEnvironmentRecord>
+    /** Lists revoked and active environments visible to [caller] from committed storage. */
+    public fun listVisibleEnvironments(caller: UserContext): List<PersistedEnvironmentRecord>
     public fun isEnvironmentRevoked(environmentId: EnvironmentId): Boolean
-    /** Update only an enrolled environment. Missing and revoked registrations both fail closed. */
+    /**
+     * Update only an enrolled environment and return generation and owner from that same updated row.
+     * Missing and revoked registrations both fail closed.
+     */
     public fun registerHandshake(
         environmentId: EnvironmentId,
         displayName: String,
@@ -65,13 +80,18 @@ public interface EnvironmentStore {
         hostname: String,
         discoveredShells: List<AutoDetectedShell>,
         hostDefaultShell: String?,
-    ): ConnectionGeneration?
+    ): EnvironmentHandshakeRegistration?
     public fun isCurrentGeneration(environmentId: EnvironmentId, generation: ConnectionGeneration): Boolean
     public fun updateEnvironmentHeartbeat(environmentId: EnvironmentId, heartbeatAt: Instant, generation: ConnectionGeneration): Boolean
     /** Runtime binding checks the live registration rather than trusting a cached inventory. */
     public fun bindEnvironment(caller: UserContext, environmentId: EnvironmentId): PersistedEnvironmentRecord?
-    /** Returns true if a non-revoked row matched, even for the same name. Errors propagate. */
-    public fun renameEnvironment(caller: UserContext, environmentId: EnvironmentId, displayName: String): Boolean
+    /** Returns true if a non-revoked row matched [expectedOwner], even for the same name. Errors propagate. */
+    public fun renameEnvironment(
+        caller: UserContext,
+        expectedOwner: ResourceOwner,
+        environmentId: EnvironmentId,
+        displayName: String,
+    ): Boolean
     /** Atomically switches a non-revoked environment between the caller's private and tenant scopes. */
     public fun transferEnvironmentScope(
         caller: UserContext,
@@ -111,7 +131,7 @@ public fun interface EnvironmentEnrollmentIssuer {
 
 /** Atomically revoke the node and its device tokens under the same admission lock as Hello. */
 public fun interface OnEnvironmentRevoked {
-    public fun revoke(caller: UserContext, environmentId: EnvironmentId): Pair<Boolean, List<String>>
+    public fun revoke(caller: UserContext, expectedOwner: ResourceOwner, environmentId: EnvironmentId): Pair<Boolean, List<String>>
 }
 
 public interface EnvironmentEnvInjector {

@@ -43,8 +43,10 @@ private fun JsonElement?.textOrNull(): String? =
 
 internal class AcpToolProjection(private val callId: String, call: JsonObject) {
     private val name = call.stringField("name")
-    private val title = call.stringField("title") ?: name ?: callId
     private val kind = call.stringField("kind")
+    private val explicitTitle = call.stringField("title")?.takeIf { it.isNotBlank() && it != callId }
+    // Never expose raw call IDs or summaries as tool titles.
+    private val title = explicitTitle ?: name?.takeIf(String::isNotBlank) ?: kind?.takeIf(String::isNotBlank) ?: "tool"
     private val summary = call.stringField("summary") ?: call.stringField("inputSummary")
     private val rawInput = call["rawInput"]?.takeUnless { it == JsonNull } ?: call["args"]
     private val rawOutput = (call["rawOutput"]?.takeUnless { it == JsonNull } ?: call["result"])
@@ -94,10 +96,11 @@ internal class AcpToolProjection(private val callId: String, call: JsonObject) {
     private fun commandArgs(): SpawnTerminalArguments? {
         val cmd = (input?.stringField("CommandLine") ?: input?.stringField("command") ?: input?.stringField("cmd")
             ?: rawInput.textOrNull())?.takeIf { it.isNotBlank() } ?: return null
-        val label = sequenceOf(summary, input?.stringField("toolSummary"), title, "Run command")
+        val rawCmd = cmd.trim()
+        val label = sequenceOf(input?.stringField("toolSummary"), explicitTitle, name, "Run command")
             .filterNotNull()
             .map { value -> value.replace(Regex("[\\x00-\\x1f\\x7f-\\x9f\\u2028\\u2029]+"), " ").trim() }
-            .first { it.isNotBlank() }
+            .first { it.isNotBlank() && it != rawCmd && it != callId }
         return SpawnTerminalArguments(
             cmd = cmd,
             name = label,

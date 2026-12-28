@@ -81,7 +81,7 @@ internal object ShellRules {
                     throw ShellRejected(ShellRejectionReason.InvalidRequest, "Shell '$resolvedName' already exists. Use shell update instead.")
                 }
                 Triple(
-                    base ?: throw ShellRejected(ShellRejectionReason.InvalidRequest, "Base must be an available direct shell. Run shell list."),
+                    base ?: throw ShellRejected(ShellRejectionReason.InvalidRequest, "Base must be an available built-in interpreter. Run kodex script list."),
                     script ?: throw ShellRejected(ShellRejectionReason.InvalidRequest, "Derived shell script must not be blank or contain NUL bytes."),
                     description.orEmpty(),
                 )
@@ -98,7 +98,7 @@ internal object ShellRules {
             }
         }
         if (state.autoDetected.none { it.name == resolvedBase }) {
-            throw ShellRejected(ShellRejectionReason.InvalidRequest, "Base '$resolvedBase' must be an available direct shell. Run shell list.")
+            throw ShellRejected(ShellRejectionReason.InvalidRequest, "Base '$resolvedBase' must be an available built-in interpreter. Run kodex script list.")
         }
         if (resolvedScript.isBlank() || '\u0000' in resolvedScript) {
             throw ShellRejected(ShellRejectionReason.InvalidRequest, "Derived shell script must not be blank or contain NUL bytes.")
@@ -121,7 +121,7 @@ internal object ShellRules {
     }
 
     private fun unavailableBase(base: String): String =
-        "Base direct shell '$base' is currently unavailable; run shell refresh once installed."
+        "Base built-in interpreter '$base' is currently unavailable; run kodex script refresh once installed."
 
     public fun buildCatalog(state: EnvironmentShellState): EnvironmentShellCatalog {
         val default = defaultName(state.autoDetected, state.hostDefaultShell)

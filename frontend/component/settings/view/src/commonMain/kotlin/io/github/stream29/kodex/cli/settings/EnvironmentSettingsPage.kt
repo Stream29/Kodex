@@ -9,8 +9,8 @@ import io.github.stream29.kodex.app.environmentsettings.EnvironmentSettingsDialo
 import io.github.stream29.kodex.app.environmentsettings.EnvironmentSettingsRoute
 import io.github.stream29.kodex.app.environmentsettings.EnvironmentSettingsViewModel
 import io.github.stream29.kodex.app.environmentsettings.baseShellNames
-import io.github.stream29.kodex.app.settings.contract.SettingsTransferTarget
 import io.github.stream29.kodex.frontend.component.widgets.ui.SettingsRenderer
+import io.github.stream29.kodex.rpc.contract.http.ResourceRef
 import io.github.stream29.kodex.frontend.component.widgets.ui.TextInputCursorState
 import io.github.stream29.kodex.frontend.component.widgets.ui.UiAction
 import io.github.stream29.kodex.frontend.component.widgets.ui.UiActionRole
@@ -220,7 +220,7 @@ private fun EnvironmentDetailPageContent(
                         label = transferLabel,
                         onClick = {
                             val label = environment.displayName.takeIf(String::isNotBlank) ?: environment.environmentId.value
-                            transferAction.request(label, SettingsTransferTarget.Environment(environment.environmentId), environment.owner)
+                            transferAction.request(label, ResourceRef.Environment(environment.environmentId), environment.owner)
                         },
                         enabled = true,
                         autoFocus = false,
@@ -237,7 +237,7 @@ private fun EnvironmentDetailPageContent(
             }
         }
 
-        renderer.SectionHeader("Shells") {
+        renderer.SectionHeader("Scripts") {
             if (!canWrite) return@SectionHeader
             renderer.Action(
                 label = if (detail.refreshingShells) "Refreshing…" else "Refresh",
@@ -247,7 +247,7 @@ private fun EnvironmentDetailPageContent(
                 role = UiActionRole.Secondary,
             )
             renderer.Action(
-                label = "Add derived shell",
+                label = "Add custom script",
                 onClick = onAddShell,
                 enabled = !shellsBusy && !catalog?.baseShellNames.isNullOrEmpty(),
                 autoFocus = false,
@@ -255,10 +255,10 @@ private fun EnvironmentDetailPageContent(
             )
         }
         if (detail.loadingShells && catalog == null) {
-            UiText("Loading shells…", UiTextRole.Supporting)
+            UiText("Loading scripts…", UiTextRole.Supporting)
         } else if (catalog != null) {
             if (catalog.shells.isEmpty()) {
-                UiText("No shells discovered or registered", UiTextRole.Supporting)
+                UiText("No interpreters or custom scripts found", UiTextRole.Supporting)
             } else {
                 catalog.shells.forEach { shell ->
                     key(shell.name) {
@@ -428,7 +428,7 @@ public actual fun EnvironmentShellEditorContent(
 ) {
     key(editor.token) {
         val draft = editor.draft
-        val title = if (editor.originalName == null) "Add derived shell" else "Edit derived shell"
+        val title = if (editor.originalName == null) "Add custom script" else "Edit custom script"
         val bases = editor.catalog.baseShellNames
         val dismiss = { if (!editor.saving) onDismiss() }
         frame(
@@ -457,14 +457,14 @@ public actual fun EnvironmentShellEditorContent(
             )
             renderer.Choice(
                 fieldKey = EnvironmentShellBaseField,
-                label = "Base shell",
+                label = "Base interpreter",
                 options = bases.map { UiChoiceOption(it, it) },
                 selectedKey = draft.base,
                 onSelect = { base -> onDraftChange { it.copy(base = base) } },
                 enabled = !editor.saving && bases.isNotEmpty(),
                 supportingText = when {
-                    bases.isEmpty() -> "No base shells detected. Refresh the shell list."
-                    draft.base !in bases -> "This base shell is unavailable. Select another shell."
+                    bases.isEmpty() -> "No built-in interpreters detected. Refresh the scripts list."
+                    draft.base !in bases -> "This base interpreter is unavailable. Select another interpreter."
                     else -> null
                 },
             )
@@ -474,7 +474,7 @@ public actual fun EnvironmentShellEditorContent(
                 autoFocus = editor.originalName != null,
                 onChange = { value -> onDraftChange { it.copy(script = value) } },
             )
-            UiText("Read the original command from the KODEX_CMD environment variable at runtime.", UiTextRole.Supporting)
+            UiText("Read the original script from the KODEX_CMD environment variable at runtime.", UiTextRole.Supporting)
             renderer.TextField(
                 token = editor.token,
                 label = "Description (optional)",
@@ -497,8 +497,8 @@ public actual fun EnvironmentShellDeleteContent(
     frame: EnvironmentDialogFrameSlot,
 ) {
     val envName = deleting.environment.displayName.ifBlank { "this environment" }
-    frame("Delete derived shell", { if (!deleting.deleting) onDismiss() }) {
-        UiText("Delete shell '${deleting.shell.name}' from '$envName'?")
+    frame("Delete custom script", { if (!deleting.deleting) onDismiss() }) {
+        UiText("Delete custom script '${deleting.shell.name}' from '$envName'?")
         deleting.error?.let { UiProse(it, UiTextRole.Error) }
         UiActions {
             UiAction("Cancel", onClick = onDismiss, enabled = !deleting.deleting, autoFocus = true)
@@ -549,11 +549,12 @@ private fun EnvironmentShellDescriptor.settingsRowTitle(): String = when (spec) 
 
 private fun EnvironmentShellDescriptor.settingsSupportingText(): String = when (val shell = spec) {
     is EnvironmentShellSpec.Direct -> buildString {
+        append("Built-in interpreter · ")
         append(shell.executable)
         if (!shell.version.isNullOrBlank()) append(" (${shell.version})")
     }
     is EnvironmentShellSpec.Derived -> buildString {
-        append("Base shell: ${shell.base}")
+        append("Custom script · Base interpreter: ${shell.base}")
         if (!available && !unavailableReason.isNullOrBlank()) append("\n$unavailableReason")
         if (description.isNotBlank()) append("\n$description")
     }

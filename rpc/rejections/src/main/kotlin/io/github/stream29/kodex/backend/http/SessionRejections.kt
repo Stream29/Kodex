@@ -8,7 +8,6 @@ public fun AgentOperationRejected.toBusinessRejected(): BusinessRejected = Busin
         SessionRejectionReason.AGENT_NOT_INITIALIZED -> BusinessErrorCode.AGENT_NOT_INITIALIZED
         SessionRejectionReason.ASK_ALREADY_ANSWERED -> BusinessErrorCode.ASK_ALREADY_ANSWERED
         SessionRejectionReason.ASK_UNAVAILABLE -> BusinessErrorCode.ASK_UNAVAILABLE
-        SessionRejectionReason.CACHE_NONCE_MISMATCH -> BusinessErrorCode.CACHE_NONCE_MISMATCH
         SessionRejectionReason.CONTROL_PAYLOAD_CONFLICT -> BusinessErrorCode.CONTROL_PAYLOAD_CONFLICT
         SessionRejectionReason.FORBIDDEN -> BusinessErrorCode.FORBIDDEN
         SessionRejectionReason.FORK_NOT_ALLOWED -> BusinessErrorCode.FORK_NOT_ALLOWED

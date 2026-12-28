@@ -113,6 +113,8 @@ val mcpServerConfigurationTest by testSuite {
 
     test("isMountableMcpServerName and resolveMcpServerName enforce mountability and raw original-key preservation") {
         assertTrue(ReservedMcpServerNames.isNotEmpty())
+        assertTrue("shell" in ReservedMcpServerNames)
+        assertTrue("terminal" in ReservedMcpServerNames)
 
         for (invalid in listOf("", "   ", "\t\n", "-", "-demo", "\u0000", "a\u0000b")) {
             assertFalse(isMountableMcpServerName(invalid), "Expected unmountable: ${invalid.encodeToByteArray().toList()}")
@@ -135,6 +137,11 @@ val mcpServerConfigurationTest by testSuite {
             }
             // Preserving an exact captured legacy key bypasses new-name admission.
             assertEquals(reserved, resolveMcpServerName(reserved, originalName = reserved))
+            // Renaming away from a reserved legacy key succeeds; renaming to one is rejected.
+            assertEquals("renamed", resolveMcpServerName("renamed", originalName = reserved))
+            assertFailsWith<IllegalArgumentException> {
+                resolveMcpServerName(reserved, originalName = "foo")
+            }
         }
 
         val mountableSpecial = listOf("a-b", "a_b", "@a=b", "+a=b", "/a=b", "a=b", "agent list", "文档", " foo ", " -demo", "a\tb", "a\nb")

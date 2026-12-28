@@ -13,8 +13,11 @@ import io.github.stream29.kodex.cli.auth.KodexAuthLoginAttempt
 import io.github.stream29.kodex.cli.rpc.RpcGlobalSettings
 import io.github.stream29.kodex.cli.settings.NewLineKey
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusiness
+import io.github.stream29.kodex.rpc.models.AccessPasswordChangeResult
+import io.github.stream29.kodex.rpc.models.AccountEmailStatus
 import io.github.stream29.kodex.rpc.models.OAuthTarget
 import io.github.stream29.kodex.identity.ResourceScope
+import io.github.stream29.kodex.identity.UserContext
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.SharedFlow
@@ -40,5 +43,7 @@ public class FrontendGlobalDomains internal constructor(
 
 public expect suspend fun FrontendApplicationContext.openFrontendGlobalDomains(
     global: GlobalBusiness,
+    onAccountEmailStatus: (UserContext, AccountEmailStatus) -> Unit = { _, _ -> },
+    runPasswordChange: (suspend (suspend () -> AccessPasswordChangeResult) -> AccessPasswordChangeResult)? = null,
     startLogin: suspend (OAuthTarget, CoroutineScope, ResourceScope) -> KodexAuthLoginAttempt,
 ): FrontendGlobalDomains

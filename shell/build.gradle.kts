@@ -4,6 +4,7 @@ plugins {
 }
 
 dependencies {
+    api(project(":agent-core-identity"))
     api(project(":environment-protocol"))
     api(project(":utils-shell-client"))
     api(libs.kotlinx.coroutines.core)

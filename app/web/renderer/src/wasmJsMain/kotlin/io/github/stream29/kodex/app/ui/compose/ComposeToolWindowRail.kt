@@ -142,7 +142,7 @@ private fun ToolWindowItems(
             ToolWindowId.SessionConfig -> "Session Config"
             ToolWindowId.HistoryIndex -> "History Index"
             ToolWindowId.Subagents -> "Subagents"
-            ToolWindowId.TerminalSessions -> "Terminal"
+            ToolWindowId.TerminalSessions -> "Script Runs"
             ToolWindowId.Files -> "Files"
             ToolWindowId.Preview -> "Preview"
         }

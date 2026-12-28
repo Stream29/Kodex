@@ -8,7 +8,7 @@ import kotlinx.schema.json.ObjectPropertyDefinition
 public expect val SpawnTerminalParametersSchema: ObjectPropertyDefinition
 
 public object SpawnTerminalTools {
-    public const val Name: String = "spawn_terminal"
+    public const val Name: String = "spawn_script"
 
     public val spec: ResponsesApiTool
         get() = SpawnTerminalToolImplementation.spec

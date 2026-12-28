@@ -26,6 +26,7 @@ import io.github.stream29.kodex.cli.settings.SettingsSectionId
 import io.github.stream29.kodex.cli.settings.opfsUserPartitionKey
 import io.github.stream29.kodex.identity.TenantId
 import io.github.stream29.kodex.identity.TenantRole
+import io.github.stream29.kodex.identity.UserContext
 import io.github.stream29.kodex.identity.UserId
 import io.github.stream29.kodex.app.settings.contract.SettingsViewModel
 import io.github.stream29.kodex.app.web.renderer.ui.*
@@ -61,6 +62,7 @@ import io.github.stream29.kodex.rpc.browser.CloudSessionStatus
 import io.github.stream29.kodex.rpc.browser.withCloudBrowserBusinessClient
 import io.github.stream29.kodex.rpc.browser.resolveBrowserBackendUrl
 import io.github.stream29.kodex.rpc.client.http.withFailureObserver
+import io.github.stream29.kodex.rpc.models.AccessPasswordChangeResult
 import io.github.stream29.kodex.utils.localstorage.ClientLocalStore
 import io.github.stream29.kodex.utils.localstorage.ClientLocalStoreDurability
 import io.github.stream29.kodex.utils.localstorage.ClientLocalStoreLocation
@@ -72,6 +74,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancelChildren
 import kotlinx.coroutines.isActive
@@ -110,9 +113,131 @@ private enum class CloudAuthPhase {
     ReloadRequired,
 }
 
+private const val PasswordChangedMessage = "Password changed. Sign in again."
+private const val PasswordChangePendingMessage = "Session ended. Checking password change result…"
+
 private sealed interface WorkspaceExitReason {
     data object SignedOut : WorkspaceExitReason
+    data object PasswordChanged : WorkspaceExitReason
     data class Expired(val diagnostic: String) : WorkspaceExitReason
+}
+
+private class InFlightPasswordChange(
+    val caller: UserContext,
+    val result: Deferred<Boolean>,
+)
+
+internal interface PasswordChangeSession {
+    fun canSubmit(caller: UserContext): Boolean
+    fun matchesCurrentCaller(caller: UserContext): Boolean
+    fun isAcceptingCommands(): Boolean
+    fun currentIdentity(): UserContext?
+    fun onPasswordChanged()
+}
+
+/**
+ * Runs at most one already-admitted browser G06 call on the outer app scope so closing the
+ * workspace and canceling frontendJob (SSE and other RPCs) does not abort it before its own
+ * HttpBusinessClient deadline expires. Unsent calls are rejected once the session stops accepting.
+ */
+internal class PasswordChangeRunner(
+    private val outerScope: CoroutineScope,
+) {
+    private var boundSession: PasswordChangeSession? = null
+    private var readIdentity: (() -> UserContext?)? = null
+    private var activeAttempt: InFlightPasswordChange? = null
+
+    fun bind(session: PasswordChangeSession): AutoCloseable {
+        boundSession = session
+        readIdentity = session::currentIdentity
+        return AutoCloseable {
+            if (boundSession === session) {
+                boundSession = null
+            }
+        }
+    }
+
+    fun hasDispatchedInFlight(caller: UserContext): Boolean =
+        activeAttempt?.let { it.caller == caller && it.result.isActive } == true
+
+    suspend fun awaitConfirmedForExit(sessionCaller: UserContext): Boolean {
+        val attempt = activeAttempt ?: return false
+        activeAttempt = null
+        if (attempt.caller != sessionCaller) return false
+        val currentIdentity = readIdentity?.invoke()
+        if (currentIdentity != null && currentIdentity != sessionCaller) return false
+        return try {
+            attempt.result.await()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    fun clear() {
+        boundSession = null
+        readIdentity = null
+        activeAttempt = null
+    }
+
+    suspend fun run(
+        caller: UserContext,
+        call: suspend () -> AccessPasswordChangeResult,
+    ): AccessPasswordChangeResult {
+        val session = boundSession
+        if (session == null || !session.canSubmit(caller)) {
+            throw CancellationException("Session is no longer active; password change was not sent.")
+        }
+        if (activeAttempt?.result?.isActive == true) {
+            throw IllegalStateException("A password change request is already in progress.")
+        }
+        val outcome = CompletableDeferred<Boolean>()
+        val attempt = InFlightPasswordChange(caller, outcome)
+        var callDispatched = false
+        var acceptedAttempt = false
+        val job = outerScope.async<Result<AccessPasswordChangeResult>>(start = CoroutineStart.UNDISPATCHED) {
+            try {
+                // Re-check synchronously before entering call(), which dispatches fetch() before suspending.
+                if (!session.canSubmit(caller)) {
+                    outcome.complete(false)
+                    throw CancellationException("Session closed before password change was sent.")
+                }
+                callDispatched = true
+                acceptedAttempt = true
+                activeAttempt = attempt
+                val reply = call()
+                val changed = reply == AccessPasswordChangeResult.Changed
+                outcome.complete(changed)
+                if (changed && session.matchesCurrentCaller(caller) && session.isAcceptingCommands()) {
+                    session.onPasswordChanged()
+                }
+                Result.success(reply)
+            } catch (cancelled: CancellationException) {
+                outcome.complete(false)
+                throw cancelled
+            } catch (failure: Throwable) {
+                // Return non-cancellation failures in Result so outerScope (rememberCoroutineScope) is never canceled.
+                outcome.complete(false)
+                Result.failure(failure)
+            } finally {
+                if (!outcome.isCompleted) outcome.complete(false)
+            }
+        }
+        job.invokeOnCompletion {
+            if (!outcome.isCompleted) outcome.complete(false)
+        }
+        try {
+            return job.await().getOrThrow()
+        } catch (cancelled: CancellationException) {
+            if (!callDispatched) {
+                outcome.complete(false)
+                job.cancel(cancelled)
+                if (acceptedAttempt && activeAttempt === attempt) activeAttempt = null
+            }
+            throw cancelled
+        }
+    }
 }
 
 @JsFun("() => !document.hidden && document.visibilityState === 'visible'")
@@ -183,7 +308,9 @@ private class ActiveWorkspaceSession(
     val exitSignal: CompletableDeferred<WorkspaceExitReason>,
     val scope: CoroutineScope,
     protocolVersion: String,
-    private val revoke: (ActiveWorkspaceSession, Boolean) -> Unit,
+    private val caller: UserContext,
+    private val hasDispatchedPasswordChange: () -> Boolean,
+    private val revoke: (ActiveWorkspaceSession, Boolean, String?) -> Unit,
     private val isPublished: (ActiveWorkspaceSession) -> Boolean,
 ) {
     val push = browserPush(
@@ -286,11 +413,30 @@ private class ActiveWorkspaceSession(
 
     fun expire(diagnostic: String) = exit(WorkspaceExitReason.Expired(diagnostic))
 
+    fun matchesCurrentCaller(submittedCaller: UserContext): Boolean {
+        if (submittedCaller != caller) return false
+        val currentIdentity = workspace.viewModel?.identity?.value?.let {
+            UserContext(it.userId, it.tenantId, it.role)
+        }
+        return currentIdentity == null || currentIdentity == caller
+    }
+
+    fun canSubmitPasswordChange(submittedCaller: UserContext): Boolean =
+        acceptsCommands() && matchesCurrentCaller(submittedCaller)
+
     fun exit(reason: WorkspaceExitReason, interruptedBeforeMount: Boolean = false) {
         if (exiting || exitSignal.isCompleted) return
         exiting = true
         try {
-            if (reason is WorkspaceExitReason.Expired) revoke(this, interruptedBeforeMount)
+            when (reason) {
+                is WorkspaceExitReason.Expired -> revoke(
+                    this,
+                    interruptedBeforeMount,
+                    PasswordChangePendingMessage.takeIf { hasDispatchedPasswordChange() },
+                )
+                WorkspaceExitReason.PasswordChanged -> revoke(this, false, PasswordChangedMessage)
+                WorkspaceExitReason.SignedOut -> Unit
+            }
         } finally {
             exitSignal.complete(reason)
             workspace.cancelRequests()
@@ -436,15 +582,21 @@ internal interface CloudBrowserHost {
         initialSidebarSeed: SidebarLocalSeed? = null,
         initialWorkspaceSeed: WorkspaceLocalSeed? = null,
         onUpgradeRequired: (Throwable) -> Boolean = { false },
+        passwordChange: PasswordChangeRunner? = null,
         show: suspend (CloudWorkspace) -> Unit,
     )
     suspend fun signOut()
-    suspend fun waitForSignIn(reason: String? = null)
+    suspend fun waitForSignIn(
+        reason: String? = null,
+        isError: Boolean = !reason.isNullOrEmpty(),
+        clearNoticeIfAuthenticated: Boolean = false,
+        announceIfUnauthenticated: Boolean = false,
+    )
     val onlineWakeups: Flow<Unit> get() = browserOnlineWakeups()
     fun currentSessionGeneration(): Int = 0
     fun isSessionGenerationCurrent(generation: Int): Boolean = true
     fun onSignOutStarted() {}
-    fun onSessionRevoked(interruptedBeforeMount: Boolean = false) {}
+    fun onSessionRevoked(interruptedBeforeMount: Boolean = false, message: String? = null) {}
     fun requestUpdateCheck(conflict: Boolean) {}
     fun acceptWorkspaceUpgrade(): Boolean = false
     fun reloadForUpdateNow() { window.location.reload() }
@@ -519,6 +671,8 @@ private class BrowserCloudHost(private val protocolVersion: String) : CloudBrows
             tokenLabel = result.tokenLabel,
             backendInstanceId = result.backendInstanceId,
             userId = result.userId?.let(::UserId),
+            username = result.username,
+            email = result.email,
             displayName = result.displayName,
             tenantId = result.tenantId?.let(::TenantId),
             tenantName = result.tenantName,
@@ -540,8 +694,8 @@ private class BrowserCloudHost(private val protocolVersion: String) : CloudBrows
         notifyBrowserSignOutStarted()
     }
 
-    override fun onSessionRevoked(interruptedBeforeMount: Boolean) {
-        revokeBrowserSessionUi(interruptedBeforeMount)
+    override fun onSessionRevoked(interruptedBeforeMount: Boolean, message: String?) {
+        revokeBrowserSessionUi(interruptedBeforeMount, message)
     }
 
     override fun requestUpdateCheck(conflict: Boolean) {
@@ -581,6 +735,7 @@ private class BrowserCloudHost(private val protocolVersion: String) : CloudBrows
         initialSidebarSeed: SidebarLocalSeed?,
         initialWorkspaceSeed: WorkspaceLocalSeed?,
         onUpgradeRequired: (Throwable) -> Boolean,
+        passwordChange: PasswordChangeRunner?,
         show: suspend (CloudWorkspace) -> Unit,
     ) {
         withCloudBrowserBusinessClient(protocolVersion) { http ->
@@ -589,13 +744,21 @@ private class BrowserCloudHost(private val protocolVersion: String) : CloudBrows
                 if (failure.isConnectionOutage()) requestUpdateCheck(conflict = false)
             }
             withFrontendApplication(
-                httpFrontendServices(observed, onlineWakeups, validateSession = validateSession, environmentFiles = { global, observer ->
-                    val content = BrowserEnvironmentFileContent(protocolVersion, observer = { failure ->
-                        if (failure.isConnectionOutage()) requestUpdateCheck(conflict = false)
-                        observer(failure)
-                    })
-                    BrowserEnvironmentFilesPort(global, content)
-                }),
+                httpFrontendServices(
+                    observed,
+                    onlineWakeups,
+                    validateSession = validateSession,
+                    runPasswordChange = passwordChange?.let { runner ->
+                        { caller, call -> runner.run(caller, call) }
+                    },
+                    environmentFiles = { global, observer ->
+                        val content = BrowserEnvironmentFileContent(protocolVersion, observer = { failure ->
+                            if (failure.isConnectionOutage()) requestUpdateCheck(conflict = false)
+                            observer(failure)
+                        })
+                        BrowserEnvironmentFilesPort(global, content)
+                    },
+                ),
                 backendUrl = resolveBrowserBackendUrl("/").trimEnd('/'),
                 initialSidebarSeed = initialSidebarSeed,
                 initialWorkspaceSeed = initialWorkspaceSeed,
@@ -625,8 +788,13 @@ private class BrowserCloudHost(private val protocolVersion: String) : CloudBrows
         signOutBrowserSession().await()?.let { throw IllegalStateException(it.toString()) }
     }
 
-    override suspend fun waitForSignIn(reason: String?) {
-        waitForBrowserSignIn(reason).await()
+    override suspend fun waitForSignIn(
+        reason: String?,
+        isError: Boolean,
+        clearNoticeIfAuthenticated: Boolean,
+        announceIfUnauthenticated: Boolean,
+    ) {
+        waitForBrowserSignIn(reason, isError, clearNoticeIfAuthenticated, announceIfUnauthenticated).await()
     }
 }
 
@@ -756,11 +924,14 @@ internal fun CloudBrowserApplication(
                 val role = requireNotNull(status.role)
                 tokenLabel = status.tokenLabel
                 phase = CloudAuthPhase.Authenticated
+                val sessionCaller = UserContext(userId, tenantId, role)
+                val passwordChange = PasswordChangeRunner(scope)
                 val exitSignal = CompletableDeferred<WorkspaceExitReason>()
                 fun exitReason() = if (exitSignal.isCompleted) exitSignal.getCompleted() else null
                 val sessionBackendScope = LocalStorageScope.Backend(
                     opfsUserPartitionKey(backendInstanceId, userId),
                 )
+                try {
                 workspaceFailure = try {
                     val localStore = openLocalStore()
                     var barrierOwnsStore = false
@@ -802,6 +973,7 @@ internal fun CloudBrowserApplication(
                                     false
                                 }
                             },
+                            passwordChange = passwordChange,
                         ) { app ->
                             if (host.isRendererUnrecoverable()) {
                                 return@withWorkspace
@@ -826,6 +998,7 @@ internal fun CloudBrowserApplication(
                             )
                             barrierOwnsStore = true
                             var barrierStarted = false
+                            var passwordChangeBinding: AutoCloseable? = null
                             var primaryFailure: Throwable? = null
                             var cleanupFailure: Throwable? = null
                             fun recordCleanupFailure(failure: Throwable) {
@@ -845,19 +1018,36 @@ internal fun CloudBrowserApplication(
                                 if (signOutRequest?.target === session) signOutRequest = null
                                 tokenLabel = null
                             }
-                            fun revoke(session: ActiveWorkspaceSession, interruptedBeforeMount: Boolean) {
+                            fun revoke(
+                                session: ActiveWorkspaceSession,
+                                interruptedBeforeMount: Boolean,
+                                message: String? = null,
+                            ) {
                                 if (currentSession !== session) return
                                 unpublish(session)
-                                cleanup { host.onSessionRevoked(interruptedBeforeMount) }
+                                cleanup { host.onSessionRevoked(interruptedBeforeMount, message) }
                             }
                             try {
                                 coroutineScope {
                                     val session = ActiveWorkspaceSession(
-                                        app, barrier, exitSignal, this, protocolVersion, ::revoke,
+                                        app, barrier, exitSignal, this, protocolVersion,
+                                        sessionCaller,
+                                        hasDispatchedPasswordChange = { passwordChange.hasDispatchedInFlight(sessionCaller) },
+                                        revoke = ::revoke,
                                     ) { candidate ->
                                         phase == CloudAuthPhase.Authenticated && activeWorkspace === candidate
                                     }
                                     currentSession = session
+                                    passwordChangeBinding = passwordChange.bind(object : PasswordChangeSession {
+                                        override fun canSubmit(caller: UserContext): Boolean =
+                                            session.canSubmitPasswordChange(caller)
+                                        override fun matchesCurrentCaller(caller: UserContext): Boolean =
+                                            session.matchesCurrentCaller(caller)
+                                        override fun isAcceptingCommands(): Boolean = session.acceptsCommands()
+                                        override fun currentIdentity(): UserContext? =
+                                            app.viewModel?.identity?.value?.let { UserContext(it.userId, it.tenantId, it.role) }
+                                        override fun onPasswordChanged() = session.exit(WorkspaceExitReason.PasswordChanged)
+                                    })
                                     try {
                                         if (!host.isSessionGenerationCurrent(sessionGeneration)) {
                                             val changed = app.viewModel?.identity?.value?.let {
@@ -917,6 +1107,10 @@ internal fun CloudBrowserApplication(
                                     }
                                 }
                                 currentSession = null
+                                cleanup {
+                                    passwordChangeBinding?.close()
+                                    passwordChangeBinding = null
+                                }
                                 cleanup { host.onWorkspaceActive(false, null, null) }
                                 unpublish(session)
                                 cleanup { finishExit = captureBrowserWorkspaceExit() }
@@ -1012,17 +1206,28 @@ internal fun CloudBrowserApplication(
                         sessionGeneration = host.currentSessionGeneration()
                         continue
                     }
+                    is WorkspaceExitReason.PasswordChanged,
                     is WorkspaceExitReason.Expired -> {
+                        val confirmedChanged = reason is WorkspaceExitReason.PasswordChanged ||
+                            passwordChange.awaitConfirmedForExit(sessionCaller)
                         signingOut = false
                         signOutFailure = null
+                        val hasFailure = workspaceFailure != null
                         message = listOfNotNull(
-                            "Authentication expired. Sign in again.",
-                            protectBrowserDiagnostic(reason.diagnostic),
+                            if (confirmedChanged) PasswordChangedMessage else "Authentication expired. Sign in again.",
+                            if (!confirmedChanged && reason is WorkspaceExitReason.Expired) {
+                                protectBrowserDiagnostic(reason.diagnostic)
+                            } else null,
                             workspaceFailure,
                         ).joinToString("\n")
                         workspaceFailure = null
                         phase = CloudAuthPhase.BrowserSignIn
-                        host.waitForSignIn(message)
+                        host.waitForSignIn(
+                            reason = message,
+                            isError = !confirmedChanged || hasFailure,
+                            clearNoticeIfAuthenticated = true,
+                            announceIfUnauthenticated = confirmedChanged,
+                        )
                         message = null
                         if (host.isRendererUnrecoverable()) break
                         phase = CloudAuthPhase.CheckingSession
@@ -1046,6 +1251,9 @@ internal fun CloudBrowserApplication(
                 message = workspaceFailure ?: "The cloud connection closed before establishing a workspace."
                 phase = CloudAuthPhase.Unavailable
                 break
+                } finally {
+                    passwordChange.clear()
+                }
             }
         } catch (cancellation: CancellationException) {
             exitCancelled = true
@@ -1244,6 +1452,8 @@ private external interface BrowserSessionResult : JsAny {
     val tokenLabel: String?
     val backendInstanceId: String?
     val userId: String?
+    val username: String?
+    val email: String?
     val displayName: String?
     val tenantId: String?
     val tenantName: String?
@@ -1336,8 +1546,8 @@ private external fun isBrowserSessionGenerationCurrent(generation: Int): Boolean
 @JsFun("() => { globalThis.kodexBrowserAuth?.onSignOutStarted?.(); }")
 private external fun notifyBrowserSignOutStarted()
 
-@JsFun("interrupted => { globalThis.kodexBrowserAuth?.onSessionRevoked?.(interrupted); }")
-private external fun revokeBrowserSessionUi(interruptedBeforeMount: Boolean)
+@JsFun("(interrupted, message) => { globalThis.kodexBrowserAuth?.onSessionRevoked?.(interrupted, message); }")
+private external fun revokeBrowserSessionUi(interruptedBeforeMount: Boolean, message: String?)
 
 @JsFun("() => globalThis.kodexBrowserAuth?.captureWorkspaceExit?.() ?? null")
 private external fun captureBrowserWorkspaceExit(): ((Boolean) -> Unit)?
@@ -1429,5 +1639,10 @@ private external fun protectBrowserDiagnostic(text: String): String
 @JsFun("() => globalThis.kodexBrowserAuth.signOutDiagnostic()")
 private external fun signOutBrowserSession(): Promise<JsString?>
 
-@JsFun("(reason) => globalThis.kodexBrowserAuth.waitForSignIn(reason)")
-private external fun waitForBrowserSignIn(reason: String?): Promise<JsAny?>
+@JsFun("(reason, isError, clearNoticeIfAuthenticated, announceIfUnauthenticated) => globalThis.kodexBrowserAuth.waitForSignIn(reason, isError, clearNoticeIfAuthenticated, announceIfUnauthenticated)")
+private external fun waitForBrowserSignIn(
+    reason: String?,
+    isError: Boolean,
+    clearNoticeIfAuthenticated: Boolean,
+    announceIfUnauthenticated: Boolean,
+): Promise<JsAny?>

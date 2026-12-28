@@ -4,7 +4,7 @@ import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
 import io.github.stream29.kodex.agentstorage.contract.*
-import io.github.stream29.kodex.agentstorage.contract.ext.modelWindowAt
+import io.github.stream29.kodex.agentstorage.contract.ext.ModelWindow
 import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
 import io.github.stream29.kodex.agentturn.contract.TurnCancellingException
 import io.github.stream29.kodex.agentturn.contract.TurnInvalidException
@@ -35,12 +35,19 @@ val responsesLlmProviderCompactionFallbackTest by testSuite {
         val head = storage.appendProgressNoteIfAt(frontier.revertClock, frontier.turnClock, "ordinary",
             "control:ordinary", Instant.parse("2026-12-20T01:00:00Z"))
         val through = HistoryPosition(head, Int.MAX_VALUE)
-        var slots = storage.responsesSlots(storage.modelWindowAt(head, epoch), epoch, through,
-            emptyList(), deepSeek = false, selecting = true)
-        assertEquals(listOf(history, previous, user, tool), slots.map { it.item })
-        assertEquals(listOf(true, false, false, false), slots.map { it.delivered })
+        val evidence = storage.responsesSlots(TimelineHead(epoch, head))
+        val progress = IndexEvent.NoSteer.ProgressNote("ordinary")
+        assertEquals(listOf(history, previous, user, tool, progress), evidence.work.map { it.item })
+        assertEquals(listOf(true, false, false, false, false), evidence.work.map { it.delivered })
+        assertEquals(listOf(true, false, true, false, false), evidence.work.map { it.inbound })
+        assertTrue(evidence.work.all { it.origin != null })
+        assertTrue(evidence.history.isEmpty())
+        assertNull(evidence.artifact)
+        assertFalse(evidence.ambiguous)
+        var current = evidence
         val protocol = OpenAiResponsesProtocol.CodexApi
-        val window = ResponsesWindow(settings, protocol, "", emptyList(), storage.agentId, epoch.value)
+        val config = ((settings.runner as AgentRunnerSettings.Responses).providerConfig as Recorded.Current).value
+        val window = ResponsesWindow(settings, config, protocol, "", emptyList(), storage.agentId, epoch.value)
         val pointer = pureHandoffCheckpoint(through)
         val protected = listOf(
             ResponseItem.Message(role = MessageRole.User, content = user.content),
@@ -53,20 +60,47 @@ val responsesLlmProviderCompactionFallbackTest by testSuite {
             )),
         )
         fun projectedCost(): Long {
-            val request = window.project(slots)
+            val request = window.project(current)
             assertEquals(protected, request.input.takeLast(protected.size))
             return request.cost(protocol)
         }
-        var cost = projectedCost()
-        for (suffix in listOf(listOf(previous, user, tool), listOf(user, tool))) {
-            val point = assertIs<CompactionPoint.Pruned>(window.select(slots, pointer, null, HandoffCause.Rejected, null))
-            assertEquals(listOf(pointer) + suffix, point.items)
-            slots = slots.recoverSlots(point.items)
-            val next = projectedCost()
-            assertTrue(next < cost)
-            cost = next
-        }
-        assertNull(window.select(slots, pointer, null, HandoffCause.Rejected, null))
+        val cost = projectedCost()
+        // Phase-1 gate: writeNewFormat=false must not drop active Inbound Pending group metadata.
+        assertNull(window.select(current, pointer, null, HandoffCause.Rejected, null))
+
+        // Phase-2 R6 invariants: each rejection strictly reduces cost while keeping active work and group metadata intact.
+        val phase2Window = ResponsesWindow(
+            settings, config, protocol, "", emptyList(), storage.agentId, epoch.value, writeNewFormat = true,
+        )
+        val firstPoint = assertIs<CompactionPoint.Pruned>(
+            phase2Window.select(current, pointer, null, HandoffCause.Rejected, null),
+        )
+        assertEquals(listOf(pointer, previous, user, tool, progress), firstPoint.items)
+        val firstGroup = CompactionGroup(1, 2, CompactionRole.Inbound, CompactionDelivery.Pending)
+        assertEquals(CompactionWindowState(v = 1, anchor = null, groups = listOf(firstGroup)), firstPoint.windowState)
+        current = ModelWindow(IndexedAgentCommit(head + 1L, firstPoint), emptyList()).responsesSlots()
+        assertEquals(listOf(previous, user, tool, progress), current.work.map { it.item })
+        assertEquals(listOf(false, true, false, false), current.work.map { it.inbound })
+        assertTrue(current.work.none { it.delivered })
+        assertEquals(listOf(firstGroup), current.groups)
+        assertNull(window.select(current, pointer, null, HandoffCause.Rejected, null))
+        val firstCost = projectedCost()
+        assertTrue(firstCost < cost)
+
+        val secondPoint = assertIs<CompactionPoint.Pruned>(
+            phase2Window.select(current, pointer, null, HandoffCause.Rejected, null),
+        )
+        assertEquals(listOf(pointer, user, tool, progress), secondPoint.items)
+        val secondGroup = CompactionGroup(0, 1, CompactionRole.Inbound, CompactionDelivery.Pending)
+        assertEquals(CompactionWindowState(v = 1, anchor = null, groups = listOf(secondGroup)), secondPoint.windowState)
+        current = ModelWindow(IndexedAgentCommit(head + 2L, secondPoint), emptyList()).responsesSlots()
+        assertEquals(listOf(user, tool, progress), current.work.map { it.item })
+        assertEquals(listOf(true, false, false), current.work.map { it.inbound })
+        assertTrue(current.work.none { it.delivered })
+        assertEquals(listOf(secondGroup), current.groups)
+        assertTrue(projectedCost() < firstCost)
+
+        assertNull(phase2Window.select(current, pointer, null, HandoffCause.Rejected, null))
     }
 
     test("primary failure distinguishes unchanged frontier, lost receipt and control failures") {
@@ -80,11 +114,24 @@ val responsesLlmProviderCompactionFallbackTest by testSuite {
         val settings = testResponsesSettings()
         val point = CompactionPoint.Native(encryptedContent = "native")
         val head = storage.currentHead().headIndex
-        suspend fun remote(purpose: RemoteCompactionPurpose, failure: Exception): Long? =
-            host.commitRemoteResponsesWindow(frontier, settings, head, purpose, listOf(point, user), true,
-                compact = { throw failure }, recoverCipher = { fail("unexpected cipher recovery") })
+        suspend fun remote(
+            purpose: RemoteCompactionPurpose,
+            failure: Exception,
+            allowCipherRecovery: Boolean = true,
+            blocksCompaction: Boolean = false,
+        ): Long? =
+            host.commitRemoteResponsesWindow(frontier, settings, head, purpose, listOf(point, user), allowCipherRecovery,
+                compact = { throw failure }, recoverCipher = { fail("unexpected cipher recovery") },
+                blocksCompaction = blocksCompaction)
         assertSame(rejected, assertFails {
             remote(RemoteCompactionPurpose.Manual, rejected)
+        })
+        assertNull(remote(RemoteCompactionPurpose.AutoSoft, IllegalStateException("must not run"), blocksCompaction = true))
+        val cipherRejected = ResponsesAttemptFailure(
+            OpenAiFailureDiagnostic(OpenAiFailureTermination.HttpError, 400, errorCode = "invalid_encrypted_content"),
+        )
+        assertSame(cipherRejected, assertFails {
+            remote(RemoteCompactionPurpose.Manual, cipherRejected, allowCipherRecovery = false)
         })
         assertTrue(storage.getCommitsIn(1L..storage.currentHead().headIndex).none { it.commit is CompactionPoint })
         suspend fun attempt(purpose: RemoteCompactionPurpose, failure: Exception): Boolean =

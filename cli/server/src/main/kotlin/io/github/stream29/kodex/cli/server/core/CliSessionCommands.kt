@@ -15,6 +15,7 @@ import io.github.stream29.kodex.rpc.models.SessionSpawnSource
 import kotlin.uuid.Uuid
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.put
 
 internal fun CliHandlers.registerSessionCommands(backend: CliCoreBackend) {
@@ -33,7 +34,7 @@ internal fun CliHandlers.registerSessionCommands(backend: CliCoreBackend) {
                     updatedAt = summary.updatedAt?.toString(),
                 )
             }
-            CliJson.encodeToJsonElement(CliSessionCatalogOutput.serializer(), CliSessionCatalogOutput(rows))
+            CliJson.encodeToJsonElement(CliSessionCatalogOutput.serializer(), CliSessionCatalogOutput(rows)).jsonObject
         }
     }
 

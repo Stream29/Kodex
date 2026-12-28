@@ -116,7 +116,10 @@ public actual fun ModelInfo.availableReasoningEfforts(protocol: OpenAiResponsesP
     }
 
 public actual fun ModelInfo.availableServiceTiers(protocol: OpenAiResponsesProtocol): List<ServiceTier> =
-    if (protocol == OpenAiResponsesProtocol.DeepSeekResponses) listOf(ServiceTier.Default) else availableServiceTiers()
+    when (protocol) {
+        OpenAiResponsesProtocol.ChatGptOAuth, OpenAiResponsesProtocol.CodexApi -> availableServiceTiers()
+        OpenAiResponsesProtocol.DeepSeekResponses, OpenAiResponsesProtocol.Unknown -> emptyList()
+    }
 
 public actual fun exactModelOrNull(
     baseModels: List<ModelInfo>,
@@ -151,7 +154,7 @@ public actual fun ModelInfo.availableServiceTiers(
     source: ModelCatalogRowSource,
 ): List<ServiceTier> = when (source) {
     ModelCatalogRowSource.Remote -> availableServiceTiers(protocol)
-    ModelCatalogRowSource.Configured -> listOf(ServiceTier.Default)
+    ModelCatalogRowSource.Configured -> emptyList()
 }
 
 public actual fun ModelInfo.isApiSupported(
@@ -557,7 +560,6 @@ public actual fun applyModelOverrides(
 public actual fun projectEffectiveModel(
     baseModel: ModelInfo,
     rules: List<ProviderModelOverrideRule>,
-    sessionAutoCompactionLimit: Long?,
 ): EffectiveModelProjection {
     val matchedRuleIndices = if (rules.isEmpty()) null else mutableListOf<Int>()
     return mergeModelOverrides(rules, baseModel, matchedRuleIndices) {
@@ -576,36 +578,28 @@ public actual fun projectEffectiveModel(
         val resolvedWindow = effective.resolvedContextWindow()
         val usableWindow = effective.effectiveContextWindow()
         val ninetyPercentCap = effective.compactionContextCap()
-        val resolvedAuto = effective.resolvedAutoCompactionTokenLimit(sessionAutoCompactionLimit)
-
-        fun budget(sessionLimit: Long?): CompactionBudget {
-            val requested = sessionLimit ?: effective.autoCompactionTokenLimit
-            val source = when {
-                sessionLimit != null -> CompactionRequestSource.Session
-                autoLimitSource is ModelFieldSource.Rule -> autoLimitSource
-                requested != null -> CompactionRequestSource.Model
-                ninetyPercentCap != null -> CompactionRequestSource.Window
-                else -> CompactionRequestSource.Unknown
-            }
-            val threshold = effective.compactionThreshold(sessionLimit)
-            val constraints = buildSet {
-                if (threshold != null) {
-                    if (requested == threshold) add(CompactionConstraint.RequestedLimit)
-                    if (ninetyPercentCap == threshold) add(CompactionConstraint.NinetyPercentOfContext)
-                    if (usableWindow == threshold) add(CompactionConstraint.EffectiveWindow)
-                }
-            }
-            return CompactionBudget(source, requested, threshold, constraints)
+        val requestedAuto = effective.autoCompactionTokenLimit
+        val resolvedAuto = effective.resolvedAutoCompactionTokenLimit()
+        val source = when {
+            autoLimitSource is ModelFieldSource.Rule -> autoLimitSource
+            requestedAuto != null -> CompactionRequestSource.Model
+            ninetyPercentCap != null -> CompactionRequestSource.Window
+            else -> CompactionRequestSource.Unknown
         }
-        val defaultCompaction = budget(null)
-        val currentCompaction = sessionAutoCompactionLimit?.let(::budget) ?: defaultCompaction
+        val threshold = effective.compactionThreshold()
+        val constraints = buildSet {
+            if (threshold != null) {
+                if (requestedAuto == threshold) add(CompactionConstraint.RequestedLimit)
+                if (ninetyPercentCap == threshold) add(CompactionConstraint.NinetyPercentOfContext)
+                if (usableWindow == threshold) add(CompactionConstraint.EffectiveWindow)
+            }
+        }
 
         val warnings = linkedSetOf<ModelOverrideWarning>()
         val baselineWindow = baseModel.resolvedContextWindow()
         if (contextWindowRuleIndex >= 0 && resolvedWindow != null && baselineWindow != null && resolvedWindow > baselineWindow) {
             warnings += ModelOverrideWarning.RaisedAboveCatalog
         }
-        val requestedAuto = currentCompaction.requestedLimit
         if (requestedAuto != null && ninetyPercentCap != null && requestedAuto > ninetyPercentCap) {
             warnings += ModelOverrideWarning.AutoLimitCappedAtNinetyPercent
         }
@@ -624,8 +618,7 @@ public actual fun projectEffectiveModel(
             autoCompactionTokenLimit = resolvedAuto,
             autoCompactionTokenLimitSource = autoLimitSource,
             effectiveContextWindow = usableWindow,
-            defaultCompaction = defaultCompaction,
-            currentCompaction = currentCompaction,
+            compaction = CompactionBudget(source, requestedAuto, threshold, constraints),
             warnings = warnings,
         )
     }

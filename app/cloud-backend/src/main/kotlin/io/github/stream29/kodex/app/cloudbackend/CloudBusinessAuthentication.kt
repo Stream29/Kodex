@@ -18,11 +18,21 @@ import io.github.stream29.kodex.backend.http.toBusinessRejected
 import io.github.stream29.kodex.identity.UserContext
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpMethod
+import io.ktor.server.application.ApplicationCall
 import io.ktor.server.request.httpMethod
 import io.ktor.server.routing.RoutingCall
 import kotlinx.coroutines.withContext
 
 internal const val BusinessCsrfHeader = BusinessProtocolHeader
+
+internal fun ApplicationCall.hasValidProtocolHeader(protocolVersion: String): Boolean =
+    protocolVersion.isNotBlank() && request.headers.getAll(BusinessProtocolHeader)?.singleOrNull() == protocolVersion
+
+internal fun ApplicationCall.requireProtocolHeader(protocolVersion: String) {
+    if (!hasValidProtocolHeader(protocolVersion)) {
+        rejectBusiness(BusinessErrorCode.UPGRADE_REQUIRED)
+    }
+}
 
 internal inline fun <T> translateAuthRejection(block: () -> T): T = try {
     block()
@@ -61,9 +71,7 @@ internal class CloudBusinessAuthentication(
 
     override suspend fun authenticate(call: RoutingCall): CloudBusinessIdentity {
         // Business endpoints require a single header even for reads. CLI has its own version gate.
-        if (call.request.headers.getAll(BusinessProtocolHeader)?.singleOrNull() != protocolVersion) {
-            rejectBusiness(BusinessErrorCode.UPGRADE_REQUIRED)
-        }
+        call.requireProtocolHeader(protocolVersion)
         return when (val identity = authenticateCaller(call)) {
             is CallerIdentity.OperatorCookie -> CloudBusinessIdentity(BusinessCaller.OperatorCookie, identity.user, identity.credential)
             is CallerIdentity.OperatorBearer -> CloudBusinessIdentity(BusinessCaller.OperatorBearer, identity.user, identity.credential)
@@ -112,7 +120,7 @@ internal class CloudBusinessAuthentication(
         val supplied = headers.getAll(HttpHeaders.Origin)
         val sameOrigin = supplied?.singleOrNull()?.let { originsMatch(it, expected) } == true
         val allowed = if (call.request.httpMethod == HttpMethod.Post || call.request.httpMethod == HttpMethod.Put) {
-            sameOrigin && headers.getAll(BusinessCsrfHeader)?.singleOrNull() == protocolVersion
+            sameOrigin && call.hasValidProtocolHeader(protocolVersion)
         } else {
             if (supplied != null) sameOrigin
             else headers.getAll("Sec-Fetch-Site")?.singleOrNull() == "same-origin"

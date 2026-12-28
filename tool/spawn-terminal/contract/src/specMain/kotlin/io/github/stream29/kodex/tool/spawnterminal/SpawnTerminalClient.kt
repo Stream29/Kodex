@@ -6,6 +6,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.io.files.Path
 import kotlin.time.Instant
+import kotlin.time.TimeMark
 
 private val AlwaysAvailableStateFlow: StateFlow<String?> = MutableStateFlow<String?>(null).asStateFlow()
 
@@ -24,7 +25,7 @@ public interface SpawnTerminalClient : AutoCloseable {
      * not a count of processes still running; inspect whether each
      * [SpawnTerminalProcessSession.exitCode] is non-null to distinguish completed sessions.
      */
-    public val activeSessions: StateFlow<Map<EnvironmentTerminalRef, SpawnTerminalProcessSession>>
+    public val activeSessions: StateFlow<Map<ScriptRunRef, SpawnTerminalProcessSession>>
 
     /**
      * Starts and registers a terminal with caller-allocated [terminalId] and [dispatchTicket]
@@ -36,7 +37,7 @@ public interface SpawnTerminalClient : AutoCloseable {
      */
     public suspend fun spawnTerminal(
         arguments: SpawnTerminalArguments,
-        terminalId: EnvironmentTerminalRef,
+        terminalId: ScriptRunRef,
         dispatchTicket: String,
     ): SpawnTerminalStart
 
@@ -53,7 +54,7 @@ public interface SpawnTerminalClient : AutoCloseable {
      */
     public suspend fun spawnTerminal(
         arguments: SpawnTerminalArguments,
-        terminalId: EnvironmentTerminalRef,
+        terminalId: ScriptRunRef,
         dispatchTicket: String,
         prepareDeadline: Instant?,
     ): SpawnTerminalStart = spawnTerminal(arguments, terminalId, dispatchTicket)
@@ -64,18 +65,35 @@ public interface SpawnTerminalClient : AutoCloseable {
      */
     public suspend fun recoverBoundTerminal(
         arguments: SpawnTerminalArguments,
-        terminalId: EnvironmentTerminalRef,
+        terminalId: ScriptRunRef,
         dispatchTicket: String,
     ): BoundTerminalRecoveryResult = BoundTerminalRecoveryResult.UnknownOutcome(
         "Unknown outcome: terminal ${terminalId.value} dispatch status could not be confirmed after recovery.",
     )
 
     /**
+     * Recovers an already-bound `PendingSpawnTerminal` after crash/restart without ever
+     * re-dispatching the command to the remote environment (§四.4).
+     *
+     * A `null` [observationDeadline] means no batch observation limit applies.
+     * Implementations that read terminal output internally must override this overload and apply
+     * [observationDeadline] only to optional output sampling, never to mandatory adjudication
+     * or settlement. In this repository, `RemoteSpawnTerminalClient` implements this overload
+     * (and Cloud delegates to it); unadapted external implementations are not constrained.
+     */
+    public suspend fun recoverBoundTerminal(
+        arguments: SpawnTerminalArguments,
+        terminalId: ScriptRunRef,
+        dispatchTicket: String,
+        observationDeadline: TimeMark?,
+    ): BoundTerminalRecoveryResult = recoverBoundTerminal(arguments, terminalId, dispatchTicket)
+
+    /**
      * Reads retained output and state without waiting for exit, consuming output, or closing the terminal.
      * Returns `null` if no snapshot is available for this ID. [timedOut] describes the caller's wait.
      */
     public suspend fun snapshotTerminal(
-        terminalId: EnvironmentTerminalRef,
+        terminalId: ScriptRunRef,
         maxOutputTokens: Long,
         startedAt: Instant,
         timedOut: Boolean,
@@ -85,10 +103,46 @@ public interface SpawnTerminalClient : AutoCloseable {
      * Disables future background exit/kill notifications for [terminalId].
      * Called when a `spawn_terminal` wait settles while still running and `notify_on_exit` is `false`.
      */
-    public suspend fun disableExitNotification(terminalId: EnvironmentTerminalRef) {}
+    public suspend fun disableExitNotification(terminalId: ScriptRunRef) {}
 
     /** Releases the client; remotely managed terminals remain owned by the environment. */
     override fun close()
+}
+
+/**
+ * Optional [SpawnTerminalClient] subinterface for runtime recovery observation that defers
+ * `wallTimeSeconds` calculation until the caller constructs the final [SpawnTerminalOutput].
+ *
+ * Kept off [SpawnTerminalClient] so delegating wrappers that override [recoverBoundTerminal]
+ * are not bypassed by a default method.
+ */
+public interface BoundTerminalObservingClient : SpawnTerminalClient {
+    /**
+     * Recovers an already-bound `PendingSpawnTerminal` without re-dispatching the command,
+     * returning either a [BoundTerminalRecoveryResult] or a [DeferredBoundTerminalExit].
+     */
+    public suspend fun observeBoundTerminal(
+        arguments: SpawnTerminalArguments,
+        terminalId: ScriptRunRef,
+        dispatchTicket: String,
+    ): BoundTerminalObservation
+
+    /**
+     * Recovers an already-bound `PendingSpawnTerminal` without re-dispatching the command,
+     * returning either a [BoundTerminalRecoveryResult] or a [DeferredBoundTerminalExit].
+     *
+     * A `null` [observationDeadline] means no batch observation limit applies.
+     * Implementations that read terminal output internally must override this overload and apply
+     * [observationDeadline] only to optional output sampling, never to mandatory adjudication
+     * or settlement. In this repository, `RemoteSpawnTerminalClient` implements this overload
+     * (and Cloud delegates to it); unadapted external implementations are not constrained.
+     */
+    public suspend fun observeBoundTerminal(
+        arguments: SpawnTerminalArguments,
+        terminalId: ScriptRunRef,
+        dispatchTicket: String,
+        observationDeadline: TimeMark?,
+    ): BoundTerminalObservation = observeBoundTerminal(arguments, terminalId, dispatchTicket)
 }
 
 /**
@@ -102,7 +156,7 @@ public interface SpawnTerminalClient : AutoCloseable {
  */
 public interface SpawnTerminalProcessSession : AutoCloseable {
     /** The sole public identity of this terminal. */
-    public val terminalId: EnvironmentTerminalRef
+    public val terminalId: ScriptRunRef
 
     /** Resolved working directory in which this session was started. */
     public val cwd: Path
@@ -151,10 +205,31 @@ public interface SpawnTerminalProcessSession : AutoCloseable {
 }
 
 /**
+ * Result of [BoundTerminalObservingClient.observeBoundTerminal].
+ *
+ * Preserves [BoundTerminalRecoveryResult] unchanged while letting capable clients return a
+ * [DeferredBoundTerminalExit] for single-pass output construction at delivery time.
+ */
+public sealed interface BoundTerminalObservation
+
+/**
+ * Pure deferred constructor for a confirmed non-running bound terminal exit.
+ *
+ * Implementations capture only resolved immutable output fields (`chunkId`, bound `terminalId`,
+ * `exitedEventId`, non-running `status`, `exitCode`, `timedOut = false`, and output text, token
+ * count, shell, and issue) without retaining a client, raw slice, clock, or I/O handle, and must
+ * not be cached or persisted.
+ */
+public fun interface DeferredBoundTerminalExit : BoundTerminalObservation {
+    /** Constructs the final [SpawnTerminalOutput] with caller-computed elapsed [wallTimeSeconds]. */
+    public fun build(wallTimeSeconds: Double): SpawnTerminalOutput
+}
+
+/**
  * Authoritative recovery classification for a `PendingSpawnTerminal` that already had
  * `(terminalId, dispatchTicket)` durably bound before a crash or restart (§四.4).
  */
-public sealed interface BoundTerminalRecoveryResult {
+public sealed interface BoundTerminalRecoveryResult : BoundTerminalObservation {
     /** Authoritative terminal exit fact was observed; complete the tool call directly. */
     public data class Exited(public val output: SpawnTerminalOutput) : BoundTerminalRecoveryResult
 
@@ -167,3 +242,10 @@ public sealed interface BoundTerminalRecoveryResult {
     /** Recovery storage is unavailable or adjudication outcome is unknown; retain pending binding and retry by the same identity. */
     public data class Unavailable(public val message: String) : BoundTerminalRecoveryResult
 }
+
+/**
+ * Remaining whole milliseconds until this deadline expires, clamped to zero without rounding up
+ * or overflowing integer negation.
+ */
+public inline val TimeMark.remainingTerminalObservationMillis: Long
+    get() = (-elapsedNow()).inWholeMilliseconds.coerceAtLeast(0L)

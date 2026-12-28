@@ -2,5 +2,5 @@ package io.github.stream29.kodex.cli.sessiontitle
 
 import io.github.stream29.kodex.openai.OpenAiModelId
 
-/** Compiled model used when global settings do not override title generation. */
+/** Preferred remote Codex model for title recommendations, not a fallback for an unset title. */
 public val DefaultSessionTitleModel: OpenAiModelId = OpenAiModelId("gpt-6-luna")

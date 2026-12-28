@@ -143,7 +143,7 @@ internal fun UsersView(
                 OutlinedTextField(
                     value = queryInput,
                     onValueChange = { queryInput = it },
-                    label = { Text("搜索用户 ID / 展示名") },
+                    label = { Text("搜索用户名 / 展示名 / 用户 ID") },
                     singleLine = true,
                     modifier = Modifier.weight(1f),
                 )
@@ -155,8 +155,12 @@ internal fun UsersView(
                     modifier = Modifier.weight(1f),
                 )
                 Button(onClick = {
+                    val parsedTenant = parseOptionalTenantIdInput(tenantInput).getOrElse {
+                        onFeedback("租户 ID 须为 36 位小写规范 UUID。", true)
+                        return@Button
+                    }
                     appliedQuery = queryInput
-                    appliedTenant = tenantInput.trim().takeIf(String::isNotEmpty)?.let(::TenantId)
+                    appliedTenant = parsedTenant
                     offset = 0
                     reloadTick++
                 }) { Text("检索") }
@@ -211,7 +215,7 @@ internal fun UsersView(
                         Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                                 Text(user.displayName, style = MaterialTheme.typography.titleSmall)
-                                MonoText(user.userId.value, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                MonoText("@${user.username}", color = MaterialTheme.colorScheme.onSurfaceVariant)
                                 StatusBadge(user.role.name, if (user.role == TenantRole.Owner) BadgeTone.Info else BadgeTone.Neutral)
                                 StatusBadge(
                                     label = if (isDeleting) "删除中" else "活跃",
@@ -219,7 +223,8 @@ internal fun UsersView(
                                 )
                             }
                             Text(
-                                text = "租户：${user.tenantName} (${user.tenantId.value}) · 改密：${formatInstantShort(user.passwordUpdatedAt)}",
+                                text = "租户：${user.tenantName} (${user.tenantId.value})" +
+                                    " · 用户 ID：${user.userId.value} · 改密：${formatInstantShort(user.passwordUpdatedAt)}",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
@@ -252,10 +257,13 @@ internal fun UsersView(
             AdminCard {
                 SectionHeader(
                     title = "用户详情：${currentDetail.user.displayName}",
-                    subtitle = "${currentDetail.user.userId.value} @ ${currentDetail.user.tenantId.value}",
+                    subtitle = "@${currentDetail.user.username} · ${currentDetail.user.tenantName}",
                     actions = { TextButton(onClick = { selectedUserId = null }) { Text("收起") } },
                 )
                 HorizontalDivider()
+                KeyValueRow("用户名", currentDetail.user.username, monospace = true)
+                KeyValueRow("用户 ID", currentDetail.user.userId.value, monospace = true)
+                KeyValueRow("租户 ID", currentDetail.user.tenantId.value, monospace = true)
                 KeyValueRow("角色", currentDetail.user.role.name)
                 KeyValueRow("状态", currentDetail.user.status.wireName())
                 KeyValueRow("创建时间", formatInstantShort(currentDetail.user.createdAt), monospace = true)
@@ -282,7 +290,7 @@ internal fun UsersView(
                         val res = api.resetUserPassword(target.userId, newPassword)
                         resetTarget = null
                         reloadTick++
-                        onFeedback("已重置 ${target.userId.value} 的密码并注销 ${res.revokedCount} 条浏览器会话。", false)
+                        onFeedback("已重置 @${target.username} 的密码并注销 ${res.revokedCount} 条浏览器会话。", false)
                     } catch (failure: AdminApiException) {
                         if (!failure.isUnauthenticated) onFeedback(failure.message, true)
                     } finally {
@@ -296,7 +304,7 @@ internal fun UsersView(
     logoutTarget?.let { target ->
         ConfirmActionDialog(
             title = "强制登出全部会话",
-            description = "将注销 ${target.displayName}（${target.userId.value}）的全部活跃浏览器会话并广播跨副本撤销。",
+            description = "将注销 ${target.displayName}（@${target.username}）的全部活跃浏览器会话并广播跨副本撤销。",
             confirmLabel = "确认强登出",
             destructive = true,
             busy = mutating,
@@ -308,7 +316,7 @@ internal fun UsersView(
                         val res = api.logoutAllUserSessions(target.userId)
                         logoutTarget = null
                         reloadTick++
-                        onFeedback("已强制登出 ${target.userId.value}（清理 ${res.revokedCount} 条会话）。", false)
+                        onFeedback("已强制登出 @${target.username}（清理 ${res.revokedCount} 条会话）。", false)
                     } catch (failure: AdminApiException) {
                         if (!failure.isUnauthenticated) onFeedback(failure.message, true)
                     } finally {
@@ -327,7 +335,7 @@ internal fun UsersView(
             onSuccess = { updated ->
                 roleTarget = null
                 reloadTick++
-                onFeedback("已将 ${updated.userId.value} 角色调整为 ${updated.role.name}。", false)
+                onFeedback("已将 @${updated.username} 角色调整为 ${updated.role.name}。", false)
             },
             onError = { msg -> onFeedback(msg, true) },
         )
@@ -368,7 +376,7 @@ private fun ResetPasswordDialog(
         title = { Text("重置用户密码", style = MaterialTheme.typography.titleLarge) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                KeyValueRow("用户", "${user.displayName} (${user.userId.value})")
+                KeyValueRow("用户", "${user.displayName} (@${user.username})")
                 Text(
                     "重置密码将同时强制注销该用户的全部浏览器会话并广播撤销。",
                     style = MaterialTheme.typography.bodySmall,
@@ -441,7 +449,7 @@ private fun ChangeRoleDialog(
         title = { Text("调整用户角色", style = MaterialTheme.typography.titleLarge) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                KeyValueRow("用户", "${user.displayName} (${user.userId.value})")
+                KeyValueRow("用户", "${user.displayName} (@${user.username})")
                 KeyValueRow("当前角色", user.role.name)
                 SegmentedChoiceRow(
                     options = listOf("owner" to "Owner", "admin" to "Admin", "member" to "Member"),
@@ -541,7 +549,7 @@ private fun DeleteUserDialog(
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(
-                    text = "将对 ${user.displayName}（${user.userId.value}）发起两阶段删除围栏，吊销其会话/凭据并由 Worker 异步终删。",
+                    text = "将对 ${user.displayName}（@${user.username}）发起两阶段删除围栏，吊销其会话/凭据并由 Worker 异步终删。",
                     style = MaterialTheme.typography.bodyMedium,
                 )
                 if (confirmationMessage != null) {

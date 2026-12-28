@@ -6,6 +6,7 @@
 package io.github.stream29.kodex.app.cloudbackend
 
 import io.github.stream29.kodex.acp.backend.AcpEnvironmentMount
+import io.github.stream29.kodex.agentcontext.contract.AgentContextCustomSource
 import io.github.stream29.kodex.agentcontext.contract.AgentContextSourceSettings
 import io.github.stream29.kodex.agentcontext.contract.RemoteContextDocument
 import io.github.stream29.kodex.agentruntime.composition.WorkspaceMount
@@ -31,7 +32,7 @@ import io.github.stream29.kodex.environment.host.protectEnvironmentDiagnostic
 import io.github.stream29.kodex.identity.currentUser
 import io.github.stream29.kodex.identity.currentUserOrNull
 import io.github.stream29.kodex.mcp.cloud.RemoteStdioBinding
-import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
+import io.github.stream29.kodex.tool.spawnterminal.ScriptRunRef
 import io.github.stream29.kodex.shell.ShellCatalogService
 import io.github.stream29.kodex.terminal.TerminalShellPort
 import io.github.stream29.kodex.terminal.TerminalStore
@@ -75,7 +76,13 @@ internal class MountedEnvironmentHub(
     }
 
     override suspend fun lookup(environmentId: String): WorkspaceOwner? {
-        val descriptor = hub.channel.inventory.bindEnvironment(currentUser(), EnvironmentId(environmentId)) ?: return null
+        val parsedId = try {
+            EnvironmentId(environmentId)
+        } catch (_: IllegalArgumentException) {
+            return null
+        }
+        val descriptor = hub.channel.inventory.bindEnvironment(currentUser(), parsedId) ?: return null
+        if (descriptor.status == EnvironmentStatus.Revoked) return null
         return WorkspaceOwner(
             generation = descriptor.connectionGeneration?.value,
             displayName = descriptor.displayName.trim().takeIf(String::isNotEmpty)?.protectEnvironmentDiagnostic(),
@@ -87,17 +94,84 @@ internal class MountedEnvironmentHub(
         cwd: AgentCwd,
         sources: AgentContextSourceSettings,
         expectedGeneration: Long?,
+        customRootIndices: List<Int>,
+        environmentName: String?,
     ): WorkspaceScan {
-        val targetEnvId = EnvironmentId(cwd.environmentId)
+        require(customRootIndices.isEmpty() || customRootIndices.size == sources.customSources.size) {
+            "customRootIndices must match sources.customSources when provided."
+        }
+        require(customRootIndices.all { it >= 0 }) {
+            "customRootIndices must be non-negative."
+        }
+        return executeContextScan(
+            agentId = agentId,
+            environmentId = cwd.environmentId,
+            workingDirectory = cwd.path,
+            sources = sources,
+            customRootIndices = customRootIndices,
+            expectedGeneration = expectedGeneration,
+            environmentName = environmentName,
+        )
+    }
+
+    override suspend fun scanCustomRoots(
+        agentId: AgentId,
+        environmentId: String,
+        customSources: List<AgentContextCustomSource>,
+        customRootIndices: List<Int>,
+        expectedGeneration: Long?,
+        environmentName: String?,
+    ): WorkspaceScan {
+        require(customSources.isNotEmpty()) {
+            "Custom-roots-only scan requires at least one custom source."
+        }
+        require(customSources.size == customRootIndices.size) {
+            "customRootIndices must match customSources."
+        }
+        require(customRootIndices.all { it >= 0 }) {
+            "customRootIndices must be non-negative."
+        }
+        require(customSources.all(AgentContextCustomSource::enabled)) {
+            "Custom-roots-only scan sources must all be enabled."
+        }
+        return executeContextScan(
+            agentId = agentId,
+            environmentId = environmentId,
+            workingDirectory = null,
+            sources = AgentContextSourceSettings(
+                agentsHomeEnabled = false,
+                kodexHomeEnabled = false,
+                codexHomeEnabled = false,
+                gitRootEnabled = false,
+                workingDirectoryEnabled = false,
+                customSources = customSources,
+            ),
+            customRootIndices = customRootIndices,
+            expectedGeneration = expectedGeneration,
+            environmentName = environmentName,
+        )
+    }
+
+    private suspend fun executeContextScan(
+        agentId: AgentId,
+        environmentId: String,
+        workingDirectory: String?,
+        sources: AgentContextSourceSettings,
+        customRootIndices: List<Int>,
+        expectedGeneration: Long?,
+        environmentName: String?,
+    ): WorkspaceScan {
+        val targetEnvId = EnvironmentId(environmentId)
         val gateway = EnvironmentFileSystem(
             hub = hub.channel,
             environmentId = targetEnvId,
             agentId = agentId,
         )
+        val customOnly = workingDirectory == null
         return when (
             val result = gateway.scanContext(
                 EnvironmentOperation.ScanEnvironmentContext(
-                    workingDirectory = cwd.path,
+                    workingDirectory = workingDirectory,
                     sources = sources,
                 ),
                 expectedGeneration = expectedGeneration?.let(::ConnectionGeneration),
@@ -105,32 +179,58 @@ internal class MountedEnvironmentHub(
         ) {
             is RemoteExecutionResult.Success -> {
                 val scan = result.value
-                if (scan.workingDirectoryStatus == ContextWorkingDirectoryStatus.MissingOrNotDirectory) {
+                check(customOnly == (scan.canonicalWorkingDirectory == null)) {
+                    "Invalid context scan: response mode did not match the request."
+                }
+                check((scan.canonicalWorkingDirectory == null) == (scan.workingDirectoryStatus == null)) {
+                    "Invalid context scan: workingDirectoryStatus did not match canonicalWorkingDirectory."
+                }
+                if (!customOnly && scan.workingDirectoryStatus == ContextWorkingDirectoryStatus.MissingOrNotDirectory) {
                     check(scan.files.all { it.scope == "user" }) {
                         "Invalid context scan: project documents returned for an unavailable working directory."
                     }
                 }
                 WorkspaceScan(
                     documents = scan.files.map { file ->
+                        val localIndex = file.customRootIndex
+                        val globalIndex = if (localIndex == null) {
+                            check(!customOnly) {
+                                "Invalid context scan: custom-roots-only response omitted customRootIndex."
+                            }
+                            null
+                        } else {
+                            check(
+                                file.scope == "user" &&
+                                    localIndex in customRootIndices.indices &&
+                                    sources.customSources[localIndex].enabled,
+                            ) {
+                                "Invalid context scan: customRootIndex=$localIndex does not match an enabled request root."
+                            }
+                            customRootIndices[localIndex]
+                        }
                         RemoteContextDocument(
                             path = file.path,
                             scope = file.scope,
                             kind = file.kind,
                             content = file.content,
+                            environmentId = targetEnvId.value,
+                            environmentName = environmentName,
+                            customRootIndex = globalIndex,
                         )
                     },
+                    truncated = scan.truncated,
                 )
             }
             is RemoteExecutionResult.Failure -> {
                 val message = "Failed to scan remote context on environment '${targetEnvId.value}': ${result.agentFacingMessage}"
                 when (val state = result.state) {
                     is RemoteCallState.FailedNotDispatched -> if (state.reason == NotDispatchedReason.EnvironmentOffline) {
-                        WorkspaceScan(documents = null, offlineBeforeDispatch = true)
+                        WorkspaceScan(documents = null, offlineBeforeDispatch = true, truncated = true)
                     } else {
                         throw IllegalStateException(message)
                     }
                     is RemoteCallState.FailedDisconnectedUnknownOutcome ->
-                        WorkspaceScan(documents = null, offlineBeforeDispatch = false)
+                        WorkspaceScan(documents = null, offlineBeforeDispatch = false, truncated = true)
                     else -> throw IllegalStateException(message)
                 }
             }
@@ -229,8 +329,8 @@ public class CloudEnvironmentRuntimeBridge(
         // only invokes `disableExitNotification` for `notifyOnExit = false` awaits; skip the redundant
         // Redis Lua round-trip here while keeping `RemoteSpawnTerminalClient.disableExitNotification`
         // intact for direct callers.
-        val runtimeClient = object : SpawnTerminalClient by remoteClient {
-            override suspend fun disableExitNotification(terminalId: EnvironmentTerminalRef) = Unit
+        val runtimeClient = object : BoundTerminalObservingClient by remoteClient {
+            override suspend fun disableExitNotification(terminalId: ScriptRunRef) = Unit
         }
         return tools to runtimeClient
     }
@@ -269,9 +369,9 @@ internal suspend fun EnvironmentConnectionHub.retireAgentEnvironment(agentId: Ag
 private fun PostgresDatabase.terminalRecovery(store: RedisEnvironmentTerminalStore): TerminalRecovery = TerminalRecovery(
     root = { owner -> suspendTransaction { lookupRootAgentId(owner) } },
     adjudicate = { ref, dispatchTicket ->
-        suspend fun readExit(): DynamicEventBody.TerminalExited? = suspendTransaction {
+        suspend fun readExit(): DynamicEventBody.ScriptRunExited? = suspendTransaction {
             PostgresEventLedger(this).read(DynamicEventId.Exited(ref).encode())?.payload?.body
-        } as? DynamicEventBody.TerminalExited
+        } as? DynamicEventBody.ScriptRunExited
 
         val initialExit = readExit()
         if (initialExit != null) {

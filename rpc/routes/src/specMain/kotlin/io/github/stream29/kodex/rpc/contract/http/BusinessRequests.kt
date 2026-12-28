@@ -10,27 +10,10 @@ import io.github.stream29.kodex.identity.ResourceScope
 import io.github.stream29.kodex.rpc.models.UserNotificationHookKind
 import io.github.stream29.kodex.rpc.models.AttemptRef
 import io.github.stream29.kodex.rpc.models.McpServerTarget
-import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
+import io.github.stream29.kodex.tool.spawnterminal.ScriptRunRef
 import io.github.stream29.kodex.rpc.models.OAuthTarget
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
-import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
-
-/** Closed coproduct addressing the four resource types whose ownership can transfer between user and tenant. */
-@Serializable
-public sealed interface ResourceRef {
-    @Serializable @SerialName("provider")
-    public data class Provider(public val providerId: String) : ResourceRef
-
-    @Serializable @SerialName("environment")
-    public data class Environment(public val environmentId: EnvironmentId) : ResourceRef
-
-    @Serializable @SerialName("mcp_server")
-    public data class McpServer(public val serverName: String) : ResourceRef
-
-    @Serializable @SerialName("acp_client")
-    public data class AcpClient(public val clientId: String) : ResourceRef
-}
 
 /** Path and query DTOs are never duplicated in a JSON body. */
 public object BusinessParameters {
@@ -38,8 +21,8 @@ public object BusinessParameters {
     @Serializable public data class Root(public val rootAgentId: AgentId)
     @Serializable public data class Ask(public val agentId: AgentId, public val askId: AskId)
     @Serializable public data class Attempt(public val ref: AttemptRef)
-    @Serializable public data class Terminal(public val ref: EnvironmentTerminalRef)
-    @Serializable public data class TerminalFollow(public val ref: EnvironmentTerminalRef, public val offset: ULong = 0uL)
+    @Serializable public data class Terminal(public val ref: ScriptRunRef)
+    @Serializable public data class TerminalFollow(public val ref: ScriptRunRef, public val offset: ULong = 0uL)
     @Serializable public data class Provider(public val providerId: String)
     @Serializable public data class AcpClient(public val clientId: String)
     @Serializable public data class Environment(public val environmentId: EnvironmentId)
@@ -73,9 +56,9 @@ public object BusinessRequests {
         public val message: String? = null,
         public val enabled: Boolean? = null,
     )
-    @Serializable public data class HistoryBoundary(public val untilExclusive: Long, public val expectedCacheNonce: Long)
+    @Serializable public data class HistoryBoundary(public val untilExclusive: Long, public val expectedRevertClock: Long)
     @Serializable public data class SubmitAnswer(
-        public val expectedEpoch: RevertClock,
+        public val expectedRevertClock: RevertClock,
         public val response: RequestUserInputResponse,
     )
     @Serializable public data class EnvironmentTerminalList(

@@ -7,8 +7,9 @@ import io.github.stream29.kodex.backend.http.IssuedDeviceToken
 import io.github.stream29.kodex.identity.ResourceScope
 import io.github.stream29.kodex.identity.UserContext
 import io.github.stream29.kodex.identity.UserId
-import io.github.stream29.kodex.identity.validUserId
 import io.github.stream29.kodex.rpc.models.AccessPasswordChangeResult
+import io.github.stream29.kodex.rpc.models.LoginIdentity
+import io.github.stream29.kodex.rpc.models.parseLoginIdentity
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.Base64
@@ -90,8 +91,23 @@ public data class UserPasswordRecord(public val user: UserContext, public val pa
 
 public interface UserStore {
     public fun read(userId: UserId): UserPasswordRecord?
+    public fun readByLogin(login: LoginIdentity): UserPasswordRecord?
     public fun <T> issueIfUnchanged(previous: UserPasswordRecord, issue: AuthTransaction.() -> T): T?
-    public fun resetPassword(expected: UserPasswordRecord, passwordHash: String): Boolean
+    /**
+     * Updates the password hash only when the locked account matches [expected].
+     * When [browser] is non-null, implementations must lock and validate that exact active browser
+     * session for [expected]'s user (including its backing frontend device token when token-backed,
+     * re-checking expiry after locking), delete that session in the same transaction, and throw
+     * [AuthRejected] with [AuthReason.UNAUTHENTICATED] without changing the password if the session
+     * is missing, expired, revoked, or mismatched.
+     * Implementations must also revoke browser sessions and delete any `email_challenges` rows for
+     * [expected]'s user in the same transaction.
+     */
+    public fun resetPassword(
+        expected: UserPasswordRecord,
+        passwordHash: String,
+        browser: BusinessCredentialKey.Browser? = null,
+    ): Boolean
     public fun revokeBrowserSessions(caller: UserContext)
 }
 
@@ -133,19 +149,19 @@ public class AuthService(
     public enum class Outcome { Allowed, Invalid, Limited, Busy }
 
     public suspend fun loginPassword(
-        ip: String, userId: String, password: CharArray, ttlSeconds: Long, issued: (String) -> Unit,
-    ): Outcome = authenticate(ip, userId, password, issued) {
+        ip: String, login: String, password: CharArray, ttlSeconds: Long, issued: (String) -> Unit,
+    ): Outcome = authenticate(ip, login, password, issued) {
         tokens.issueSession(this, BrowserAuthMethod.Password, ttlSeconds)
     }
 
     public suspend fun loginDevice(
-        ip: String, userId: String, password: CharArray, target: DeviceTokenTarget,
+        ip: String, login: String, password: CharArray, target: DeviceTokenTarget,
         scope: ResourceScope? = null, issued: (IssuedDeviceToken) -> Unit,
-    ): Outcome = authenticate(ip, userId, password, issued) { tokens.issueToken(this, target, scope) }
+    ): Outcome = authenticate(ip, login, password, issued) { tokens.issueToken(this, target, scope) }
 
     private suspend fun <T : Any> authenticate(
         ip: String,
-        userId: String,
+        login: String,
         password: CharArray,
         issued: (T) -> Unit,
         issue: AuthTransaction.() -> T?,
@@ -153,7 +169,7 @@ public class AuthService(
         if (!hashPermits.tryAcquire()) return Outcome.Busy
         try {
             if (!limiter.tryAcquire(ip)) return Outcome.Limited
-            val account = if (validUserId(userId)) store.read(UserId(userId)) else null
+            val account = parseLoginIdentity(login)?.let(store::readByLogin)
             val hashMatches = withContext(Dispatchers.Default) {
                 AdminPasswordHash.verify(password, account?.passwordHash ?: AdminPasswordHash.dummyHash)
             }
@@ -165,8 +181,42 @@ public class AuthService(
         }
     }
 
+    /**
+     * Verifies [caller]'s current [password] outside any DB transaction, sharing password rate limiting
+     * and hash concurrency permits. Hash permits are released before returning.
+     *
+     * @return the verified account snapshot, or null when [password] does not match.
+     * @throws AuthRejected with [AuthReason.BUSY] when hash permits are exhausted,
+     * [AuthReason.RATE_LIMITED] when the password IP limiter rejects, or
+     * [AuthReason.UNAUTHENTICATED] when [caller] is missing or no longer matches.
+     */
+    public suspend fun verifyPassword(
+        caller: UserContext,
+        ip: String,
+        password: CharArray,
+    ): UserPasswordRecord? {
+        if (!hashPermits.tryAcquire()) {
+            throw AuthRejected(AuthReason.BUSY, "Authentication service is busy. Try again shortly.")
+        }
+        try {
+            if (!limiter.tryAcquire(ip)) throw AuthRejected(AuthReason.RATE_LIMITED)
+            val account = store.read(caller.userId)?.takeIf { it.user == caller }
+                ?: throw AuthRejected(AuthReason.UNAUTHENTICATED)
+            val matches = withContext(Dispatchers.Default) {
+                AdminPasswordHash.verify(password, account.passwordHash)
+            }
+            return account.takeIf { matches }
+        } finally {
+            hashPermits.release()
+        }
+    }
+
     public suspend fun changePassword(
-        caller: UserContext, ip: String, current: CharArray, replacement: CharArray,
+        caller: UserContext,
+        ip: String,
+        current: CharArray,
+        replacement: CharArray,
+        browser: BusinessCredentialKey.Browser? = null,
     ): AccessPasswordChangeResult {
         if (!AdminPasswordHash.isValidNewPassword(replacement)) return AccessPasswordChangeResult.InvalidNewPassword
         if (!hashPermits.tryAcquire()) {
@@ -179,7 +229,7 @@ public class AuthService(
             val replacementHash = withContext(Dispatchers.Default) {
                 if (AdminPasswordHash.verify(current, account.passwordHash)) AdminPasswordHash.hash(replacement) else null
             } ?: return AccessPasswordChangeResult.WrongPassword
-            return if (store.resetPassword(account, replacementHash)) {
+            return if (store.resetPassword(account, replacementHash, browser)) {
                 AccessPasswordChangeResult.Changed
             } else {
                 AccessPasswordChangeResult.WrongPassword

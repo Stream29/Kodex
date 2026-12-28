@@ -2,6 +2,7 @@
 
 package io.github.stream29.kodex.clientagent
 
+import io.github.stream29.kodex.env.protocol.BackendPreflightProtocolMismatch
 import io.github.stream29.kodex.env.protocol.DaemonAutoUpdateHandoffFlag
 import io.github.stream29.kodex.env.protocol.EnvironmentEnrollmentRedeemPath
 import io.github.stream29.kodex.env.protocol.EnvironmentEnrollmentRedeemRequest
@@ -28,6 +29,7 @@ public actual suspend fun executeClientAgentEnroll(
     env: ((String) -> String?)?,
 ): Int = executeClientAgentEnrollInternal(
     options = options,
+    protocolVersion = protocolVersion,
     output = output,
     env = env,
     runForeground = { daemonOpts, out, e -> executeClientAgentRun(daemonOpts, protocolVersion, out, e) },
@@ -35,6 +37,7 @@ public actual suspend fun executeClientAgentEnroll(
 
 internal suspend fun executeClientAgentEnrollInternal(
     options: ClientAgentEnrollOptions,
+    protocolVersion: String,
     output: (message: String, error: Boolean) -> Unit,
     env: ((String) -> String?)? = null,
     httpClient: HttpClient? = null,
@@ -63,6 +66,7 @@ internal suspend fun executeClientAgentEnrollInternal(
         val redeemed = redeemEnrollmentToken(
             httpClient = httpClient,
             httpBaseUrl = endpoint.httpBaseUrl,
+            protocolVersion = protocolVersion,
             request = EnvironmentEnrollmentRedeemRequest(
                 enrollmentToken = cleanToken,
                 scope = options.scope,
@@ -126,6 +130,8 @@ internal suspend fun executeClientAgentEnrollInternal(
         )
     } catch (cancelled: CancellationException) {
         throw cancelled
+    } catch (upgrade: BackendPreflightProtocolMismatch) {
+        throw upgrade
     } catch (failure: IllegalArgumentException) {
         output("Error: ${(failure.message ?: "Invalid enrollment configuration.").redactClientAgentCredentials(secrets)}", true)
         1
@@ -138,12 +144,14 @@ internal suspend fun executeClientAgentEnrollInternal(
 private suspend fun redeemEnrollmentToken(
     httpClient: HttpClient?,
     httpBaseUrl: String,
+    protocolVersion: String,
     request: EnvironmentEnrollmentRedeemRequest,
 ): EnvironmentEnrollmentRedeemResponse = withCloudAuthHttp(httpClient) { client ->
     val endpoint = "${httpBaseUrl.trimEnd('/')}$EnvironmentEnrollmentRedeemPath"
     val reply = client.postCloudAuthJson(
         endpoint = endpoint,
         operation = "Enrollment",
+        protocolVersion = protocolVersion,
         serializer = EnvironmentEnrollmentRedeemRequest.serializer(),
         payload = request,
         secrets = listOf(request.enrollmentToken),

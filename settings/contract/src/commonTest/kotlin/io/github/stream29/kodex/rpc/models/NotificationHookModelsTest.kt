@@ -2,9 +2,7 @@ package io.github.stream29.kodex.rpc.models
 
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentcontext.contract.AgentContextSourceSettings
-import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
 import io.github.stream29.kodex.cli.settings.NewLineKey
-import io.github.stream29.kodex.cli.settings.SessionTitleSettings
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -40,8 +38,6 @@ val notificationHookModelsTest by testSuite {
         frontendErrorHooks: List<NotificationHook> = emptyList(),
     ) = BackendSettings(
         contextSources = AgentContextSourceSettings(),
-        newSession = KodexNewSessionSettings(),
-        sessionTitle = SessionTitleSettings(),
         mcpServers = emptyMap(),
         hooks = hooks,
         newLineKey = NewLineKey.ShiftEnter,

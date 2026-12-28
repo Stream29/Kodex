@@ -50,6 +50,7 @@ import io.github.stream29.kodex.frontend.component.agent.view.agent.label
 import io.github.stream29.kodex.cli.app.AgentPageMeasureInputs
 import io.github.stream29.kodex.cli.app.AgentStatusMetrics
 import io.github.stream29.kodex.cli.app.AwaitingParentReplyLabel
+import io.github.stream29.kodex.cli.app.CompactionThresholdPolicy
 import io.github.stream29.kodex.cli.app.agentPageStatusMetrics
 import io.github.stream29.kodex.cli.app.formatCompactTokenCount
 import io.github.stream29.kodex.cli.sessionsettings.SessionSettingsChildren
@@ -621,26 +622,29 @@ private fun WorkspaceStatusTag(label: String) {
 @Composable
 private fun ContextUsageSectionContent(metrics: AgentStatusMetrics?) {
     val colors = MaterialTheme.colorScheme
-    if (metrics == null || (metrics.usedTokens == null && metrics.outputSpeedLabel == null)) {
+    if (metrics == null || (metrics.rawUsedTokens == null && metrics.outputSpeedLabel == null)) {
         Text("No context usage yet.", style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
         return
     }
-    val used = metrics.usedTokens
+    val used = metrics.rawUsedTokens
+    val threshold = metrics.activeCompactionThreshold
     val window = metrics.effectiveContextWindow
-    val percentLabel = metrics.contextUsagePercentLabel
-    val tooltip = metrics.tooltipText()
+    val denominator = metrics.usageDenominator
+    val percentLabel = metrics.usagePercentLabel
+    val tooltip = metrics.usageTooltipText()
     if (used != null) {
+        val statusDetail = contextUsageStatusDetail(threshold, window, metrics.compactionThresholdPolicy)
         ToolWindowTooltip(tooltip) {
             Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(5.dp)) {
-                if (window != null && percentLabel != null) {
-                    val progress = (used.toFloat() / window.toFloat()).coerceIn(0f, 1f)
+                if (denominator != null && percentLabel != null) {
+                    val progress = (used.toDouble() / denominator.toDouble()).toFloat().coerceIn(0f, 1f)
                     Row(
                         Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Text(
-                            "${formatCompactTokenCount(used)} / ${formatCompactTokenCount(window)}",
+                            "${formatCompactTokenCount(used)} / ${formatCompactTokenCount(denominator)}",
                             style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
                             fontWeight = FontWeight.Medium,
                             color = colors.onSurface,
@@ -675,6 +679,11 @@ private fun ContextUsageSectionContent(metrics: AgentStatusMetrics?) {
                         )
                     }
                 }
+                Text(
+                    statusDetail,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = colors.onSurfaceVariant,
+                )
             }
         }
     }
@@ -695,6 +704,24 @@ private fun ContextUsageSectionContent(metrics: AgentStatusMetrics?) {
             }
         }
     }
+}
+
+private fun contextUsageStatusDetail(
+    activeThreshold: Long?,
+    window: Long?,
+    policy: CompactionThresholdPolicy,
+): String {
+    if (activeThreshold != null) {
+        val windowLabel = window?.let { "window ${formatCompactTokenCount(it)}" } ?: "window unknown"
+        return "Auto-compaction threshold ($windowLabel)"
+    }
+    val reason = when (policy) {
+        CompactionThresholdPolicy.Applicable -> "threshold unavailable"
+        CompactionThresholdPolicy.Disabled -> "auto-compaction disabled"
+        CompactionThresholdPolicy.Unknown -> "threshold unknown"
+        CompactionThresholdPolicy.NotApplicable -> "auto-compaction not applicable"
+    }
+    return if (window != null) "Context window ($reason)" else "Window unknown ($reason)"
 }
 
 @Composable
@@ -749,6 +776,7 @@ private fun executionWarningDetail(
         is RuntimeRunnerConfiguration.Unselected -> return null
         is RuntimeRunnerConfiguration.Acp -> runner.unavailableReason ?: reason as? ExecutionUnavailableReason.AcpClientUnavailable
         is RuntimeRunnerConfiguration.Responses -> runner.unavailableReason ?: reason as? ExecutionUnavailableReason.ProviderUnavailable
+        is RuntimeRunnerConfiguration.LegacyResponses -> runner.unavailableReason
         is RuntimeRunnerConfiguration.Gemini -> {
             if (runner.unavailableReason != null || reason is ExecutionUnavailableReason.ProviderUnavailable) {
                 return "The selected provider, model or effort is unavailable. Refresh the catalog or choose another configuration, then resume explicitly."

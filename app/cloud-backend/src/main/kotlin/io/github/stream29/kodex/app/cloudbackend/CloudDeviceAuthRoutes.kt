@@ -113,6 +113,10 @@ internal fun Route.installCloudDeviceApproval(facade: CloudAuthFacade) {
                 if (principal == null) return@approval call.respondRedirect("$base/?device=$code")
                 val target = facade.auth.pendingTarget(code)
                     ?: return@approval call.respondDeviceApprovalPage(HttpStatusCode.Gone, "<p>This request is no longer pending.</p>")
+                val account = session(user, principal.label)
+                val displayName = checkNotNull(account.displayName)
+                val username = checkNotNull(account.username)
+                val tenantName = checkNotNull(account.tenantName)
                 val role = if (target.role == TokenRole.FrontendClient) "frontend" else "agent"
                 val ownership = if (target.approvedOwner(user, ResourceScope.Tenant) != null) {
                     val hint = if (call.request.queryParameters["scope"] == "tenant") "The client requested tenant scope." else ""
@@ -121,7 +125,8 @@ internal fun Route.installCloudDeviceApproval(facade: CloudAuthFacade) {
                 } else ""
                 call.respondDeviceApprovalPage(HttpStatusCode.OK, """
                     <dl>
-                      <dt>Account</dt><dd><bdi>${user.userId.value.escapeHTML()}</bdi></dd>
+                      <dt>Account</dt><dd><bdi>${displayName.escapeHTML()}</bdi> (<bdi>${username.escapeHTML()}</bdi>)</dd>
+                      <dt>Tenant</dt><dd><bdi>${tenantName.escapeHTML()}</bdi></dd>
                       <dt>Device label</dt><dd><bdi>${target.label.escapeHTML()}</bdi></dd>
                       <dt>Role</dt><dd>$role</dd>
                       <dt>Environment ID</dt><dd><bdi>${target.environmentId?.value?.escapeHTML() ?: "None"}</bdi></dd>

@@ -325,7 +325,7 @@ private suspend fun BusinessHttpReply.unexpectedReply(
 }
 
 private val proxyCredentialMarker = Regex(
-    """(?i)\b(?:authorization|bearer|cookie|kodex_session|api[_-]?key|password|token|secret|verifier)\b|sk-[a-z0-9_-]+|eyJ[a-z0-9_-]+""",
+    """(?i)\b(?:authorization|bearer|cookie|kodex_session|api[_-]?key|password|token|secret|verifier|email(?:[_-]?code)?|x-kodex-command-nonce|x-kodex-expected-subject)\b|sk-[a-z0-9_-]+|eyJ[a-z0-9_-]+|@[a-z0-9.-]+\.[a-z]{2,}""",
 )
 
 private fun reportedError(
@@ -501,7 +501,7 @@ private fun preparationTarget(parameters: Any?): String? = when (parameters) {
 // Unprojected payloads may address different objects; never compare them by URL alone.
 private fun operationTarget(url: String, body: Any?): List<String?>? = when (body) {
     Unit -> listOf(url)
-    is BusinessRequests.HistoryBoundary -> listOf(url, body.untilExclusive.toString(), body.expectedCacheNonce.toString())
+    is BusinessRequests.HistoryBoundary -> listOf(url, body.untilExclusive.toString(), body.expectedRevertClock.toString())
     is BusinessRequests.ProbeAcpClientConfig -> listOf(url, body.id, body.cwd, body.scope?.name)
     is BusinessRequests.ProviderId -> listOf(url, body.providerId, body.scope?.name)
     is BusinessRequests.DeleteAcpClientConfig -> listOf(url, body.id, body.scope?.name)

@@ -1,14 +1,32 @@
 package io.github.stream29.kodex.provider.llm
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ArchivedLog
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AssistantMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CommitType
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ResumeReason
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionPoint
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Completed
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Continuation
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.HistoryPosition
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexEvent
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ResponsesRequestDiagnostics
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableResponsesObservation
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Resume
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ResumeReason
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Snapshot
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableGeminiModelSteps
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableReasoning
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableResponsesObservation
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableRetry
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableScriptRunExitedEvent
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnknownWork
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Work
 import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
-import io.github.stream29.kodex.agentstorage.contract.getCommitsIn
+import io.github.stream29.kodex.agentstorage.contract.TimelineHead
+import io.github.stream29.kodex.agentstorage.contract.ext.ModelWindow
+import io.github.stream29.kodex.agentstorage.contract.ext.modelWindowAt
 
 internal const val SAMPLING_MAX_RECOVERY_RETRIES = 6
 
@@ -32,14 +50,20 @@ internal fun SamplingRecoveryDecision.requireRetries(provider: String): Int = wh
     )
 }
 
-private val boundaryCandidates = CommitType.StateHistoryCommitTypes + CommitType.LogProviderRequest
-private val samplingEvidence = setOf(CommitType.LogOther)
+/** Commit types required by [ModelWindow.samplingEvidence]; add this to any shared frozen window read. */
+internal val samplingEvidenceTypes: Set<CommitType> =
+    CommitType.StateHistoryCommitTypes +
+        CommitType.LogProviderRequest +
+        CommitType.LogOther +
+        CommitType.SnapshotLlmSettings +
+        CommitType.Continuation
 
 internal class SamplingEvidence(
     private val retries: Int,
     val pending: Map<String, ResponsesRequestDiagnostics>,
 ) {
     val unconfirmed get() = pending.keys
+    val blocksCompaction: Boolean get() = pending.isNotEmpty() || retries > 0
 
     fun decide(mutability: RemoteEffectMutability, maxRetries: Int): SamplingRecoveryDecision {
         val attempts = retries + pending.size
@@ -52,34 +76,40 @@ internal class SamplingEvidence(
     }
 }
 
-internal suspend fun KodexAgentStorage.samplingEvidenceAt(
-    frontier: MainTrackFrontier,
-    head: Long,
-): SamplingEvidence {
-    // Dispatch observations do not advance the main track.
-    val clock = frontier.revertClock
-    if (head == 0L) return SamplingEvidence(0, emptyMap())
-
-    var through = head
-    var boundary = 0L
-    while (through > 0) {
-        val page = getLastCommitsIn(1L..through, boundaryCandidates, limit = 8, expectedRevertClock = clock)
-        if (page.isEmpty()) break
-        val last = page.lastOrNull {
-            (it.commit as? Resume)?.reason != ResumeReason.Recovery
+/** Reduces sampling recovery evidence strictly within this checkpoint-bounded [ModelWindow]. */
+internal fun ModelWindow.samplingEvidence(): SamplingEvidence {
+    val cut = checkpoint?.position
+    var previous: HistoryPosition? = null
+    val switchGroups = HashSet<Long>()
+    val compactionGroups = HashSet<Long>()
+    checkpoint?.let { compactionGroups.add(it.commitIndex) }
+    for (row in suffix) {
+        val position = row.position
+        require(cut == null || position > cut) {
+            "Sampling evidence row $position does not follow checkpoint $cut."
         }
-        if (last != null) {
-            boundary = last.commitIndex
-            break
+        require(previous == null || position > previous) {
+            "Sampling evidence rows must be strictly ordered: $previous then $position."
         }
-        through = page.first().commitIndex - 1
+        previous = position
+        when (row.commit) {
+            is KodexAgentSettings, is Continuation.Invalid -> switchGroups.add(row.commitIndex)
+            is CompactionPoint -> compactionGroups.add(row.commitIndex)
+            else -> Unit
+        }
     }
-    if (boundary == head) return SamplingEvidence(0, emptyMap())
 
     var retries = 0
     val pending = mutableMapOf<String, ResponsesRequestDiagnostics>()
     val unconfirmedIds = mutableSetOf<String>()
-    for (row in getCommitsIn((boundary + 1)..head, samplingEvidence, clock)) {
+
+    fun reset() {
+        retries = 0
+        pending.clear()
+        unconfirmedIds.clear()
+    }
+
+    for (row in suffix) {
         when (val commit = row.commit) {
             is StableRetry -> if (commit.recoveryScope == null) {
                 retries++
@@ -103,18 +133,36 @@ internal suspend fun KodexAgentStorage.samplingEvidenceAt(
                         pending[id] = it
                     }
                     else -> {
-                        val previous = pending[id]
-                        if (previous != null) {
+                        val previousPending = pending[id]
+                        if (previousPending != null) {
                             unconfirmedIds.add(id)
                         }
-                        if (previous?.outcome?.removePrefix("Gemini:") != "OutcomeUnconfirmed") {
+                        if (previousPending?.outcome?.removePrefix("Gemini:") != "OutcomeUnconfirmed") {
                             pending[id] = it
                         }
                     }
                 }
             }
-            else -> Unit
+            is Resume -> {
+                val attached = commit.reason == ResumeReason.Recovery ||
+                    (commit.reason == null && (row.commitIndex in switchGroups || row.commitIndex in compactionGroups))
+                if (!attached) reset()
+            }
+            is AgentCommit.CompletedTool -> if (row.commitIndex !in switchGroups) reset()
+            is LlmRequestMeta.Usage -> if (row.commitIndex !in switchGroups) reset()
+            is KodexAgentSettings, is Continuation, is StableGeminiModelSteps, is ArchivedLog,
+            is IndexEvent.NoSteer, is Snapshot.PendingTools, is Snapshot.AskUser -> Unit
+            is IndexEvent.Steer, is AssistantMessage, is CompactionPoint,
+            is Completed, is StableScriptRunExitedEvent, is Work.Event,
+            is StableReasoning, is UnknownWork, is LlmRequestMeta.Response -> reset()
         }
     }
     return SamplingEvidence(retries, pending)
 }
+
+internal suspend fun KodexAgentStorage.samplingEvidenceAt(
+    frontier: MainTrackFrontier,
+    head: Long,
+): SamplingEvidence =
+    // Dispatch observations do not advance the main track; modelWindowAt enforces the revert clock even at head 0.
+    modelWindowAt(TimelineHead(frontier.revertClock, head), samplingEvidenceTypes).samplingEvidence()

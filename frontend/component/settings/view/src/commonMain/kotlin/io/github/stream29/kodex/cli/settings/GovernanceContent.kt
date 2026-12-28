@@ -4,7 +4,36 @@ import androidx.compose.runtime.*
 import io.github.stream29.kodex.app.settings.contract.*
 import io.github.stream29.kodex.frontend.component.widgets.ui.*
 import io.github.stream29.kodex.identity.TenantRole
+import io.github.stream29.kodex.identity.UserId
+import io.github.stream29.kodex.rpc.models.TenantMemberInfo
+import io.github.stream29.kodex.rpc.models.normalizeDisplayName
 import kotlin.time.Clock
+
+internal const val UnavailableAccountLabel: String = "Deleted or unavailable account"
+internal const val UnavailableTenantLabel: String = "Unavailable tenant"
+private const val UnavailableAccountInlineLabel: String = "deleted or unavailable account"
+
+private fun formatMemberLabel(
+    member: TenantMemberInfo,
+    unavailableLabel: String = UnavailableAccountLabel,
+): String {
+    val display = member.displayName.trim()
+    val username = member.username.trim()
+    return when {
+        display.isNotEmpty() && username.isNotEmpty() -> "$display ($username)"
+        display.isNotEmpty() -> display
+        username.isNotEmpty() -> username
+        else -> unavailableLabel
+    }
+}
+
+private fun Map<UserId, TenantMemberInfo>.inviteAccountLabel(userId: UserId?): String =
+    userId?.let { this[it] }?.let { formatMemberLabel(it, UnavailableAccountInlineLabel) }
+        ?: UnavailableAccountInlineLabel
+
+private fun TenantRoster?.memberLabel(userId: UserId): String =
+    this?.members?.firstOrNull { it.userId == userId }?.let(::formatMemberLabel)
+        ?: UnavailableAccountLabel
 
 @Composable
 internal fun <T, D> GovernancePage<T, D>.mountedState(identity: SettingsIdentity): GovernanceState<T, D> =
@@ -59,8 +88,16 @@ internal fun GovernancePage<Unit, String>.ProfileIdentityContent(
     state: GovernanceState<Unit, String>, identity: SettingsIdentity, chrome: SettingsChrome,
 ) {
     GovernanceBody(state) {
-        chrome.IdentityHero(SettingsScope.User, identity.displayName.ifBlank { identity.userId.value }, identity.userId.value,
-            "${identity.tenantName} (${identity.role})") {
+        val details = buildList {
+            identity.username.takeIf(String::isNotBlank)?.let { add("Username: $it") }
+            identity.email?.takeIf(String::isNotBlank)?.let { add("Email: $it") }
+        }
+        chrome.IdentityHero(
+            SettingsScope.User,
+            identity.displayName.ifBlank { identity.username.ifBlank { UnavailableAccountLabel } },
+            details,
+            "${identity.tenantName.ifBlank { UnavailableTenantLabel }} (${identity.role})",
+        ) {
             UiAction("Edit name", { begin(state.token, identity.displayName) }, state.data != null && !state.busy)
         }
     }
@@ -69,11 +106,13 @@ internal fun GovernancePage<Unit, String>.ProfileIdentityContent(
 @Composable
 internal fun GovernancePage<Unit, String>.ProfileDialog(root: SettingsRootRenderer, state: GovernanceState<Unit, String>) {
     val draft = state.draft ?: return
+    val valid = normalizeDisplayName(draft) != null
     EditorModal(root, state, "Edit name") {
-        root.fields.preferences.TextField(state.token, "Display name", draft, true, !state.busy, { submit(state.token) }) { name ->
-            edit(state.token) { name }
-        }
-        EditorActions(state)
+        root.fields.preferences.TextField(
+            state.token, "Display name", draft, true, !state.busy, { if (valid) submit(state.token) },
+        ) { name -> edit(state.token) { name } }
+        if (!valid) UiText("Enter a non-empty display name without control characters.", UiTextRole.Error)
+        EditorActions(state, valid = valid)
     }
 }
 
@@ -88,8 +127,12 @@ internal fun TenantMembersContent(
         val owner = identity.role == TenantRole.Owner
         val roster = state.data
         val writable = manager && roster != null && !state.busy && state.draft == null
-        root.chrome.IdentityHero(SettingsScope.Tenant, identity.tenantName.ifBlank { identity.tenantId.value },
-            identity.tenantId.value, identity.role.name) {
+        root.chrome.IdentityHero(
+            SettingsScope.Tenant,
+            identity.tenantName.ifBlank { UnavailableTenantLabel },
+            emptyList(),
+            identity.role.name,
+        ) {
             if (manager) UiAction("Edit name", { page.begin(state.token, MemberEdit.Rename(identity.tenantName)) }, writable)
         }
         if (!manager) root.chrome.InfoStrip("Only tenant owners or admins can manage members.", true, null)
@@ -100,12 +143,16 @@ internal fun TenantMembersContent(
             }
         }
         if (roster == null) return@GovernanceBody
+        val membersById = remember(roster.members) { roster.members.associateBy { it.userId } }
         val manageableRoles = listOf(TenantRole.Admin, TenantRole.Member)
         roster.members.forEach { member ->
             key(member.userId) {
                 val self = member.userId == identity.userId
-                val name = member.displayName.ifBlank { member.userId.value }
-                renderer.Item(if (self) "$name (you)" else name, member.userId.value, true) {
+                val display = member.displayName.trim()
+                val username = member.username.trim()
+                val title = display.ifEmpty { username.ifEmpty { UnavailableAccountLabel } }
+                val supporting = username.takeIf { it.isNotEmpty() && display.isNotEmpty() }
+                renderer.Item(if (self) "$title (you)" else title, supporting, true) {
                     if (manager && !self && member.role != TenantRole.Owner) {
                         renderer.ActionMenu(
                             menuKey = "member:${member.userId}", label = member.role.name,
@@ -132,13 +179,13 @@ internal fun TenantMembersContent(
                 key(invite.inviteId) {
                     val expired = invite.expiresAt <= Clock.System.now()
                     val status = when {
-                        invite.acceptedAt != null -> "Accepted${invite.acceptedUserId?.let { " by $it" }.orEmpty()}"
+                        invite.acceptedAt != null -> "Accepted by ${membersById.inviteAccountLabel(invite.acceptedUserId)}"
                         expired -> "Expired"
                         else -> "Pending"
                     }
                     renderer.Item(
                         "${invite.role} invitation ($status)",
-                        "Created ${invite.createdAt}${invite.invitedBy?.let { " by $it" }.orEmpty()}\nExpires ${invite.expiresAt}", true,
+                        "Created ${invite.createdAt} by ${membersById.inviteAccountLabel(invite.invitedBy)}\nExpires ${invite.expiresAt}", true,
                     ) {
                         if (invite.acceptedAt == null && !expired) {
                             UiAction("Revoke", { page.begin(state.token, MemberEdit.Revoke(invite)) }, writable, role = UiActionRole.Destructive)
@@ -175,10 +222,12 @@ private fun GovernancePage<TenantRoster, MemberEdit>.MemberEditor(
     val token = state.token
     when (draft) {
         is MemberEdit.Rename -> {
+            val valid = draft.name.isNotBlank() && '\u0000' !in draft.name
             renderer.TextField(token, "Tenant name", draft.name, true, !state.busy, {
-                if (draft.name.isNotBlank()) submit(token)
+                if (valid) submit(token)
             }) { name -> edit(token) { MemberEdit.Rename(name) } }
-            EditorActions(state, valid = draft.name.isNotBlank())
+            if (!valid) UiText("Enter a non-empty tenant name without NUL characters.", UiTextRole.Error)
+            EditorActions(state, valid = valid)
         }
         is MemberEdit.Invite -> {
             renderer.Choice(
@@ -208,18 +257,18 @@ private fun GovernancePage<TenantRoster, MemberEdit>.MemberEditor(
             EditorActions(state, "Revoke", destructive = true)
         }
         is MemberEdit.Change -> {
-            val id = draft.member.userId
+            val target = state.data.memberLabel(draft.member.userId)
             if (draft.role == null) {
-                UiProse("Remove $id? This stops their active turns and permanently deletes their account and personal data.")
+                UiProse("Remove $target? This stops their active turns and permanently deletes their account and personal data.")
                 EditorActions(state, "Remove member", destructive = true)
             } else {
-                UiText("Change $id from ${draft.member.role} to ${draft.role}?")
+                UiText("Change $target from ${draft.member.role} to ${draft.role}?")
                 EditorActions(state, "Change role")
             }
         }
         is MemberEdit.TransferOwnership -> {
-            val id = draft.member.userId
-            UiProse("Transfer tenant ownership to $id? They will become the sole Owner and your role will change to Admin.")
+            val target = state.data.memberLabel(draft.member.userId)
+            UiProse("Transfer tenant ownership to $target? They will become the sole Owner and your role will change to Admin.")
             EditorActions(state, "Transfer ownership", destructive = true)
         }
     }

@@ -74,7 +74,7 @@ public fun Connection.findPendingAsks(requests: Collection<Pair<AgentId, AskId>>
     }
 }
 
-/** One statement pins the current parent relation, epoch and latest Ask snapshot together. */
+/** One statement pins the current parent relation, revert clock and latest Ask snapshot together. */
 internal fun Connection.isPendingSubagentAsk(parent: AgentId, event: StableSubagentAskEvent): Boolean =
     prepareStatement(
         """
@@ -95,12 +95,12 @@ internal fun Connection.isPendingSubagentAsk(parent: AgentId, event: StableSubag
 internal fun subagentAskWakeup(
     child: LockedAgentMetadata,
     askId: AskId,
-    epoch: RevertClock,
+    childRevertClock: RevertClock,
     timestamp: Instant,
 ): DirectWakeup? {
     val parent = child.parentAgentId ?: return null
-    val event = StableSubagentAskEvent(child.agentId, askId, epoch)
-    val source = "subagent-ask:${child.agentId}:${epoch.value}:$askId"
+    val event = StableSubagentAskEvent(child.agentId, askId, childRevertClock)
+    val source = "subagent-ask:${child.agentId}:${childRevertClock.value}:$askId"
     return DirectWakeup(
         agentId = parent,
         command = TurnControl.Steer(
@@ -116,9 +116,9 @@ internal fun subagentAskWakeup(
 internal fun JdbcTransaction.enqueueSubagentAskInTx(
     child: LockedAgentMetadata,
     askId: AskId,
-    epoch: RevertClock,
+    childRevertClock: RevertClock,
     timestamp: Instant,
 ) {
-    val wakeup = subagentAskWakeup(child, askId, epoch, timestamp) ?: return
+    val wakeup = subagentAskWakeup(child, askId, childRevertClock, timestamp) ?: return
     PostgresEventLedger(this).enqueueDirectWakeup(wakeup.agentId, wakeup.command, wakeup.createdAt)
 }

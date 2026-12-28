@@ -1,16 +1,33 @@
-# Initialize an empty PostgreSQL schema to v29, upgrade v28 -> v29 in one transaction, or verify v29.
-# Cross-protocol / schema upgrade workflow:
-#   1. Stop writes and scale kodex-api, kodex-worker, and kodex-admin to 0 replicas (and ensure no restart/recovery/relay runs).
-#   2. For schemas below v28, apply the applicable offline scripts through v27-to-v28.sql first (see each .md).
-#      For v28 -> v29, pin the target release image and run with the schema owner role in --pg-user.
-#      When the runtime writer differs from the owner, pass it via --pg-app-role (defaults to --pg-user).
-#      Alternatively use psql -f scripts/maintenance/v28-to-v29.sql (see its .md), then run this Job to verify.
-#      Reconcile previous Jobs before starting a new operation. Never replace a running migration.
-#   3. Wait for `kubectl -n kodex wait --for=condition=complete job/kodex-migrate --timeout=600s`.
+# Initialize an empty PostgreSQL schema to v32 or verify an existing v32 schema idempotently (verify-only).
+# Automatic upgrades are disabled for all existing older schemas (including v31, offline v30, and v29).
+# Schema upgrade workflow:
+#   1. Stop writes, drain in-flight tasks/outbox/env-terminal queues and API SMTP delivery slots, and scale
+#      kodex-api, kodex-worker, and kodex-admin to 0 replicas (ensure no restart/recovery/relay/drainer runs).
+#   2. For existing schemas (do not use this Job to upgrade non-empty older schemas):
+#      - At the stopped source point, take a consistent full backup (e.g. pg_dump -Fc) with an authorized
+#        backup role that can read all rows and bypass RLS. Under FORCE RLS (agents, agent_commits,
+#        schedules, acp_client_configs), a schema owner without BYPASSRLS/SUPERUSER is rejected by pg_dump.
+#        Never relax app privileges/RLS or filter backups (e.g. --enable-row-security). Verify restore into
+#        an isolated empty database (e.g. pg_restore --exit-on-error --single-transaction).
+#      - Upgrade offline sequentially by source version to v29 (through scripts/maintenance/v28-to-v29.sql;
+#        see each .md), then run scripts/maintenance/v29-to-v30.sql (offline intermediate checkpoint only;
+#        do not start services, run migrate, or open traffic at v30), scripts/maintenance/v30-to-v31.py
+#        (offline checkpoint only; do not start services, run v32 migrate, or open traffic at v31), and
+#        scripts/maintenance/v31-to-v32.sql (see scripts/maintenance/v31-to-v32.md) to reach v32.
+#   3. Pin the target v32 release image to initialize an empty schema or verify v32. Pass the schema owner
+#      role in --pg-user; when the runtime writer differs from the owner, pass it via --pg-app-role
+#      (defaults to --pg-user). Adjust the args below for split-role deployments. Never mount SMTP config
+#      or credentials on kodex-migrate. Reconcile previous Jobs before starting a new operation; never
+#      replace a running migration.
+#   4. Wait for `kubectl -n kodex wait --for=condition=complete job/kodex-migrate --timeout=600s`.
 #      Migrate timeouts satisfy lock_timeout (30s) < statement_budget (420s) < socketTimeout (480s) < Job (600s).
-#   4. Read schema_version independently. At v29 start only matching workloads (including kodex-admin
-#      when enabled). Check readiness, existing sessions and Agent SQL visibility. Restore previous
-#      workloads only if migration has ended and the database is still at v28.
+#   5. Read schema_version independently. At v32, start only matching v32 workloads (including kodex-admin
+#      when enabled; all kodex-api replicas with identical SMTP config/macKey/Redis namespace or all omitted
+#      for explicit Disabled mode; kodex-worker and kodex-admin without SMTP config) after checking readiness,
+#      existing sessions, Agent SQL visibility (model v4), and denial on email_challenges, email_send_limits,
+#      and users.email_verified_at. Before writes resume, roll back only by keeping all workloads stopped and
+#      restoring the verified consistent full backup from the original stopped source point together with
+#      matching previous workloads. After writes resume, do not downgrade schema_version; fix forward on v32.
 apiVersion: batch/v1
 kind: Job
 metadata:

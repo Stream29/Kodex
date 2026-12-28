@@ -30,7 +30,11 @@ import io.github.stream29.kodex.app.ui.compose.EditorDropdownMenu as DropdownMen
 import io.github.stream29.kodex.cli.app.*
 import io.github.stream29.kodex.frontend.component.historyindex.view.historyindex.*
 import io.github.stream29.kodex.rpc.models.TerminalLifecycle
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.launch
 
 @Composable
 internal fun rememberComposeSessionSidebarRenderer(
@@ -179,9 +183,9 @@ private class ComposeSessionSidebarRenderer(
         SidebarPopupRow(
             origin = origin,
             summary = preview.title,
-            rowDescription = "Terminal: ${preview.id.value}, Environment: ${preview.environmentName}",
+            rowDescription = "Script run: ${preview.id.value}, Environment: ${preview.environmentName}",
             rowStateDescription = preview.lifecycle.sidebarStatusLabel(),
-            menuActionDescription = "Open menu for terminal ${preview.id.value}",
+            menuActionDescription = "Open menu for script run ${preview.id.value}",
             onHoverChanged = onHoverChanged,
             onOpenMenu = onOpenMenu,
             onClick = onOpenOutput,
@@ -247,34 +251,93 @@ private class ComposeSessionSidebarRenderer(
         opening: SidebarShellMenuOpening, preview: SidebarTerminalPreview, onDismiss: () -> Unit,
         onKill: (() -> Unit)?, onViewOutput: (() -> Unit)?,
     ) {
-        val primary = onViewOutput ?: onKill ?: return
         val origin = opening.interaction as ComposeSidebarMenuPlacement
+        val scope = rememberCoroutineScope()
+        var copied by remember(opening, preview.exitedEventId) { mutableStateOf<Boolean?>(null) }
+        var copyJob by remember(opening, preview.exitedEventId) { mutableStateOf<Job?>(null) }
+        val copyExitedEvent: () -> Unit = {
+            copyJob?.cancel()
+            // Preserve browser user activation for navigator.clipboard.writeText.
+            copyJob = scope.launch(start = CoroutineStart.UNDISPATCHED) {
+                copied = copyBrowserText(preview.exitedEventId)
+                if (copied == true) {
+                    delay(2_000)
+                    copied = null
+                }
+            }
+        }
+        val primaryLabel: String
+        val primaryColors: ButtonColors
+        val primaryAction: () -> Unit
+        val primaryIsCopy: Boolean
+        when {
+            onViewOutput != null -> {
+                primaryLabel = "View output"
+                primaryColors = ButtonDefaults.textButtonColors()
+                primaryAction = onViewOutput
+                primaryIsCopy = false
+            }
+            onKill != null -> {
+                primaryLabel = "Kill script run"
+                primaryColors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error)
+                primaryAction = onKill
+                primaryIsCopy = false
+            }
+            else -> {
+                primaryLabel = "Copy exit event ID"
+                primaryColors = ButtonDefaults.textButtonColors()
+                primaryAction = copyExitedEvent
+                primaryIsCopy = true
+            }
+        }
         SidebarMenuPopup(
             opening = opening,
             origin = origin,
             restoration = restoration,
             isOriginValid = { origin.isPlaced },
             dismissWhenUnplaced = true,
-            actionLabel = if (onViewOutput != null) "View output" else "Kill terminal",
-            actionColors = if (onViewOutput != null) ButtonDefaults.textButtonColors()
-                else ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error),
+            actionLabel = primaryLabel,
+            actionColors = primaryColors,
             onDismiss = onDismiss,
-            onAction = primary,
-            afterAction = if (onViewOutput == null || onKill == null) null else {
-                {
+            onAction = primaryAction,
+            afterAction = {
+                if (!primaryIsCopy) {
+                    CompactTextButton(
+                        onClick = copyExitedEvent,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) { Text("Copy exit event ID", Modifier.weight(1f)) }
+                }
+                when (copied) {
+                    true -> Text(
+                        "Copied.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    false -> Text(
+                        "Clipboard unavailable. Select and copy the address above.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    null -> Unit
+                }
+                if (onViewOutput != null && onKill != null) {
                     CompactTextButton(
                         onClick = onKill,
                         modifier = Modifier.fillMaxWidth(),
                         colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error),
-                    ) { Text("Kill terminal", Modifier.weight(1f)) }
+                    ) { Text("Kill script run", Modifier.weight(1f)) }
                 }
             },
         ) {
-            Text(preview.title, style = MaterialTheme.typography.titleSmall)
-            preview.metadataLines.forEach { line ->
-                Text(line, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            KodexSelectionContainer {
+                Column {
+                    Text(preview.title, style = MaterialTheme.typography.titleSmall)
+                    preview.metadataLines.forEach { line ->
+                        Text(line, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    Text(preview.command, style = MaterialTheme.typography.bodySmall, fontFamily = browserMonospaceFontFamily())
+                }
             }
-            Text(preview.command, style = MaterialTheme.typography.bodySmall, fontFamily = browserMonospaceFontFamily())
         }
     }
 

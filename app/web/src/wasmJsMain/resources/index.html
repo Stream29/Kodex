@@ -59,8 +59,8 @@
             <p id="device-note" hidden>Sign in first, then review the device authorization request.</p>
             <p id="auth-message" role="status"></p>
             <form id="password-login" method="post" hidden>
-                <label>User ID
-                    <input name="user_id" type="text" autocomplete="username webauthn" maxlength="128" autocapitalize="none" spellcheck="false" autofocus required>
+                <label>Username or email
+                    <input name="login" type="text" autocomplete="username webauthn" maxlength="254" autocapitalize="none" spellcheck="false" autofocus required>
                 </label>
                 <label>Password
                     <input name="password" type="password" autocomplete="current-password" required>
@@ -69,14 +69,33 @@
                 <button id="passkey-login" type="button" hidden>Sign in with a passkey</button>
             </form>
             <form id="invite-registration" method="post" hidden>
-                <label>User ID
-                    <input name="user_id" type="text" autocomplete="username" maxlength="128" pattern="\S+" autocapitalize="none" spellcheck="false" required>
+                <p id="invite-preview-meta" class="field-hint" hidden></p>
+                <label>Username
+                    <input name="username" type="text" autocomplete="username" maxlength="64" autocapitalize="none" spellcheck="false" aria-describedby="invite-username-hint" required>
+                    <small id="invite-username-hint">1–64 ASCII characters (a–z, 0–9, ., _, -), starting with a letter or digit; not a UUID. Outer spaces are trimmed.</small>
                 </label>
-                <label>Display name (optional)
-                    <input name="display_name" type="text" autocomplete="nickname">
+                <label><span id="invite-email-label-text">Email (optional)</span>
+                    <input name="email" type="text" inputmode="email" autocomplete="email" maxlength="254" autocapitalize="none" spellcheck="false" aria-describedby="invite-email-hint">
+                    <small id="invite-email-hint">Optional, up to 254 characters. Outer spaces are trimmed. Verification code is required if provided.</small>
+                </label>
+                <div id="invite-email-verification" hidden>
+                    <div class="inline-action-row">
+                        <button id="invite-send-code" type="button">Send verification code</button>
+                        <span id="invite-code-countdown" class="field-hint" hidden></span>
+                    </div>
+                    <p id="invite-code-status" class="field-hint" role="status" hidden></p>
+                    <label id="invite-email-code-label" hidden>Verification code
+                        <input name="email_code" type="text" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{8}" maxlength="8" autocapitalize="none" spellcheck="false" aria-describedby="invite-email-code-hint">
+                        <small id="invite-email-code-hint">Enter the 8-digit code sent to this email address (including leading zeros).</small>
+                    </label>
+                </div>
+                <label>Display name
+                    <input name="display_name" type="text" autocomplete="nickname" aria-describedby="invite-display-name-hint" required>
+                    <small id="invite-display-name-hint">Required. Outer whitespace is trimmed; control characters are not allowed.</small>
                 </label>
                 <label>New password
-                    <input name="password" type="password" autocomplete="new-password" minlength="12" maxlength="1024" required>
+                    <input name="password" type="password" autocomplete="new-password" minlength="12" maxlength="1024" aria-describedby="invite-password-hint" required>
+                    <small id="invite-password-hint">12–1024 characters; not trimmed and not blank.</small>
                 </label>
                 <button type="submit">Create account and join</button>
             </form>
@@ -176,22 +195,68 @@
 
             showLoading();
 
+            function postSwMessageWithReply(controller, message, timeoutMs) {
+                if (!controller || typeof controller.postMessage !== "function") return Promise.resolve();
+                if (typeof globalThis.MessageChannel !== "function") {
+                    try {
+                        controller.postMessage(message);
+                    } catch {
+                        // Best-effort notification only; never block recovery UI.
+                    }
+                    return Promise.resolve();
+                }
+                return new Promise((resolve) => {
+                    let settled = false;
+                    let channel;
+                    const finish = () => {
+                        if (settled) return;
+                        settled = true;
+                        clearTimeout(timer);
+                        try { channel?.port1.close(); } catch {}
+                        resolve();
+                    };
+                    const timer = setTimeout(finish, timeoutMs);
+                    try {
+                        channel = new MessageChannel();
+                        channel.port1.onmessage = finish;
+                        channel.port1.onmessageerror = finish;
+                        controller.postMessage(message, [channel.port2]);
+                    } catch {
+                        finish();
+                    }
+                });
+            }
+
+            function readEmbeddedRelease() {
+                try {
+                    const raw = document.getElementById("kodex-shell-manifest")?.textContent?.trim();
+                    if (!raw || raw === "{}") return null;
+                    const release = JSON.parse(raw)?.release;
+                    return typeof release === "string" && /^[0-9a-f]{64}$/.test(release) ? release : null;
+                } catch {
+                    return null;
+                }
+            }
+
             function notifySwRevalidate(reason, badAssetUrl) {
                 try {
                     const controller = navigator.serviceWorker?.controller;
-                    if (!controller) return;
-                    if (badAssetUrl) {
-                        controller.postMessage({
+                    if (!controller) return Promise.resolve();
+                    const currentRelease = readEmbeddedRelease();
+                    const invalidate = badAssetUrl
+                        ? postSwMessageWithReply(controller, {
                             type: "invalidate-asset",
                             url: badAssetUrl,
-                        });
-                    }
-                    controller.postMessage({
+                        }, 400)
+                        : Promise.resolve();
+                    return invalidate.then(() => postSwMessageWithReply(controller, {
                         type: "revalidate-release",
                         reason,
-                    });
+                        currentRelease,
+                    }, 400));
                 } catch {
                     // Best-effort notification only; never block recovery UI.
+                    return Promise.resolve();
                 }
             }
 
@@ -210,8 +275,14 @@
                     return false;
                 }
                 recoveryAttempted = true;
-                notifySwRevalidate(reason || "boot-recovery", badAssetUrl);
-                location.replace(recoveryUrl.href);
+                const navigate = () => {
+                    if (!appMounted) location.replace(recoveryUrl.href);
+                };
+                if (!navigator.serviceWorker?.controller) {
+                    navigate();
+                    return true;
+                }
+                void notifySwRevalidate(reason || "boot-recovery", badAssetUrl).finally(navigate);
                 return true;
             }
 

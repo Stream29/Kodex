@@ -3,8 +3,8 @@ package io.github.stream29.kodex.app.backend.persistence
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
-import io.github.stream29.kodex.backend.http.BusinessRejected
 import io.github.stream29.kodex.backend.http.rejectBusiness
+import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.identity.ResourceOwner
 import io.github.stream29.kodex.identity.ResourceScope
 import io.github.stream29.kodex.identity.UserContext
@@ -352,11 +352,25 @@ public class PostgresMcpServerStore private constructor(
         configs.update { it.reconcile(candidates = it.failures - serverIds) }
     }
 
-    public suspend fun refresh(): Unit = refreshMutex.withLock {
+    private suspend fun refreshLocked() {
         val beforeRead = configs.value.failures
         val current = database.readMcpSnapshot()
         snapshot.value = current
         configs.update { it.reconcile(current, beforeRead = beforeRead) }
+    }
+
+    public suspend fun refresh(): Unit = refreshMutex.withLock {
+        refreshLocked()
+    }
+
+    public suspend fun refreshStdioForHandshake(id: EnvironmentId, owner: ResourceOwner): Unit = refreshMutex.withLock {
+        val current = snapshot.value
+        val stale = current.rows.values.any { row ->
+            val config = row.config
+            config is Stdio && config.enabled && config.environmentId == id.value &&
+                (row.serverId in current.mcpServers) != row.ref.owner.isDownwardClosedReference(owner)
+        }
+        if (stale) refreshLocked()
     }
 
     public suspend fun observe() {
@@ -494,13 +508,28 @@ public class PostgresMcpServerStore private constructor(
         caller: UserContext,
         serverName: String,
         targetScope: ResourceScope,
+    ): ResourceOwner = transferScope(caller, column = "name", value = serverName, targetScope = targetScope)
+
+    public suspend fun transferScopeById(
+        caller: UserContext,
+        serverId: String,
+        targetScope: ResourceScope,
+    ): ResourceOwner = transferScope(caller, column = "server_id", value = serverId, targetScope = targetScope)
+
+    private suspend fun transferScope(
+        caller: UserContext,
+        column: String,
+        value: String,
+        targetScope: ResourceScope,
     ): ResourceOwner {
+        val sql = when (column) {
+            "name" -> "SELECT * FROM cloud_mcp_servers WHERE tenant_id=? AND name=? FOR UPDATE"
+            "server_id" -> "SELECT * FROM cloud_mcp_servers WHERE tenant_id=? AND server_id=? FOR UPDATE"
+            else -> error("Unsupported MCP transfer lookup column.")
+        }
         val (owner, changed) = database.suspendTransaction {
             requireScopeTransfer(caller)
-            val old = statement(
-                "SELECT * FROM cloud_mcp_servers WHERE tenant_id=? AND name=? FOR UPDATE",
-                caller.tenantId.value, serverName,
-            ) { stmt ->
+            val old = statement(sql, caller.tenantId.value, value) { stmt ->
                 stmt.executeQuery().use { rows ->
                     if (!rows.next()) rejectBusiness(BusinessErrorCode.MCP_SERVER_NOT_FOUND)
                     rows.mcpRow()
@@ -508,12 +537,7 @@ public class PostgresMcpServerStore private constructor(
             }
             val nextOwner = resolveAuthorizedScopeTransfer(caller, old.ref.owner, targetScope)
             if (nextOwner == old.ref.owner) return@suspendTransaction old.ref.owner to false
-            try {
-                persist(old, old.copy(ref = old.ref.copy(owner = nextOwner)))
-            } catch (conflict: BusinessRejected) {
-                if (conflict.code != BusinessErrorCode.INVALID_SETTINGS) throw conflict
-                rejectBusiness(BusinessErrorCode.RESOURCE_NAME_CONFLICT, "MCP server name is already in use.")
-            }
+            persist(old, old.copy(ref = old.ref.copy(owner = nextOwner)))
             nextOwner to true
         }
         if (changed) afterCommit(emptyList())
@@ -628,28 +652,44 @@ private fun JdbcTransaction.persist(old: McpRow?, new: McpRow?, loginCommit: Boo
         return null
     }
     val ref = new.ref
-    val config = Json.encodeToString<McpServerConfiguration>(new.http?.copy(oauth = null) ?: new.config)
-    val oauth = new.http?.oauth?.let { Json.encodeToString<McpOAuthConfiguration>(it) }
+    val ownerOnly = old != null && old.ref.owner != ref.owner && old.ref.name == ref.name && old.config == new.config
+    val payloadArgs: Array<String?> = if (ownerOnly) {
+        emptyArray()
+    } else {
+        arrayOf(
+            ref.name,
+            Json.encodeToString<McpServerConfiguration>(new.http?.copy(oauth = null) ?: new.config),
+            new.http?.oauth?.let { Json.encodeToString<McpOAuthConfiguration>(it) },
+        )
+    }
     try {
         if (old == null) {
             statement(
                 """INSERT INTO cloud_mcp_servers(owner_kind,tenant_id,user_id,server_id,name,config_json,oauth_state_json,created_at,updated_at)
                    VALUES (?,?,?,?,?,?::jsonb,?::jsonb,now(),now())""",
-                *ref.owner.oauthArgs, ref.serverId, ref.name, config, oauth,
+                *ref.owner.oauthArgs, ref.serverId, *payloadArgs,
             ) { check(it.executeUpdate() == 1) }
             return ref
         }
+        val payloadAssignments = if (ownerOnly) "" else "name=?, config_json=?::jsonb, oauth_state_json=?::jsonb, "
         val invalidation = if (old.invalidatesHttp(new, loginCommit)) 1L else 0L
         statement(
-            """UPDATE cloud_mcp_servers SET owner_kind=?, user_id=?, name=?, config_json=?::jsonb, oauth_state_json=?::jsonb,
-               updated_at=now(), generation=generation+1, http_epoch=http_epoch+?
+            """UPDATE cloud_mcp_servers SET owner_kind=?, user_id=?, ${payloadAssignments}updated_at=now(),
+               generation=generation+1, http_epoch=http_epoch+?
                WHERE $oauthOwnerSql AND server_id=? AND generation=?""",
-            ref.owner.dbKind, ref.owner.dbUserId, ref.name, config, oauth, invalidation,
+            ref.owner.dbKind, ref.owner.dbUserId, *payloadArgs, invalidation,
             *old.ref.owner.oauthArgs, old.serverId, old.ref.generation,
         ) { check(it.executeUpdate() == 1) }
         return ref.copy(generation = ref.generation + 1)
     } catch (failure: SQLException) {
-        if (failure.sqlState == "23505") rejectBusiness(BusinessErrorCode.INVALID_SETTINGS, "MCP server name is already in use.")
+        if (failure.sqlState == "23505") {
+            val code = if (old != null && old.ref.owner != ref.owner) {
+                BusinessErrorCode.RESOURCE_NAME_CONFLICT
+            } else {
+                BusinessErrorCode.INVALID_SETTINGS
+            }
+            rejectBusiness(code, "MCP server name is already in use.")
+        }
         throw failure
     }
 }

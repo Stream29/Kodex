@@ -9,14 +9,17 @@ import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputQuestion
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserAnswer
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.FixedLegacyResponses
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Recorded
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent
+import io.github.stream29.kodex.agentturn.contract.PromptCacheKeyChange
 import io.github.stream29.kodex.agentturn.contract.StopResult
 import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
 import io.github.stream29.kodex.backend.http.BusinessJson
@@ -31,6 +34,10 @@ import io.github.stream29.kodex.mcp.contract.McpManagedServerState
 import io.github.stream29.kodex.mcp.contract.McpSecretDraft
 import io.github.stream29.kodex.mcp.contract.McpServerDraft
 import io.github.stream29.kodex.mcp.contract.McpTransportKind
+import io.github.stream29.kodex.openai.OpenAiModelId
+import io.github.stream29.kodex.openai.ReasoningEffort
+import io.github.stream29.kodex.openai.ResponseInclude
+import io.github.stream29.kodex.openai.ServiceTier
 import io.github.stream29.kodex.rpc.contract.http.BusinessRequests
 import io.github.stream29.kodex.rpc.contract.http.ResourceRef
 import io.github.stream29.kodex.rpc.contract.http.StatelessAgentRoutes
@@ -59,24 +66,236 @@ class FrontendHttpModelGoldenTest {
         val codec = AuthSession.serializer()
         val public = """{"authenticated":false,"business_protocol":"v","passkey_available":true}"""
         assertJsonEquals(public, BusinessJson.encode(codec, AuthSession(false, "v", passkeyAvailable = true)))
+        val userId = "00000000-0000-0000-0000-000000000001"
+        val tenantId = "00000000-0000-0000-0000-000000000002"
         val private = """{"authenticated":true,"business_protocol":"v","passkey_available":false,"backend_instance_id":"b",
-            "user_id":"u","display_name":"","tenant_id":"t","tenant_name":"Tenant","role":"member"}"""
-        val session = AuthSession(true, "v", backendInstanceId = "b", userId = UserId("u"), displayName = "",
-            tenantId = TenantId("t"), tenantName = "Tenant", role = TenantRole.Member)
+            "user_id":"$userId","username":"alice","display_name":"Alice","tenant_id":"$tenantId","tenant_name":"Tenant","role":"member"}"""
+        val session = AuthSession(true, "v", backendInstanceId = "b", userId = UserId(userId), username = "alice",
+            displayName = "Alice", tenantId = TenantId(tenantId), tenantName = "Tenant", role = TenantRole.Member)
         assertEquals(session, BusinessJson.decode(codec, private))
         assertJsonEquals(private, BusinessJson.encode(codec, session))
         val adminWire = private.replace(""""role":"member"""", """"role":"admin"""")
         val adminSession = session.copy(role = TenantRole.Admin)
         assertEquals(adminSession, BusinessJson.decode(codec, adminWire))
         assertJsonEquals(adminWire, BusinessJson.encode(codec, adminSession))
-        val transfer = TransferTenantOwnershipRequest(UserId("next-owner"))
-        val transferWire = """{"targetUserId":"next-owner"}"""
+        val transferUserId = "00000000-0000-0000-0000-000000000003"
+        val emailSession = session.copy(email = "alice@example.invalid")
+        val emailWire = private.replace(""""username":"alice",""", """"username":"alice","email":"alice@example.invalid",""")
+        assertEquals(emailSession, BusinessJson.decode(codec, emailWire))
+        assertJsonEquals(emailWire, BusinessJson.encode(codec, emailSession))
+        assertFalse("alice@example.invalid" in emailSession.toString())
+
+        val acceptanceCodec = InvitationAcceptance.serializer()
+        val rejected = InvitationAcceptance()
+        val rejectedWire = """{"session":null,"status":"Rejected"}"""
+        assertJsonEquals(rejectedWire, BusinessJson.encode(acceptanceCodec, rejected))
+        assertEquals(rejected, BusinessJson.decode(acceptanceCodec, rejectedWire))
+        assertTrue(""""status":"Rejected"""" in Json.encodeToString(acceptanceCodec, rejected))
+        val accepted = InvitationAcceptance(emailSession)
+        val acceptedWire = """{"session":$emailWire,"status":"Accepted"}"""
+        assertJsonEquals(acceptedWire, BusinessJson.encode(acceptanceCodec, accepted))
+        assertEquals(accepted, BusinessJson.decode(acceptanceCodec, acceptedWire))
+        assertFalse("alice@example.invalid" in accepted.toString())
+        val anonymous = AuthSession(false, "v", passkeyAvailable = true)
+        assertFailsWith<IllegalArgumentException> { InvitationAcceptance(anonymous) }
+        assertFailsWith<IllegalArgumentException> { InvitationAcceptance(null, "Accepted") }
+        assertFailsWith<IllegalArgumentException> { InvitationAcceptance(emailSession, "Rejected") }
+        for (badAcceptance in listOf(
+            """{"session":null,"status":"Accepted"}""",
+            """{"session":null,"status":"Other"}""",
+            """{"session":$public,"status":"Rejected"}""",
+            """{"session":$public,"status":"Accepted"}""",
+            """{"session":$emailWire,"status":"Rejected"}""",
+            """{"session":$emailWire,"status":"Other"}""",
+        )) {
+            assertFailsWith<SerializationException>(badAcceptance) {
+                BusinessJson.decode(acceptanceCodec, badAcceptance)
+            }
+        }
+        val transfer = TransferTenantOwnershipRequest(UserId(transferUserId))
+        val transferWire = """{"targetUserId":"$transferUserId"}"""
         assertEquals(transfer, BusinessJson.decode(TransferTenantOwnershipRequest.serializer(), transferWire))
         assertJsonEquals(transferWire, BusinessJson.encode(TransferTenantOwnershipRequest.serializer(), transfer))
         assertFailsWith<SerializationException> { BusinessJson.decode(codec, private.replace("true", "false")) }
         assertFailsWith<SerializationException> { BusinessJson.decode(codec, public.replace("false", "true")) }
-        assertJsonEquals("""{"user_id":"u","password":"sample"}""",
-            BusinessJson.encode(PasswordLoginRequest.serializer(), PasswordLoginRequest(UserId("u"), "sample")))
+        for (field in listOf(
+            """"token_label":"lbl"""",
+            """"backend_instance_id":"b"""",
+            """"user_id":"$userId"""",
+            """"username":"alice"""",
+            """"email":"alice@example.invalid"""",
+            """"display_name":"Alice"""",
+            """"tenant_id":"$tenantId"""",
+            """"tenant_name":"Tenant"""",
+            """"role":"member"""",
+        )) {
+            assertFailsWith<SerializationException>(field) {
+                BusinessJson.decode(codec, public.dropLast(1) + ",$field}")
+            }
+        }
+        for (invalidAuth in listOf(
+            private.replace(""""username":"alice"""", """"username":"$userId""""),
+            private.replace(""""username":"alice"""", """"username":"Alice""""),
+            emailWire.replace(""""email":"alice@example.invalid"""", """"email":"not-an-email""""),
+            private.replace(""""display_name":"Alice"""", """"display_name":"  """"),
+            private.replace(""""display_name":"Alice"""", """"display_name":"A\u0000B""""),
+        )) {
+            assertFailsWith<SerializationException>(invalidAuth) {
+                BusinessJson.decode(codec, invalidAuth)
+            }
+        }
+        val passwordLogin = PasswordLoginRequest("alice", "sample")
+        assertJsonEquals("""{"login":"alice","password":"sample"}""",
+            BusinessJson.encode(PasswordLoginRequest.serializer(), passwordLogin))
+        assertFalse("sample" in passwordLogin.toString())
+        val cliLogin = CliPasswordLoginRequest("alice@example.invalid", "sample", "frontend", "Laptop", scope = ResourceScope.User)
+        val cliLoginWire = """{"login":"alice@example.invalid","password":"sample","role":"frontend","label":"Laptop","environment_id":null,"scope":"user"}"""
+        assertJsonEquals(cliLoginWire, BusinessJson.encode(CliPasswordLoginRequest.serializer(), cliLogin))
+        val decodedCliLogin = BusinessJson.decode(CliPasswordLoginRequest.serializer(), cliLoginWire)
+        assertEquals("alice@example.invalid", decodedCliLogin.login)
+        assertEquals("sample", decodedCliLogin.password)
+        assertEquals("frontend", decodedCliLogin.role)
+        assertEquals("Laptop", decodedCliLogin.label)
+        assertEquals(null, decodedCliLogin.environmentId)
+        assertEquals(ResourceScope.User, decodedCliLogin.scope)
+        assertFalse("sample" in cliLogin.toString())
+        assertFailsWith<SerializationException> {
+            BusinessJson.decode(CliPasswordLoginRequest.serializer(), cliLoginWire.replace(""""login":""", """"user_id":"""))
+        }
+
+        val timestamp = Instant.parse("2026-12-27T00:00:00Z")
+        val memberInfo = TenantMemberInfo(UserId(userId), "alice", "Alice", TenantRole.Member, timestamp)
+        val memberWire = """{"userId":"$userId","username":"alice","displayName":"Alice","role":"member","createdAt":"2026-12-27T00:00:00Z"}"""
+        assertJsonEquals(memberWire, BusinessJson.encode(TenantMemberInfo.serializer(), memberInfo))
+        assertEquals(memberInfo, BusinessJson.decode(TenantMemberInfo.serializer(), memberWire))
+        assertFailsWith<SerializationException> {
+            BusinessJson.decode(TenantMemberInfo.serializer(), memberWire.dropLast(1) + ""","email":"alice@example.invalid"}""")
+        }
+
+        val pendingInvite = TenantInvitationInfo("inv-1", TenantId(tenantId), TenantRole.Admin, UserId(userId), timestamp, null, null, timestamp)
+        val pendingInviteWire = """{"inviteId":"inv-1","tenantId":"$tenantId","role":"admin","invitedBy":"$userId","expiresAt":"2026-12-27T00:00:00Z","acceptedAt":null,"acceptedUserId":null,"createdAt":"2026-12-27T00:00:00Z"}"""
+        assertJsonEquals(pendingInviteWire, BusinessJson.encode(TenantInvitationInfo.serializer(), pendingInvite))
+        assertEquals(pendingInvite, BusinessJson.decode(TenantInvitationInfo.serializer(), pendingInviteWire))
+        val deletedRefsInvite = pendingInvite.copy(invitedBy = null, acceptedAt = timestamp, acceptedUserId = null)
+        val deletedRefsWire = """{"inviteId":"inv-1","tenantId":"$tenantId","role":"admin","invitedBy":null,"expiresAt":"2026-12-27T00:00:00Z","acceptedAt":"2026-12-27T00:00:00Z","acceptedUserId":null,"createdAt":"2026-12-27T00:00:00Z"}"""
+        assertJsonEquals(deletedRefsWire, BusinessJson.encode(TenantInvitationInfo.serializer(), deletedRefsInvite))
+        assertEquals(deletedRefsInvite, BusinessJson.decode(TenantInvitationInfo.serializer(), deletedRefsWire))
+
+        val preview = TenantInvitationPreview("Tenant", TenantRole.Admin, timestamp)
+        val previewWire = """{"tenantName":"Tenant","role":"admin","expiresAt":"2026-12-27T00:00:00Z","emailVerificationEnabled":false}"""
+        assertJsonEquals(previewWire, BusinessJson.encode(TenantInvitationPreview.serializer(), preview))
+        assertEquals(preview, BusinessJson.decode(TenantInvitationPreview.serializer(), previewWire))
+        val previewEnabled = preview.copy(emailVerificationEnabled = true)
+        assertJsonEquals(
+            previewWire.replace(""""emailVerificationEnabled":false""", """"emailVerificationEnabled":true"""),
+            BusinessJson.encode(TenantInvitationPreview.serializer(), previewEnabled),
+        )
+        for (leaked in listOf("tenantId", "inviteId", "invitedBy", "acceptedUserId")) {
+            assertFailsWith<SerializationException>(leaked) {
+                BusinessJson.decode(TenantInvitationPreview.serializer(), previewWire.dropLast(1) + ",\"$leaked\":\"$tenantId\"}")
+            }
+        }
+
+        val lookup = LookupTenantInvitationRequest("invite-secret")
+        assertJsonEquals("""{"token":"invite-secret"}""", BusinessJson.encode(LookupTenantInvitationRequest.serializer(), lookup))
+        assertFalse("invite-secret" in lookup.toString())
+
+        val inviteCode = InviteEmailCodeRequest("invite-secret", "alice@example.invalid")
+        val inviteCodeWire = """{"token":"invite-secret","email":"alice@example.invalid"}"""
+        assertJsonEquals(inviteCodeWire, BusinessJson.encode(InviteEmailCodeRequest.serializer(), inviteCode))
+        val decodedInviteCode = BusinessJson.decode(InviteEmailCodeRequest.serializer(), inviteCodeWire)
+        assertEquals("invite-secret", decodedInviteCode.token)
+        assertEquals("alice@example.invalid", decodedInviteCode.email)
+        assertFalse("invite-secret" in inviteCode.toString())
+        assertFalse("alice@example.invalid" in inviteCode.toString())
+
+        val accept = AcceptTenantInvitationRequest("invite-secret", "alice", null, "Alice", "pw-secret")
+        val acceptWire = """{"token":"invite-secret","username":"alice","email":null,"displayName":"Alice","password":"pw-secret","emailCode":null}"""
+        assertJsonEquals(acceptWire, BusinessJson.encode(AcceptTenantInvitationRequest.serializer(), accept))
+        val decodedAccept = BusinessJson.decode(AcceptTenantInvitationRequest.serializer(), acceptWire)
+        assertEquals("invite-secret", decodedAccept.token)
+        assertEquals("alice", decodedAccept.username)
+        assertEquals(null, decodedAccept.email)
+        assertEquals("Alice", decodedAccept.displayName)
+        assertEquals("pw-secret", decodedAccept.password)
+        assertEquals(null, decodedAccept.emailCode)
+        assertFalse("invite-secret" in accept.toString())
+        assertFalse("pw-secret" in accept.toString())
+        val acceptWithEmailWire = acceptWire
+            .replace(""""email":null""", """"email":"alice@example.invalid"""")
+            .replace(""""emailCode":null""", """"emailCode":"01234567"""")
+        val decodedAcceptWithEmail = BusinessJson.decode(AcceptTenantInvitationRequest.serializer(), acceptWithEmailWire)
+        assertEquals("alice@example.invalid", decodedAcceptWithEmail.email)
+        assertEquals("01234567", decodedAcceptWithEmail.emailCode)
+        assertJsonEquals(acceptWithEmailWire, BusinessJson.encode(AcceptTenantInvitationRequest.serializer(), decodedAcceptWithEmail))
+        for (secret in listOf("invite-secret", "alice@example.invalid", "pw-secret", "01234567")) {
+            assertFalse(secret in decodedAcceptWithEmail.toString(), secret)
+        }
+        for (badAccept in listOf(
+            acceptWire.replace(""""email":null""", """"email":"alice@example.invalid""""),
+            acceptWire.replace(""""email":null""", """"email":"alice@example.invalid"""").replace(""""emailCode":null""", """"emailCode":"   """"),
+            acceptWire.replace(""""emailCode":null""", """"emailCode":"01234567""""),
+            acceptWire.replace(""""email":null""", """"email":"   """").replace(""""emailCode":null""", """"emailCode":"01234567""""),
+            acceptWire.dropLast(1) + ""","role":"owner"}""",
+            acceptWire.dropLast(1) + ""","userId":"$userId"}""",
+        )) {
+            assertFailsWith<SerializationException>(badAccept) {
+                BusinessJson.decode(AcceptTenantInvitationRequest.serializer(), badAccept)
+            }
+        }
+
+        val accountCode = AccountEmailCodeRequest("alice@example.invalid", "pw-secret")
+        val accountCodeWire = """{"email":"alice@example.invalid","password":"pw-secret"}"""
+        assertJsonEquals(accountCodeWire, BusinessJson.encode(AccountEmailCodeRequest.serializer(), accountCode))
+        val decodedAccountCode = BusinessJson.decode(AccountEmailCodeRequest.serializer(), accountCodeWire)
+        assertEquals("alice@example.invalid", decodedAccountCode.email)
+        assertEquals("pw-secret", decodedAccountCode.password)
+        assertFalse("alice@example.invalid" in accountCode.toString())
+        assertFalse("pw-secret" in accountCode.toString())
+
+        val confirmEmail = ConfirmEmailRequest("alice@example.invalid", "pw-secret", "01234567")
+        val confirmEmailWire = """{"email":"alice@example.invalid","password":"pw-secret","code":"01234567"}"""
+        assertJsonEquals(confirmEmailWire, BusinessJson.encode(ConfirmEmailRequest.serializer(), confirmEmail))
+        val decodedConfirm = BusinessJson.decode(ConfirmEmailRequest.serializer(), confirmEmailWire)
+        assertEquals("alice@example.invalid", decodedConfirm.email)
+        assertEquals("pw-secret", decodedConfirm.password)
+        assertEquals("01234567", decodedConfirm.code)
+        for (secret in listOf("alice@example.invalid", "pw-secret", "01234567")) {
+            assertFalse(secret in confirmEmail.toString(), secret)
+        }
+
+        val emailStatus = AccountEmailStatus("alice@example.invalid", timestamp, true)
+        val emailStatusWire = """{"email":"alice@example.invalid","verifiedAt":"2026-12-27T00:00:00Z","enabled":true}"""
+        assertJsonEquals(emailStatusWire, BusinessJson.encode(AccountEmailStatus.serializer(), emailStatus))
+        assertEquals(emailStatus, BusinessJson.decode(AccountEmailStatus.serializer(), emailStatusWire))
+        assertFalse("alice@example.invalid" in emailStatus.toString())
+        assertFailsWith<SerializationException> {
+            BusinessJson.decode(AccountEmailStatus.serializer(), emailStatusWire.replace(""""email":"alice@example.invalid"""", """"email":null"""))
+        }
+
+        val codeResultCodec = EmailCodeResult.serializer()
+        val codeRejected = EmailCodeResult()
+        val codeRejectedWire = """{"delivery":null,"cooldownSeconds":null,"expiresAt":null,"status":"Rejected"}"""
+        assertJsonEquals(codeRejectedWire, BusinessJson.encode(codeResultCodec, codeRejected))
+        assertEquals(codeRejected, BusinessJson.decode(codeResultCodec, codeRejectedWire))
+        assertTrue(""""status":"Rejected"""" in Json.encodeToString(codeResultCodec, codeRejected))
+        val codeIssued = EmailCodeResult(EmailDelivery.Submitted, 60, timestamp)
+        val codeIssuedWire = """{"delivery":"Submitted","cooldownSeconds":60,"expiresAt":"2026-12-27T00:00:00Z","status":"Submitted"}"""
+        assertJsonEquals(codeIssuedWire, BusinessJson.encode(codeResultCodec, codeIssued))
+        assertEquals(codeIssued, BusinessJson.decode(codeResultCodec, codeIssuedWire))
+        for (badCodeResult in listOf(
+            """{"delivery":null,"cooldownSeconds":60,"expiresAt":null,"status":"Rejected"}""",
+            """{"delivery":null,"cooldownSeconds":null,"expiresAt":"2026-12-27T00:00:00Z","status":"Rejected"}""",
+            """{"delivery":null,"cooldownSeconds":null,"expiresAt":null,"status":"Submitted"}""",
+            """{"delivery":"Submitted","cooldownSeconds":0,"expiresAt":"2026-12-27T00:00:00Z","status":"Submitted"}""",
+            """{"delivery":"Submitted","cooldownSeconds":60,"expiresAt":"2026-12-27T00:00:00Z","status":"Rejected"}""",
+        )) {
+            assertFailsWith<SerializationException>(badCodeResult) {
+                BusinessJson.decode(codeResultCodec, badCodeResult)
+            }
+        }
+        assertJsonEquals("\"Verified\"", BusinessJson.encode(EmailConfirmation.serializer(), EmailConfirmation.Verified))
+        assertJsonEquals("\"Rejected\"", BusinessJson.encode(EmailConfirmation.serializer(), EmailConfirmation.Rejected))
     }
 
     @Test
@@ -86,6 +305,8 @@ class FrontendHttpModelGoldenTest {
             ResourceRef.Provider("p-1") to """{"type":"provider","providerId":"p-1"}""",
             ResourceRef.Environment(EnvironmentId("env-1")) to """{"type":"environment","environmentId":"env-1"}""",
             ResourceRef.McpServer("mcp-1") to """{"type":"mcp_server","serverName":"mcp-1"}""",
+            ResourceRef.McpServer("x") to """{"type":"mcp_server","serverName":"x"}""",
+            ResourceRef.McpServerById("x") to """{"type":"mcp_server_by_id","serverId":"x"}""",
             ResourceRef.AcpClient("acp-1") to """{"type":"acp_client","clientId":"acp-1"}""",
         )
         for ((ref, refJson) in cases) {
@@ -96,19 +317,41 @@ class FrontendHttpModelGoldenTest {
                 assertEquals(request, BusinessJson.decode(codec, wire))
             }
         }
+        val selectedCodec = ResourceRef.Selected.serializer()
+        for ((ref, refJson) in cases.mapNotNull { (ref, json) -> (ref as? ResourceRef.Selected)?.to(json) }) {
+            assertJsonEquals(refJson, BusinessJson.encode(selectedCodec, ref))
+            assertEquals(ref, BusinessJson.decode(selectedCodec, refJson))
+        }
         assertFailsWith<SerializationException> {
-            BusinessJson.decode(codec, """{"resource":{"type":"unknown","id":"x"},"targetScope":"tenant"}""")
+            BusinessJson.decode(selectedCodec, """{"type":"mcp_server","serverName":"x"}""")
+        }
+        for (invalidResource in listOf(
+            """{"type":"unknown","id":"x"}""",
+            """{"type":"mcp_server"}""",
+            """{"type":"mcp_server","serverName":null}""",
+            """{"type":"mcp_server","serverId":"x"}""",
+            """{"type":"mcp_server","serverName":"x","serverId":"x"}""",
+            """{"type":"mcp_server_by_id"}""",
+            """{"type":"mcp_server_by_id","serverId":null}""",
+            """{"type":"mcp_server_by_id","serverName":"x"}""",
+            """{"type":"mcp_server_by_id","serverId":"x","serverName":"x"}""",
+        )) {
+            assertFailsWith<SerializationException>(invalidResource) {
+                BusinessJson.decode(codec, """{"resource":$invalidResource,"targetScope":"tenant"}""")
+            }
         }
         assertFailsWith<SerializationException> {
             BusinessJson.decode(codec, """{"resource":{"type":"provider","providerId":"p-1"},"targetScope":"platform"}""")
         }
+        val userId = "00000000-0000-0000-0000-000000000001"
+        val tenantId = "00000000-0000-0000-0000-000000000002"
         val ownerCodec = ResourceOwner.serializer()
-        val tenantOwner = ResourceOwner.Tenant(TenantId("w"))
-        assertEquals(tenantOwner, BusinessJson.decode(ownerCodec, """{"type":"tenant","tenantId":"w"}"""))
-        assertJsonEquals("""{"type":"tenant","tenantId":"w"}""", BusinessJson.encode(ownerCodec, tenantOwner))
-        val userOwner = ResourceOwner.User(UserId("u"), TenantId("w"))
-        assertEquals(userOwner, BusinessJson.decode(ownerCodec, """{"type":"user","userId":"u","tenantId":"w"}"""))
-        assertJsonEquals("""{"type":"user","userId":"u","tenantId":"w"}""", BusinessJson.encode(ownerCodec, userOwner))
+        val tenantOwner = ResourceOwner.Tenant(TenantId(tenantId))
+        assertEquals(tenantOwner, BusinessJson.decode(ownerCodec, """{"type":"tenant","tenantId":"$tenantId"}"""))
+        assertJsonEquals("""{"type":"tenant","tenantId":"$tenantId"}""", BusinessJson.encode(ownerCodec, tenantOwner))
+        val userOwner = ResourceOwner.User(UserId(userId), TenantId(tenantId))
+        assertEquals(userOwner, BusinessJson.decode(ownerCodec, """{"type":"user","userId":"$userId","tenantId":"$tenantId"}"""))
+        assertJsonEquals("""{"type":"user","userId":"$userId","tenantId":"$tenantId"}""", BusinessJson.encode(ownerCodec, userOwner))
     }
 
     @Test
@@ -258,21 +501,115 @@ class FrontendHttpModelGoldenTest {
     }
 
     @Test
-    fun executionReconfigurationAcceptsWorkspaceAndBatchAcpPatches() {
+    fun executionReconfigurationAcceptsFullTargetsAndRejectsLegacyPatches() {
         val serializer = TurnControlRequests.SwitchLlm.serializer()
-        val epoch = RevertClock(7)
+        val revertClock = RevertClock(7)
         for ((intent, intentWire) in listOf(
             ExecutionConfigurationIntent.Workspace(AgentCwd("env-remote", "/repo")) to
                 """{"type":"workspace","cwd":{"path":"/repo","environmentId":"env-remote"}}""",
-            ExecutionConfigurationIntent.RunnerPatch.AcpOptions(mapOf("mode" to "plan", "model" to null)) to
-                """{"type":"acp_options","overrides":{"mode":"plan","model":null}}""",
-            ExecutionConfigurationIntent.AutoCompactionTokenLimit(120_000L) to
-                """{"type":"auto_compaction_token_limit","limit":"120000"}""",
+            ExecutionConfigurationIntent.Target(
+                config = LlmConfig.Codex("p-codex", OpenAiModelId("gpt-5"), ReasoningEffort.High, ServiceTier.Fast),
+            ) to
+                """{"type":"target","cwd":null,"config":{"type":"codex","providerId":"p-codex","model":"gpt-5","effort":"high","tier":"priority"}}""",
+            ExecutionConfigurationIntent.Target(
+                cwd = AgentCwd("env-remote", "/repo"),
+                config = LlmConfig.Codex("p-codex", OpenAiModelId("gpt-5"), ReasoningEffort.Medium, tier = null),
+            ) to
+                """{"type":"target","cwd":{"path":"/repo","environmentId":"env-remote"},"config":{"type":"codex","providerId":"p-codex","model":"gpt-5","effort":"medium","tier":null}}""",
+            ExecutionConfigurationIntent.Target(
+                config = LlmConfig.DeepSeek("p-ds", OpenAiModelId("deepseek-chat"), ReasoningEffort.Max),
+            ) to
+                """{"type":"target","cwd":null,"config":{"type":"deepseek","providerId":"p-ds","model":"deepseek-chat","effort":"max"}}""",
+            ExecutionConfigurationIntent.Target(
+                config = LlmConfig.Gemini("p-gem", OpenAiModelId("gemini-2.5-pro"), thinkingLevel = null),
+            ) to
+                """{"type":"target","cwd":null,"config":{"type":"gemini_interactions","providerId":"p-gem","model":"gemini-2.5-pro","thinkingLevel":null}}""",
+            ExecutionConfigurationIntent.Target(
+                config = LlmConfig.Gemini("p-gem", OpenAiModelId("gemini-2.5-pro"), thinkingLevel = ReasoningEffort.Low),
+            ) to
+                """{"type":"target","cwd":null,"config":{"type":"gemini_interactions","providerId":"p-gem","model":"gemini-2.5-pro","thinkingLevel":"low"}}""",
+            ExecutionConfigurationIntent.Target(
+                config = LlmConfig.Acp("acp-1", mapOf("mode" to "plan")),
+            ) to
+                """{"type":"target","cwd":null,"config":{"type":"acp","clientConfigId":"acp-1","overrides":{"mode":"plan"}}}""",
+            ExecutionConfigurationIntent.ResponsesPreferences(
+                include = setOf(ResponseInclude.ReasoningEncryptedContent),
+                promptCacheKey = PromptCacheKeyChange.Clear,
+            ) to
+                """{"type":"responses_preferences","reasoningSummary":null,"reasoningContext":null,"toolChoice":null,"parallelToolCalls":null,"include":["reasoning.encrypted_content"],"text":null,"promptCacheKey":{"type":"clear"}}""",
         )) {
-            val request = TurnControlRequests.SwitchLlm("configure", epoch, intent, resume = false)
-            val wire = """{"commandId":"configure","targetEpoch":"7","intent":$intentWire,"resume":false}"""
+            val request = TurnControlRequests.SwitchLlm("configure", revertClock, intent, resume = false)
+            val wire = """{"commandId":"configure","targetRevertClock":"7","intent":$intentWire,"resume":false}"""
             assertJsonEquals(wire, BusinessJson.encode(serializer, request))
             assertEquals(request, BusinessJson.decode(serializer, wire))
+        }
+        for (invalidIntent in listOf(
+            """{"type":"acp_options","overrides":{"mode":"plan","model":null}}""",
+            """{"type":"auto_compaction_token_limit","limit":"120000"}""",
+            """{"type":"auto_compaction_token_limit","limit":120000}""",
+            """{"type":"auto_compaction_token_limit","limit":null}""",
+            """{"type":"patch_responses","providerId":"p-codex","model":"gpt-5"}""",
+            """{"type":"patch_gemini","model":"gemini-2.5-pro"}""",
+            """{"type":"target","cwd":null,"config":{"type":"responses","providerId":"p-codex","model":"gpt-5","effort":"high"}}""",
+            """{"type":"target","cwd":null,"config":{"type":"codex","providerId":"p-codex","model":"gpt-5","effort":"high","tier":"default"}}""",
+            """{"type":"target","cwd":null,"config":{"type":"codex","providerId":"p-codex","model":"gpt-5","effort":"ultra"}}""",
+            """{"type":"target","cwd":null,"config":{"type":"deepseek","providerId":"p-ds","model":"deepseek-chat","effort":"max","tier":null}}""",
+            """{"type":"target","cwd":null,"config":{"type":"acp","clientConfigId":"acp-1","overrides":{"mode":null}}}""",
+            """{"type":"target","cwd":null,"config":{"type":"current","value":{"type":"codex","providerId":"p-codex","model":"gpt-5","effort":"high"}}}""",
+        )) {
+            val wire = """{"commandId":"configure","targetRevertClock":"7","intent":$invalidIntent,"resume":false}"""
+            assertFailsWith<SerializationException>(invalidIntent) {
+                BusinessJson.decode(serializer, wire)
+            }
+        }
+    }
+
+    @Test
+    fun sessionSpawnRequestRoundTripsFullConfigsAndRejectsLegacyInputs() {
+        val serializer = SessionSpawnRequest.serializer()
+        val cases = listOf(
+            SessionSpawnRequest() to """{"cwd":null,"providerConfig":null,"source":null,"name":null}""",
+            SessionSpawnRequest(
+                cwd = AgentCwd("env-1", "/repo"),
+                providerConfig = LlmConfig.Codex("p-codex", OpenAiModelId("gpt-5"), ReasoningEffort.Medium, tier = null),
+                name = "Session",
+            ) to
+                """{"cwd":{"environmentId":"env-1","path":"/repo"},"providerConfig":{"type":"codex","providerId":"p-codex","model":"gpt-5","effort":"medium","tier":null},"source":null,"name":"Session"}""",
+            SessionSpawnRequest(
+                providerConfig = LlmConfig.Codex("p-codex", OpenAiModelId("gpt-5"), ReasoningEffort.High, ServiceTier.Fast),
+            ) to
+                """{"cwd":null,"providerConfig":{"type":"codex","providerId":"p-codex","model":"gpt-5","effort":"high","tier":"priority"},"source":null,"name":null}""",
+            SessionSpawnRequest(
+                providerConfig = LlmConfig.DeepSeek("p-ds", OpenAiModelId("deepseek-chat"), ReasoningEffort.High),
+            ) to
+                """{"cwd":null,"providerConfig":{"type":"deepseek","providerId":"p-ds","model":"deepseek-chat","effort":"high"},"source":null,"name":null}""",
+            SessionSpawnRequest(
+                providerConfig = LlmConfig.Gemini("p-gem", OpenAiModelId("gemini-2.5-pro"), thinkingLevel = null),
+            ) to
+                """{"cwd":null,"providerConfig":{"type":"gemini_interactions","providerId":"p-gem","model":"gemini-2.5-pro","thinkingLevel":null},"source":null,"name":null}""",
+            SessionSpawnRequest(
+                providerConfig = LlmConfig.Acp("acp-1", mapOf("mode" to "plan")),
+            ) to
+                """{"cwd":null,"providerConfig":{"type":"acp","clientConfigId":"acp-1","overrides":{"mode":"plan"}},"source":null,"name":null}""",
+        )
+        for ((request, wire) in cases) {
+            assertJsonEquals(wire, BusinessJson.encode(serializer, request))
+            assertEquals(request, BusinessJson.decode(serializer, wire))
+        }
+        for (invalidConfig in listOf(
+            """{"type":"responses","providerId":"p-codex","model":"gpt-5"}""",
+            """{"type":"codex","providerId":"p-codex","model":"gpt-5","effort":"high","tier":"default"}""",
+            """{"type":"deepseek","providerId":"p-ds","model":"deepseek-chat","effort":"high","tier":"priority"}""",
+            """{"type":"current","value":{"type":"codex","providerId":"p-codex","model":"gpt-5","effort":"high"}}""",
+            """{"type":"legacy","value":{"providerId":"p-codex","model":"gpt-5"}}""",
+            """{"type":"acp","clientConfigId":"acp-1"}""",
+        )) {
+            assertFailsWith<SerializationException>(invalidConfig) {
+                BusinessJson.decode(
+                    serializer,
+                    """{"cwd":null,"providerConfig":$invalidConfig,"source":null,"name":null}""",
+                )
+            }
         }
     }
 
@@ -381,7 +718,7 @@ class FrontendHttpModelGoldenTest {
             rootAgentId = AgentId(7),
             name = "Worker",
             cwd = AgentCwd("env-1", "/repo"),
-            providerConfig = AgentProviderConfig.Acp("acp-1"),
+            providerConfig = Recorded.Current(LlmConfig.Acp("acp-1", emptyMap())),
             state = AgentStateValue.Completed.Failure("failed", false),
             updatedAt = archivedAt,
             online = true,
@@ -393,6 +730,31 @@ class FrontendHttpModelGoldenTest {
         val summaryWire = BusinessJson.encode(summarySer, summary)
         assertEquals(summary, BusinessJson.decode(summarySer, summaryWire))
         val summaryNode = Json.parseToJsonElement(summaryWire).jsonObject
+        assertJsonEquals(
+            """{"type":"current","value":{"type":"acp","clientConfigId":"acp-1","overrides":{}}}""",
+            summaryNode.getValue("providerConfig").toString(),
+        )
+        for (recorded in listOf<Recorded<LlmConfig, FixedLegacyResponses>>(
+            Recorded.Current(LlmConfig.Codex("p-codex", OpenAiModelId("gpt-5"), ReasoningEffort.High, ServiceTier.Fast)),
+            Recorded.Current(LlmConfig.DeepSeek("p-ds", OpenAiModelId("deepseek-chat"), ReasoningEffort.Low)),
+            Recorded.Current(LlmConfig.Gemini("p-gem", OpenAiModelId("gemini-2.5-pro"), thinkingLevel = null)),
+            Recorded.Legacy(FixedLegacyResponses("old-p", OpenAiModelId("old-m"), ReasoningEffort.Medium, tier = null)),
+        )) {
+            val variant = summary.copy(providerConfig = recorded)
+            assertEquals(variant, BusinessJson.decode(summarySer, BusinessJson.encode(summarySer, variant)))
+        }
+        for (invalidProviderConfig in listOf(
+            """{"type":"responses","providerId":"old-p","model":"old-m"}""",
+            """{"type":"codex","providerId":"p-codex","model":"gpt-5","effort":"high"}""",
+            """{"type":"current","value":{"type":"codex","providerId":"p-codex","model":"gpt-5","effort":"high","tier":"default"}}""",
+        )) {
+            assertFailsWith<SerializationException>(invalidProviderConfig) {
+                BusinessJson.decode(
+                    summarySer,
+                    JsonObject(summaryNode + ("providerConfig" to Json.parseToJsonElement(invalidProviderConfig))).toString(),
+                )
+            }
+        }
         assertFailsWith<SerializationException> {
             BusinessJson.decode(
                 summarySer,
@@ -444,7 +806,7 @@ class FrontendHttpModelGoldenTest {
             ),
             settings = KodexAgentSettings(
                 cwd = AgentCwd("env-1", "/repo"),
-                runner = AgentRunnerSettings.Acp(AgentProviderConfig.Acp("acp-1")),
+                runner = AgentRunnerSettings.Acp(Recorded.Current(LlmConfig.Acp("acp-1", emptyMap()))),
             ),
             settingsCommitIndex = 1L,
             previousSettingsCwd = null,
@@ -463,7 +825,39 @@ class FrontendHttpModelGoldenTest {
         assertFalse("ask" in root, "AgentCoreView must not carry legacy ask field: $wire")
         assertTrue("pendingAsk" in root, "AgentCoreView must explicitly emit pendingAsk: $wire")
         assertTrue("pending" in root.getValue("state").jsonObject)
+        val settingsNode = root.getValue("settings").jsonObject
+        assertFalse("autoCompactionTokenLimit" in settingsNode)
         assertEquals(core, BusinessJson.decode(serializer, wire))
+        for (legacyLimit in listOf(JsonPrimitive(50_000), JsonNull)) {
+            val legacySettings = JsonObject(settingsNode + ("autoCompactionTokenLimit" to legacyLimit))
+            assertEquals(core, BusinessJson.decode(serializer, JsonObject(root + ("settings" to legacySettings)).toString()))
+        }
+        val codexCore = core.copy(
+            settings = core.settings.copy(
+                runner = AgentRunnerSettings.Responses(
+                    Recorded.Current(LlmConfig.Codex("p-codex", OpenAiModelId("gpt-5"), ReasoningEffort.High, tier = null)),
+                ),
+            ),
+        )
+        val codexWire = BusinessJson.encode(serializer, codexCore)
+        val codexRoot = Json.parseToJsonElement(codexWire).jsonObject
+        val codexSettings = codexRoot.getValue("settings").jsonObject
+        val codexRunner = codexSettings.getValue("runner").jsonObject
+        val codexProvider = codexRunner.getValue("providerConfig").jsonObject
+        assertEquals(JsonPrimitive("codex"), codexProvider["family"])
+        assertFalse("autoCompactionTokenLimit" in codexSettings)
+        assertEquals(codexCore, BusinessJson.decode(serializer, codexWire))
+        for (invalidProvider in listOf(
+            """{"family":"unknown","providerId":"p-codex","model":"gpt-5","effort":"high"}""",
+            """{"family":"codex","providerId":"p-codex","model":"gpt-5","effort":"high","tier":"default"}""",
+            """{"family":"deepseek","providerId":"p-ds","model":"deepseek-chat","effort":"high","tier":"priority"}""",
+        )) {
+            val badRunner = JsonObject(codexRunner + ("providerConfig" to Json.parseToJsonElement(invalidProvider)))
+            val badSettings = JsonObject(codexSettings + ("runner" to badRunner))
+            assertFailsWith<SerializationException>(invalidProvider) {
+                BusinessJson.decode(serializer, JsonObject(codexRoot + ("settings" to badSettings)).toString())
+            }
+        }
         assertFailsWith<SerializationException> {
             BusinessJson.decode(serializer, JsonObject(root + ("pending" to JsonArray(emptyList()))).toString())
         }
@@ -530,56 +924,56 @@ class FrontendHttpModelGoldenTest {
     fun agentControlStopRequestEnforcesMutualExclusionAndRoundTrips() {
         val serializer = AgentControlStopRequest.serializer()
         val legacyIdle = AgentControlStopRequest()
-        val legacyWire = """{"expectedLeaseId":null,"epoch":null,"pendingSnapshotIndex":null}"""
+        val legacyWire = """{"expectedLeaseId":null,"revertClock":null,"pendingSnapshotIndex":null}"""
         assertJsonEquals(legacyWire, BusinessJson.encode(serializer, legacyIdle))
         assertEquals(legacyIdle, BusinessJson.decode(serializer, legacyWire))
         assertEquals(legacyIdle, BusinessJson.decode(serializer, "{}"))
         assertEquals(legacyIdle, BusinessJson.decode(serializer, """{"expectedLeaseId":null}"""))
 
         val live = AgentControlStopRequest(expectedLeaseId = TurnLeaseId("lease-1"))
-        val liveWire = """{"expectedLeaseId":"lease-1","epoch":null,"pendingSnapshotIndex":null}"""
+        val liveWire = """{"expectedLeaseId":"lease-1","revertClock":null,"pendingSnapshotIndex":null}"""
         assertJsonEquals(liveWire, BusinessJson.encode(serializer, live))
         assertEquals(live, BusinessJson.decode(serializer, liveWire))
         assertEquals(live, BusinessJson.decode(serializer, """{"expectedLeaseId":"lease-1"}"""))
 
         val parked = AgentControlStopRequest(
-            epoch = RevertClock(7L),
+            revertClock = RevertClock(7L),
             pendingSnapshotIndex = 9_007_199_254_740_993L,
         )
-        val parkedWire = """{"expectedLeaseId":null,"epoch":"7","pendingSnapshotIndex":"9007199254740993"}"""
+        val parkedWire = """{"expectedLeaseId":null,"revertClock":"7","pendingSnapshotIndex":"9007199254740993"}"""
         assertJsonEquals(parkedWire, BusinessJson.encode(serializer, parked))
         assertEquals(parked, BusinessJson.decode(serializer, parkedWire))
         assertEquals(
             parked,
-            BusinessJson.decode(serializer, """{"epoch":"7","pendingSnapshotIndex":"9007199254740993"}"""),
+            BusinessJson.decode(serializer, """{"revertClock":"7","pendingSnapshotIndex":"9007199254740993"}"""),
         )
 
         assertFailsWith<IllegalArgumentException> {
-            AgentControlStopRequest(epoch = RevertClock(1L), pendingSnapshotIndex = null)
+            AgentControlStopRequest(revertClock = RevertClock(1L), pendingSnapshotIndex = null)
         }
         assertFailsWith<IllegalArgumentException> {
-            AgentControlStopRequest(epoch = null, pendingSnapshotIndex = 4L)
+            AgentControlStopRequest(revertClock = null, pendingSnapshotIndex = 4L)
         }
         assertFailsWith<IllegalArgumentException> {
             AgentControlStopRequest(
                 expectedLeaseId = TurnLeaseId("lease-1"),
-                epoch = RevertClock(1L),
+                revertClock = RevertClock(1L),
                 pendingSnapshotIndex = 4L,
             )
         }
         assertFailsWith<IllegalArgumentException> {
-            AgentControlStopRequest(epoch = RevertClock(1L), pendingSnapshotIndex = 0L)
+            AgentControlStopRequest(revertClock = RevertClock(1L), pendingSnapshotIndex = 0L)
         }
         assertFailsWith<IllegalArgumentException> {
-            AgentControlStopRequest(epoch = RevertClock(1L), pendingSnapshotIndex = -3L)
+            AgentControlStopRequest(revertClock = RevertClock(1L), pendingSnapshotIndex = -3L)
         }
 
         for (invalidWire in listOf(
-            """{"epoch":"1"}""",
+            """{"revertClock":"1"}""",
             """{"pendingSnapshotIndex":"4"}""",
-            """{"expectedLeaseId":"lease-1","epoch":"1","pendingSnapshotIndex":"4"}""",
-            """{"epoch":"1","pendingSnapshotIndex":"0"}""",
-            """{"epoch":"1","pendingSnapshotIndex":"-3"}""",
+            """{"expectedLeaseId":"lease-1","revertClock":"1","pendingSnapshotIndex":"4"}""",
+            """{"revertClock":"1","pendingSnapshotIndex":"0"}""",
+            """{"revertClock":"1","pendingSnapshotIndex":"-3"}""",
         )) {
             assertFailsWith<SerializationException>(invalidWire) {
                 BusinessJson.decode(serializer, invalidWire)
@@ -601,6 +995,107 @@ class FrontendHttpModelGoldenTest {
             val expected = "\"$wire\""
             assertJsonEquals(expected, route.encodeValue(value))
             assertEquals(value, route.decodeValue(expected.encodeToByteArray()))
+        }
+    }
+
+    @Test
+    fun switchResultRoundTripsWireValuesAndRejectsInvalidShapes() {
+        val clock = RevertClock(9_007_199_254_740_993L)
+        val querySerializer = SwitchResultQuery.serializer()
+        val query = SwitchResultQuery("cmd-switch-1", clock)
+        val queryWire = """{"commandId":"cmd-switch-1","revertClock":"9007199254740993"}"""
+        assertJsonEquals(queryWire, BusinessJson.encode(querySerializer, query))
+        assertEquals(query, BusinessJson.decode(querySerializer, queryWire))
+        for (invalidQuery in listOf(
+            """{"commandId":"cmd-switch-1","revertClock":7}""",
+            """{"revertClock":"7"}""",
+            """{"commandId":"cmd-switch-1"}""",
+            """{"commandId":"cmd-switch-1","revertClock":"7","evidence":{}}""",
+        )) {
+            assertFailsWith<SerializationException>(invalidQuery) {
+                BusinessJson.decode(querySerializer, invalidQuery)
+            }
+        }
+
+        val statusSerializer = SwitchResultStatus.serializer()
+        val statusTags = mapOf(
+            SwitchResultStatus.Unknown to "Unknown",
+            SwitchResultStatus.Applied to "Applied",
+            SwitchResultStatus.Unchanged to "Unchanged",
+            SwitchResultStatus.Rejected to "Rejected",
+        )
+        assertEquals(SwitchResultStatus.entries.toSet(), statusTags.keys)
+        for ((value, wire) in statusTags) {
+            val expected = "\"$wire\""
+            assertJsonEquals(expected, BusinessJson.encode(statusSerializer, value))
+            assertEquals(value, BusinessJson.decode(statusSerializer, expected))
+        }
+
+        val route = StatelessAgentRoutes.switchResult
+        val unknown = SwitchResult("cmd-switch-1", clock, SwitchResultStatus.Unknown)
+        val unknownWire =
+            """{"commandId":"cmd-switch-1","revertClock":"9007199254740993","status":"Unknown","settingsIndex":null,"settings":null,"compacted":false,"blocked":false,"rejectionCode":null}"""
+        assertJsonEquals(unknownWire, route.encodeValue(unknown))
+        assertEquals(unknown, route.decodeValue(unknownWire.encodeToByteArray()))
+        assertEquals(
+            unknown,
+            route.decodeValue("""{"commandId":"cmd-switch-1","revertClock":"9007199254740993","status":"Unknown"}""".encodeToByteArray()),
+        )
+
+        val unchanged = SwitchResult("cmd-switch-1", clock, SwitchResultStatus.Unchanged, blocked = true)
+        val unchangedWire =
+            """{"commandId":"cmd-switch-1","revertClock":"9007199254740993","status":"Unchanged","settingsIndex":null,"settings":null,"compacted":false,"blocked":true,"rejectionCode":null}"""
+        assertJsonEquals(unchangedWire, route.encodeValue(unchanged))
+        assertEquals(unchanged, route.decodeValue(unchangedWire.encodeToByteArray()))
+
+        val rejected = SwitchResult("cmd-switch-1", clock, SwitchResultStatus.Rejected, rejectionCode = "Unsupported")
+        val rejectedWire =
+            """{"commandId":"cmd-switch-1","revertClock":"9007199254740993","status":"Rejected","settingsIndex":null,"settings":null,"compacted":false,"blocked":false,"rejectionCode":"Unsupported"}"""
+        assertJsonEquals(rejectedWire, route.encodeValue(rejected))
+        assertEquals(rejected, route.decodeValue(rejectedWire.encodeToByteArray()))
+
+        val settings = KodexAgentSettings(
+            cwd = AgentCwd("env-1", "/repo"),
+            runner = AgentRunnerSettings.Acp(Recorded.Current(LlmConfig.Acp("acp-1", emptyMap()))),
+        )
+        val applied = SwitchResult(
+            commandId = "cmd-switch-1",
+            revertClock = clock,
+            status = SwitchResultStatus.Applied,
+            settingsIndex = 9_007_199_254_740_993L,
+            settings = settings,
+            compacted = true,
+            blocked = false,
+            rejectionCode = null,
+        )
+        val appliedWire = route.encodeValue(applied)
+        val appliedNode = Json.parseToJsonElement(appliedWire).jsonObject
+        assertEquals(
+            setOf("commandId", "revertClock", "status", "settingsIndex", "settings", "compacted", "blocked", "rejectionCode"),
+            appliedNode.keys,
+        )
+        assertTrue(appliedNode.getValue("revertClock").jsonPrimitive.isString)
+        assertEquals("9007199254740993", appliedNode.getValue("revertClock").jsonPrimitive.content)
+        assertEquals("Applied", appliedNode.getValue("status").jsonPrimitive.content)
+        assertTrue(appliedNode.getValue("settingsIndex").jsonPrimitive.isString)
+        assertEquals("9007199254740993", appliedNode.getValue("settingsIndex").jsonPrimitive.content)
+        assertEquals(JsonPrimitive(true), appliedNode.getValue("compacted"))
+        assertEquals(JsonPrimitive(false), appliedNode.getValue("blocked"))
+        assertEquals(JsonNull, appliedNode.getValue("rejectionCode"))
+        assertFalse("autoCompactionTokenLimit" in appliedNode.getValue("settings").jsonObject)
+        assertEquals(applied, route.decodeValue(appliedWire.encodeToByteArray()))
+
+        for (invalidResult in listOf(
+            """{"commandId":"cmd-switch-1","revertClock":7,"status":"Unknown"}""",
+            """{"commandId":"cmd-switch-1","revertClock":"7","status":"Applied","settingsIndex":42}""",
+            """{"commandId":"cmd-switch-1","revertClock":"7","status":"Pending"}""",
+            """{"commandId":"cmd-switch-1","revertClock":"7","status":"Unknown","evidence":{}}""",
+            """{"commandId":"cmd-switch-1","revertClock":"7","status":"Rejected","detail":"internal"}""",
+            """{"commandId":"cmd-switch-1","revertClock":"7"}""",
+        )) {
+            assertFailsWith<SerializationException>(invalidResult) {
+                route.decodeValue(invalidResult.encodeToByteArray())
+            }
         }
     }
 

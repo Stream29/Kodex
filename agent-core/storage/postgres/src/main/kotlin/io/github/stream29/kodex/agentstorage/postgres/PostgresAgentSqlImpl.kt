@@ -539,7 +539,7 @@ private val SchemaGuide = AgentSqlSchemaResult(
         "Continuation" to listOf("$.type", "$.reason", "$.historyUpperBound", "$.lastDispatchedCommitIndex"),
         "IndexEvent.NoSteer.ProgressNote" to listOf("$.message", "$.system_notice"),
         "Work.Event.TerminalExited" to listOf("$.terminal_id", "$.status", "$.exit_code", "$.session_id"),
-        "IndexEvent.Steer.SubagentAsk" to listOf("$.child_agent_id", "$.ask_id", "$.expected_epoch"),
+        "IndexEvent.Steer.SubagentAsk" to listOf("$.child_agent_id", "$.ask_id", "$.child_revert_clock"),
         "Log.ProviderRequest.Response" to listOf("$.total_tokens", "$.output_tokens", "$.elapsed_ns", "$.ttft_ns", "$.retries") + responsesPaths,
         "Log.Other.ResponsesObservation" to responsesPaths,
     ),

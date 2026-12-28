@@ -35,7 +35,12 @@ private class CommitGroup(
     val records: List<IndexedAgentCommit>,
     val sourceEventIdsByPart: Map<Int, String> = emptyMap(),
 ) {
-    val isMainTrack = records.any { it.commit.commitType !in CommitType.NonMainTrackCommitTypes }
+    val types = records.map { it.commit.commitType }
+    val isMainTrack = types.any { it !in CommitType.NonMainTrackCommitTypes }
+
+    // Imported groups can be sparse. Never increment a part number to form an exclusive bound.
+    fun offsetAfter(part: Int): Int = records.binarySearchBy(part) { it.partIndex }
+        .let { if (it < 0) -it - 1 else it + 1 }
 }
 
 private fun commitGroup(
@@ -61,10 +66,10 @@ private fun commitGroup(
 private class InMemoryTimeline(
     private val owner: AgentId?,
     val groups: MutableList<CommitGroup>,
-    initialExecution: Pair<AgentCwd, AgentProviderConfig>? = null,
+    initialExecution: Pair<AgentCwd, RecordedLlmConfig>? = null,
 ) {
     val mutex = Mutex()
-    val nonce = MutableStateFlow(0L)
+    val revertClock = MutableStateFlow(0L)
     val tail = MutableStateFlow(groups.lastOrNull()?.index ?: 0L)
     var turn = TurnClock(0L)
     var lastStopped = TurnClock(0L)
@@ -77,8 +82,8 @@ private class InMemoryTimeline(
     var execution = latestSettings()?.let { it.cwd to it.runner.providerConfig } ?: initialExecution
 
     val headIndex: Long get() = groups.lastOrNull()?.index ?: 0L
-    fun head(): TimelineHead = TimelineHead(RevertClock(nonce.value), headIndex)
-    fun frontier(): MainTrackFrontier = MainTrackFrontier(RevertClock(nonce.value), turn, mainIndex)
+    fun head(): TimelineHead = TimelineHead(RevertClock(revertClock.value), headIndex)
+    fun frontier(): MainTrackFrontier = MainTrackFrontier(RevertClock(revertClock.value), turn, mainIndex)
 
     fun committedSourceEventIds(candidates: Set<String>): Set<String> {
         if (candidates.isEmpty()) return emptySet()
@@ -111,7 +116,7 @@ private class InMemoryTimeline(
         )
 
     fun requireRevertClock(expected: RevertClock?) {
-        val actual = RevertClock(nonce.value)
+        val actual = RevertClock(revertClock.value)
         if (expected != null && expected != actual) throw RevertClockMismatchException(expected, actual)
     }
 
@@ -179,9 +184,10 @@ private class InMemoryTimeline(
     inline fun <reified T : AgentCommit> latestRecord(): IndexedAgentCommit? =
         groups.asReversed().firstNotNullOfOrNull { group -> group.records.lastOrNull { it.commit is T } }
 
-    fun latestActiveAcpContinuation(): IndexedContinuation<Continuation.Acp>? {
-        val row = latestRecord<Continuation>() ?: return null
-        val checkpoint = latestRecord<CompactionPoint>()
+    fun latestActiveAcpContinuation(through: Long = headIndex): IndexedContinuation<Continuation.Acp>? {
+        val checkpoint = parts(through, setOf(CommitType.CompactionPoint), null, Int.MAX_VALUE, 1, true).singleOrNull()
+        val row = parts(through, setOf(CommitType.Continuation), checkpoint?.position, Int.MAX_VALUE, 1, true)
+            .singleOrNull() ?: return null
         val cursor = row.activeContinuationAfter(checkpoint?.position) as? Continuation.Acp ?: return null
         return IndexedContinuation(row.commitIndex, row.partIndex, cursor)
     }
@@ -194,25 +200,11 @@ private class InMemoryTimeline(
             val pos = positionAtOrAfter(candidate.commitIndex)
             val hasCompactionInGroup = pos in groups.indices &&
                 groups[pos].index == candidate.commitIndex &&
-                groups[pos].records.any { it.commit is CompactionPoint }
+                CommitType.CompactionPoint in groups[pos].types
             if (!hasCompactionInGroup) return candidate
             if (candidate.commitIndex <= 1L) return null
-            val upper = candidate.commitIndex - 1L
-            val end = positionAtOrAfter(upper + 1L)
-            var prevRow: IndexedAgentCommit? = null
-            var prevCp: IndexedAgentCommit? = null
-            for (i in end - 1 downTo 0) {
-                val records = groups[i].records
-                if (prevCp == null) {
-                    prevCp = records.lastOrNull { it.commit is CompactionPoint }
-                }
-                if (prevRow == null) {
-                    prevRow = records.lastOrNull { it.commit is Continuation }
-                }
-                if (prevRow != null) break
-            }
-            val foundRow = prevRow ?: return null
-            val prevCursor = foundRow.activeContinuationAfter(prevCp?.position) as? Continuation.Acp ?: return null
+            val previous = latestActiveAcpContinuation(candidate.commitIndex - 1L) ?: return null
+            val prevCursor = previous.cursor
             if (prevCursor.externalSessionId != active.cursor.externalSessionId ||
                 prevCursor.clientConfigId != active.cursor.clientConfigId ||
                 prevCursor.cwd != active.cursor.cwd ||
@@ -220,7 +212,7 @@ private class InMemoryTimeline(
             ) {
                 return null
             }
-            candidate = IndexedContinuation(foundRow.commitIndex, foundRow.partIndex, prevCursor)
+            candidate = previous
         }
     }
 
@@ -283,6 +275,35 @@ private class InMemoryTimeline(
         return positionAtOrAfter(range.first) until endExclusive
     }
 
+    fun parts(
+        through: Long,
+        types: Set<CommitType>,
+        after: HistoryPosition?,
+        throughPart: Int,
+        limit: Int,
+        newest: Boolean,
+    ): List<IndexedAgentCommit> {
+        require(throughPart >= 0 && limit >= 0)
+        if (through == 0L || types.isEmpty() || limit == 0) return emptyList()
+        if (after != null && after >= HistoryPosition(through, throughPart)) return emptyList()
+        val positions = positionsIn((after?.commitIndex ?: 1L)..through)
+        val result = mutableListOf<IndexedAgentCommit>()
+        for (i in if (newest) positions.reversed() else positions) {
+            val group = groups[i]
+            val start = if (after != null && group.index == after.commitIndex) group.offsetAfter(after.partIndex) else 0
+            val end = if (group.index == through) group.offsetAfter(throughPart) else group.records.size
+            val offsets = start until end
+            for (offset in if (newest) offsets.reversed() else offsets) {
+                if (group.types[offset] !in types) continue
+                result.add(group.records[offset])
+                if (result.size == limit) break
+            }
+            if (result.size == limit) break
+        }
+        if (newest) result.reverse()
+        return result
+    }
+
     private fun terminalSource(eventId: String): String = if (owner == null) eventId else "event:$eventId:$owner"
 
     private fun resolveSourceEventIds(
@@ -299,7 +320,7 @@ private class InMemoryTimeline(
                         terminalSource(DynamicEventId.Exited(ref).encode()) to true
                     } else null
                 }
-                is StableTerminalExitedEvent -> commit.terminalId?.let { terminalSource(DynamicEventId.Exited(it).encode()) to false }
+                is StableScriptRunExitedEvent -> commit.terminalId?.let { terminalSource(DynamicEventId.Exited(it).encode()) to false }
                 else -> null
             }
             val eventId = explicitSourceEventIds[partIndex] ?: inferred?.first ?: continue
@@ -347,7 +368,7 @@ private class InMemoryTimeline(
         val end = if (commitIndex == Long.MAX_VALUE) groups.size else positionAtOrAfter(commitIndex + 1)
         val retained = groups.subList(0, end).asReversed()
         verifyLease?.invoke(retained.firstOrNull()?.index ?: 0L)
-        check(nonce.value < Long.MAX_VALUE) { "Agent storage revert clock is exhausted." }
+        check(revertClock.value < Long.MAX_VALUE) { "Agent storage revert clock is exhausted." }
         val hasInitialSettings = groups.firstOrNull { it.index == 1L }?.records?.any { it.commit is KodexAgentSettings } == true
         val retainedPending = retained.firstNotNullOfOrNull { group ->
             group.records.lastOrNull { it.commit is Snapshot.PendingTools }?.commit as? Snapshot.PendingTools
@@ -368,7 +389,7 @@ private class InMemoryTimeline(
             hasReplayableHistory = resume && retained.any { group -> group.records.any { it.commit.commitType in CommitType.StateHistoryCommitTypes && !it.commit.commitType.isLifecycleDecision } },
             hasPending = retainedPending.isNotEmpty(),
         )
-        val nextEpoch = RevertClock(nonce.value + 1)
+        val nextRevertClock = RevertClock(revertClock.value + 1)
         val retainedAsks = retained.firstNotNullOfOrNull { group ->
             group.records.asReversed().firstNotNullOfOrNull { it.commit as? AskUserSnapshot }?.entries
         }.orEmpty()
@@ -401,7 +422,7 @@ private class InMemoryTimeline(
             val ids = revertedControlSourceIds(commits, commandId, decision)
             append(commits, timestamp, explicitSourceEventIds = ids)
         } else tail.value = headIndex
-        nonce.value = nextEpoch.value
+        revertClock.value = nextRevertClock.value
     }
 }
 
@@ -412,7 +433,7 @@ public actual class InMemoryKodexAgentStorage private constructor(
     private val requireAccess: () -> Unit,
     private val onUnstableChanged: (IndexedAgentCommit?) -> Unit,
 ) : MutableObservableKodexAgentStorage {
-    public actual override val cacheNonce: StateFlow<Long> = timeline.nonce.asStateFlow()
+    public actual override val revertClockFlow: StateFlow<Long> = timeline.revertClock.asStateFlow()
     public actual override val latestIndexFlow: StateFlow<Long> = timeline.tail.asStateFlow()
 
     public actual constructor(initialSettings: KodexAgentSettings, agentId: AgentId?) : this(
@@ -483,7 +504,7 @@ public actual class InMemoryKodexAgentStorage private constructor(
 
     public actual suspend fun getWorkspace(): AgentCwd = getExecutionBinding().first
 
-    public actual suspend fun getExecutionBinding(): Pair<AgentCwd, AgentProviderConfig> =
+    public actual suspend fun getExecutionBinding(): Pair<AgentCwd, RecordedLlmConfig> =
         access { checkNotNull(execution) }
 
     public actual override suspend fun countCommitsIn(
@@ -510,6 +531,18 @@ public actual class InMemoryKodexAgentStorage private constructor(
         limit: Int,
         expectedRevertClock: RevertClock?,
     ): List<IndexedAgentCommit> = page(range, types, limit, expectedRevertClock, newest = true)
+
+    public actual override suspend fun readCommitParts(
+        through: TimelineHead,
+        types: Set<CommitType>,
+        afterExclusive: HistoryPosition?,
+        throughPartIndex: Int,
+        limit: Int,
+        direction: CommitGroupPageDirection,
+    ): List<IndexedAgentCommit> = access {
+        requireRevertClock(through.revertClock)
+        parts(through.headIndex, types, afterExclusive, throughPartIndex, limit, direction == CommitGroupPageDirection.Last)
+    }
 
     public actual override suspend fun readCommitGroupPage(
         range: LongRange,
@@ -787,7 +820,7 @@ public actual class InMemoryKodexAgentStorage private constructor(
     }
 
     public actual override suspend fun settleParkedAwaitStopIfAt(
-        epoch: RevertClock,
+        expectedRevertClock: RevertClock,
         pendingSnapshotIndex: Long,
         expectedTurnClock: TurnClock,
         deferredProgressNotes: List<DeferredProgressNote>,
@@ -797,7 +830,7 @@ public actual class InMemoryKodexAgentStorage private constructor(
         return access {
             if (turn.value > 0L && lastStopped != turn) return@access null
             try {
-                requireFrontier(epoch, expectedTurnClock, mainTrackIndex = null, expectedLeaseId = null)
+                requireFrontier(expectedRevertClock, expectedTurnClock, mainTrackIndex = null, expectedLeaseId = null)
             } catch (_: RevertClockMismatchException) {
                 return@access null
             } catch (_: MainTrackFrontierMismatchException) {
@@ -926,18 +959,18 @@ public actual class InMemoryKodexAgentStorage private constructor(
         deliveryMode: AskUserDeliveryMode,
         source: AskUserSource?,
     ): AskUserCreation {
-        val currentEpoch = RevertClock(nonce.value)
+        val currentRevertClock = RevertClock(revertClock.value)
         val entries = askUsers()
         if (source != null) {
             entries.firstOrNull { it.source == source }?.let {
-                return AskUserCreation(it, created = false, revertClock = currentEpoch)
+                return AskUserCreation(it, created = false, revertClock = currentRevertClock)
             }
         }
         requireValidRequestUserInputArgs(questions)
         check(askClock < Long.MAX_VALUE) { "Agent storage AskId is exhausted." }
         val entry = AskUserEntry(AskId(askClock + 1), questions, createdAt = timestamp, deliveryMode = deliveryMode, source = source)
         append(listOf(AskUserSnapshot(entries + entry)), timestamp)
-        return AskUserCreation(entry, created = true, revertClock = currentEpoch)
+        return AskUserCreation(entry, created = true, revertClock = currentRevertClock)
     }
 
     public actual override suspend fun createAskUser(
@@ -1022,14 +1055,14 @@ public actual class InMemoryKodexAgentStorage private constructor(
         expectedRevertClock: RevertClock?,
     ): AskUserEntry = access {
         requireRevertClock(expectedRevertClock)
-        val currentEpoch = RevertClock(nonce.value)
+        val currentRevertClock = RevertClock(revertClock.value)
         val entries = askUsers()
         val position = entries.indexOfFirst { it.askId == askId }
         if (position < 0) throw AskUserUnavailable(askId)
         val entry = entries[position]
         if (entry.answer != null) throw AskUserAlreadyAnswered(askId)
         requireValidRequestUserInputResponse(entry.questions, response)
-        val answered = entry.copy(answer = AskUserAnswer(response, timestamp, resolvedRevertClock = currentEpoch))
+        val answered = entry.copy(answer = AskUserAnswer(response, timestamp, resolvedRevertClock = currentRevertClock))
         append(listOf(AskUserSnapshot(entries.toMutableList().apply { set(position, answered) })), timestamp)
         answered
     }
@@ -1054,8 +1087,8 @@ public actual class InMemoryKodexAgentStorage private constructor(
         public actual fun empty(agentId: AgentId?): InMemoryKodexAgentStorage =
             InMemoryKodexAgentStorage(InMemoryTimeline(agentId, mutableListOf()), agentId, {}, {})
 
-        public actual fun empty(agentId: AgentId?, cwd: AgentCwd, providerConfig: AgentProviderConfig): InMemoryKodexAgentStorage =
-            InMemoryKodexAgentStorage(InMemoryTimeline(agentId, mutableListOf(), cwd to providerConfig), agentId, {}, {})
+        public actual fun empty(agentId: AgentId?, cwd: AgentCwd, providerConfig: LlmConfig): InMemoryKodexAgentStorage =
+            InMemoryKodexAgentStorage(InMemoryTimeline(agentId, mutableListOf(), cwd to Recorded.Current(providerConfig)), agentId, {}, {})
 
         public actual fun importCommits(agentId: AgentId?, commits: List<IndexedAgentCommit>): InMemoryKodexAgentStorage {
             val groups = commits.groupBy { it.commitIndex }.entries.sortedBy { it.key }.mapTo(mutableListOf()) { (index, rows) ->

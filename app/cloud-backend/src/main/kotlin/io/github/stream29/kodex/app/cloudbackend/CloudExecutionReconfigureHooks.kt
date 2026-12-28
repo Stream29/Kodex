@@ -16,6 +16,8 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Recorded
 import io.github.stream29.kodex.agentstorage.postgres.activeAgentOwner
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.environment.host.EnvironmentFileSystem
@@ -24,13 +26,11 @@ import io.github.stream29.kodex.identity.currentUser
 import io.github.stream29.kodex.identity.userContextElement
 import io.github.stream29.kodex.openai.ModelCatalogRowSource
 import io.github.stream29.kodex.openai.OpenAiResponsesProtocol
-import io.github.stream29.kodex.openai.ReasoningEffort
 import io.github.stream29.kodex.openai.availableReasoningEfforts
 import io.github.stream29.kodex.openai.availableServiceTiers
 import io.github.stream29.kodex.openai.compactionThreshold
 import io.github.stream29.kodex.openai.effectiveContextWindow
 import io.github.stream29.kodex.openai.isResponsesEligible
-import io.github.stream29.kodex.openai.normalizeEffort
 import io.github.stream29.kodex.provider.ProviderManager
 import io.github.stream29.kodex.provider.llm.ExecutionAdmission
 import io.github.stream29.kodex.provider.llm.RejectedControl
@@ -61,7 +61,7 @@ internal fun cloudExecutionAdmission(
     providers: ProviderManager,
     findAcpClient: suspend (UserContext, String) -> AcpClientConfig?,
 ): ExecutionAdmission = ExecutionAdmission(
-    resolveResponses = { previous, patch -> providers.execution(currentUser()).resolveResponses(previous, patch) },
+    resolveResponses = { providers.execution(currentUser()).resolveResponses(it) },
     resolveGemini = { providers.execution(currentUser()).resolveGemini(it) },
     acpDefaultModel = { id, environment ->
         fun reject(message: String): Nothing = throw RejectedControl(SwitchLlmRejection.AcpEnvironmentMismatch.name, message)
@@ -79,22 +79,32 @@ internal fun cloudExecutionAdmission(
 private suspend fun ProviderManager.captureCatalogBasis(settings: KodexAgentSettings): (suspend () -> Unit)? =
     when (val runner = settings.runner) {
         is AgentRunnerSettings.Responses -> {
-            val config = runner.providerConfig
+            val config = when (val recorded = runner.providerConfig) {
+                is Recorded.Current -> recorded.value
+                is Recorded.Legacy -> throw ProviderUnavailableException(
+                    recorded.value.providerId,
+                    "Legacy Responses configuration must be resolved before capturing catalog basis.",
+                )
+            }
             suspend fun resolve(): ResponsesCatalogBasis {
                 val resolved = execution(currentUser()).resolveLlmExecutionTarget(config.providerId)?.takeIf {
                     it.providerId == config.providerId &&
                         it.catalogIdentity != null &&
-                        it.protocol != OpenAiResponsesProtocol.Unknown
+                        it.protocol != OpenAiResponsesProtocol.Unknown &&
+                        config.matchesProtocol(it.protocol)
                 } ?: throw ProviderUnavailableException(config.providerId)
                 val row = resolved.catalogRow(config.model) ?: throw ProviderUnavailableException(
                     config.providerId,
                     "Model '${config.model.value}' is unavailable for provider '${config.providerId}'.",
                 )
-                val effort = resolved.protocol.normalizeEffort(config.reasoningEffort)
+                val tierAllowed = when (config) {
+                    is LlmConfig.Codex ->
+                        config.tier == null || config.tier in row.model.availableServiceTiers(resolved.protocol, row.source)
+                    is LlmConfig.DeepSeek -> true
+                }
                 if (!row.model.isResponsesEligible(resolved.protocol, row.source) ||
-                    effort !is ReasoningEffort.Known ||
-                    effort !in row.model.availableReasoningEfforts(resolved.protocol, row.source) ||
-                    config.serviceTier !in row.model.availableServiceTiers(resolved.protocol, row.source)
+                    config.effort !in row.model.availableReasoningEfforts(resolved.protocol, row.source) ||
+                    !tierAllowed
                 ) {
                     throw ProviderUnavailableException(
                         config.providerId,
@@ -105,7 +115,7 @@ private suspend fun ProviderManager.captureCatalogBasis(settings: KodexAgentSett
                     target = resolved,
                     rowSource = row.source,
                     effectiveWindow = row.model.effectiveContextWindow()?.takeIf { it > 0L },
-                    threshold = row.model.compactionThreshold(settings.autoCompactionTokenLimit),
+                    threshold = row.model.compactionThreshold(),
                 )
             }
             val expected = resolve()
@@ -128,7 +138,7 @@ private suspend fun ProviderManager.captureCatalogBasis(settings: KodexAgentSett
             }
         }
         is AgentRunnerSettings.Gemini -> {
-            val config = runner.providerConfig
+            val config = runner.providerConfig.value
             suspend fun resolve(): GeminiCatalogBasis {
                 val resolved = execution(currentUser()).resolveGeminiExecutionTarget(config.providerId)?.takeIf {
                     it.providerId == config.providerId &&
@@ -139,8 +149,8 @@ private suspend fun ProviderManager.captureCatalogBasis(settings: KodexAgentSett
                     config.providerId,
                     "Gemini model unavailable. Refresh the catalog or select another model.",
                 )
-                if (config.reasoningEffort != null &&
-                    row.model.availableReasoningEfforts().none { it == config.reasoningEffort }
+                if (config.thinkingLevel != null &&
+                    row.model.availableReasoningEfforts().none { it == config.thinkingLevel }
                 ) {
                     throw ProviderUnavailableException(
                         config.providerId,
@@ -151,7 +161,7 @@ private suspend fun ProviderManager.captureCatalogBasis(settings: KodexAgentSett
                     target = resolved,
                     rowSource = row.source,
                     effectiveWindow = row.model.effectiveContextWindow()?.takeIf { it > 0L },
-                    threshold = row.model.compactionThreshold(settings.autoCompactionTokenLimit),
+                    threshold = row.model.compactionThreshold(),
                 )
             }
             val expected = resolve()
@@ -174,6 +184,11 @@ private suspend fun ProviderManager.captureCatalogBasis(settings: KodexAgentSett
         }
         is AgentRunnerSettings.Acp -> null
     }
+
+private fun LlmConfig.Responses.matchesProtocol(protocol: OpenAiResponsesProtocol): Boolean = when (this) {
+    is LlmConfig.Codex -> protocol == OpenAiResponsesProtocol.ChatGptOAuth || protocol == OpenAiResponsesProtocol.CodexApi
+    is LlmConfig.DeepSeek -> protocol == OpenAiResponsesProtocol.DeepSeekResponses
+}
 
 private suspend fun CloudEnvironmentRuntimeBridge.guardDirectory(
     previous: AgentCwd,
