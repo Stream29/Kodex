@@ -5,6 +5,7 @@ package io.github.stream29.kodex.app.ui.compose
 import io.github.stream29.kodex.frontend.component.widgets.ui.readSummary
 import io.github.stream29.kodex.app.sessioncatalog.contract.displayTitleOrFallback
 import androidx.compose.foundation.background
+import androidx.compose.foundation.hoverable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsHoveredAsState
 import androidx.compose.foundation.layout.*
@@ -14,6 +15,7 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.ripple.RippleAlpha
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -23,6 +25,7 @@ import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.input.key.*
 import androidx.compose.ui.input.pointer.*
 import androidx.compose.ui.layout.LayoutCoordinates
@@ -81,6 +84,16 @@ internal fun WorkspaceTopBar(
 }
 
 private val MaximumTabWidth = 260.dp
+private fun tabRippleConfiguration(hoveredAlpha: Float): RippleConfiguration = RippleConfiguration(
+    rippleAlpha = RippleAlpha(
+        draggedAlpha = 0f,
+        focusedAlpha = 0f,
+        hoveredAlpha = hoveredAlpha,
+        pressedAlpha = 0.04f,
+    ),
+)
+private val TabTitleRippleConfiguration = tabRippleConfiguration(hoveredAlpha = 0f)
+private val TabCloseRippleConfiguration = tabRippleConfiguration(hoveredAlpha = 0.04f)
 
 @Composable
 internal fun rememberComposeSessionTabBarRenderer(
@@ -237,6 +250,13 @@ private class ComposeSessionTabBarRenderer(
         val interaction = remember { MutableInteractionSource() }
         val hovered by interaction.collectIsHoveredAsState()
         val closeWidth = 28.dp
+        val baseColor = if (selected) colors.secondaryContainer else colors.surfaceContainer
+        val inkColor = if (selected) colors.onSecondaryContainer else colors.onSurface
+        val cardColor = if (hovered) inkColor.copy(alpha = 0.08f).compositeOver(baseColor) else baseColor
+        val buttonColors = ButtonDefaults.textButtonColors(
+            containerColor = Color.Transparent,
+            contentColor = if (selected || hovered) inkColor else colors.onSurfaceVariant,
+        )
         fun showMenu(point: Offset? = null): Boolean {
             coordinatesRef.value?.takeIf { it.isAttached }?.let { coords ->
                 origin.windowOrigin = coords.localToWindow(Offset.Zero)
@@ -248,11 +268,14 @@ private class ComposeSessionTabBarRenderer(
             return true
         }
         Row(
-            Modifier.widthIn(max = tabMaximum).onGloballyPositioned {
-                coordinatesRef.value = it
-                origin.windowOrigin = it.localToWindow(Offset.Zero)
-                origin.bounds = it.boundsInWindow()
-            }
+            Modifier.widthIn(max = tabMaximum)
+                .background(cardColor, RoundedCornerShape(8.dp))
+                .hoverable(interaction)
+                .onGloballyPositioned {
+                    coordinatesRef.value = it
+                    origin.windowOrigin = it.localToWindow(Offset.Zero)
+                    origin.bounds = it.boundsInWindow()
+                }
                 .onPointerEvent(PointerEventType.Press, PointerEventPass.Initial) { event ->
                     when {
                         event.buttons.isSecondaryPressed -> {
@@ -277,41 +300,31 @@ private class ComposeSessionTabBarRenderer(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Box(Modifier.widthIn(max = (tabMaximum - closeWidth).coerceAtLeast(0.dp))) {
-                CompactTextButton(
-                    onClick = onSelect,
-                    interactionSource = interaction,
-                    colors = ButtonDefaults.textButtonColors(
-                        containerColor = when {
-                            selected -> colors.secondaryContainer
-                            hovered -> colors.onSurface.copy(alpha = 0.08f)
-                            else -> Color.Transparent
-                        },
-                        contentColor = when {
-                            selected -> colors.onSecondaryContainer
-                            hovered -> colors.onSurface
-                            else -> colors.onSurfaceVariant
-                        },
-                    ),
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                    modifier = Modifier.focusRequester(focus)
-                        .semantics {
-                            this[SemanticsProperties.ContentDescription] = listOf(label, "Session tab: ${tab.identity.value}")
-                            role = Role.Tab
-                            this.selected = selected
-                            stateDescription = when (summary?.displayRunning) { true -> "Running"; false -> "Idle"; null -> "Unknown" }
-                        },
-                ) {
-                    if (running) {
-                        RunningSpinner()
-                        Spacer(Modifier.width(5.dp))
+                CompositionLocalProvider(LocalRippleConfiguration provides TabTitleRippleConfiguration) {
+                    CompactTextButton(
+                        onClick = onSelect,
+                        colors = buttonColors,
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                        modifier = Modifier.focusRequester(focus)
+                            .semantics {
+                                this[SemanticsProperties.ContentDescription] = listOf(label, "Session tab: ${tab.identity.value}")
+                                role = Role.Tab
+                                this.selected = selected
+                                stateDescription = when (summary?.displayRunning) { true -> "Running"; false -> "Idle"; null -> "Unknown" }
+                            },
+                    ) {
+                        if (running) {
+                            RunningSpinner()
+                            Spacer(Modifier.width(5.dp))
+                        }
+                        Text(
+                            label,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = if (selected) FontWeight.Medium else FontWeight.Normal,
+                        )
                     }
-                    Text(
-                        label,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        style = MaterialTheme.typography.labelLarge,
-                        fontWeight = if (selected) FontWeight.Medium else FontWeight.Normal,
-                    )
                 }
                 if (selected) {
                     Box(
@@ -323,13 +336,16 @@ private class ComposeSessionTabBarRenderer(
                     )
                 }
             }
-            CompactTextButton(
-                onClick = onClose,
-                // The tab is the keyboard stop; its menu exposes the same close command.
-                modifier = Modifier.width(closeWidth).focusProperties { canFocus = false }
-                    .semantics { contentDescription = "Close tab: ${label}" },
-                contentPadding = PaddingValues(0.dp),
-            ) { Text("×") }
+            CompositionLocalProvider(LocalRippleConfiguration provides TabCloseRippleConfiguration) {
+                CompactTextButton(
+                    onClick = onClose,
+                    colors = buttonColors,
+                    // The tab is the keyboard stop; its menu exposes the same close command.
+                    modifier = Modifier.width(closeWidth).focusProperties { canFocus = false }
+                        .semantics { contentDescription = "Close tab: ${label}" },
+                    contentPadding = PaddingValues(0.dp),
+                ) { Text("×") }
+            }
             SemanticRowMenuAction("Open menu for ${label}") { showMenu() }
         }
     }
