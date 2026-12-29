@@ -117,18 +117,41 @@ internal class CloudAdmission(private val scope: CoroutineScope, private val che
             }
             val totalMs = launchedAt.elapsedNow().inWholeMilliseconds
             if (totalMs >= SlowAdmissionThresholdMs || awaitExit != "completed" || operationCancelRequested) {
-                val awaitResumeMs = operationCompletedAt.get()?.elapsedNow()?.inWholeMilliseconds ?: -1L
+                val dispatchWaitSnapshot = dispatchWaitMs.get()
+                val completedAt = if (dispatchWaitSnapshot >= 0L) operationCompletedAt.get() else null
+                val operationSnapshotMs: Long
+                val awaitResumeMs: Long
+                val outcomeSnapshot: String
+                when {
+                    dispatchWaitSnapshot < 0L -> {
+                        operationSnapshotMs = -1L
+                        awaitResumeMs = -1L
+                        outcomeSnapshot = "not_started"
+                    }
+
+                    completedAt == null -> {
+                        operationSnapshotMs = -1L
+                        awaitResumeMs = -1L
+                        outcomeSnapshot = "in_progress"
+                    }
+
+                    else -> {
+                        operationSnapshotMs = operationMs.get()
+                        awaitResumeMs = completedAt.elapsedNow().inWholeMilliseconds
+                        outcomeSnapshot = operationOutcome.get()
+                    }
+                }
                 val callerJobActive = callerContext[Job]?.isActive ?: true
                 val opJobActive = operation.isActive
                 val msg = "cloud_admission processGeneration=${PostgresDiagnosticContext.processGeneration} " +
                     "requestToken=${diagContext.requestToken} " +
                     "monotonicOffsetUs=${PostgresDiagnosticContext.monotonicOffsetUs()} " +
                     "cancelWithCaller=$cancelWithCaller totalMs=$totalMs " +
-                    "dispatchWaitMs=${dispatchWaitMs.get()} operationMs=${operationMs.get()} " +
+                    "dispatchWaitMs=$dispatchWaitSnapshot operationMs=$operationSnapshotMs " +
                     "awaitResumeMs=$awaitResumeMs awaitExit=$awaitExit " +
                     "operationCancelRequested=$operationCancelRequested " +
                     "callerJobActive=$callerJobActive operationJobActive=$opJobActive " +
-                    "scopeActive=${scope.isActive} operationOutcome=${operationOutcome.get()}"
+                    "scopeActive=${scope.isActive} operationOutcome=$outcomeSnapshot"
                 if (awaitExit == "completed" && !operationCancelRequested) {
                     admissionLogger.info { msg }
                 } else {
