@@ -490,4 +490,4 @@ public actual suspend fun KodexAgentStorage.findTurnStartCommit(
     return null
 }
 
-private val turnTerminals = setOf(CommitType.AssistantMessageFinal, CommitType.CompletedSuccess, CommitType.CompletedFailure)
+internal val turnTerminals = setOf(CommitType.AssistantMessageFinal, CommitType.CompletedSuccess, CommitType.CompletedFailure)

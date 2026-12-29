@@ -5,12 +5,8 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AssistantMessage
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CommitType
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionPoint
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Completed
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Snapshot
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
-import io.github.stream29.kodex.agentstorage.contract.executionPositionInGroup
+import io.github.stream29.kodex.agentstorage.contract.finalAnswerBoundaryInGroup
 import io.github.stream29.kodex.agentturn.contract.TurnError
 import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
 import io.github.stream29.kodex.eventing.router.TurnFact
@@ -34,27 +30,11 @@ public class TurnNotificationSource : TurnNotificationCallbacks, AutoCloseable {
         commitIndex: Long,
         commits: List<AgentCommit>,
     ) {
-        val key = agentId to leaseId
-        if (commits.any { it is Snapshot.PendingTools && it.items.isNotEmpty() }) {
-            finalMessages.remove(key)
-            return
-        }
-        val effective = commits.filterNot {
-            it is CompactionPoint.Repaired || it is CompactionPoint.Pruned || it is CompactionPoint.Handoff
-        }
-        val position = effective.executionPositionInGroup { it.commitType } ?: return
-        val message = when (position) {
-            is AssistantMessage.Final -> position
-            is Completed.Success -> effective.lastOrNull {
-                val type = it.commitType
-                !type.isLifecycleDecision && type in CommitType.StateHistoryCommitTypes
-            } as? AssistantMessage.Final
-            else -> null
-        }
-        if (message == null) {
-            finalMessages.remove(key)
-        } else {
-            finalMessages[key] = TurnFact.TurnCompleted(agentId, revertClock, commitIndex, message)
+        when (val boundary = commits.finalAnswerBoundaryInGroup()) {
+            null -> return
+            is AssistantMessage.Final ->
+                finalMessages[agentId to leaseId] = TurnFact.TurnCompleted(agentId, revertClock, commitIndex, boundary)
+            else -> finalMessages.remove(agentId to leaseId)
         }
     }
 

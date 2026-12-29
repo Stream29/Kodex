@@ -4,13 +4,18 @@ import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAcpToolCall
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
 import io.github.stream29.kodex.agentstorage.contract.*
 import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
 import io.github.stream29.kodex.openai.*
+import io.github.stream29.kodex.tool.awaitevent.AwaitEventArguments
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputAnswer
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputQuestion
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlin.test.*
 import kotlin.time.Clock
 import kotlin.time.Instant
@@ -55,6 +60,21 @@ private fun askAnswer(id: String, value: String, answeredAt: Instant, resolvedRe
         answeredAt = answeredAt,
         resolvedRevertClock = resolvedRevertClock,
     )
+
+private enum class BoundaryOutcome { Keep, Replace, Clear }
+
+private fun classifyBoundary(boundary: AgentCommit?): BoundaryOutcome = when (boundary) {
+    null -> BoundaryOutcome.Keep
+    is AssistantMessage.Final -> BoundaryOutcome.Replace
+    else -> BoundaryOutcome.Clear
+}
+
+private fun applyBoundary(current: AssistantMessage.Final?, group: List<AgentCommit>): AssistantMessage.Final? =
+    when (val boundary = group.finalAnswerBoundaryInGroup()) {
+        null -> current
+        is AssistantMessage.Final -> boundary
+        else -> null
+    }
 
 /** Delegates only raw commit read primitives so KodexAgentStorage default implementations run. */
 private class DefaultPageDelegatingStorage(
@@ -401,5 +421,293 @@ val agentStorageContractExtTest by testSuite {
         assertFailsWith<RevertClockMismatchException> { wrapper.readEarliestPendingAskUserAt(wrongHead) }
         assertFailsWith<RevertClockMismatchException> { wrapper.hasPendingAskUserAt(wrongHead) }
         assertFailsWith<RevertClockMismatchException> { wrapper.readLatestCommitTimestampAt(wrongHead) }
+    }
+
+    test("finalAnswerBoundaryInGroup covers all CommitType three-state outcomes and exact records") {
+        assertNull(emptyList<AgentCommit>().finalAnswerBoundaryInGroup())
+        assertEquals(BoundaryOutcome.Keep, classifyBoundary(emptyList<AgentCommit>().finalAnswerBoundaryInGroup()))
+
+        val settings = KodexAgentSettings(
+            cwd = AgentCwd("test-env", "."),
+            runner = AgentRunnerSettings.fresh(
+                LlmConfig.Codex(providerId = "test-provider", model = OpenAiModelId("test-model"), effort = ReasoningEffort.Medium),
+            ),
+        )
+        val finalWithPhase = AssistantMessage.Final(
+            content = listOf(ContentItem.OutputText("done")),
+            id = ResponseItemId("msg_final"),
+            phase = MessagePhase.FinalAnswer,
+        )
+        val finalWithoutPhase = AssistantMessage.Final(
+            content = listOf(ContentItem.OutputText("legacy")),
+            id = ResponseItemId("msg_legacy"),
+            phase = null,
+        )
+        val emptyFinal = AssistantMessage.Final(emptyList())
+        val commentary = AssistantMessage.Commentary(listOf(ContentItem.OutputText("commentary")))
+        val opaqueReasoning = StableReasoning(ResponseItem.Reasoning(encryptedContent = "enc-opaque"))
+        val summaryReasoning = StableReasoning(
+            ResponseItem.Reasoning(summary = listOf(ReasoningItemReasoningSummary.SummaryText("summary"))),
+        )
+        val contentReasoning = StableReasoning(
+            ResponseItem.Reasoning(content = listOf(ReasoningItemContent.ReasoningText("plain"))),
+        )
+        val webSearch = StableWebSearchCall(ResponseItem.WebSearchCall(status = "completed"))
+        val imageGen = StableImageGenerationCall(ResponseItem.ImageGenerationCall(status = "completed", result = "img"))
+        val serverSearch = StableServerToolSearch(
+            call = ResponseItem.ServerToolSearchCall(status = "completed", arguments = JsonObject(emptyMap())),
+            output = ResponseItem.ServerToolSearchOutput(status = "completed", tools = emptyList()),
+        )
+        val fallbackTool = StableFallbackJsonTool(
+            callId = "call-1",
+            name = "tool",
+            arguments = JsonObject(emptyMap()),
+            result = JsonPrimitive("ok"),
+            success = true,
+        )
+        val nonEmptyPending = Snapshot.PendingTools(listOf(PendingAcpToolCall(toolCallId = "acp-1", title = "read")))
+        val emptyPending = Snapshot.PendingTools(emptyList())
+        val failure = Completed.Failure(message = "stopped", abortReason = TurnAbortReason.Cancelled)
+        val resume = Resume(ResumeReason.Recovery)
+
+        val cases = listOf<Pair<AgentCommit, BoundaryOutcome>>(
+            // Keep (null) — non-state records and empty pending snapshot
+            note("progress") to BoundaryOutcome.Keep,
+            IndexEvent.NoSteer.FailureNotice("notice") to BoundaryOutcome.Keep,
+            IndexEvent.NoSteer.CompactionRejected(
+                "rejected",
+                ManualCompactionResult("cmd-1", ManualCompactionResult.Status.Rejected),
+            ) to BoundaryOutcome.Keep,
+            IndexEvent.NoSteer.SubagentCreated(AgentId(2), "child", "prompt") to BoundaryOutcome.Keep,
+            IndexEvent.NoSteer.LegacyDeveloperMessage(listOf(ContentItem.InputText("dev"))) to BoundaryOutcome.Keep,
+            Continuation.Invalid("switch_llm", 0L) to BoundaryOutcome.Keep,
+            settings to BoundaryOutcome.Keep,
+            emptyPending to BoundaryOutcome.Keep,
+            Snapshot.AskUser(emptyList()) to BoundaryOutcome.Keep,
+            LlmRequestMeta.Usage(totalTokens = 10L) to BoundaryOutcome.Keep,
+            LlmRequestMeta.Response(totalTokens = 10L, elapsedNanoseconds = 1_000L, outputTokens = 5L) to BoundaryOutcome.Keep,
+            StableRetry(1, "retry") to BoundaryOutcome.Keep,
+            StableResponsesObservation(TokenCountDiagnostics()) to BoundaryOutcome.Keep,
+            StableGeminiModelSteps(scope = "g", steps = emptyList(), callIds = emptyList(), readableMessageCount = 0) to BoundaryOutcome.Keep,
+            ArchivedLog.MigrationMarker to BoundaryOutcome.Keep,
+            // Replace (returns exact AssistantMessage.Final)
+            finalWithPhase to BoundaryOutcome.Replace,
+            finalWithoutPhase to BoundaryOutcome.Replace,
+            emptyFinal to BoundaryOutcome.Replace,
+            // Clear (returns exact non-Final record)
+            user("u") to BoundaryOutcome.Clear,
+            IndexEvent.Steer.TurnAborted(TurnAbortReason.Cancelled) to BoundaryOutcome.Clear,
+            commentary to BoundaryOutcome.Clear,
+            CompactionPoint.Native(encryptedContent = "compaction-cipher") to BoundaryOutcome.Clear,
+            CompactionPoint.Summary("summary") to BoundaryOutcome.Clear,
+            Completed.Success to BoundaryOutcome.Clear,
+            failure to BoundaryOutcome.Clear,
+            resume to BoundaryOutcome.Clear,
+            webSearch to BoundaryOutcome.Clear,
+            imageGen to BoundaryOutcome.Clear,
+            serverSearch to BoundaryOutcome.Clear,
+            fallbackTool to BoundaryOutcome.Clear,
+            Work.Event.DynamicEventObserved("evt:1", "observed") to BoundaryOutcome.Clear,
+            Work.Event.AwaitTimedOut(message = "timed out", eventIds = listOf("evt:1")) to BoundaryOutcome.Clear,
+            StableScriptRunExitedEvent(sessionId = 7, name = "build", command = "echo ok", exitCode = 0) to BoundaryOutcome.Clear,
+            opaqueReasoning to BoundaryOutcome.Clear,
+            summaryReasoning to BoundaryOutcome.Clear,
+            contentReasoning to BoundaryOutcome.Clear,
+            UnknownWork(JsonObject(emptyMap())) to BoundaryOutcome.Clear,
+            nonEmptyPending to BoundaryOutcome.Clear,
+        )
+
+        val coveredTypes = cases.map { it.first.commitType }.toSet()
+        assertEquals(CommitType.entries.toSet(), coveredTypes)
+
+        for ((commit, expectedOutcome) in cases) {
+            val actual = listOf(commit).finalAnswerBoundaryInGroup()
+            assertEquals(expectedOutcome, classifyBoundary(actual), "Unexpected outcome for $commit")
+            when (expectedOutcome) {
+                BoundaryOutcome.Keep -> assertNull(actual)
+                BoundaryOutcome.Replace, BoundaryOutcome.Clear -> assertSame(commit, actual)
+            }
+        }
+    }
+
+    test("finalAnswerBoundaryInGroup skips transparent checkpoints without hiding opaque checkpoints") {
+        val finalMsg = AssistantMessage.Final(listOf(ContentItem.OutputText("final")), phase = MessagePhase.FinalAnswer)
+        val reasoning = StableReasoning(ResponseItem.Reasoning(encryptedContent = "enc"))
+        val webSearch = work("completed")
+        val repaired = CompactionPoint.Repaired(emptyList())
+        val repairedWrappingFinal = CompactionPoint.Repaired(listOf(finalMsg))
+        val pruned = CompactionPoint.Pruned(emptyList())
+        val prunedWrappingFailure = CompactionPoint.Pruned(listOf(Completed.Failure("inner")))
+        val handoff = CompactionPoint.Handoff(1L, 0)
+        val native = CompactionPoint.Native(encryptedContent = "native-cipher")
+        val summary = CompactionPoint.Summary("summary")
+        val failure = Completed.Failure("err")
+        val resume = Resume(ResumeReason.UserRequest)
+        val emptyPending = Snapshot.PendingTools(emptyList())
+
+        val transparentOnlyGroups = listOf<List<AgentCommit>>(
+            listOf(repaired),
+            listOf(pruned),
+            listOf(handoff),
+            listOf(repaired, pruned, handoff),
+            listOf(repaired, note("n"), emptyPending, handoff),
+            listOf(repairedWrappingFinal),
+            listOf(prunedWrappingFailure),
+        )
+        for (group in transparentOnlyGroups) {
+            assertNull(group.finalAnswerBoundaryInGroup(), "Transparent group must keep candidate: $group")
+        }
+
+        assertSame(finalMsg, listOf(repaired, finalMsg, pruned, reasoning, handoff, Completed.Success).finalAnswerBoundaryInGroup())
+        assertSame(finalMsg, listOf(finalMsg, repaired).finalAnswerBoundaryInGroup())
+        assertSame(Completed.Success, listOf(finalMsg, webSearch, handoff, Completed.Success).finalAnswerBoundaryInGroup())
+        assertSame(resume, listOf(repaired, resume, pruned).finalAnswerBoundaryInGroup())
+        assertSame(failure, listOf(failure, handoff).finalAnswerBoundaryInGroup())
+
+        for (opaque in listOf(native, summary)) {
+            assertSame(opaque, listOf(opaque).finalAnswerBoundaryInGroup())
+            assertSame(opaque, listOf(finalMsg, opaque).finalAnswerBoundaryInGroup())
+            assertSame(Completed.Success, listOf(finalMsg, opaque, Completed.Success).finalAnswerBoundaryInGroup())
+            assertSame(Completed.Success, listOf(finalMsg, reasoning, opaque, Completed.Success).finalAnswerBoundaryInGroup())
+        }
+    }
+
+    test("finalAnswerBoundaryInGroup enforces reasoning skip, barriers, order, pending priority, and three-state folding") {
+        val f1 = AssistantMessage.Final(listOf(ContentItem.OutputText("f1")), id = ResponseItemId("f1"), phase = MessagePhase.FinalAnswer)
+        val f2 = AssistantMessage.Final(listOf(ContentItem.OutputText("f2")), id = ResponseItemId("f2"), phase = MessagePhase.FinalAnswer)
+        val imageOnlyFinal = AssistantMessage.Final(listOf(ContentItem.InputImage(imageUrl = "data:image/png;base64,AAAA")))
+        val emptyFinal = AssistantMessage.Final(emptyList())
+        val commentary = AssistantMessage.Commentary(listOf(ContentItem.OutputText("c")))
+        val opaqueReasoning = StableReasoning(ResponseItem.Reasoning(encryptedContent = "enc-1"))
+        val summaryReasoning = StableReasoning(
+            ResponseItem.Reasoning(summary = listOf(ReasoningItemReasoningSummary.SummaryText("thought"))),
+        )
+        val plainReasoning = StableReasoning(
+            ResponseItem.Reasoning(content = listOf(ReasoningItemContent.Text("plain-thought"))),
+        )
+        val emptyReasoning = StableReasoning(ResponseItem.Reasoning())
+        val webSearch = StableWebSearchCall(ResponseItem.WebSearchCall(status = "completed"))
+        val imageGen = StableImageGenerationCall(ResponseItem.ImageGenerationCall(status = "completed", result = "img"))
+        val serverSearch = StableServerToolSearch(
+            call = ResponseItem.ServerToolSearchCall(status = "completed", arguments = JsonObject(emptyMap())),
+            output = ResponseItem.ServerToolSearchOutput(status = "completed", tools = emptyList()),
+        )
+        val fallbackTool = StableFallbackJsonTool(
+            callId = "tool-1",
+            name = "tool",
+            arguments = JsonObject(emptyMap()),
+            result = JsonPrimitive("ok"),
+            success = true,
+        )
+        val userMsg = user("steer")
+        val aborted = IndexEvent.Steer.TurnAborted(TurnAbortReason.Cancelled)
+        val dynamicEvent = Work.Event.DynamicEventObserved("evt:2", "observed")
+        val timedOut = Work.Event.AwaitTimedOut(message = "timeout", eventIds = listOf("evt:2"))
+        val scriptExited = StableScriptRunExitedEvent(sessionId = 3, name = "cmd", command = "true", exitCode = 0)
+        val unknownWork = UnknownWork(JsonObject(emptyMap()))
+        val failure = Completed.Failure("failed")
+        val resume = Resume(ResumeReason.Handoff)
+        val emptyPending = Snapshot.PendingTools(emptyList())
+        val pendingAcp = Snapshot.PendingTools(listOf(PendingAcpToolCall(toolCallId = "call-p", title = "run")))
+        val pendingAwait = Snapshot.PendingTools(
+            listOf(
+                PendingAwait(
+                    callId = "wait-1",
+                    arguments = AwaitEventArguments(message = "wait", timeoutSeconds = 5L),
+                    timeoutAt = Instant.fromEpochSeconds(1_700_000_005L),
+                ),
+            ),
+        )
+        val repaired = CompactionPoint.Repaired(emptyList())
+        val usage = LlmRequestMeta.Usage(totalTokens = 42L)
+        val invalidContinuation = Continuation.Invalid("switch_llm", 1L)
+
+        // Trailing reasoning skipped under Completed.Success (G ignores reasoning payloads).
+        assertSame(f1, listOf(f1, opaqueReasoning, Completed.Success).finalAnswerBoundaryInGroup())
+        assertSame(f1, listOf(opaqueReasoning, f1, opaqueReasoning, Completed.Success).finalAnswerBoundaryInGroup())
+        assertSame(f1, listOf(Completed.Success, f1, opaqueReasoning).finalAnswerBoundaryInGroup())
+        assertSame(f2, listOf(f1, opaqueReasoning, f2, opaqueReasoning, Completed.Success).finalAnswerBoundaryInGroup())
+        assertSame(f1, listOf(f1, summaryReasoning, plainReasoning, emptyReasoning, Completed.Success).finalAnswerBoundaryInGroup())
+        assertSame(imageOnlyFinal, listOf(imageOnlyFinal, opaqueReasoning, Completed.Success).finalAnswerBoundaryInGroup())
+        assertSame(emptyFinal, listOf(emptyFinal, opaqueReasoning, Completed.Success).finalAnswerBoundaryInGroup())
+        assertSame(
+            f1,
+            listOf(f1, opaqueReasoning, note("n"), usage, emptyPending, repaired, Completed.Success, StableRetry(1, "r"), invalidContinuation)
+                .finalAnswerBoundaryInGroup(),
+        )
+
+        // Without Completed.Success, any trailing state barrier clears the previous candidate.
+        for (barrier in listOf<AgentCommit>(opaqueReasoning, webSearch, commentary, userMsg, aborted, dynamicEvent, unknownWork)) {
+            assertSame(barrier, listOf(f1, barrier).finalAnswerBoundaryInGroup(), "Missing S must clear with $barrier")
+        }
+        assertSame(resume, listOf(f1, resume).finalAnswerBoundaryInGroup())
+        assertSame(resume, listOf(resume, f1).finalAnswerBoundaryInGroup())
+        assertSame(failure, listOf(f1, failure).finalAnswerBoundaryInGroup())
+        assertSame(failure, listOf(failure, f1).finalAnswerBoundaryInGroup())
+
+        // Under Completed.Success, any non-reasoning state barrier after Final returns S (Clear).
+        val barriers = listOf<AgentCommit>(
+            webSearch, imageGen, serverSearch, fallbackTool,
+            commentary, userMsg, aborted,
+            dynamicEvent, timedOut, scriptExited, unknownWork,
+        )
+        for (barrier in barriers) {
+            assertSame(Completed.Success, listOf(f1, barrier, Completed.Success).finalAnswerBoundaryInGroup(), "Barrier $barrier")
+            assertSame(
+                Completed.Success,
+                listOf(f1, opaqueReasoning, barrier, opaqueReasoning, Completed.Success).finalAnswerBoundaryInGroup(),
+                "Reasoning must not hide barrier $barrier",
+            )
+        }
+        for (noFinalGroup in listOf<List<AgentCommit>>(
+            listOf(Completed.Success),
+            listOf(opaqueReasoning, Completed.Success),
+            listOf(commentary, Completed.Success),
+            listOf(webSearch, Completed.Success),
+        )) {
+            assertSame(Completed.Success, noFinalGroup.finalAnswerBoundaryInGroup())
+        }
+
+        // Non-empty pending snapshot always wins and returns itself; empty pending never overrides.
+        for (pending in listOf(pendingAcp, pendingAwait)) {
+            assertSame(pending, listOf(pending).finalAnswerBoundaryInGroup())
+            assertSame(pending, listOf(pending, f1, opaqueReasoning, Completed.Success).finalAnswerBoundaryInGroup())
+            assertSame(pending, listOf(f1, opaqueReasoning, Completed.Success, pending).finalAnswerBoundaryInGroup())
+            assertSame(pending, listOf(f1, pending).finalAnswerBoundaryInGroup())
+            assertSame(pending, listOf(pending, resume).finalAnswerBoundaryInGroup())
+            assertSame(pending, listOf(pending, failure).finalAnswerBoundaryInGroup())
+            assertSame(pending, listOf(pending, repaired, emptyPending).finalAnswerBoundaryInGroup())
+        }
+        assertNull(listOf(emptyPending).finalAnswerBoundaryInGroup())
+        assertSame(Completed.Success, listOf(Completed.Success, emptyPending).finalAnswerBoundaryInGroup())
+        assertSame(failure, listOf(failure, emptyPending).finalAnswerBoundaryInGroup())
+        assertSame(resume, listOf(resume, emptyPending).finalAnswerBoundaryInGroup())
+
+        // Independent three-state sequence fold over a single lease candidate slot.
+        var candidate: AssistantMessage.Final? = null
+        val steps = listOf<Pair<List<AgentCommit>, AssistantMessage.Final?>>(
+            listOf(f1, opaqueReasoning, Completed.Success) to f1,
+            listOf(note("log"), usage, emptyPending, repaired) to f1,
+            listOf(f2, opaqueReasoning, Completed.Success) to f2,
+            listOf(Completed.Success) to null,
+            listOf(f1, opaqueReasoning, Completed.Success) to f1,
+            listOf(f1, webSearch, Completed.Success) to null,
+            listOf(f1, opaqueReasoning, Completed.Success) to f1,
+            listOf(pendingAcp) to null,
+            listOf(f2, opaqueReasoning, Completed.Success) to f2,
+            listOf(f2, opaqueReasoning) to null,
+            listOf(f1, opaqueReasoning, Completed.Success) to f1,
+            listOf(resume) to null,
+            listOf(f2, opaqueReasoning, Completed.Success) to f2,
+            listOf(failure) to null,
+            listOf(f1, opaqueReasoning, Completed.Success) to f1,
+            listOf(CompactionPoint.Summary("cut")) to null,
+            listOf(f2, opaqueReasoning, Completed.Success) to f2,
+            listOf(CompactionPoint.Native(encryptedContent = "cut")) to null,
+        )
+        for ((group, expected) in steps) {
+            candidate = applyBoundary(candidate, group)
+            if (expected == null) assertNull(candidate, "Expected clear for $group") else assertSame(expected, candidate)
+        }
     }
 }

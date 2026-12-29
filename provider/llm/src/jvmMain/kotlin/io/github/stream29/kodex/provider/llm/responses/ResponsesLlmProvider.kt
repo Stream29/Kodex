@@ -1975,20 +1975,53 @@ internal fun responseCommits(
     val commits = mutableListOf<AgentCommit>()
     val pending = mutableListOf<PendingToolDraft>()
     var search: ResponseItem.ServerToolSearchCall? = null
+    var candidate: Pair<Int, Boolean>? = null
     val policy = protocol.policy
     for ((index, raw) in items.withIndex()) {
         val item = policy.output(raw, index, tools)
         when (item) {
-            is ResponseItem.Message -> commits += when (item.role) {
-                MessageRole.User -> StableUserMessage(item.content)
+            is ResponseItem.Message -> when (item.role) {
+                MessageRole.User -> {
+                    commits += StableUserMessage(item.content)
+                    candidate = null
+                }
                 MessageRole.Developer -> error("Unexpected developer output")
-                MessageRole.Assistant -> AssistantMessage.Commentary(item.content, item.id)
+                MessageRole.Assistant -> {
+                    commits += AssistantMessage.Commentary(item.content, item.id)
+                    val hasContent = item.content.any { part ->
+                        when (part) {
+                            is ContentItem.InputText -> part.text.isNotBlank()
+                            is ContentItem.OutputText -> part.text.isNotBlank()
+                            is ContentItem.InputImage -> part.imageUrl.isNotBlank()
+                        }
+                    }
+                    val explicitFinal = when (item.phase) {
+                        null -> false
+                        MessagePhase.FinalAnswer -> true
+                        MessagePhase.Commentary -> null
+                    }
+                    candidate = if (hasContent && explicitFinal != null) commits.lastIndex to explicitFinal else null
+                }
                 MessageRole.Tool -> error("Unexpected tool-role message in Responses output.")
             }
             is ResponseItem.AgentMessage -> error("Unexpected agent message output")
-            is ResponseItem.Reasoning -> commits += StableReasoning(item)
-            is ResponseItem.WebSearchCall -> commits += StableWebSearchCall(item)
-            is ResponseItem.ImageGenerationCall -> commits += StableImageGenerationCall(item)
+            is ResponseItem.Reasoning -> {
+                commits += StableReasoning(item)
+                val isOpaque = !item.encryptedContent.isNullOrBlank() &&
+                    item.summary.isEmpty() &&
+                    item.content.isNullOrEmpty()
+                if (!isOpaque && candidate?.second != true) {
+                    candidate = null
+                }
+            }
+            is ResponseItem.WebSearchCall -> {
+                commits += StableWebSearchCall(item)
+                candidate = null
+            }
+            is ResponseItem.ImageGenerationCall -> {
+                commits += StableImageGenerationCall(item)
+                candidate = null
+            }
             is ResponseItem.ToolCall -> {
                 require(pending.none { it.callId == item.callId }) { "Duplicate pending tool call id: ${item.callId}" }
                 pending += item.toPendingToolDraft()
@@ -2000,26 +2033,23 @@ internal fun responseCommits(
             is ResponseItem.ServerToolSearchOutput -> {
                 commits += StableServerToolSearch(checkNotNull(search) { "Server tool-search output has no call." }, item)
                 search = null
+                candidate = null
             }
             else -> error("Unexpected Responses output item: ${item::class.simpleName}.")
         }
     }
     check(search == null) { "Server tool-search call completed without an output." }
-    val ended = endsTurn && pending.isEmpty()
-    val terminal = if (ended) commits.indexOfLast { it.commitType in CommitType.StateHistoryCommitTypes } else -1
-    for (index in commits.indices) {
-        val message = commits[index] as? AssistantMessage ?: continue
-        when {
-            index == terminal && message.phase != MessagePhase.FinalAnswer ->
-                commits[index] = AssistantMessage.Final(message.content, message.id, MessagePhase.FinalAnswer)
-            index != terminal && message.phase != MessagePhase.Commentary ->
-                commits[index] = AssistantMessage.Commentary(message.content, message.id)
+    if (endsTurn && pending.isEmpty()) {
+        val finalIndex = candidate?.first
+        if (finalIndex != null) {
+            val message = commits[finalIndex] as AssistantMessage
+            commits[finalIndex] = AssistantMessage.Final(message.content, message.id, MessagePhase.FinalAnswer)
         }
-    }
-    if (ended && commits.getOrNull(terminal) !is AssistantMessage) {
-        // The provider closed the turn without a final assistant item. Preserve the real
-        // output ordering and finish the same batch without fabricating assistant content.
-        commits += Completed.Success
+        if (commits.lastOrNull() !is AssistantMessage.Final) {
+            // The provider closed the turn without a trailing final assistant item. Preserve the real
+            // output ordering and finish the same batch without fabricating assistant content.
+            commits += Completed.Success
+        }
     }
     return commits to pending
 }

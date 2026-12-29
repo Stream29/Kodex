@@ -12,6 +12,7 @@ import io.github.stream29.kodex.openai.*
 import io.github.stream29.kodex.openai.jsoncodec.OpenAiJsonCodec
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlin.coroutines.cancellation.CancellationException
 import kotlin.test.*
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
@@ -45,6 +46,9 @@ private fun reasoningWork(text: String): StableReasoning =
         ),
     )
 
+private fun encryptedReasoningWork(cipher: String): StableReasoning =
+    StableReasoning(ResponseItem.Reasoning(encryptedContent = cipher))
+
 private fun toolWork(callId: String): StableFallbackJsonTool =
     StableFallbackJsonTool(
         callId = callId,
@@ -59,6 +63,43 @@ private fun acpToolWork(callId: String): StableAcpToolCall =
 
 private fun noteCommit(message: String): IndexEvent.NoSteer.ProgressNote =
     IndexEvent.NoSteer.ProgressNote(message = message)
+
+private fun List<UnitRow>.finalTurnDurations(): List<Pair<Row, Duration?>> =
+    filterIsInstance<UnitRow.Stable>()
+        .filter { it.row.commit is AssistantMessage.Final }
+        .map { it.row.key to it.turnDuration }
+
+private suspend fun assertWindowTimingEquivalence(
+    db: KodexAgentStorage,
+    head: TimelineHead,
+    expectedFinals: List<Pair<Row, Duration?>>,
+    aroundTargets: List<Row>,
+) {
+    val full = db.readHistoryWindow(InitialWindow.Latest(HistoryPaging.MaxSize), head)
+    assertEquals(expectedFinals, full.items.finalTurnDurations())
+    assertEquals(full.items, db.readAllBackward(head, size = 1))
+    assertEquals(full.items, db.readAllForward(head, size = 1))
+    if (head.headIndex >= 2L) {
+        assertEquals(full.items, db.readAllBackward(head, size = 2))
+        assertEquals(full.items, db.readAllForward(head, size = 2))
+    }
+    for (target in aroundTargets) {
+        val around = db.readHistoryWindow(
+            InitialWindow.Around(
+                head.revertClock,
+                Target.ByRow(target.commitIndex, target.partIndex, exactAnchor = true),
+                olderSize = 1,
+                newerSize = 1,
+            ),
+            head,
+        )
+        assertEquals(TargetResolution.Found(target), around.targetResolution)
+        val expectedSubset = expectedFinals.filter { (row, _) ->
+            around.items.any { item -> item is UnitRow.Stable && item.row.key == row }
+        }
+        assertEquals(expectedSubset, around.items.finalTurnDurations())
+    }
+}
 
 private suspend fun KodexAgentStorage.readAllBackward(head: TimelineHead, size: Int): List<UnitRow> {
     val result = mutableListOf<UnitRow>()
@@ -196,6 +237,76 @@ private class CountingHistoryStorage(private val delegate: KodexAgentStorage) : 
         summarizeCalls++
         return delegate.summarizeWorkIntervals(ranges, expectedRevertClock)
     }
+}
+
+private data class TerminalReadCall(
+    val method: String,
+    val range: LongRange,
+    val types: Set<CommitType>,
+    val limit: Int,
+    val expectedRevertClock: RevertClock?,
+)
+
+/** Records terminal-history reads and allows injecting failures or cancellation on hidden-terminal scans. */
+private class TimingReadSpyStorage(private val delegate: KodexAgentStorage) : KodexAgentStorage {
+    val terminalReads: MutableList<TerminalReadCall> = mutableListOf()
+    var onHiddenTerminalRead: ((TerminalReadCall) -> Unit)? = null
+
+    fun resetReads() {
+        terminalReads.clear()
+    }
+
+    private fun isTerminalQuery(types: Set<CommitType>): Boolean =
+        CommitType.CompletedSuccess in types || CommitType.CompletedFailure in types
+
+    override val agentId: AgentId? get() = delegate.agentId
+    override suspend fun currentHead(): TimelineHead = delegate.currentHead()
+    override suspend fun currentMainTrackFrontier(): MainTrackFrontier = delegate.currentMainTrackFrontier()
+    override suspend fun countCommitsIn(
+        range: LongRange, types: Set<CommitType>, expectedRevertClock: RevertClock?,
+    ): Int = delegate.countCommitsIn(range, types, expectedRevertClock)
+
+    override suspend fun getFirstCommitsIn(
+        range: LongRange, types: Set<CommitType>, limit: Int, expectedRevertClock: RevertClock?,
+    ): List<IndexedAgentCommit> {
+        if (isTerminalQuery(types)) {
+            val call = TerminalReadCall("first", range, types, limit, expectedRevertClock)
+            terminalReads += call
+            if (CommitType.AssistantMessageFinal !in types) {
+                onHiddenTerminalRead?.invoke(call)
+            }
+        }
+        return delegate.getFirstCommitsIn(range, types, limit, expectedRevertClock)
+    }
+
+    override suspend fun getLastCommitsIn(
+        range: LongRange, types: Set<CommitType>, limit: Int, expectedRevertClock: RevertClock?,
+    ): List<IndexedAgentCommit> {
+        if (isTerminalQuery(types)) {
+            terminalReads += TerminalReadCall("last", range, types, limit, expectedRevertClock)
+        }
+        return delegate.getLastCommitsIn(range, types, limit, expectedRevertClock)
+    }
+
+    override suspend fun getFirstHistoryCommitsIn(
+        range: LongRange, scope: HistoryProjectionScope, limit: Int, expectedRevertClock: RevertClock?,
+    ): List<IndexedAgentCommit> = delegate.getFirstHistoryCommitsIn(range, scope, limit, expectedRevertClock)
+
+    override suspend fun getLastHistoryCommitsIn(
+        range: LongRange, scope: HistoryProjectionScope, limit: Int, expectedRevertClock: RevertClock?,
+    ): List<IndexedAgentCommit> = delegate.getLastHistoryCommitsIn(range, scope, limit, expectedRevertClock)
+
+    override suspend fun getFirstHistoryCommitsIn(
+        span: PositionSpan, scope: HistoryProjectionScope, limit: Int, expectedRevertClock: RevertClock?,
+    ): List<IndexedAgentCommit> = delegate.getFirstHistoryCommitsIn(span, scope, limit, expectedRevertClock)
+
+    override suspend fun getLastHistoryCommitsIn(
+        span: PositionSpan, scope: HistoryProjectionScope, limit: Int, expectedRevertClock: RevertClock?,
+    ): List<IndexedAgentCommit> = delegate.getLastHistoryCommitsIn(span, scope, limit, expectedRevertClock)
+
+    override suspend fun summarizeWorkIntervals(
+        ranges: List<PositionSpan>, expectedRevertClock: RevertClock?,
+    ): List<WorkIntervalSummary> = delegate.summarizeWorkIntervals(ranges, expectedRevertClock)
 }
 
 val historyProjectionTest by testSuite {
@@ -1165,5 +1276,359 @@ val historyProjectionTest by testSuite {
             ),
             view4.openBoundary.openWorkGroupSummary,
         )
+    }
+
+    test("hidden Completed.Success, empty commentary, and Completed.Failure truncate turnDuration across full, paging, and Around") {
+        val cases: List<Pair<String, List<AgentCommit>>> = listOf(
+            "commentary+success" to listOf(commentaryMsg("c"), Completed.Success),
+            "empty-commentary+success" to listOf(AssistantMessage.Commentary(emptyList()), Completed.Success),
+            "commentary+failure" to listOf(commentaryMsg("c"), Completed.Failure("boom")),
+            "success-only" to listOf(Completed.Success),
+            "cancelled-failure-only" to listOf(Completed.Failure("stop", TurnAbortReason.Cancelled)),
+        )
+        for ((label, midCommits) in cases) {
+            val db = historyStorage()
+            val u1Idx = db.appendFixture(listOf(userMsg("u1-$label")), ts(0))
+            val midIdx = db.appendFixture(midCommits, ts(1))
+            val u2Idx = db.appendFixture(listOf(userMsg("u2-$label")), ts(100))
+            val fIdx = db.appendFixture(listOf(finalMsg("f-$label")), ts(101))
+            val head = db.currentHead()
+            val expected = listOf(Row(fIdx, 0) to 1.seconds)
+
+            val full = db.readHistoryWindow(InitialWindow.Latest(64), head)
+            val targets = buildList {
+                add(Row(u1Idx, 0))
+                if (midCommits.any { it is AssistantMessage.Commentary }) add(Row(midIdx, 0))
+                add(Row(u2Idx, 0))
+                add(Row(fIdx, 0))
+            }
+            assertEquals(
+                targets.asReversed(),
+                full.items.filterIsInstance<UnitRow.Stable>().map { it.row.key },
+                "Hidden lifecycle terminals must not add display rows for $label.",
+            )
+            assertWindowTimingEquivalence(db, head, expected, targets)
+
+            val tail = db.readHistoryWindow(WindowQuery.Tail(head, u2Idx - 1, size = 2), head)
+            assertEquals(expected, tail.items.finalTurnDurations())
+            val crossOlder = db.readHistoryWindow(WindowQuery.Older(head, fIdx, size = 2), head)
+            assertEquals(expected, crossOlder.items.finalTurnDurations())
+        }
+    }
+
+    test("no-start Final, F-O-S group, trailing terminal after last Final, and multi-Final page obey bounded single-scan timing") {
+        val expectedHiddenTypes = setOf(CommitType.CompletedSuccess, CommitType.CompletedFailure)
+
+        // 1. History starting with Final has null turnDuration (not Duration.ZERO).
+        val dbNoStart = historyStorage()
+        val onlyFinal = dbNoStart.appendFixture(listOf(finalMsg("orphan")), ts(10))
+        assertWindowTimingEquivalence(
+            dbNoStart,
+            dbNoStart.currentHead(),
+            listOf(Row(onlyFinal, 0) to null),
+            listOf(Row(onlyFinal, 0)),
+        )
+
+        // 2. User cleared by hidden Success or Failure with no subsequent user yields null turnDuration.
+        for (terminal in listOf(Completed.Success, Completed.Failure("err"))) {
+            val dbCleared = historyStorage()
+            val uIdx = dbCleared.appendFixture(listOf(userMsg("u")), ts(0))
+            dbCleared.appendFixture(listOf(terminal), ts(1))
+            val fIdx = dbCleared.appendFixture(listOf(finalMsg("after-terminal")), ts(5))
+            assertWindowTimingEquivalence(
+                dbCleared,
+                dbCleared.currentHead(),
+                listOf(Row(fIdx, 0) to null),
+                listOf(Row(uIdx, 0), Row(fIdx, 0)),
+            )
+        }
+
+        // 3. F,O,S preserves F duration, keeps O intact without extra Completed row, clears next Final, and ignores trailing S.
+        val rawFos = historyStorage()
+        val spyFos = TimingReadSpyStorage(rawFos)
+        val u1 = rawFos.appendFixture(listOf(userMsg("u1")), ts(0))
+        val cipher = encryptedReasoningWork("opaque-cipher")
+        val f1 = rawFos.appendFixture(listOf(finalMsg("f1"), cipher, Completed.Success), ts(10))
+        val f2 = rawFos.appendFixture(listOf(finalMsg("f2")), ts(20))
+        rawFos.appendFixture(listOf(Completed.Success), ts(30))
+        val headFos = rawFos.currentHead()
+        val expectedFos = listOf(Row(f2, 0) to null, Row(f1, 0) to 10.seconds)
+
+        spyFos.resetReads()
+        val fosView = spyFos.readHistoryWindow(InitialWindow.Latest(64), headFos)
+        assertEquals(expectedFos, fosView.items.finalTurnDurations())
+        assertEquals(
+            listOf(Row(f2, 0), Row(f1, 0), Row(u1, 0)),
+            fosView.items.filterIsInstance<UnitRow.Stable>().map { it.row.key },
+        )
+        val sealedReasoning = fosView.items.filterIsInstance<UnitRow.WorkGroup>().single()
+        assertEquals(PositionSpan(HistoryPosition(f1, 1), HistoryPosition(f1, 1)), sealedReasoning.positionRange)
+        assertEquals(1, sealedReasoning.itemCount)
+        assertEquals(HistoryPosition(f2, 0), sealedReasoning.anchorPosition)
+        val expandedReasoning = assertIs<AgentHistoryResult.Group>(
+            rawFos.readHistory(AgentHistoryQuery.Group(headFos, sealedReasoning.positionRange), headFos),
+        )
+        assertEquals(listOf(cipher), expandedReasoning.items.map { it.row.commit })
+        assertEquals(
+            listOf(TerminalReadCall("first", u1..f2, expectedHiddenTypes, HistoryPaging.PageSize, headFos.revertClock)),
+            spyFos.terminalReads,
+        )
+        assertWindowTimingEquivalence(spyFos, headFos, expectedFos, listOf(Row(u1, 0), Row(f1, 0), Row(f2, 0)))
+
+        // 4. Trailing S after the sole Final does not affect it and is excluded from the hidden-terminal range.
+        val rawTrail = historyStorage()
+        val spyTrail = TimingReadSpyStorage(rawTrail)
+        val tu1 = rawTrail.appendFixture(listOf(userMsg("u")), ts(0))
+        val tf1 = rawTrail.appendFixture(listOf(finalMsg("f")), ts(10))
+        rawTrail.appendFixture(listOf(Completed.Success), ts(20))
+        val headTrail = rawTrail.currentHead()
+        spyTrail.resetReads()
+        assertEquals(
+            listOf(Row(tf1, 0) to 10.seconds),
+            spyTrail.readHistoryWindow(InitialWindow.Latest(64), headTrail).items.finalTurnDurations(),
+        )
+        assertEquals(
+            listOf(TerminalReadCall("first", tu1..tf1, expectedHiddenTypes, HistoryPaging.PageSize, headTrail.revertClock)),
+            spyTrail.terminalReads,
+        )
+        assertWindowTimingEquivalence(spyTrail, headTrail, listOf(Row(tf1, 0) to 10.seconds), listOf(Row(tu1, 0), Row(tf1, 0)))
+
+        // 5. Pages without any Final perform zero timing terminal reads.
+        val rawNoFinal = historyStorage()
+        val spyNoFinal = TimingReadSpyStorage(rawNoFinal)
+        rawNoFinal.appendFixture(listOf(userMsg("u1")), ts(0))
+        rawNoFinal.appendFixture(listOf(commentaryMsg("c")), ts(1))
+        rawNoFinal.appendFixture(listOf(Completed.Success), ts(2))
+        rawNoFinal.appendFixture(listOf(userMsg("u2")), ts(10))
+        val headNoFinal = rawNoFinal.currentHead()
+        spyNoFinal.resetReads()
+        spyNoFinal.readHistoryWindow(InitialWindow.Latest(64), headNoFinal)
+        spyNoFinal.readHistoryWindow(WindowQuery.Older(headNoFinal, headNoFinal.headIndex, size = 1), headNoFinal)
+        spyNoFinal.readHistoryWindow(WindowQuery.Newer(headNoFinal, 0L, size = 1), headNoFinal)
+        assertTrue(spyNoFinal.terminalReads.isEmpty(), "Pages without Final must skip timing reads: ${spyNoFinal.terminalReads}")
+
+        // 6. Multiple Finals in one page share a single hidden-terminal scan up to the last Final; no-Final subpages skip reads.
+        val rawMulti = historyStorage()
+        val spyMulti = TimingReadSpyStorage(rawMulti)
+        val mu1 = rawMulti.appendFixture(listOf(userMsg("u1")), ts(0))
+        val mf1 = rawMulti.appendFixture(listOf(finalMsg("f1")), ts(10))
+        val mc = rawMulti.appendFixture(listOf(commentaryMsg("c"), Completed.Success), ts(12))
+        val mu2 = rawMulti.appendFixture(listOf(userMsg("u2")), ts(100))
+        val mf2 = rawMulti.appendFixture(listOf(finalMsg("f2")), ts(101))
+        val mu3 = rawMulti.appendFixture(listOf(userMsg("u3")), ts(200))
+        val mf3 = rawMulti.appendFixture(listOf(finalMsg("f3")), ts(205))
+        rawMulti.appendFixture(listOf(Completed.Success), ts(210))
+        val headMulti = rawMulti.currentHead()
+        val expectedMulti = listOf(Row(mf3, 0) to 5.seconds, Row(mf2, 0) to 1.seconds, Row(mf1, 0) to 10.seconds)
+
+        spyMulti.resetReads()
+        assertEquals(
+            expectedMulti,
+            spyMulti.readHistoryWindow(InitialWindow.Latest(64), headMulti).items.finalTurnDurations(),
+        )
+        assertEquals(
+            listOf(TerminalReadCall("first", mu1..mf3, expectedHiddenTypes, HistoryPaging.PageSize, headMulti.revertClock)),
+            spyMulti.terminalReads,
+        )
+        assertWindowTimingEquivalence(
+            spyMulti,
+            headMulti,
+            expectedMulti,
+            listOf(Row(mu1, 0), Row(mf1, 0), Row(mc, 0), Row(mu2, 0), Row(mf2, 0), Row(mu3, 0), Row(mf3, 0)),
+        )
+        spyMulti.resetReads()
+        spyMulti.readHistoryWindow(WindowQuery.Older(headMulti, mu2, size = 2), headMulti)
+        assertTrue(spyMulti.terminalReads.isEmpty(), "No-Final Older page must skip timing reads: ${spyMulti.terminalReads}")
+    }
+
+    test("same-group ordering of StableUserMessage, hidden terminals, and Final matches full, size=1, and Around") {
+        // 1. [S, user("after")] then F -> 1s (not 101s).
+        run {
+            val db = historyStorage()
+            val u0 = db.appendFixture(listOf(userMsg("u0")), ts(0))
+            val g = db.appendFixture(listOf(Completed.Success, userMsg("after")), ts(100))
+            val f = db.appendFixture(listOf(finalMsg("f")), ts(101))
+            assertWindowTimingEquivalence(db, db.currentHead(), listOf(Row(f, 0) to 1.seconds), listOf(Row(u0, 0), Row(g, 1), Row(f, 0)))
+        }
+        // 2. [user("before"), S] then F -> null (cleared by trailing S in same group).
+        run {
+            val db = historyStorage()
+            db.appendFixture(listOf(userMsg("u0")), ts(0))
+            val g = db.appendFixture(listOf(userMsg("before"), Completed.Success), ts(100))
+            val f = db.appendFixture(listOf(finalMsg("f")), ts(101))
+            assertWindowTimingEquivalence(db, db.currentHead(), listOf(Row(f, 0) to null), listOf(Row(g, 0), Row(f, 0)))
+        }
+        // 3. [user("before"), S, user("after")] then F -> 1s.
+        run {
+            val db = historyStorage()
+            db.appendFixture(listOf(userMsg("u0")), ts(0))
+            val g = db.appendFixture(listOf(userMsg("before"), Completed.Success, userMsg("after")), ts(100))
+            val f = db.appendFixture(listOf(finalMsg("f")), ts(101))
+            assertWindowTimingEquivalence(db, db.currentHead(), listOf(Row(f, 0) to 1.seconds), listOf(Row(g, 0), Row(g, 2), Row(f, 0)))
+        }
+        // 4. [user("before"), S, F] in one group -> null (S precedes F).
+        run {
+            val db = historyStorage()
+            db.appendFixture(listOf(userMsg("u0")), ts(0))
+            val g = db.appendFixture(listOf(userMsg("before"), Completed.Success, finalMsg("f")), ts(100))
+            assertWindowTimingEquivalence(db, db.currentHead(), listOf(Row(g, 2) to null), listOf(Row(g, 0), Row(g, 2)))
+        }
+        // 5. [S, user("after"), F] in one group -> Duration.ZERO (distinct from null).
+        run {
+            val db = historyStorage()
+            db.appendFixture(listOf(userMsg("u0")), ts(0))
+            val g = db.appendFixture(listOf(Completed.Success, userMsg("after"), finalMsg("f")), ts(100))
+            assertWindowTimingEquivalence(db, db.currentHead(), listOf(Row(g, 2) to Duration.ZERO), listOf(Row(g, 1), Row(g, 2)))
+        }
+        // 6. [F1, S, user("after")] then F2 -> F1 keeps 100s, F2 gets 3s.
+        run {
+            val db = historyStorage()
+            db.appendFixture(listOf(userMsg("u0")), ts(0))
+            val g = db.appendFixture(listOf(finalMsg("f1"), Completed.Success, userMsg("after")), ts(100))
+            val f2 = db.appendFixture(listOf(finalMsg("f2")), ts(103))
+            assertWindowTimingEquivalence(
+                db,
+                db.currentHead(),
+                listOf(Row(f2, 0) to 3.seconds, Row(g, 0) to 100.seconds),
+                listOf(Row(g, 0), Row(g, 2), Row(f2, 0)),
+            )
+        }
+        // 7. Same-group Completed.Failure behaves identically to Completed.Success.
+        run {
+            val db1 = historyStorage()
+            db1.appendFixture(listOf(userMsg("u0")), ts(0))
+            val g1 = db1.appendFixture(listOf(userMsg("before"), Completed.Failure("boom"), userMsg("after")), ts(100))
+            val f1 = db1.appendFixture(listOf(finalMsg("f")), ts(101))
+            assertWindowTimingEquivalence(db1, db1.currentHead(), listOf(Row(f1, 0) to 1.seconds), listOf(Row(g1, 2), Row(f1, 0)))
+
+            val db2 = historyStorage()
+            db2.appendFixture(listOf(userMsg("u0")), ts(0))
+            val g2 = db2.appendFixture(listOf(userMsg("before"), Completed.Failure("boom"), finalMsg("f")), ts(100))
+            assertWindowTimingEquivalence(db2, db2.currentHead(), listOf(Row(g2, 2) to null), listOf(Row(g2, 2)))
+        }
+    }
+
+    test("hidden terminal scan batches at HistoryPaging.PageSize beyond one batch without skipping later clears") {
+        val expectedHiddenTypes = setOf(CommitType.CompletedSuccess, CommitType.CompletedFailure)
+
+        // 1. Batch 1 full (32 S groups), u2, batch 2 (10 Failure groups), u3, F -> 1s from u3, exactly 2 bounded reads.
+        val raw1 = historyStorage()
+        val spy1 = TimingReadSpyStorage(raw1)
+        val u1 = raw1.appendFixture(listOf(userMsg("u1")), ts(0))
+        for (i in 1..HistoryPaging.PageSize) {
+            raw1.appendFixture(listOf(Completed.Success), ts(1L + i))
+        }
+        val u2 = raw1.appendFixture(listOf(userMsg("u2")), ts(50))
+        for (i in 1..10) {
+            raw1.appendFixture(listOf(Completed.Failure("f-$i")), ts(60L + i))
+        }
+        val u3 = raw1.appendFixture(listOf(userMsg("u3")), ts(100))
+        val f1 = raw1.appendFixture(listOf(finalMsg("done")), ts(101))
+        val head1 = raw1.currentHead()
+
+        spy1.resetReads()
+        assertEquals(
+            listOf(Row(f1, 0) to 1.seconds),
+            spy1.readHistoryWindow(InitialWindow.Latest(HistoryPaging.MaxSize), head1).items.finalTurnDurations(),
+        )
+        assertEquals(
+            listOf(
+                TerminalReadCall("first", u1..f1, expectedHiddenTypes, HistoryPaging.PageSize, head1.revertClock),
+                TerminalReadCall("first", u2..f1, expectedHiddenTypes, HistoryPaging.PageSize, head1.revertClock),
+            ),
+            spy1.terminalReads,
+        )
+        assertWindowTimingEquivalence(spy1, head1, listOf(Row(f1, 0) to 1.seconds), listOf(Row(u2, 0), Row(u3, 0), Row(f1, 0)))
+
+        // 2. Batch 2 clears u2 with no u3 -> F must be null (proving batch 2 is consumed).
+        val raw2 = historyStorage()
+        val spy2 = TimingReadSpyStorage(raw2)
+        val bu1 = raw2.appendFixture(listOf(userMsg("u1")), ts(0))
+        for (i in 1..HistoryPaging.PageSize) {
+            raw2.appendFixture(listOf(Completed.Success), ts(1L + i))
+        }
+        val bu2 = raw2.appendFixture(listOf(userMsg("u2")), ts(50))
+        for (i in 1..10) {
+            raw2.appendFixture(listOf(Completed.Failure("f-$i")), ts(60L + i))
+        }
+        val bf = raw2.appendFixture(listOf(finalMsg("cleared-by-batch-2")), ts(101))
+        val head2 = raw2.currentHead()
+
+        spy2.resetReads()
+        assertEquals(
+            listOf(Row(bf, 0) to null),
+            spy2.readHistoryWindow(InitialWindow.Latest(HistoryPaging.MaxSize), head2).items.finalTurnDurations(),
+        )
+        assertEquals(
+            listOf(
+                TerminalReadCall("first", bu1..bf, expectedHiddenTypes, HistoryPaging.PageSize, head2.revertClock),
+                TerminalReadCall("first", bu2..bf, expectedHiddenTypes, HistoryPaging.PageSize, head2.revertClock),
+            ),
+            spy2.terminalReads,
+        )
+        assertWindowTimingEquivalence(spy2, head2, listOf(Row(bf, 0) to null), listOf(Row(bu2, 0), Row(bf, 0)))
+
+        // 3. Full batch whose last group equals lastFinalKey stops after 1 read without an extra empty continuation call.
+        val raw3 = historyStorage()
+        val spy3 = TimingReadSpyStorage(raw3)
+        val cu1 = raw3.appendFixture(listOf(userMsg("u1")), ts(0))
+        for (i in 1 until HistoryPaging.PageSize) {
+            raw3.appendFixture(listOf(Completed.Success), ts(1L + i))
+        }
+        val cf = raw3.appendFixture(listOf(Completed.Success, finalMsg("exact-page")), ts(100))
+        val head3 = raw3.currentHead()
+
+        spy3.resetReads()
+        assertEquals(
+            listOf(Row(cf, 1) to null),
+            spy3.readHistoryWindow(InitialWindow.Latest(HistoryPaging.MaxSize), head3).items.finalTurnDurations(),
+        )
+        assertEquals(
+            listOf(TerminalReadCall("first", cu1..cf, expectedHiddenTypes, HistoryPaging.PageSize, head3.revertClock)),
+            spy3.terminalReads,
+        )
+    }
+
+    test("hidden terminal read errors and cancellation propagate without degrading turnDuration") {
+        val raw = historyStorage()
+        val spy = TimingReadSpyStorage(raw)
+        raw.appendFixture(listOf(userMsg("u1")), ts(0))
+        raw.appendFixture(listOf(Completed.Success), ts(1))
+        raw.appendFixture(listOf(userMsg("u2")), ts(100))
+        raw.appendFixture(listOf(finalMsg("f")), ts(101))
+        val head = raw.currentHead()
+
+        spy.onHiddenTerminalRead = { throw IllegalStateException("terminal read failed") }
+        val err = assertFailsWith<IllegalStateException> {
+            spy.readHistoryWindow(InitialWindow.Latest(64), head)
+        }
+        assertEquals("terminal read failed", err.message)
+
+        spy.onHiddenTerminalRead = { throw CancellationException("terminal read cancelled") }
+        val cancelled = assertFailsWith<CancellationException> {
+            spy.readHistoryWindow(InitialWindow.Latest(64), head)
+        }
+        assertEquals("terminal read cancelled", cancelled.message)
+
+        val raw2 = historyStorage()
+        val spy2 = TimingReadSpyStorage(raw2)
+        raw2.appendFixture(listOf(userMsg("u1")), ts(0))
+        for (i in 1..HistoryPaging.PageSize) {
+            raw2.appendFixture(listOf(Completed.Success), ts(1L + i))
+        }
+        raw2.appendFixture(listOf(userMsg("u2")), ts(50))
+        raw2.appendFixture(listOf(Completed.Failure("f-batch-2")), ts(60))
+        raw2.appendFixture(listOf(finalMsg("f")), ts(101))
+        val head2 = raw2.currentHead()
+        var hiddenCalls = 0
+        spy2.onHiddenTerminalRead = {
+            hiddenCalls++
+            if (hiddenCalls == 2) throw IllegalStateException("batch 2 failed")
+        }
+        val batch2Err = assertFailsWith<IllegalStateException> {
+            spy2.readHistoryWindow(InitialWindow.Latest(HistoryPaging.MaxSize), head2)
+        }
+        assertEquals("batch 2 failed", batch2Err.message)
+        assertEquals(2, hiddenCalls)
     }
 }

@@ -205,6 +205,63 @@ val responsesTurnSessionComparatorTest by testSuite(compartment = { TestCompartm
         )
         // ResponseItem.Other never matches
         assertNull(extractStrictIncrementalDelta(listOf(ResponseItem.Other), emptyList(), listOf(ResponseItem.Other, d0)))
+
+        val msgNoPhase = ResponseItem.Message(
+            id = ResponseItemId("m1"),
+            role = MessageRole.Assistant,
+            content = listOf(ContentItem.OutputText("ok")),
+            phase = null,
+        )
+        val msgCommentary = msgNoPhase.copy(phase = MessagePhase.Commentary)
+        val msgFinal = msgNoPhase.copy(phase = MessagePhase.FinalAnswer)
+        val blankAssistant = msgCommentary.copy(
+            id = ResponseItemId("m_blank"),
+            content = listOf(ContentItem.OutputText("   ")),
+        )
+        val dUser = ResponseItem.Message(role = MessageRole.User, content = listOf(ContentItem.InputText("u2")))
+
+        // Exact phase and order match (including f,O comparator equality and c,O)
+        assertEquals(
+            listOf(dUser),
+            extractStrictIncrementalDelta(listOf(p0), listOf(msgFinal, o0), listOf(p0, msgFinal, o0, dUser)),
+        )
+        assertEquals(
+            listOf(dUser),
+            extractStrictIncrementalDelta(listOf(p0), listOf(msgCommentary, o0), listOf(p0, msgCommentary, o0, dUser)),
+        )
+        // Phase mismatches: A,O vs F,O / C,O and f,O vs C,O -> null
+        assertNull(extractStrictIncrementalDelta(listOf(p0), listOf(msgNoPhase, o0), listOf(p0, msgFinal, o0, dUser)))
+        assertNull(extractStrictIncrementalDelta(listOf(p0), listOf(msgNoPhase, o0), listOf(p0, msgCommentary, o0, dUser)))
+        assertNull(extractStrictIncrementalDelta(listOf(p0), listOf(msgFinal, o0), listOf(p0, msgCommentary, o0, dUser)))
+        // Message id mismatch -> null
+        assertNull(
+            extractStrictIncrementalDelta(
+                listOf(p0),
+                listOf(msgFinal, o0),
+                listOf(p0, msgFinal.copy(id = ResponseItemId("m2")), o0, dUser),
+            ),
+        )
+        // Order mismatch: f,O vs O,f -> null
+        assertNull(extractStrictIncrementalDelta(listOf(p0), listOf(msgFinal, o0), listOf(p0, o0, msgFinal, dUser)))
+        // Non-empty whitespace-only content participates in strict equality comparison
+        assertEquals(
+            listOf(dUser),
+            extractStrictIncrementalDelta(listOf(p0), listOf(blankAssistant, o0), listOf(p0, blankAssistant, o0, dUser)),
+        )
+        assertNull(
+            extractStrictIncrementalDelta(
+                listOf(p0),
+                listOf(blankAssistant, o0),
+                listOf(p0, blankAssistant.copy(content = listOf(ContentItem.OutputText("  "))), o0, dUser),
+            ),
+        )
+        assertNull(
+            extractStrictIncrementalDelta(
+                listOf(p0),
+                listOf(blankAssistant, o0),
+                listOf(p0, blankAssistant.copy(phase = MessagePhase.FinalAnswer), o0, dUser),
+            ),
+        )
     }
 
     test("WS output alignment and storage replay reject different loss modes") {
@@ -229,5 +286,19 @@ val responsesTurnSessionComparatorTest by testSuite(compartment = { TestCompartm
         assertFalse(mergeCompletedOutputs(emptyMap(), listOf(msg, ResponseItem.Other)).outputAligned)
         assertTrue(items.canReplayWebSocketBaseline())
         assertFalse(listOf(plainReasoning, msg).canReplayWebSocketBaseline())
+
+        val emptyAssistant = ResponseItem.Message(
+            id = ResponseItemId("m_empty"),
+            role = MessageRole.Assistant,
+            content = emptyList(),
+            phase = MessagePhase.Commentary,
+        )
+        val blankAssistant = emptyAssistant.copy(
+            id = ResponseItemId("m_blank"),
+            content = listOf(ContentItem.OutputText("   ")),
+        )
+        assertFalse(listOf(emptyAssistant).canReplayWebSocketBaseline())
+        assertFalse(listOf(encryptedReasoning.copy(encryptedContent = "   "), msg).canReplayWebSocketBaseline())
+        assertTrue(listOf(blankAssistant, encryptedReasoning).canReplayWebSocketBaseline())
     }
 }

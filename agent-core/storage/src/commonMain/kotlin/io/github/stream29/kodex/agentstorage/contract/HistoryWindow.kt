@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.agentstorage.contract
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AssistantMessage
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.HistoryPosition
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
@@ -356,8 +357,58 @@ private class WindowProjection(
         } else null
         var indexTime = previous?.createdAt
         var workTime = previousWork?.createdAt ?: precedingNote?.createdAt ?: anchor?.createdAt
-        var user = previous?.takeIf { it.commit is StableUserMessage }?.createdAt
-        var knownStart = previous == null || previous.commit is AssistantMessage.Final
+        val lastFinalKey = keys.lastOrNull { index ->
+            orderedRowsByKey.getValue(index).any { it.commit is AssistantMessage.Final }
+        }
+        val hiddenTerminals = if (lastFinalKey != null) turnTerminals - CommitType.AssistantMessageFinal else emptySet()
+        var turnStart = if (lastFinalKey != null && previous != null && previous.commit !is AssistantMessage.Final) {
+            storage.findTurnStartCommit(firstKey - 1, clock)?.createdAt
+        } else null
+        var terminalBatch: List<IndexedAgentCommit> = emptyList()
+        var terminalCursor = 0
+        var nextTerminalStart = if (lastFinalKey != null) firstKey else Long.MAX_VALUE
+        var terminalsExhausted = lastFinalKey == null
+
+        suspend fun consumeTerminalsBefore(position: HistoryPosition) {
+            while (true) {
+                if (terminalCursor >= terminalBatch.size) {
+                    terminalBatch = emptyList()
+                    terminalCursor = 0
+                    if (terminalsExhausted || lastFinalKey == null || nextTerminalStart > lastFinalKey) {
+                        terminalsExhausted = true
+                        return
+                    }
+                    if (nextTerminalStart > position.commitIndex) return
+                    val batch = storage.getFirstCommitsIn(
+                        nextTerminalStart..lastFinalKey,
+                        hiddenTerminals,
+                        HistoryPaging.PageSize,
+                        clock,
+                    )
+                    if (batch.isEmpty()) {
+                        terminalsExhausted = true
+                        return
+                    }
+                    var groupCount = 0
+                    var lastGroup = -1L
+                    for (item in batch) {
+                        if (item.commitIndex != lastGroup) {
+                            groupCount++
+                            lastGroup = item.commitIndex
+                        }
+                    }
+                    if (groupCount == HistoryPaging.PageSize && lastGroup < lastFinalKey) {
+                        nextTerminalStart = lastGroup + 1
+                    } else {
+                        terminalsExhausted = true
+                    }
+                    terminalBatch = batch
+                }
+                if (terminalBatch[terminalCursor].position >= position) return
+                turnStart = null
+                terminalCursor++
+            }
+        }
         val result = buildList<UnitRow> {
             for (index in keys) {
                 for (row in orderedRowsByKey.getValue(index)) {
@@ -385,12 +436,21 @@ private class WindowProjection(
                                 )
                                 indexTime = summary.lastCreatedAt
                             }
-                            if (event is StableUserMessage && user == null) user = row.createdAt
-                            val duration = if (event is AssistantMessage.Final) {
-                                val startTime = if (knownStart) user else storage.findTurnStartCommit(index - 1, clock)?.createdAt ?: user
-                                user = null
-                                knownStart = true
-                                startTime?.let { elapsedBetween(it, row.createdAt) }
+                            val duration = if (lastFinalKey != null && index <= lastFinalKey) {
+                                when (event) {
+                                    is StableUserMessage -> {
+                                        consumeTerminalsBefore(row.position)
+                                        if (turnStart == null) turnStart = row.createdAt
+                                        null
+                                    }
+                                    is AssistantMessage.Final -> {
+                                        consumeTerminalsBefore(row.position)
+                                        val elapsed = turnStart?.let { elapsedBetween(it, row.createdAt) }
+                                        turnStart = null
+                                        elapsed
+                                    }
+                                    else -> null
+                                }
                             } else null
                             add(UnitRow.Stable(row, elapsedBetween(indexTime, row.createdAt), duration))
                             indexTime = row.createdAt

@@ -3,8 +3,10 @@ package io.github.stream29.kodex.agentstorage.contract
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AssistantMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionPoint
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Completed
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSnapshot
@@ -743,6 +745,37 @@ public fun validateStoredCommitBatch(commits: List<AgentCommit>) {
 public fun <T> List<T>.executionPositionInGroup(typeOf: (T) -> CommitType): T? =
     lastOrNull { typeOf(it).isLifecycleDecision }
         ?: lastOrNull { typeOf(it) in CommitType.StateHistoryCommitTypes }
+
+/**
+ * Evaluates the final-answer boundary within a single commit group and returns the actual boundary
+ * record (`null` = no boundary, keep the previous candidate; [AssistantMessage.Final] = replace
+ * with that record; any other non-null record = clear the previous candidate).
+ *
+ * This return value is not nullable message text, an execution position, a completion source, or
+ * an authorization token. A non-empty [Snapshot.PendingTools] snapshot wins and is returned as-is.
+ * Otherwise transparent switch checkpoints ([CompactionPoint.Repaired], [CompactionPoint.Pruned],
+ * [CompactionPoint.Handoff]) are filtered out and [executionPositionInGroup] is reused; any
+ * position other than [Completed.Success] (including `null`) is returned directly. When the
+ * position is [Completed.Success], the last non-lifecycle, non-[CommitType.WorkReasoning] commit
+ * in [CommitType.StateHistoryCommitTypes] is returned if it is [AssistantMessage.Final], otherwise
+ * the [Completed.Success] record is returned. Recognizes existing [AssistantMessage.Final] records
+ * only; never inspects encrypted reasoning or queries across groups.
+ */
+public fun List<AgentCommit>.finalAnswerBoundaryInGroup(): AgentCommit? {
+    firstOrNull { it is Snapshot.PendingTools && it.items.isNotEmpty() }?.let { return it }
+    val effective = filterNot {
+        it is CompactionPoint.Repaired || it is CompactionPoint.Pruned || it is CompactionPoint.Handoff
+    }
+    val position = effective.executionPositionInGroup { it.commitType }
+    if (position !is Completed.Success) return position
+    val trailing = effective.lastOrNull {
+        val type = it.commitType
+        !type.isLifecycleDecision &&
+            type != CommitType.WorkReasoning &&
+            type in CommitType.StateHistoryCommitTypes
+    }
+    return if (trailing is AssistantMessage.Final) trailing else position
+}
 
 /** Use the returned group for persistence, including an explicit pending reset on completion. */
 public fun validateCommitBatch(commits: List<AgentCommit>, currentPending: () -> List<PendingRecord>): List<AgentCommit> {
