@@ -18,12 +18,42 @@ import io.github.stream29.kodex.frontend.component.session.contract.AgentTabRegi
 import io.github.stream29.kodex.app.sessioncatalog.contract.defaultSessionCatalogEnvironmentsState
 import io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
+import io.github.stream29.kodex.rpc.models.LegacyRunnerRef
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 
 private val emptyDraftLocalOverridesState: StateFlow<NewSessionLocalOverrides?> = MutableStateFlow(null)
-private val noMatchingPendingFirstSubmitState: StateFlow<Boolean> = MutableStateFlow(false)
+/**
+ * Captured identity of a retained pending root first submission whose identity still matches
+ * the current draft location and source (independent of whether the current catalog can send).
+ *
+ * @property legacyReference Original legacy shared-default reference when [followProvider] is
+ *   `true` for a legacy default; `null` for current or explicitly selected providers.
+ */
+public data class PendingFirstSubmit(
+    public val rootAgentId: AgentId,
+    public val cwd: AgentCwd,
+    public val capturedProvider: LlmConfig,
+    public val followProvider: Boolean,
+    public val legacyReference: LegacyRunnerRef? = null,
+)
+
+/**
+ * Immutable same-frame read snapshot derived once from the draft's shared source, location,
+ * provider catalog, ACP client catalog, environments, and matching pending first submission.
+ *
+ * @property acpClients Loaded ACP client configs for this frame; `null` while not yet loaded.
+ * @property pendingFirstSubmit Matching pending root identity for this frame; `null` when none matches.
+ */
+public data class NewSessionDraftFrame(
+    public val settings: NewSessionDraftSettings,
+    public val environmentId: String,
+    public val environments: List<EnvironmentDescriptor>,
+    public val providerCatalog: List<ProviderCatalogEntry>,
+    public val acpClients: List<AcpClientConfig>?,
+    public val pendingFirstSubmit: PendingFirstSubmit? = null,
+)
 
 /** ACP client catalog and probe operations for the New Session provider. */
 public interface NewSessionAcpClientsPort {
@@ -58,9 +88,8 @@ public expect class DefaultNewSessionViewModelFactory(
 public interface NewSessionDraftPort : AutoCloseable {
     /** Forget a pending first submission to this root when its tab closes. Keep the editable draft. */
     public fun detachFirstSubmit(rootAgentId: AgentId): Unit = Unit
-    /** True when a retained first-submit creation receipt still matches the current draft target. */
-    public val hasMatchingPendingFirstSubmit: StateFlow<Boolean>
-        get() = noMatchingPendingFirstSubmitState
+    /** Single same-frame snapshot driving settings, submission gating, pending retry, and runtime inputs. */
+    public val frame: StateFlow<NewSessionDraftFrame>
     public val localOverrides: StateFlow<NewSessionLocalOverrides?>
         get() = emptyDraftLocalOverridesState
     public fun restoreLocalOverrides(
@@ -89,15 +118,17 @@ public interface NewSessionDraftPort : AutoCloseable {
     /**
      * Creates a new root or retries a matching pending first submission inside the submission lock.
      * When creating a new root, evaluates [canSubmit] against the synchronously captured
-     * [NewSessionDraftSettings] snapshot and returns `null` without consuming any pending first
-     * submission or clearing the draft when [canSubmit] returns `false`.
+     * [NewSessionDraftFrame] snapshot without re-assembling catalogs, and returns `null`
+     * without consuming any pending first submission or clearing the draft when [canSubmit] returns `false`.
      * When a matching pending first submission already exists, bypasses draft-preference [canSubmit]
-     * and session creation, reopens the original root, and admits A57 only if that root's synced
-     * A67 state and actual bound [LlmConfig] match the creation-captured value at the original revert clock.
+     * and session creation, preserves the root and draft if a followed legacy default does not
+     * resolve back to its captured configuration, reopens the original root, and admits A57 only if
+     * that root's synced A67 state, actual current [LlmConfig], and catalog qualification match
+     * the creation-captured value at the original revert clock.
      */
     public suspend fun <T> submit(
         expectedRevision: Long,
-        canSubmit: (NewSessionDraftSettings) -> Boolean,
+        canSubmit: (NewSessionDraftFrame) -> Boolean,
         open: suspend (AgentId) -> T,
     ): T?
     override fun close()

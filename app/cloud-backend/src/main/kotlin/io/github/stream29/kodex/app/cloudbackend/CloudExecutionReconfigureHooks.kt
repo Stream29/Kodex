@@ -24,13 +24,14 @@ import io.github.stream29.kodex.environment.host.EnvironmentFileSystem
 import io.github.stream29.kodex.identity.UserContext
 import io.github.stream29.kodex.identity.currentUser
 import io.github.stream29.kodex.identity.userContextElement
+import io.github.stream29.kodex.app.settings.contract.GeminiRowResult
+import io.github.stream29.kodex.app.settings.contract.ResponsesRowResult
+import io.github.stream29.kodex.app.settings.contract.admitGeminiRow
+import io.github.stream29.kodex.app.settings.contract.admitResponsesRow
 import io.github.stream29.kodex.openai.ModelCatalogRowSource
 import io.github.stream29.kodex.openai.OpenAiResponsesProtocol
-import io.github.stream29.kodex.openai.availableReasoningEfforts
-import io.github.stream29.kodex.openai.availableServiceTiers
 import io.github.stream29.kodex.openai.compactionThreshold
 import io.github.stream29.kodex.openai.effectiveContextWindow
-import io.github.stream29.kodex.openai.isResponsesEligible
 import io.github.stream29.kodex.provider.ProviderManager
 import io.github.stream29.kodex.provider.llm.ExecutionAdmission
 import io.github.stream29.kodex.provider.llm.RejectedControl
@@ -97,16 +98,9 @@ private suspend fun ProviderManager.captureCatalogBasis(settings: KodexAgentSett
                     config.providerId,
                     "Model '${config.model.value}' is unavailable for provider '${config.providerId}'.",
                 )
-                val tierAllowed = when (config) {
-                    is LlmConfig.Codex ->
-                        config.tier == null || config.tier in row.model.availableServiceTiers(resolved.protocol, row.source)
-                    is LlmConfig.DeepSeek -> true
-                }
-                if (!row.model.isResponsesEligible(resolved.protocol, row.source) ||
-                    config.effort !in row.model.availableReasoningEfforts(resolved.protocol, row.source) ||
-                    !tierAllowed
-                ) {
-                    throw ProviderUnavailableException(
+                when (admitResponsesRow(Recorded.Current(config), resolved.protocol, row, requireImage = false)) {
+                    is ResponsesRowResult.Admitted -> Unit
+                    is ResponsesRowResult.Rejected -> throw ProviderUnavailableException(
                         config.providerId,
                         "The selected model, reasoning effort, or service tier is unavailable for provider '${config.providerId}'.",
                     )
@@ -149,10 +143,9 @@ private suspend fun ProviderManager.captureCatalogBasis(settings: KodexAgentSett
                     config.providerId,
                     "Gemini model unavailable. Refresh the catalog or select another model.",
                 )
-                if (config.thinkingLevel != null &&
-                    row.model.availableReasoningEfforts().none { it == config.thinkingLevel }
-                ) {
-                    throw ProviderUnavailableException(
+                when (admitGeminiRow(config, row)) {
+                    is GeminiRowResult.Admitted -> Unit
+                    is GeminiRowResult.Rejected -> throw ProviderUnavailableException(
                         config.providerId,
                         "Unsupported Gemini thinking level for this model.",
                     )

@@ -2,14 +2,18 @@ package io.github.stream29.kodex.app.runtimeconfiguration
 
 import io.github.stream29.kodex.acp.contract.AcpClientConfig
 import io.github.stream29.kodex.acp.contract.AcpConfigOption
+import io.github.stream29.kodex.app.settings.contract.LlmAdmission
 import io.github.stream29.kodex.app.settings.contract.ProviderCapability
 import io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry
 import io.github.stream29.kodex.app.settings.contract.ProviderProtocol
+import io.github.stream29.kodex.app.settings.contract.admit
+import io.github.stream29.kodex.app.settings.contract.admitLegacyResponses
 import io.github.stream29.kodex.app.settings.contract.defaultEffort
 import io.github.stream29.kodex.app.settings.contract.isLlmCatalogConnected
 import io.github.stream29.kodex.app.settings.contract.modelPickerRows
 import io.github.stream29.kodex.app.settings.contract.recommend
 import io.github.stream29.kodex.app.settings.contract.remoteModels
+import io.github.stream29.kodex.identity.ResourceOwner
 import io.github.stream29.kodex.openai.ModelCatalogSource
 import io.github.stream29.kodex.openai.ModelInfo
 import io.github.stream29.kodex.openai.OpenAiModelId
@@ -27,6 +31,7 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 
@@ -54,10 +59,7 @@ private class DefaultRuntimeConfigurationViewModel(
 ) : RuntimeConfigurationViewModel {
     private val owner = Job(ownerScope.coroutineContext[Job])
     private val scope = CoroutineScope(ownerScope.coroutineContext + owner)
-    private val initial = project(
-        dependencies.runner.value, dependencies.providerCatalog.value,
-        dependencies.effectiveEnvironmentId.value, dependencies.acpClients.value,
-    )
+    private val initial = project(dependencies.input.value)
     private val mutableState = MutableStateFlow(initial)
     private val mutableControls = MutableStateFlow(projectRuntimeMenuControls(initial))
     override val state: StateFlow<RuntimeConfigurationState> = mutableState.asStateFlow()
@@ -66,26 +68,27 @@ private class DefaultRuntimeConfigurationViewModel(
     private val active: Boolean get() = owner.isActive && !mutableState.value.closed
 
     @OptIn(ExperimentalCoroutinesApi::class)
-    private fun observeRunner() = dependencies.liveAcpConfigOptions?.let { options ->
-        val live = combine(dependencies.runner, mutableControls.subscriptionCount) { runner, count ->
+    private fun observeInput() = dependencies.liveAcpConfigOptions?.let { options ->
+        val live = combine(dependencies.input, mutableControls.subscriptionCount) { current, count ->
+            val runner = current.runner
             count > 0 && runner is RuntimeRunnerConfiguration.Acp && runner.unavailableReason == null
         }.distinctUntilChanged().flatMapLatest { displayed ->
             if (displayed) options else flowOf(emptyList<AcpConfigOption>())
         }
-        combine(dependencies.runner, live) { runner, current ->
-            if (runner is RuntimeRunnerConfiguration.Acp) runner.copy(configOptions = current) else runner
+        combine(dependencies.input, live) { current, currentOptions ->
+            val runner = current.runner
+            if (runner is RuntimeRunnerConfiguration.Acp) {
+                current.copy(runner = runner.copy(configOptions = currentOptions))
+            } else {
+                current
+            }
         }
-    } ?: dependencies.runner
+    } ?: dependencies.input
 
     init {
         scope.launch {
-            combine(
-                observeRunner(),
-                dependencies.providerCatalog,
-                dependencies.effectiveEnvironmentId,
-                dependencies.acpClients,
-                ::project,
-            )
+            observeInput()
+                .map(::project)
                 .collect { projected ->
                     if (active && projected != mutableState.value) {
                         mutableState.value = projected
@@ -186,21 +189,26 @@ public actual fun ProviderCatalogEntry.toRuntimeProviderOption(
     )
 }
 
-private fun project(
-    runner: RuntimeRunnerConfiguration,
-    providerCatalog: List<ProviderCatalogEntry>,
-    effectiveEnvironmentId: String,
-    acpClients: List<AcpClientConfig>,
-): RuntimeConfigurationState {
+private fun project(input: RuntimeConfigurationInput): RuntimeConfigurationState {
+    val providerCatalog = input.providerCatalog
+    val runner = input.runner
     val providerOptions = providerCatalog
         .filter { ProviderCapability.Llm in it.provider.capabilities }
         .distinctBy { it.provider.id }
         .map { it.toRuntimeProviderOption() }
+    val runnerAdmission = when (runner) {
+        is RuntimeRunnerConfiguration.Responses -> providerCatalog.admit(runner.config)
+        is RuntimeRunnerConfiguration.Gemini -> providerCatalog.admit(runner.config)
+        is RuntimeRunnerConfiguration.LegacyResponses -> providerCatalog.admitLegacyResponses(runner.legacy)
+        is RuntimeRunnerConfiguration.UnresolvedLegacyDefault -> runner.admission
+        is RuntimeRunnerConfiguration.Acp, is RuntimeRunnerConfiguration.Unselected -> null
+    }
     return RuntimeConfigurationState(
         runner = runner,
         providerOptions = providerOptions,
-        effectiveEnvironmentId = effectiveEnvironmentId,
-        acpClients = acpClients,
+        effectiveEnvironmentId = input.effectiveEnvironmentId,
+        acpClients = input.acpClients,
+        runnerAdmission = runnerAdmission,
     )
 }
 
@@ -208,9 +216,11 @@ private fun ProviderCatalogEntry.runtimeEmptyReason(): String {
     val gemini = provider.protocol == ProviderProtocol.GeminiInteractions
     if (!isLlmCatalogConnected) return "not connected"
     if (catalogStatus.source != ModelCatalogSource.Remote) {
+        val platformRedacted = provider.owner == ResourceOwner.Platform && provider.readOnly
         return when {
-            catalogStatus.refreshing -> "loading catalog"
+            catalogStatus.refreshing || (!platformRedacted && catalogStatus.lastAttempt == null) -> "loading catalog"
             catalogStatus.lastAttempt?.succeeded == false -> "refresh failed"
+            platformRedacted -> "catalog status unknown"
             else -> "catalog not loaded"
         }
     }

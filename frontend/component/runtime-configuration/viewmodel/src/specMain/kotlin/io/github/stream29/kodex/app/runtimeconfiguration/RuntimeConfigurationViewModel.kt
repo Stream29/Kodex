@@ -5,6 +5,7 @@ import io.github.stream29.kodex.acp.contract.AcpConfigOption
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.FixedLegacyResponses
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmConfig
 import io.github.stream29.kodex.app.settings.contract.ExecutionUnavailableReason
+import io.github.stream29.kodex.app.settings.contract.LlmAdmission
 import io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry
 import io.github.stream29.kodex.app.settings.contract.ProviderProtocol
 import io.github.stream29.kodex.openai.ModelCatalogRowSource
@@ -13,7 +14,6 @@ import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.ReasoningEffort
 import io.github.stream29.kodex.openai.ServiceTier
 import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionResult
-import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 
 /**
@@ -43,13 +43,11 @@ public sealed interface RuntimeRunnerConfiguration {
     /** Built-in Responses (Codex or DeepSeek) configuration. */
     public data class Responses(
         public val config: LlmConfig.Responses,
-        public val unavailableReason: ExecutionUnavailableReason.ProviderUnavailable? = null,
     ) : RuntimeRunnerConfiguration
 
     /** Built-in Gemini configuration. */
     public data class Gemini(
         public val config: LlmConfig.Gemini,
-        public val unavailableReason: ExecutionUnavailableReason.ProviderUnavailable? = null,
     ) : RuntimeRunnerConfiguration
 
     /** External ACP client configuration with dynamic config options and independent probe/online state. */
@@ -66,16 +64,38 @@ public sealed interface RuntimeRunnerConfiguration {
         public val frozenDefaultModel: String? = null,
     ) : RuntimeRunnerConfiguration
 
-    /** Unresolved pre-family Responses history kept readable without guessing Codex vs DeepSeek. */
+    /** Pre-family Responses history kept readable; eligibility comes from the same-frame catalog snapshot. */
     public data class LegacyResponses(
         public val legacy: FixedLegacyResponses,
-        public val unavailableReason: ExecutionUnavailableReason.ProviderUnavailable =
-            ExecutionUnavailableReason.ProviderUnavailable(legacy.providerId),
     ) : RuntimeRunnerConfiguration
+
+    /** Unresolved followed legacy default retaining original model, effort/tier text, and admission result. */
+    public data class UnresolvedLegacyDefault(
+        public val providerId: String,
+        public val model: OpenAiModelId,
+        public val effortLabel: String,
+        public val tierLabel: String? = null,
+        public val admission: LlmAdmission<LlmConfig.Responses>,
+    ) : RuntimeRunnerConfiguration {
+        init {
+            require(providerId.isNotBlank()) { "providerId must not be blank." }
+            require(admission !is LlmAdmission.Ready) {
+                "Resolved legacy defaults must use RuntimeRunnerConfiguration.Responses."
+            }
+        }
+    }
 
     /** Frontend-only state while the owner waits for a valid selection for this environment. */
     public data class Unselected(public val environmentId: String) : RuntimeRunnerConfiguration
 }
+
+/** Single atomic frame bundling runner, provider catalog, effective environment, and ACP clients. */
+public data class RuntimeConfigurationInput(
+    public val runner: RuntimeRunnerConfiguration,
+    public val providerCatalog: List<ProviderCatalogEntry> = emptyList(),
+    public val effectiveEnvironmentId: String = "",
+    public val acpClients: List<AcpClientConfig> = emptyList(),
+)
 
 /** Outcome of a configuration command. Transport failures and cancellation still propagate. */
 public sealed interface RuntimeConfigurationResult {
@@ -117,17 +137,11 @@ public sealed interface RuntimeConfigurationResult {
  * reject `resume = true`. Ports do not expose raw RPC or stores.
  */
 public interface RuntimeConfigurationDependencies {
-    public val runner: StateFlow<RuntimeRunnerConfiguration>
+    /** Single same-frame source carrying runner, catalog, effective environment, and ACP clients. */
+    public val input: StateFlow<RuntimeConfigurationInput>
     public val canApplyAndResume: Boolean get() = false
     /** Bound sessions supply live options only while the configuration controls are displayed. */
     public val liveAcpConfigOptions: StateFlow<List<AcpConfigOption>>? get() = null
-    public val providerCatalog: StateFlow<List<ProviderCatalogEntry>>
-    /** Pending workspace environment when present, otherwise the current workspace environment. */
-    public val effectiveEnvironmentId: StateFlow<String>
-        get() = MutableStateFlow("")
-    /** Catalog with online status accounting for both the client and its host environment. */
-    public val acpClients: StateFlow<List<AcpClientConfig>>
-        get() = MutableStateFlow(emptyList())
 
     /**
      * Selects one complete [config] once from any runner state, without capability correction
@@ -192,6 +206,8 @@ public data class RuntimeConfigurationState(
     public val closed: Boolean = false,
     public val effectiveEnvironmentId: String = "",
     public val acpClients: List<AcpClientConfig> = emptyList(),
+    /** Same-frame static admission for cloud runners; `null` for ACP, unselected, or settings-only width checks. */
+    public val runnerAdmission: LlmAdmission<LlmConfig.Structured>? = null,
 )
 
 /**

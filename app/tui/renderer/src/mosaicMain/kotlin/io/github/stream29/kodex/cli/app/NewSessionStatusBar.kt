@@ -3,6 +3,7 @@ package io.github.stream29.kodex.cli.app
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationViewModel
 import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.NewSessionViewModel
 import io.github.stream29.kodex.app.tui.renderer.runtimeconfiguration.RuntimeConfigurationDropdowns
@@ -31,16 +32,23 @@ public actual fun MosaicNewSessionPage(
     val settings by viewModel.settings.collectAsState()
     val environmentId = settings.cwd?.environmentId ?: viewModel.environmentId.collectAsState().value
     val environments by viewModel.environments.collectAsState()
-    val runtime by viewModel.runtimeConfiguration.state.collectAsState()
+    val runtimeConfiguration = viewModel.runtimeConfiguration
+    val runtimeControls = key(runtimeConfiguration) { runtimeConfiguration.controls.collectAsState().value }
     val environment = environments.firstOrNull { it.environmentId.value == environmentId }
     val workspaceName = environment?.displayName?.takeIf(String::isNotBlank)
         ?: UnknownEnvironmentLabel.takeIf { environmentId.isNotBlank() }
     val cwd = settings.cwd?.path.orEmpty()
     NewSessionScreen(viewModel, columns, rows, newLineKey, statusBarRows = { width ->
-        draftStatusRows(width, runtimeConfigurationButtonWidths(runtime), workspaceName, cwd)
+        draftStatusRows(width, runtimeConfigurationButtonWidths(runtimeControls), workspaceName, cwd)
     }, onSubmit = onSubmit, onOpenSettings = onOpenSettings) { width ->
         NewSessionStatusContent(
-            viewModel, MosaicAgentStatusRenderer(width, dropdowns),
+            viewModel,
+            MosaicAgentStatusRenderer(
+                columns = width,
+                dropdowns = dropdowns,
+                runtimeControlsOwner = runtimeConfiguration,
+                runtimeControls = runtimeControls,
+            ),
             onBrowseWorkingDirectory, onOpenSettings,
         )
     }
@@ -57,8 +65,16 @@ public actual fun NewSessionStatusBar(
     selectedEnvironmentId: String,
     environments: List<EnvironmentDescriptor>,
 ) {
+    val runtimeControls = key(runtimeConfiguration) { runtimeConfiguration.controls.collectAsState().value }
     ApplicationDraftStatusContent(
-        settings, runtimeConfiguration, MosaicAgentStatusRenderer(columns, dropdowns),
+        settings,
+        runtimeConfiguration,
+        MosaicAgentStatusRenderer(
+            columns = columns,
+            dropdowns = dropdowns,
+            runtimeControlsOwner = runtimeConfiguration,
+            runtimeControls = runtimeControls,
+        ),
         onBrowseWorkingDirectory, onOpenSettings,
         selectedEnvironmentId = selectedEnvironmentId,
         environments = environments,

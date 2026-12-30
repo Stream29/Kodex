@@ -45,11 +45,10 @@ import io.github.stream29.kodex.app.runtimeconfiguration.hasOnlineAcpClient
 import io.github.stream29.kodex.app.runtimeconfiguration.withWorkspaceOnlineStatus
 import io.github.stream29.kodex.app.sessioncatalog.contract.defaultSessionCatalogEnvironmentsState
 import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.SelectProviderToSend
-import io.github.stream29.kodex.app.settings.contract.ExecutionUnavailableReason
+import io.github.stream29.kodex.app.settings.contract.LlmAdmission
+import io.github.stream29.kodex.app.settings.contract.LlmBlockReason
 import io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry
-import io.github.stream29.kodex.app.settings.contract.accepts
-import io.github.stream29.kodex.app.settings.contract.llmProviderFor
-import io.github.stream29.kodex.app.settings.contract.resolveLegacyResponses
+import io.github.stream29.kodex.app.settings.contract.admit
 import io.github.stream29.kodex.backend.http.BusinessCallException
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.frontend.component.historyindex.viewmodel.agent.createHistoryIndexViewModel
@@ -121,7 +120,7 @@ internal class RpcAgentViewModel(
     scope: CoroutineScope,
     private val reportUnhandledError: (Throwable) -> Unit,
     override val environmentId: StateFlow<String> = defaultAgentEnvironmentIdState(),
-    private val environments: StateFlow<List<EnvironmentDescriptor>> = defaultSessionCatalogEnvironmentsState(),
+    internal val environments: StateFlow<List<EnvironmentDescriptor>> = defaultSessionCatalogEnvironmentsState(),
     override val providerCatalog: StateFlow<List<ProviderCatalogEntry>> = defaultAgentProviderCatalogState(),
     internal val acpClients: StateFlow<List<AcpClientConfig>?> = unloadedAcpClients,
     private val toastHost: FrontendToastHost? = null,
@@ -174,14 +173,6 @@ internal class RpcAgentViewModel(
     private val coreReady = coreSync.projectState { it == AgentCoreSyncState.Ready }
     override val llmRequestMeta: StateFlow<LlmRequestMeta?> = binding.llmRequestMeta
     override val acpConfigOptions: StateFlow<List<AcpConfigOption>> = binding.acpConfigOptions
-    override val executionUnavailable: StateFlow<ExecutionUnavailableReason?> =
-        combine(settings, providerCatalog, acpClients) { current, catalogs, clients ->
-            computeExecutionUnavailable(current.runner, catalogs, clients)
-        }.stateIn(
-            local,
-            SharingStarted.Eagerly,
-            computeExecutionUnavailable(settings.value.runner, providerCatalog.value, acpClients.value),
-        )
     override val runtimeConfiguration = createBoundRuntimeConfigurationViewModel(this, local, ::report)
     override val tokenCount: StateFlow<Long?> = binding.tokenCount.projectState { it?.totalTokens }
     override val latestResponseTpsSample = binding.latestResponseTpsSample
@@ -450,18 +441,16 @@ internal class RpcAgentViewModel(
                 if (!resume && staged == null && previous == config) {
                     return@withLock RuntimeConfigurationResult.Unchanged
                 }
-                check(providerCatalog.value.llmProviderFor(config.providerId)?.accepts(config) == true) {
-                    "The selected provider, model or thinking level is unavailable. Refresh the catalog or choose another configuration."
-                }
+                val admission = providerCatalog.value.admit(config)
+                check(admission is LlmAdmission.Ready) { admission.selectionFailureMessage() }
             }
             is LlmConfig.Responses -> {
                 val previous = ((current.runner as? AgentRunnerSettings.Responses)?.providerConfig as? Recorded.Current)?.value
                 if (!resume && staged == null && previous == config) {
                     return@withLock RuntimeConfigurationResult.Unchanged
                 }
-                check(providerCatalog.value.llmProviderFor(config.providerId)?.accepts(config) == true) {
-                    "The selected provider, model, reasoning effort or service tier is unavailable. Refresh the catalog or choose another configuration."
-                }
+                val admission = providerCatalog.value.admit(config)
+                check(admission is LlmAdmission.Ready) { admission.selectionFailureMessage() }
             }
             is LlmConfig.Acp -> {
                 check(
@@ -717,43 +706,18 @@ internal class RpcAgentViewModel(
 
 private fun AgentStateSnapshot.canForceCompact(): Boolean = canCompact
 
-private fun computeExecutionUnavailable(
-    runner: AgentRunnerSettings,
-    catalogs: List<ProviderCatalogEntry>,
-    acpClients: List<AcpClientConfig>?,
-): ExecutionUnavailableReason? = when (runner) {
-    is AgentRunnerSettings.Responses -> when (val recorded = runner.providerConfig) {
-        is Recorded.Current -> {
-            val providerId = recorded.value.providerId
-            if (catalogs.llmProviderFor(providerId)?.accepts(recorded.value) != true) {
-                ExecutionUnavailableReason.ProviderUnavailable(providerId)
-            } else {
-                null
-            }
-        }
-        is Recorded.Legacy -> {
-            val providerId = recorded.value.providerId
-            if (catalogs.llmProviderFor(providerId)?.resolveLegacyResponses(recorded.value) == null) {
-                ExecutionUnavailableReason.ProviderUnavailable(providerId)
-            } else {
-                null
-            }
-        }
-    }
-    is AgentRunnerSettings.Gemini -> {
-        val config = runner.providerConfig.value
-        if (catalogs.llmProviderFor(config.providerId)?.accepts(config) != true) {
-            ExecutionUnavailableReason.ProviderUnavailable(config.providerId)
-        } else {
-            null
-        }
-    }
-    is AgentRunnerSettings.Acp -> {
-        val clientConfigId = runner.providerConfig.value.clientConfigId
-        if (acpClients != null && acpClients.none { it.id == clientConfigId }) {
-            ExecutionUnavailableReason.AcpClientUnavailable(clientConfigId)
-        } else {
-            null
-        }
+private fun LlmAdmission<*>.selectionFailureMessage(): String = when (this) {
+    is LlmAdmission.Ready -> error("Expected non-ready admission result.")
+    LlmAdmission.Pending -> "Model catalog is loading. Retry after it finishes or choose another configuration."
+    LlmAdmission.Unknown -> "Model catalog status is unknown. Retry later or choose another configuration."
+    is LlmAdmission.Blocked -> when (reason) {
+        LlmBlockReason.ProviderUnavailable -> "The selected provider is unavailable."
+        LlmBlockReason.LlmDisabled -> "LLM capability is disabled for the selected provider."
+        LlmBlockReason.CatalogDisconnected -> "The model catalog for the selected provider is unavailable."
+        LlmBlockReason.ProtocolMismatch -> "The selected provider protocol does not match this configuration."
+        LlmBlockReason.LegacyFieldUnset -> "The legacy provider setting is incomplete; select a configuration explicitly."
+        LlmBlockReason.ModelMissing -> "The selected model is not present in the current catalog."
+        LlmBlockReason.RowIneligible -> "The selected model is not eligible for this provider protocol."
+        LlmBlockReason.ParameterUnsupported -> "The selected model parameters are unsupported."
     }
 }

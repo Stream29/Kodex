@@ -6,6 +6,8 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmConfig
 import io.github.stream29.kodex.app.settings.contract.ExecutionUnavailableReason
+import io.github.stream29.kodex.app.settings.contract.LlmAdmission
+import io.github.stream29.kodex.rpc.models.LegacyRunnerRef
 import io.github.stream29.kodex.frontend.component.agent.contract.ExecutionSettingsEditor
 import io.github.stream29.kodex.frontend.component.composer.viewmodel.contract.ComposerViewModel
 import io.github.stream29.kodex.frontend.component.agent.contract.defaultAgentEnvironmentIdState
@@ -88,6 +90,7 @@ public data class NewSessionDraftSettings(
     public val providerConfig: LlmConfig?
         get() = when (val selection = providerSelection) {
             is DraftProviderSelection.Following -> selection.configuration
+            is DraftProviderSelection.FollowingLegacy -> selection.configuration
             is DraftProviderSelection.Selected -> selection.configuration
             is DraftProviderSelection.Unavailable, DraftProviderSelection.Unselected -> null
         }
@@ -108,6 +111,19 @@ public sealed interface DraftProviderConflict {
 public sealed interface DraftProviderSelection {
     /** Resolved shared default followed because no local provider override is set. */
     public data class Following(public val configuration: LlmConfig) : DraftProviderSelection
+    /**
+     * Legacy shared default followed because no local provider override is set.
+     * Carries the original [reference] and same-frame [admission] result; only [LlmAdmission.Ready]
+     * yields a complete [LlmConfig.Responses]. Never disguised as fixed legacy history.
+     */
+    public data class FollowingLegacy(
+        public val reference: LegacyRunnerRef,
+        public val admission: LlmAdmission<LlmConfig.Responses>,
+    ) : DraftProviderSelection {
+        /** @return Resolved configuration when [admission] is [LlmAdmission.Ready]; `null` otherwise. */
+        public val configuration: LlmConfig.Responses?
+            get() = (admission as? LlmAdmission.Ready)?.config
+    }
     /** Explicitly selected whole value (distinct from [Following] even when [configuration] is equal). */
     public data class Selected(public val configuration: LlmConfig) : DraftProviderSelection
     /** Local override or shared default exists but is missing, unresolvable, or incompatible with this workspace. */

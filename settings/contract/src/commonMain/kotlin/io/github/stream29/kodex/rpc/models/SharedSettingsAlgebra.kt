@@ -2,8 +2,10 @@ package io.github.stream29.kodex.rpc.models
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmConfig
+import io.github.stream29.kodex.app.settings.contract.LlmAdmission
+import io.github.stream29.kodex.app.settings.contract.LlmBlockReason
 import io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry
-import io.github.stream29.kodex.app.settings.contract.resolveLegacyResponses
+import io.github.stream29.kodex.app.settings.contract.admitLegacyResponses
 import io.github.stream29.kodex.cli.settings.NewLineKey
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.ReasoningEffort
@@ -36,31 +38,43 @@ public actual val LegacyServiceTier.specialTier: ServiceTier?
         LegacyServiceTier.Ultrafast -> ServiceTier.Ultrafast
     }
 
+public actual fun LegacyRunnerRef.admit(entry: ProviderCatalogEntry): LlmAdmission<LlmConfig.Responses> =
+    admitLegacy(providerId, model, reasoningEffort, serviceTier, forTitle = false, entry::admitLegacyResponses)
+
+public actual fun LegacyRunnerRef.admit(catalogs: List<ProviderCatalogEntry>): LlmAdmission<LlmConfig.Responses> =
+    admitLegacy(providerId, model, reasoningEffort, serviceTier, forTitle = false, catalogs::admitLegacyResponses)
+
+public actual fun LegacyTitleRef.admit(entry: ProviderCatalogEntry): LlmAdmission<LlmConfig.Responses> =
+    admitLegacy(providerId, model, reasoningEffort, Default, forTitle = true, entry::admitLegacyResponses)
+
+public actual fun LegacyTitleRef.admit(catalogs: List<ProviderCatalogEntry>): LlmAdmission<LlmConfig.Responses> =
+    admitLegacy(providerId, model, reasoningEffort, Default, forTitle = true, catalogs::admitLegacyResponses)
+
 public actual fun LegacyRunnerRef.resolve(entry: ProviderCatalogEntry): LlmConfig.Responses? =
-    resolveLegacy(entry, providerId, model, reasoningEffort, serviceTier, forTitle = false)
+    (admit(entry) as? LlmAdmission.Ready)?.config
 
 public actual fun LegacyTitleRef.resolve(entry: ProviderCatalogEntry): LlmConfig.Responses? =
-    resolveLegacy(entry, providerId, model, reasoningEffort, Default, forTitle = true)
+    (admit(entry) as? LlmAdmission.Ready)?.config
 
-private fun resolveLegacy(
-    entry: ProviderCatalogEntry,
+private inline fun admitLegacy(
     providerId: String,
     model: OpenAiModelId,
     reasoningEffort: SettingChoice<ReasoningEffort>,
     serviceTier: SettingChoice<LegacyServiceTier>,
     forTitle: Boolean,
-): LlmConfig.Responses? {
+    evaluate: (String, OpenAiModelId, ReasoningEffort?, ServiceTier?, Boolean) -> LlmAdmission<LlmConfig.Responses>,
+): LlmAdmission<LlmConfig.Responses> {
     val effort = when (reasoningEffort) {
         Default -> null
-        Unset -> return null
+        Unset -> return LlmAdmission.Blocked(LlmBlockReason.LegacyFieldUnset)
         is Set -> reasoningEffort.value
     }
     val tier = when (serviceTier) {
         Default -> null
-        Unset -> return null
+        Unset -> return LlmAdmission.Blocked(LlmBlockReason.LegacyFieldUnset)
         is Set -> serviceTier.value.specialTier
     }
-    return entry.resolveLegacyResponses(providerId, model, effort, tier, forTitle)
+    return evaluate(providerId, model, effort, tier, forTitle)
 }
 
 public actual fun evalSharedSettings(user: SharedSettingsPatch, tenant: SharedSettingsPatch): EffectiveSharedSettings =

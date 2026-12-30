@@ -4,7 +4,6 @@ import io.github.stream29.kodex.acp.contract.AcpConfigOption
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
-import io.github.stream29.kodex.app.settings.contract.ExecutionUnavailableReason
 import io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry
 import kotlinx.coroutines.flow.StateFlow
 
@@ -19,9 +18,6 @@ public expect fun defaultAgentPendingWorkspaceState(): StateFlow<AgentCwd?>
 
 /** Shared constant state flow carrying `null` when no latest [LlmRequestMeta] is exposed. */
 public expect fun defaultAgentLlmRequestMetaState(): StateFlow<LlmRequestMeta?>
-
-/** Shared constant state flow carrying `null` when no [ExecutionUnavailableReason] is active. */
-public expect fun defaultAgentExecutionUnavailableState(): StateFlow<ExecutionUnavailableReason?>
 
 /** Shared constant state flow carrying an empty list of [ProviderCatalogEntry]. */
 public expect fun defaultAgentProviderCatalogState(): StateFlow<List<ProviderCatalogEntry>>

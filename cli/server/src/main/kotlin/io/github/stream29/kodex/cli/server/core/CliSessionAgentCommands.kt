@@ -621,13 +621,36 @@ internal suspend fun foldSpawnOptions(
             )
         }
         val config = buildStructuredConfig(entry.provider.protocol, entry.provider.id, model, spawn.reasoningEffort, spawn.serviceTier)
-        if (!entry.accepts(config)) {
-            throw CliOperationRejected(
+        when (val admission = entry.admit(config)) {
+            is LlmAdmission.Ready -> admission.config
+            is LlmAdmission.Blocked -> when (admission.reason) {
+                LlmBlockReason.ProviderUnavailable,
+                LlmBlockReason.LlmDisabled,
+                -> throw CliOperationRejected(
+                    "provider_unavailable",
+                    "Provider '$providerId' is unavailable or has LLM disabled.",
+                )
+                LlmBlockReason.CatalogDisconnected -> throw CliOperationRejected(
+                    "provider_unavailable",
+                    "Provider '${entry.provider.id}' has no connected LLM catalog.",
+                )
+                LlmBlockReason.ProtocolMismatch,
+                LlmBlockReason.LegacyFieldUnset,
+                LlmBlockReason.ModelMissing,
+                LlmBlockReason.RowIneligible,
+                LlmBlockReason.ParameterUnsupported,
+                -> throw CliOperationRejected(
+                    "invalid_configuration",
+                    "Ineligible or unsupported model, reasoning effort, or service tier for '${entry.provider.id}'. Check `kodex provider models list ${entry.provider.id}` for API/text capability and supported options (configured extra IDs are unverified; DeepSeek configured models also require --reasoning-effort).",
+                )
+            }
+            LlmAdmission.Pending,
+            LlmAdmission.Unknown,
+            -> throw CliOperationRejected(
                 "invalid_configuration",
                 "Ineligible or unsupported model, reasoning effort, or service tier for '${entry.provider.id}'. Check `kodex provider models list ${entry.provider.id}` for API/text capability and supported options (configured extra IDs are unverified; DeepSeek configured models also require --reasoning-effort).",
             )
         }
-        config
     }
     return FoldedSpawnOptions(cwd, selected, conditions)
 }

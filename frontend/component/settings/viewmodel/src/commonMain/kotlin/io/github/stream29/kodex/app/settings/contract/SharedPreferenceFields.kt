@@ -31,7 +31,7 @@ import io.github.stream29.kodex.rpc.models.SharedSettingsPatch
 import io.github.stream29.kodex.rpc.models.SharedSettingsSnapshot
 import io.github.stream29.kodex.rpc.models.evalSharedSettings
 import io.github.stream29.kodex.rpc.models.overrideOr
-import io.github.stream29.kodex.rpc.models.resolve
+import io.github.stream29.kodex.rpc.models.admit
 
 internal const val DefaultWorkspaceFieldKey: String = "defaultWorkspace"
 internal const val DefaultRunnerFieldKey: String = "defaultRunner"
@@ -148,13 +148,13 @@ private fun ResourceOwner?.originLabel(): String? = when (this) {
     null -> null
 }
 
-private fun List<ProviderCatalogEntry>.activeVisibleCatalogs(personal: Boolean): List<ProviderCatalogEntry> =
-    filter { isVisibleOwner(it.provider.owner, personal) && it.provider.health == ProviderHealth.Active }
+private fun List<ProviderCatalogEntry>.visibleCatalogs(personal: Boolean): List<ProviderCatalogEntry> =
+    filter { isVisibleOwner(it.provider.owner, personal) }
 
 internal fun SharedPreferencesDependencies.visibleLlmCatalogsFor(scope: SettingsScope): List<ProviderCatalogEntry> =
     providerCatalogs.value
-        .activeVisibleCatalogs(scope == SettingsScope.User)
-        .filter { ProviderCapability.Llm in it.provider.capabilities }
+        .visibleCatalogs(scope == SettingsScope.User)
+        .filter { it.provider.health == ProviderHealth.Active && ProviderCapability.Llm in it.provider.capabilities }
         .distinctBy { it.provider.id }
 
 internal fun SharedPreferencesDependencies.visibleAcpClientFor(
@@ -191,16 +191,28 @@ private fun SharedPreferenceProjectionInput.page(
         if (!isVisibleOwner(owner, personal) || !owner.isDownwardClosedReference(host.owner)) return@mapNotNull null
         if (!host.online && client.online) client.copy(online = false) else client
     }
-    val catalogs = providerCatalogs.activeVisibleCatalogs(personal)
+    val visibleCatalogs = providerCatalogs.visibleCatalogs(personal)
+    val visibleCatalogById = buildMap<String, ProviderCatalogEntry> {
+        for (entry in visibleCatalogs) {
+            val id = entry.provider.id
+            val existing = get(id)
+            if (existing == null ||
+                (ProviderCapability.Llm !in existing.provider.capabilities &&
+                    ProviderCapability.Llm in entry.provider.capabilities)
+            ) {
+                put(id, entry)
+            }
+        }
+    }
+    val catalogs = visibleCatalogs.filter { it.provider.health == ProviderHealth.Active }
     val llmCatalogs = catalogs
         .filter { ProviderCapability.Llm in it.provider.capabilities }
         .distinctBy { it.provider.id }
-    val llmCatalogById = llmCatalogs.associateBy { it.provider.id }
     val clientById = clients.associateBy { it.id }
     val owners = catalogs.associate { it.provider.id to it.provider.owner }
     val providerOrigins = buildMap {
-        for (entry in llmCatalogs) {
-            entry.provider.owner.originLabel()?.let { put(entry.provider.id, it) }
+        for ((id, entry) in visibleCatalogById) {
+            entry.provider.owner.originLabel()?.let { put(id, it) }
         }
     }
     val clientOrigins = buildMap {
@@ -237,7 +249,8 @@ private fun SharedPreferenceProjectionInput.page(
             buildRunnerCascadeField(
                 selected = patch.defaultRunner,
                 parent = parent.defaultRunner,
-                catalogById = llmCatalogById,
+                visibleCatalogs = visibleCatalogs,
+                visibleCatalogById = visibleCatalogById,
                 providerOptions = runnerProviderOptions,
                 providerOrigins = providerOrigins,
                 clients = clients,
@@ -249,7 +262,8 @@ private fun SharedPreferenceProjectionInput.page(
             buildTitleCascadeField(
                 selected = patch.sessionTitle,
                 parent = parent.sessionTitle,
-                catalogById = llmCatalogById,
+                visibleCatalogs = visibleCatalogs,
+                visibleCatalogById = visibleCatalogById,
                 providerOptions = titleProviderOptions,
                 providerOrigins = providerOrigins,
             ),
@@ -452,7 +466,8 @@ private data class ResolvedCascadeSummary(
 private fun buildRunnerCascadeField(
     selected: SettingChoice<RecordedRunnerSetting>,
     parent: SettingChoice<RecordedRunnerSetting>,
-    catalogById: Map<String, ProviderCatalogEntry>,
+    visibleCatalogs: List<ProviderCatalogEntry>,
+    visibleCatalogById: Map<String, ProviderCatalogEntry>,
     providerOptions: List<RuntimeConfigurationProviderOption>,
     providerOrigins: Map<String, String>,
     clients: List<AcpClientConfig>,
@@ -462,8 +477,9 @@ private fun buildRunnerCascadeField(
     val fallback = parent overrideOr system.defaultRunner
     val origin = if (parent == SettingChoice.Default) "System" else "Tenant"
     val fallbackSummary = when (fallback) {
-        is SettingChoice.Set ->
-            summarizeRunner(fallback.value, catalogById, providerOptions, providerOrigins, clientById, clientOrigins)
+        is SettingChoice.Set -> summarizeRunner(
+            fallback.value, visibleCatalogs, visibleCatalogById, providerOptions, providerOrigins, clientById, clientOrigins,
+        )
         SettingChoice.Default, SettingChoice.Unset -> null
     }
     val defaultLabel = when (fallback) {
@@ -486,7 +502,9 @@ private fun buildRunnerCascadeField(
             isLegacy = false,
             selectedConfig = null,
         )
-        is SettingChoice.Set -> summarizeRunner(selected.value, catalogById, providerOptions, providerOrigins, clientById, clientOrigins)
+        is SettingChoice.Set -> summarizeRunner(
+            selected.value, visibleCatalogs, visibleCatalogById, providerOptions, providerOrigins, clientById, clientOrigins,
+        )
     }
     return SharedPreferenceCascadeField(
         key = DefaultRunnerFieldKey,
@@ -511,15 +529,17 @@ private fun buildRunnerCascadeField(
 private fun buildTitleCascadeField(
     selected: SettingChoice<RecordedTitleSetting>,
     parent: SettingChoice<RecordedTitleSetting>,
-    catalogById: Map<String, ProviderCatalogEntry>,
+    visibleCatalogs: List<ProviderCatalogEntry>,
+    visibleCatalogById: Map<String, ProviderCatalogEntry>,
     providerOptions: List<RuntimeConfigurationProviderOption>,
     providerOrigins: Map<String, String>,
 ): SharedPreferenceCascadeField {
     val fallback = parent overrideOr system.sessionTitle
     val origin = if (parent == SettingChoice.Default) "System" else "Tenant"
     val fallbackSummary = when (fallback) {
-        is SettingChoice.Set ->
-            summarizeTitle(fallback.value, catalogById, providerOptions, providerOrigins)
+        is SettingChoice.Set -> summarizeTitle(
+            fallback.value, visibleCatalogs, visibleCatalogById, providerOptions, providerOrigins,
+        )
         SettingChoice.Default, SettingChoice.Unset -> null
     }
     val defaultLabel = when (fallback) {
@@ -542,7 +562,9 @@ private fun buildTitleCascadeField(
             isLegacy = false,
             selectedConfig = null,
         )
-        is SettingChoice.Set -> summarizeTitle(selected.value, catalogById, providerOptions, providerOrigins)
+        is SettingChoice.Set -> summarizeTitle(
+            selected.value, visibleCatalogs, visibleCatalogById, providerOptions, providerOrigins,
+        )
     }
     return SharedPreferenceCascadeField(
         key = SessionTitleFieldKey,
@@ -564,9 +586,33 @@ private fun buildTitleCascadeField(
     )
 }
 
+private data class AdmissionDecoration(
+    val prefix: String = "",
+    val warning: Boolean = false,
+)
+
+private fun LlmAdmission<*>.toDecoration(): AdmissionDecoration = when (this) {
+    is LlmAdmission.Ready -> AdmissionDecoration()
+    LlmAdmission.Pending -> AdmissionDecoration(prefix = "目录加载中 / ", warning = false)
+    LlmAdmission.Unknown -> AdmissionDecoration(prefix = "目录状态未知 / ", warning = true)
+    is LlmAdmission.Blocked -> AdmissionDecoration(prefix = "${reason.shortLabel()} / ", warning = true)
+}
+
+private fun LlmBlockReason.shortLabel(): String = when (this) {
+    LlmBlockReason.ProviderUnavailable -> "不可用"
+    LlmBlockReason.LlmDisabled -> "已禁用"
+    LlmBlockReason.CatalogDisconnected -> "目录未连接"
+    LlmBlockReason.ProtocolMismatch -> "协议不符"
+    LlmBlockReason.LegacyFieldUnset -> "旧设置未指定"
+    LlmBlockReason.ModelMissing -> "模型缺失"
+    LlmBlockReason.RowIneligible -> "模型不可用"
+    LlmBlockReason.ParameterUnsupported -> "参数不支持"
+}
+
 private fun summarizeRunner(
     recorded: RecordedRunnerSetting,
-    catalogById: Map<String, ProviderCatalogEntry>,
+    visibleCatalogs: List<ProviderCatalogEntry>,
+    visibleCatalogById: Map<String, ProviderCatalogEntry>,
     providerOptions: List<RuntimeConfigurationProviderOption>,
     providerOrigins: Map<String, String>,
     clientById: Map<String, AcpClientConfig>,
@@ -585,11 +631,11 @@ private fun summarizeRunner(
             )
         }
         is LlmConfig.Structured -> {
-            val available = catalogById[config.providerId]?.accepts(config) == true
+            val decoration = visibleCatalogs.admit(config).toDecoration()
             ResolvedCascadeSummary(
-                label = formatStructuredSummary(config, providerOptions, unavailable = !available),
+                label = formatStructuredSummary(config, visibleCatalogById, providerOptions, decoration),
                 source = providerOrigins[config.providerId],
-                warning = !available,
+                warning = decoration.warning,
                 isLegacy = false,
                 selectedConfig = config,
             )
@@ -597,21 +643,22 @@ private fun summarizeRunner(
     }
     is Recorded.Legacy -> {
         val legacy = recorded.value
-        val entry = catalogById[legacy.providerId]?.takeIf { it.provider.protocol.responsesProtocol != null }
-        val resolved = entry?.let { legacy.resolve(it) }
+        val admission = legacy.admit(visibleCatalogs)
+        val decoration = admission.toDecoration()
+        val resolved = (admission as? LlmAdmission.Ready)?.config
         if (resolved != null) {
             ResolvedCascadeSummary(
-                label = "${formatStructuredSummary(resolved, providerOptions, unavailable = false)} (legacy)",
+                label = "${formatStructuredSummary(resolved, visibleCatalogById, providerOptions, decoration)} (legacy)",
                 source = providerOrigins[legacy.providerId],
                 warning = false,
                 isLegacy = true,
-                selectedConfig = null,
+                selectedConfig = resolved,
             )
         } else {
             ResolvedCascadeSummary(
-                label = formatUnresolvedLegacyRunner(legacy, providerOptions),
+                label = formatUnresolvedLegacyRunner(legacy, visibleCatalogById, providerOptions, decoration),
                 source = providerOrigins[legacy.providerId],
-                warning = true,
+                warning = decoration.warning,
                 isLegacy = true,
                 selectedConfig = null,
             )
@@ -621,38 +668,40 @@ private fun summarizeRunner(
 
 private fun summarizeTitle(
     recorded: RecordedTitleSetting,
-    catalogById: Map<String, ProviderCatalogEntry>,
+    visibleCatalogs: List<ProviderCatalogEntry>,
+    visibleCatalogById: Map<String, ProviderCatalogEntry>,
     providerOptions: List<RuntimeConfigurationProviderOption>,
     providerOrigins: Map<String, String>,
 ): ResolvedCascadeSummary = when (recorded) {
     is Recorded.Current -> {
         val config = recorded.value
-        val available = catalogById[config.providerId]?.accepts(config) == true
+        val decoration = visibleCatalogs.admit(config).toDecoration()
         ResolvedCascadeSummary(
-            label = formatStructuredSummary(config, providerOptions, unavailable = !available),
+            label = formatStructuredSummary(config, visibleCatalogById, providerOptions, decoration),
             source = providerOrigins[config.providerId],
-            warning = !available,
+            warning = decoration.warning,
             isLegacy = false,
             selectedConfig = config,
         )
     }
     is Recorded.Legacy -> {
         val legacy = recorded.value
-        val entry = catalogById[legacy.providerId]?.takeIf { it.provider.protocol.responsesProtocol != null }
-        val resolved = entry?.let { legacy.resolve(it) }
+        val admission = legacy.admit(visibleCatalogs)
+        val decoration = admission.toDecoration()
+        val resolved = (admission as? LlmAdmission.Ready)?.config
         if (resolved != null) {
             ResolvedCascadeSummary(
-                label = "${formatStructuredSummary(resolved, providerOptions, unavailable = false)} (legacy)",
+                label = "${formatStructuredSummary(resolved, visibleCatalogById, providerOptions, decoration)} (legacy)",
                 source = providerOrigins[legacy.providerId],
                 warning = false,
                 isLegacy = true,
-                selectedConfig = null,
+                selectedConfig = resolved,
             )
         } else {
             ResolvedCascadeSummary(
-                label = formatUnresolvedLegacyTitle(legacy, providerOptions),
+                label = formatUnresolvedLegacyTitle(legacy, visibleCatalogById, providerOptions, decoration),
                 source = providerOrigins[legacy.providerId],
-                warning = true,
+                warning = decoration.warning,
                 isLegacy = true,
                 selectedConfig = null,
             )
@@ -677,28 +726,30 @@ private fun formatAcpSummary(
 
 private fun formatStructuredSummary(
     config: LlmConfig.Structured,
+    visibleCatalogById: Map<String, ProviderCatalogEntry>,
     providerOptions: List<RuntimeConfigurationProviderOption>,
-    unavailable: Boolean,
+    decoration: AdmissionDecoration,
 ): String {
     val provider = providerOptions.firstOrNull { it.providerId == config.providerId }
     val modelRow = provider?.models?.firstOrNull { it.model == config.model }
-    val providerLabel = provider?.label ?: config.providerId
+    val providerLabel = visibleCatalogById[config.providerId]?.provider?.label
+        ?: provider?.label
+        ?: config.providerId
     val modelLabel = modelRow?.label ?: config.model.value
+    val effectiveProviderLabel = "${decoration.prefix}$providerLabel"
     return when (config) {
         is LlmConfig.Responses -> formatResponsesTriggerLabel(
-            providerLabel = providerLabel,
+            providerLabel = effectiveProviderLabel,
             showProviderPrefix = true,
             modelLabel = modelLabel,
             reasoning = config.effort,
             tier = (config as? LlmConfig.Codex)?.tier,
-            unavailableReason = if (unavailable) ExecutionUnavailableReason.ProviderUnavailable(config.providerId) else null,
         )
         is LlmConfig.Gemini -> {
-            val prefix = if (unavailable) "$providerLabel (unavailable) / " else "$providerLabel / "
             val effortLabel = config.thinkingLevel?.wireName
                 ?: modelRow?.defaultEffort?.let { "Server default (${it.wireName})" }
                 ?: "Server default"
-            "$prefix$modelLabel $effortLabel"
+            "$effectiveProviderLabel / $modelLabel $effortLabel"
         }
     }
 }
@@ -722,20 +773,28 @@ private fun formatLegacyTier(choice: SettingChoice<LegacyServiceTier>): String? 
 
 private fun formatUnresolvedLegacyRunner(
     legacy: LegacyRunnerRef,
+    visibleCatalogById: Map<String, ProviderCatalogEntry>,
     providerOptions: List<RuntimeConfigurationProviderOption>,
+    decoration: AdmissionDecoration,
 ): String {
-    val providerLabel = providerOptions.firstOrNull { it.providerId == legacy.providerId }?.label ?: legacy.providerId
+    val providerLabel = visibleCatalogById[legacy.providerId]?.provider?.label
+        ?: providerOptions.firstOrNull { it.providerId == legacy.providerId }?.label
+        ?: legacy.providerId
     val suffix = listOfNotNull(formatLegacyEffort(legacy.reasoningEffort), formatLegacyTier(legacy.serviceTier))
         .joinToString(" ")
-    return "$providerLabel (unavailable) / ${legacy.model.value} $suffix"
+    return "${decoration.prefix}$providerLabel / ${legacy.model.value} $suffix"
 }
 
 private fun formatUnresolvedLegacyTitle(
     legacy: LegacyTitleRef,
+    visibleCatalogById: Map<String, ProviderCatalogEntry>,
     providerOptions: List<RuntimeConfigurationProviderOption>,
+    decoration: AdmissionDecoration,
 ): String {
-    val providerLabel = providerOptions.firstOrNull { it.providerId == legacy.providerId }?.label ?: legacy.providerId
-    return "$providerLabel (unavailable) / ${legacy.model.value} ${formatLegacyEffort(legacy.reasoningEffort)}"
+    val providerLabel = visibleCatalogById[legacy.providerId]?.provider?.label
+        ?: providerOptions.firstOrNull { it.providerId == legacy.providerId }?.label
+        ?: legacy.providerId
+    return "${decoration.prefix}$providerLabel / ${legacy.model.value} ${formatLegacyEffort(legacy.reasoningEffort)}"
 }
 
 private fun valueKey(value: Any): String = value.toString()

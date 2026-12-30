@@ -7,8 +7,9 @@ import io.github.stream29.kodex.agentsession.CreationDefaults
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Recorded
+import io.github.stream29.kodex.app.settings.contract.LlmAdmission
+import io.github.stream29.kodex.app.settings.contract.LlmBlockReason
 import io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry
-import io.github.stream29.kodex.app.settings.contract.isLlmCatalogConnected
 import io.github.stream29.kodex.provider.BoundSharedResources
 import io.github.stream29.kodex.provider.selectedValue
 import io.github.stream29.kodex.rpc.models.BoundSetting
@@ -19,7 +20,7 @@ import io.github.stream29.kodex.rpc.models.SettingChoice
 import io.github.stream29.kodex.rpc.models.SharedSettingsSnapshot
 import io.github.stream29.kodex.rpc.models.effective
 import io.github.stream29.kodex.rpc.models.effectiveContextDirs
-import io.github.stream29.kodex.rpc.models.resolve
+import io.github.stream29.kodex.rpc.models.admit
 
 internal data class CloudContextSources(
     val settings: AgentContextSourceSettings,
@@ -79,9 +80,23 @@ private suspend fun resolveLegacyDefaultRunner(
         return CreationDefaultRunner.Unavailable(SessionSpawnRejection.InvalidConfiguration)
     }
     val entry = resolveCatalog(legacy.providerId)
-        ?.takeIf { it.provider.id == legacy.providerId && it.isLlmCatalogConnected }
         ?: return CreationDefaultRunner.Unavailable(SessionSpawnRejection.ProviderUnavailable)
-    return legacy.resolve(entry)
-        ?.let(CreationDefaultRunner::Available)
-        ?: CreationDefaultRunner.Unavailable(SessionSpawnRejection.InvalidConfiguration)
+    return when (val admission = legacy.admit(entry)) {
+        is LlmAdmission.Ready -> CreationDefaultRunner.Available(admission.config)
+        is LlmAdmission.Blocked -> when (admission.reason) {
+            LlmBlockReason.ProviderUnavailable,
+            LlmBlockReason.LlmDisabled,
+            LlmBlockReason.CatalogDisconnected,
+            -> CreationDefaultRunner.Unavailable(SessionSpawnRejection.ProviderUnavailable)
+            LlmBlockReason.LegacyFieldUnset,
+            LlmBlockReason.ProtocolMismatch,
+            LlmBlockReason.ModelMissing,
+            LlmBlockReason.RowIneligible,
+            LlmBlockReason.ParameterUnsupported,
+            -> CreationDefaultRunner.Unavailable(SessionSpawnRejection.InvalidConfiguration)
+        }
+        LlmAdmission.Pending,
+        LlmAdmission.Unknown,
+        -> CreationDefaultRunner.Unavailable(SessionSpawnRejection.InvalidConfiguration)
+    }
 }

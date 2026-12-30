@@ -5,6 +5,7 @@ package io.github.stream29.kodex.rpc.models
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Recorded
+import io.github.stream29.kodex.app.settings.contract.LlmAdmission
 import io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry
 import io.github.stream29.kodex.cli.settings.NewLineKey
 import io.github.stream29.kodex.openai.OpenAiModelId
@@ -91,10 +92,42 @@ public data class LegacyTitleRef(
 public typealias RecordedRunnerSetting = Recorded<LlmConfig, LegacyRunnerRef>
 public typealias RecordedTitleSetting = Recorded<LlmConfig.Structured, LegacyTitleRef>
 
-/** Resolve after layer selection; Unset and incompatible values return null without fallback. */
+/**
+ * Evaluates static admission after layer selection; nested `Unset` returns `LegacyFieldUnset`.
+ * Standard legacy tier maps to `null`; special tiers remain explicit for exact row validation.
+ */
+public expect fun LegacyRunnerRef.admit(entry: ProviderCatalogEntry): LlmAdmission<LlmConfig.Responses>
+
+/**
+ * Evaluates static admission after layer selection against a caller-visible catalog snapshot.
+ * Nested `Unset` is rejected before provider lookup.
+ */
+public expect fun LegacyRunnerRef.admit(catalogs: List<ProviderCatalogEntry>): LlmAdmission<LlmConfig.Responses>
+
+/**
+ * Evaluates static admission after layer selection using title defaults and never reading
+ * session service tiers; nested `Unset` returns `LegacyFieldUnset`.
+ */
+public expect fun LegacyTitleRef.admit(entry: ProviderCatalogEntry): LlmAdmission<LlmConfig.Responses>
+
+/**
+ * Evaluates static admission after layer selection against a caller-visible catalog snapshot
+ * using title defaults and never reading session service tiers. Nested `Unset` is rejected first.
+ */
+public expect fun LegacyTitleRef.admit(catalogs: List<ProviderCatalogEntry>): LlmAdmission<LlmConfig.Responses>
+
+/**
+ * Resolve after layer selection; Unset and incompatible values return null without fallback.
+ *
+ * @return Resolved config when [admit] is [LlmAdmission.Ready]; `null` otherwise.
+ */
 public expect fun LegacyRunnerRef.resolve(entry: ProviderCatalogEntry): LlmConfig.Responses?
 
-/** Resolve after layer selection using title defaults and never reading session service tiers. */
+/**
+ * Resolve after layer selection using title defaults and never reading session service tiers.
+ *
+ * @return Resolved config when [admit] is [LlmAdmission.Ready]; `null` otherwise.
+ */
 public expect fun LegacyTitleRef.resolve(entry: ProviderCatalogEntry): LlmConfig.Responses?
 
 /** Raw setting-layer codec without a Recorded wrapper. Legacy values are read/passthrough only. */

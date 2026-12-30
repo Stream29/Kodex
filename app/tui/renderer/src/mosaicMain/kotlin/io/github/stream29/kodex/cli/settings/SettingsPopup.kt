@@ -294,7 +294,6 @@ private class MosaicSettingsRoot(
             val supportingText = buildList {
                 if (personal && field.isOverridden) add("User override")
                 if (field.isLegacy) add("Legacy value")
-                if (field.warning) add("Unavailable")
             }.joinToString(", ").ifEmpty { null }
             val triggerModifier = Modifier
                 .focusRequester(focusRequester)

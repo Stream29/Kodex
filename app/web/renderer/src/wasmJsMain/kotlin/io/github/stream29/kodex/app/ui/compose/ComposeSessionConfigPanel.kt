@@ -37,7 +37,6 @@ import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.frontend.component.agent.contract.AgentCoreSyncState
 import io.github.stream29.kodex.frontend.component.agent.contract.AgentViewModel
 import io.github.stream29.kodex.frontend.component.requestuserinput.viewmodel.contract.RequestUserInputState
-import io.github.stream29.kodex.app.settings.contract.ExecutionUnavailableReason
 import io.github.stream29.kodex.app.settings.contract.SessionSettingsDataState
 import io.github.stream29.kodex.app.settings.contract.SessionSettingsViewModel
 import io.github.stream29.kodex.app.settings.contract.hasConfigurableSettings
@@ -87,9 +86,6 @@ internal fun ComposeBuiltInSessionConfigBody(
     val workspace = pendingWorkspace ?: settings.cwd
     val tokenCount by agent.tokenCount.collectAsState()
     val llmRequestMeta by agent.llmRequestMeta.collectAsState()
-    val executionUnavailable by agent.executionUnavailable.collectAsState()
-    val runtimeState by agent.runtimeConfiguration.state.collectAsState()
-    val warningDetail = executionWarningDetail(executionUnavailable, runtimeState)
     val providerCatalog by agent.providerCatalog.collectAsState()
     val latestResponseTpsSample by agent.latestResponseTpsSample.collectAsState()
     val environment by agent.environment.collectAsState()
@@ -200,7 +196,7 @@ internal fun ComposeBuiltInSessionConfigBody(
                                     modifier = Modifier.fillMaxWidth(),
                                     fillWidth = true,
                                     warning = control.warning,
-                                    warningDetail = warningDetail.takeIf { control.id == RuntimeMenuControl.ProviderModelId },
+                                    warningDetail = control.warningDetail,
                                 )
                             }
                         }
@@ -470,7 +466,6 @@ internal fun sessionExecutionPositionBadge(state: AgentStateValue, active: Boole
 internal fun ComposeBuiltInSessionHeader(
     sessionTitle: String?,
     inputs: AgentPageMeasureInputs,
-    executionUnavailable: ExecutionUnavailableReason? = null,
     runtimeConfiguration: RuntimeConfigurationState? = null,
     agent: AgentViewModel? = null,
     sessionConfigExpanded: Boolean = false,
@@ -479,7 +474,6 @@ internal fun ComposeBuiltInSessionHeader(
     if (sessionConfigExpanded) return
     val colors = MaterialTheme.colorScheme
     val mono = browserMonospaceFontFamily()
-    val unavailable = if (agent != null) agent.executionUnavailable.collectAsState().value else executionUnavailable
     val runtime = if (agent != null) agent.runtimeConfiguration.state.collectAsState().value else runtimeConfiguration
     val controls = if (agent != null) {
         agent.runtimeConfiguration.controls.collectAsState().value
@@ -491,8 +485,24 @@ internal fun ComposeBuiltInSessionHeader(
     val locationLabel = if (cwd.path.isNotBlank()) {
         formatEnvironmentDirectory(envDescriptor.workspaceDisplayName(), sidebarDirectoryName(cwd.path))
     } else sessionTitle?.takeIf(String::isNotBlank) ?: "Session"
-    val warningDetail = if (inputs.providerSelectionRequired) null else executionWarningDetail(unavailable, runtime)
-    val modelSummary = sessionHeaderModelLabel(controls, inputs.providerSelectionRequired, warningDetail)
+    val runtimeClosed = runtime?.closed == true
+    val selectionRequired = !runtimeClosed &&
+        (inputs.providerSelectionRequired || runtime?.runner is RuntimeRunnerConfiguration.Unselected)
+    val runtimeControl = controls.firstOrNull { it.id == RuntimeMenuControl.ProviderModelId } as? RuntimeMenuControl.Cascade
+    val warningDetail = if (runtimeClosed || selectionRequired) null else runtimeControl?.warningDetail?.takeIf(String::isNotBlank)
+    val runtimeIssueDetail = warningDetail?.let { "$SessionConfigRuntimeLabel\n$it" }
+    val offlineDetail = if (runtimeClosed || selectionRequired || runtimeIssueDetail != null) {
+        null
+    } else {
+        runtimeControl?.takeIf { it.offline }?.let { control ->
+            "$SessionConfigRuntimeLabel\n${control.triggerLabel}"
+        }
+    }
+    val modelSummary = if (runtimeClosed || selectionRequired) {
+        null
+    } else {
+        runtimeControl?.modelSummary?.takeIf(String::isNotBlank)
+    }
 
     SessionHeaderFrame(
         left = {
@@ -500,6 +510,60 @@ internal fun ComposeBuiltInSessionHeader(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
+                if (selectionRequired) {
+                    Text(
+                        "Select provider",
+                        modifier = Modifier.width(IntrinsicSize.Max),
+                        style = MaterialTheme.typography.labelMedium,
+                        fontFamily = mono,
+                        color = colors.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                } else if (runtimeIssueDetail != null) {
+                    val tooltip = rememberTooltipState(isPersistent = true)
+                    val scope = rememberCoroutineScope()
+                    TooltipBox(
+                        positionProvider = TooltipDefaults.rememberTooltipPositionProvider(TooltipAnchorPosition.Above),
+                        tooltip = { PlainTooltip { Text(runtimeIssueDetail) } },
+                        state = tooltip,
+                        focusable = false,
+                    ) {
+                        CompactTextButton(
+                            onClick = {
+                                if (tooltip.isVisible) tooltip.dismiss() else scope.launch { tooltip.show() }
+                            },
+                            modifier = Modifier.semantics {
+                                stateDescription = runtimeIssueDetail
+                            },
+                            colors = ButtonDefaults.textButtonColors(
+                                containerColor = Color.Transparent,
+                                contentColor = colors.error,
+                            ),
+                        ) {
+                            Text(
+                                "Runtime issue",
+                                modifier = Modifier.width(IntrinsicSize.Max),
+                                style = MaterialTheme.typography.labelLarge,
+                                fontFamily = mono,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                } else if (offlineDetail != null) {
+                    ToolWindowTooltip(offlineDetail) {
+                        Text(
+                            "Client offline",
+                            modifier = Modifier.width(IntrinsicSize.Max),
+                            style = MaterialTheme.typography.labelMedium,
+                            fontFamily = mono,
+                            color = colors.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
                 if (envDescriptor != null) {
                     EnvironmentStatusDot(environmentStatusDotColor(envDescriptor.status, colors))
                 }
@@ -529,41 +593,16 @@ internal fun ComposeBuiltInSessionHeader(
                 }
             }
             if (modelSummary != null) {
-                if (warningDetail != null) {
-                    val tooltip = rememberTooltipState(isPersistent = true)
-                    val scope = rememberCoroutineScope()
-                    TooltipBox(
-                        positionProvider = TooltipDefaults.rememberTooltipPositionProvider(TooltipAnchorPosition.Above),
-                        tooltip = { PlainTooltip { Text(warningDetail) } },
-                        state = tooltip,
-                        focusable = false,
-                    ) {
-                        CompactTextButton(
-                            onClick = {
-                                if (tooltip.isVisible) tooltip.dismiss() else scope.launch { tooltip.show() }
-                            },
-                            modifier = modelSummaryModifier.semantics {
-                                testTag = "session-header-model-summary"
-                                stateDescription = warningDetail
-                            },
-                            colors = ButtonDefaults.textButtonColors(
-                                containerColor = colors.errorContainer,
-                                contentColor = colors.onErrorContainer,
-                            ),
-                        ) { Text(modelSummary, maxLines = 1, overflow = TextOverflow.Ellipsis) }
-                    }
-                } else {
-                    ToolWindowTooltip(modelSummary) {
-                        Text(
-                            modelSummary,
-                            modifier = modelSummaryModifier.semantics { testTag = "session-header-model-summary" },
-                            style = MaterialTheme.typography.labelMedium,
-                            fontFamily = mono,
-                            color = colors.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
+                ToolWindowTooltip(modelSummary) {
+                    Text(
+                        modelSummary,
+                        modifier = modelSummaryModifier.semantics { testTag = "session-header-model-summary" },
+                        style = MaterialTheme.typography.labelMedium,
+                        fontFamily = mono,
+                        color = colors.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
                 }
             }
         },
@@ -769,40 +808,7 @@ private fun ConfigSectionDivider() {
     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
 }
 
-private fun executionWarningDetail(
-    reason: ExecutionUnavailableReason?, runtime: RuntimeConfigurationState?,
-): String? {
-    val effectiveReason = when (val runner = runtime?.runner) {
-        is RuntimeRunnerConfiguration.Unselected -> return null
-        is RuntimeRunnerConfiguration.Acp -> runner.unavailableReason ?: reason as? ExecutionUnavailableReason.AcpClientUnavailable
-        is RuntimeRunnerConfiguration.Responses -> runner.unavailableReason ?: reason as? ExecutionUnavailableReason.ProviderUnavailable
-        is RuntimeRunnerConfiguration.LegacyResponses -> runner.unavailableReason
-        is RuntimeRunnerConfiguration.Gemini -> {
-            if (runner.unavailableReason != null || reason is ExecutionUnavailableReason.ProviderUnavailable) {
-                return "The selected provider, model or effort is unavailable. Refresh the catalog or choose another configuration, then resume explicitly."
-            }
-            null
-        }
-        null -> reason
-    } ?: return null
-    return when (effectiveReason) {
-        is ExecutionUnavailableReason.ProviderUnavailable ->
-            "Bound provider '${effectiveReason.providerId}' is unavailable. Select another provider to continue."
-        is ExecutionUnavailableReason.AcpClientUnavailable ->
-            "Bound ACP client '${effectiveReason.clientConfigId}' is unavailable. Select another client or provider to continue."
-    }
-}
-
-internal fun sessionHeaderModelLabel(
-    controls: List<RuntimeMenuControl>,
-    providerSelectionRequired: Boolean,
-    warningDetail: String?,
-): String? = controls.firstOrNull { it.id == RuntimeMenuControl.ProviderModelId }
-    ?.triggerLabel
-    ?.takeIf(String::isNotBlank)
-    ?: if (providerSelectionRequired) "Select provider"
-    else if (warningDetail != null) "Provider"
-    else null
+private const val SessionConfigRuntimeLabel = "Session Config: Runtime"
 
 private const val AcpCompactHelp =
     "Uses native /compact in the current external session when the ACP client supports it. Otherwise, Kodex summarizes locally and starts a new external session."

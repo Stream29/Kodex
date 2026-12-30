@@ -18,7 +18,6 @@ import io.github.stream29.kodex.agentstorage.contract.TimelineHead
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
-import io.github.stream29.kodex.app.settings.contract.ExecutionUnavailableReason
 import io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -122,9 +121,6 @@ public interface AgentViewModel :
     /** Latest persisted [LlmRequestMeta], preserving context window size for both Responses and ACP. */
     public val llmRequestMeta: StateFlow<LlmRequestMeta?>
         get() = defaultAgentLlmRequestMetaState()
-    /** Non-null when this session's bound Provider or ACP client config was deleted or disabled. */
-    public val executionUnavailable: StateFlow<ExecutionUnavailableReason?>
-        get() = defaultAgentExecutionUnavailableState()
     /** Live ACP configuration options reported by the active ACP bridge, when `runner is Acp`. */
     public val acpConfigOptions: StateFlow<List<AcpConfigOption>>
         get() = defaultAgentAcpConfigOptionsState()

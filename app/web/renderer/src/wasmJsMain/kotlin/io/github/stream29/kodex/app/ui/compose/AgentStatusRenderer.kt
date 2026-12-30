@@ -21,8 +21,6 @@ import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationViewModel
-import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeMenuControl
-import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeRunnerConfiguration
 import io.github.stream29.kodex.cli.app.AgentHistorySeparatorRenderer
 import io.github.stream29.kodex.cli.app.AgentStatusMetrics
 import io.github.stream29.kodex.cli.app.AgentStatusRenderer
@@ -60,7 +58,6 @@ internal fun rememberComposeAgentHistorySeparatorRenderer(
 internal fun RuntimeConfigurationFields(
     menu: RuntimeConfigurationMenu,
     enabled: Boolean = true,
-    warningDetail: String? = null,
 ) {
     menu.controls.forEach { control ->
         key(control.id) {
@@ -70,7 +67,7 @@ internal fun RuntimeConfigurationFields(
                 roots = control.roots,
                 enabled = enabled && control.enabled,
                 warning = control.warning,
-                warningDetail = warningDetail.takeIf { control.id == RuntimeMenuControl.ProviderModelId },
+                warningDetail = control.warningDetail,
                 modifier = Modifier,
             )
         }
@@ -212,13 +209,12 @@ internal class ComposeDraftStatusRenderer(
 
     @Composable
     override fun Configuration(viewModel: RuntimeConfigurationViewModel, enabled: Boolean) {
-        val state by viewModel.state.collectAsState()
         RuntimeConfigurationMenuContent(
             viewModel,
             onOperationFailure.value,
             isConfigurationCurrent.value,
         ) { menu ->
-            RuntimeConfigurationFields(menu, enabled, (state.runner as? RuntimeRunnerConfiguration.Acp)?.probeError)
+            RuntimeConfigurationFields(menu, enabled)
         }
     }
 

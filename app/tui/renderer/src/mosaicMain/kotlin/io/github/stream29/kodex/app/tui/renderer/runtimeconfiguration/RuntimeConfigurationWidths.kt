@@ -5,16 +5,21 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettin
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Recorded
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationState
+import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeMenuControl
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeRunnerConfiguration
 import io.github.stream29.kodex.app.runtimeconfiguration.projectRuntimeMenuControls
 import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.NewSessionDraftSettings
 import io.github.stream29.kodex.app.tui.components.buttonWidth
 
 internal fun runtimeConfigurationButtonWidths(
-    state: RuntimeConfigurationState,
-): List<Int> = projectRuntimeMenuControls(state).map { control ->
+    controls: List<RuntimeMenuControl>,
+): List<Int> = controls.map { control ->
     buttonWidth(control.triggerLabel)
 }
+
+internal fun runtimeConfigurationButtonWidths(
+    state: RuntimeConfigurationState,
+): List<Int> = runtimeConfigurationButtonWidths(projectRuntimeMenuControls(state))
 
 internal fun runtimeConfigurationButtonWidths(
     settings: KodexAgentSettings,

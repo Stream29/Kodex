@@ -1,10 +1,15 @@
 package io.github.stream29.kodex.cli.rpc
 
+import io.github.stream29.kodex.acp.contract.AcpClientConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Recorded
 import io.github.stream29.kodex.app.runtimeconfiguration.*
 import io.github.stream29.kodex.app.settings.contract.ExecutionUnavailableReason
+import io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry
+import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.*
 
@@ -13,55 +18,69 @@ internal fun createBoundRuntimeConfigurationViewModel(
     ownerScope: CoroutineScope,
     reportFailure: (Throwable) -> Unit,
 ): RuntimeConfigurationViewModel {
-    fun project(pendingEnvironmentId: String? = target.pendingWorkspace.value?.environmentId): RuntimeRunnerConfiguration {
-        if (pendingEnvironmentId != null) return RuntimeRunnerConfiguration.Unselected(pendingEnvironmentId)
-        val settings = target.settings.value
-        return when (val runner = settings.runner) {
-            is AgentRunnerSettings.Responses -> when (val recorded = runner.providerConfig) {
-                is Recorded.Current -> RuntimeRunnerConfiguration.Responses(
-                    config = recorded.value,
-                    unavailableReason = target.executionUnavailable.value as? ExecutionUnavailableReason.ProviderUnavailable,
-                )
-                is Recorded.Legacy -> RuntimeRunnerConfiguration.LegacyResponses(
-                    legacy = recorded.value,
-                    unavailableReason = (target.executionUnavailable.value as? ExecutionUnavailableReason.ProviderUnavailable)
-                        ?: ExecutionUnavailableReason.ProviderUnavailable(recorded.value.providerId),
-                )
-            }
-            is AgentRunnerSettings.Gemini -> RuntimeRunnerConfiguration.Gemini(
-                config = runner.providerConfig.value,
-                unavailableReason = target.executionUnavailable.value as? ExecutionUnavailableReason.ProviderUnavailable,
-            )
-            is AgentRunnerSettings.Acp -> {
-                val config = runner.providerConfig.value
-                val client = target.onlineAcpClients.value.firstOrNull { it.id == config.clientConfigId }
-                RuntimeRunnerConfiguration.Acp(
-                    config = config,
-                    clientName = client?.name,
-                    lastKnownConfigOptions = runner.lastKnownConfigOptions,
-                    frozenDefaultModel = runner.frozenDefaultModel,
-                    unavailableReason = target.executionUnavailable.value as? ExecutionUnavailableReason.AcpClientUnavailable,
-                    online = client?.online ?: (target.acpClients.value == null),
-                )
+    fun buildInput(
+        pendingWorkspace: AgentCwd?,
+        settings: KodexAgentSettings,
+        catalogs: List<ProviderCatalogEntry>,
+        rawAcpClients: List<AcpClientConfig>?,
+        environments: List<EnvironmentDescriptor>,
+    ): RuntimeConfigurationInput {
+        val onlineAcpClients = rawAcpClients.orEmpty().withWorkspaceOnlineStatus(environments)
+        val effectiveEnvId = (pendingWorkspace ?: settings.cwd).environmentId
+        val runner = if (pendingWorkspace != null) {
+            RuntimeRunnerConfiguration.Unselected(pendingWorkspace.environmentId)
+        } else {
+            when (val current = settings.runner) {
+                is AgentRunnerSettings.Responses -> when (val recorded = current.providerConfig) {
+                    is Recorded.Current -> RuntimeRunnerConfiguration.Responses(config = recorded.value)
+                    is Recorded.Legacy -> RuntimeRunnerConfiguration.LegacyResponses(legacy = recorded.value)
+                }
+                is AgentRunnerSettings.Gemini -> RuntimeRunnerConfiguration.Gemini(config = current.providerConfig.value)
+                is AgentRunnerSettings.Acp -> {
+                    val config = current.providerConfig.value
+                    val client = onlineAcpClients.firstOrNull { it.id == config.clientConfigId }
+                    val acpUnavailable = if (rawAcpClients != null && rawAcpClients.none { it.id == config.clientConfigId }) {
+                        ExecutionUnavailableReason.AcpClientUnavailable(config.clientConfigId)
+                    } else null
+                    RuntimeRunnerConfiguration.Acp(
+                        config = config,
+                        clientName = client?.name,
+                        lastKnownConfigOptions = current.lastKnownConfigOptions,
+                        frozenDefaultModel = current.frozenDefaultModel,
+                        unavailableReason = acpUnavailable,
+                        online = client?.online ?: (rawAcpClients == null),
+                    )
+                }
             }
         }
+        return RuntimeConfigurationInput(
+            runner = runner,
+            providerCatalog = catalogs,
+            effectiveEnvironmentId = effectiveEnvId,
+            acpClients = onlineAcpClients,
+        )
     }
-    val runnerFlow = combine(
-        target.pendingWorkspace, target.settings, target.executionUnavailable, target.onlineAcpClients,
-    ) { pending, _, _, _ -> project(pending?.environmentId) }
-        .stateIn(ownerScope, SharingStarted.Eagerly, project())
-    val workspace = combine(target.pendingWorkspace, target.settings) { pending, settings ->
-        (pending ?: settings.cwd).environmentId
-    }.stateIn(ownerScope, SharingStarted.Eagerly,
-        (target.pendingWorkspace.value ?: target.settings.value.cwd).environmentId)
+
+    val initialInput = buildInput(
+        pendingWorkspace = target.pendingWorkspace.value,
+        settings = target.settings.value,
+        catalogs = target.providerCatalog.value,
+        rawAcpClients = target.acpClients.value,
+        environments = target.environments.value,
+    )
+    val inputFlow = combine(
+        target.pendingWorkspace,
+        target.settings,
+        target.providerCatalog,
+        target.acpClients,
+        target.environments,
+        ::buildInput,
+    ).stateIn(ownerScope, SharingStarted.Eagerly, initialInput)
 
     return createRuntimeConfigurationViewModel(
         object : RuntimeConfigurationDependencies {
-            override val runner = runnerFlow
+            override val input = inputFlow
             override val liveAcpConfigOptions = target.acpConfigOptions
-            override val providerCatalog = target.providerCatalog
-            override val effectiveEnvironmentId = workspace
-            override val acpClients = target.onlineAcpClients
             override val canApplyAndResume: Boolean get() = true
 
             override suspend fun select(

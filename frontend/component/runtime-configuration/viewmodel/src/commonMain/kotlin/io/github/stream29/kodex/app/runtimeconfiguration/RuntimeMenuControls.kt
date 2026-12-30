@@ -6,7 +6,8 @@ import io.github.stream29.kodex.acp.contract.AcpConfigOptionMetadata
 import io.github.stream29.kodex.acp.contract.filterVisibleAcpOptions
 import io.github.stream29.kodex.acp.contract.isAgyCommand
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmConfig
-import io.github.stream29.kodex.app.settings.contract.ExecutionUnavailableReason
+import io.github.stream29.kodex.app.settings.contract.LlmAdmission
+import io.github.stream29.kodex.app.settings.contract.LlmBlockReason
 import io.github.stream29.kodex.app.settings.contract.ProviderProtocol
 import io.github.stream29.kodex.app.settings.contract.displayLabel
 import io.github.stream29.kodex.openai.ModelCatalogRowSource
@@ -149,12 +150,28 @@ public actual fun projectRuntimeMenuControls(state: RuntimeConfigurationState): 
     val responses = runner as? RuntimeRunnerConfiguration.Responses
     val gemini = runner as? RuntimeRunnerConfiguration.Gemini
     val legacy = runner as? RuntimeRunnerConfiguration.LegacyResponses
+    val unresolvedLegacy = runner as? RuntimeRunnerConfiguration.UnresolvedLegacyDefault
     val acp = runner as? RuntimeRunnerConfiguration.Acp
+    val admission: LlmAdmission<*>? = when (runner) {
+        is RuntimeRunnerConfiguration.UnresolvedLegacyDefault -> runner.admission
+        is RuntimeRunnerConfiguration.Responses,
+        is RuntimeRunnerConfiguration.Gemini,
+        is RuntimeRunnerConfiguration.LegacyResponses,
+        -> state.runnerAdmission
+        is RuntimeRunnerConfiguration.Acp,
+        is RuntimeRunnerConfiguration.Unselected,
+        -> null
+    }
+    val resolvedLegacyConfig = (admission as? LlmAdmission.Ready)?.config as? LlmConfig.Responses
+    val decoration = admission.toDecoration()
     val activeConfig: LlmConfig? = when (runner) {
         is RuntimeRunnerConfiguration.Responses -> runner.config
         is RuntimeRunnerConfiguration.Gemini -> runner.config
+        is RuntimeRunnerConfiguration.LegacyResponses -> resolvedLegacyConfig
         is RuntimeRunnerConfiguration.Acp -> runner.config
-        is RuntimeRunnerConfiguration.LegacyResponses, is RuntimeRunnerConfiguration.Unselected -> null
+        is RuntimeRunnerConfiguration.UnresolvedLegacyDefault,
+        is RuntimeRunnerConfiguration.Unselected,
+        -> null
     }
     val environmentId = state.effectiveEnvironmentId.ifEmpty {
         (runner as? RuntimeRunnerConfiguration.Unselected)?.environmentId.orEmpty()
@@ -193,20 +210,16 @@ public actual fun projectRuntimeMenuControls(state: RuntimeConfigurationState): 
         }
     }
     val providers = state.providerOptions.selectableProviders()
-    val activeId = responses?.config?.providerId ?: gemini?.config?.providerId ?: legacy?.legacy?.providerId
+    val activeId = responses?.config?.providerId
+        ?: gemini?.config?.providerId
+        ?: legacy?.legacy?.providerId
+        ?: unresolvedLegacy?.providerId
     val activeProvider = providers.firstOrNull { it.providerId == activeId }
-    val unavailableProvider = (responses?.unavailableReason ?: gemini?.unavailableReason ?: legacy?.unavailableReason)?.let { reason ->
-        providers.firstOrNull { it.providerId == reason.providerId }
-    }
     val showProvider = providers.size > 1
-    val triggerLabel = when (runner) {
+    val trigger = when (runner) {
         is RuntimeRunnerConfiguration.Responses -> {
             val config = runner.config
-            val prefix = responsesPrefix(
-                activeProvider?.label ?: unavailableProvider?.label,
-                showProvider,
-                runner.unavailableReason,
-            )
+            val prefix = cloudProviderPrefix(activeProvider?.label, config.providerId, showProvider, decoration)
             val tier = (config as? LlmConfig.Codex)?.tier
             val suffix = responsesSuffix(config.effort, tier)
             val saved = state.providerOptions.firstOrNull { it.providerId == config.providerId }
@@ -216,18 +229,34 @@ public actual fun projectRuntimeMenuControls(state: RuntimeConfigurationState): 
             }
         }
         is RuntimeRunnerConfiguration.LegacyResponses -> {
-            val savedLegacy = runner.legacy
-            val prefix = responsesPrefix(
-                activeProvider?.label ?: unavailableProvider?.label,
-                showProvider,
-                runner.unavailableReason,
-            )
-            val suffix = responsesSuffix(savedLegacy.effort, savedLegacy.tier)
-            val saved = state.providerOptions.firstOrNull { it.providerId == savedLegacy.providerId }
-                ?.models?.firstOrNull { it.model == savedLegacy.model }
-            modelTrigger(activeProvider, savedLegacy.model.value, saved, prefix, suffix) { row ->
-                suffix.takeIf { savedLegacy.effort in row.efforts && (savedLegacy.tier == null || savedLegacy.tier in row.tiers) }
+            val resolved = resolvedLegacyConfig
+            if (resolved != null) {
+                val prefix = cloudProviderPrefix(activeProvider?.label, resolved.providerId, showProvider, decoration)
+                val tier = (resolved as? LlmConfig.Codex)?.tier
+                val suffix = responsesSuffix(resolved.effort, tier)
+                val saved = state.providerOptions.firstOrNull { it.providerId == resolved.providerId }
+                    ?.models?.firstOrNull { it.model == resolved.model }
+                modelTrigger(activeProvider, resolved.model.value, saved, prefix, suffix) { row ->
+                    suffix.takeIf { resolved.effort in row.efforts && (tier == null || tier in row.tiers) }
+                }
+            } else {
+                val savedLegacy = runner.legacy
+                val prefix = cloudProviderPrefix(activeProvider?.label, savedLegacy.providerId, showProvider, decoration)
+                val suffix = responsesSuffix(savedLegacy.effort, savedLegacy.tier)
+                val saved = state.providerOptions.firstOrNull { it.providerId == savedLegacy.providerId }
+                    ?.models?.firstOrNull { it.model == savedLegacy.model }
+                modelTrigger(activeProvider, savedLegacy.model.value, saved, prefix, suffix) { row ->
+                    suffix.takeIf { savedLegacy.effort in row.efforts && (savedLegacy.tier == null || savedLegacy.tier in row.tiers) }
+                }
             }
+        }
+        is RuntimeRunnerConfiguration.UnresolvedLegacyDefault -> {
+            val prefix = cloudProviderPrefix(activeProvider?.label, runner.providerId, showProvider, decoration)
+            val suffix = listOfNotNull(runner.effortLabel, runner.tierLabel).joinToString(" ")
+            val saved = state.providerOptions.firstOrNull { it.providerId == runner.providerId }
+                ?.models?.firstOrNull { it.model == runner.model }
+            val summary = "${saved?.label ?: runner.model.value} $suffix"
+            TriggerDisplay("$prefix$summary", summary)
         }
         is RuntimeRunnerConfiguration.Acp -> {
             val triggerClient = activeClient ?: state.acpClients.firstOrNull { it.id == runner.config.clientConfigId }
@@ -246,11 +275,7 @@ public actual fun projectRuntimeMenuControls(state: RuntimeConfigurationState): 
             val provider = activeProvider?.takeIf { it.protocol == ProviderProtocol.GeminiInteractions }
             val row = provider?.models?.firstOrNull { it.model == config.model }
             val effort = config.thinkingLevel
-            val prefix = when {
-                runner.unavailableReason != null -> "${provider?.label ?: config.providerId} (unavailable) / "
-                provider != null && showProvider -> "${provider.label} / "
-                else -> ""
-            }
+            val prefix = cloudProviderPrefix(provider?.label, config.providerId, showProvider, decoration)
             val suffix = effort?.wireName ?: row?.defaultLabel() ?: "Server default"
             modelTrigger(provider, config.model.value, row, prefix, suffix) { other ->
                 when {
@@ -260,7 +285,7 @@ public actual fun projectRuntimeMenuControls(state: RuntimeConfigurationState): 
                 }
             }
         }
-        is RuntimeRunnerConfiguration.Unselected -> "Select provider"
+        is RuntimeRunnerConfiguration.Unselected -> TriggerDisplay("Select provider", null)
     }
     val roots = buildLlmConfigMenuOptions(
         active = activeConfig,
@@ -274,18 +299,32 @@ public actual fun projectRuntimeMenuControls(state: RuntimeConfigurationState): 
     )
     val acpHasOutOfTableOverride = acp != null && activeClient != null && !acpUnavailable && !acpOffline &&
         acpContexts[activeClient.id]?.hasOutOfTableOverride() == true
+    val acpWarningDetail = when {
+        acp == null -> null
+        acpUnavailable -> "Bound ACP client '${acp.config.clientConfigId}' is unavailable. Select another client or provider to continue."
+        else -> acp.probeError
+    }
     return listOf(
         RuntimeMenuControl.Cascade(
             id = RuntimeMenuControl.ProviderModelId,
             fieldLabel = "Runtime",
-            triggerLabel = triggerLabel,
+            triggerLabel = trigger.triggerLabel,
             roots = roots,
             warning = runner is RuntimeRunnerConfiguration.Unselected ||
-                runner is RuntimeRunnerConfiguration.LegacyResponses ||
-                responses?.unavailableReason != null ||
-                gemini?.unavailableReason != null ||
+                decoration.warning ||
                 acpUnavailable || acpOffline || acp?.probeError != null ||
                 acpHasOutOfTableOverride,
+            warningDetail = when (runner) {
+                is RuntimeRunnerConfiguration.Acp -> acpWarningDetail
+                is RuntimeRunnerConfiguration.Responses,
+                is RuntimeRunnerConfiguration.Gemini,
+                is RuntimeRunnerConfiguration.LegacyResponses,
+                is RuntimeRunnerConfiguration.UnresolvedLegacyDefault,
+                -> decoration.warningDetail
+                is RuntimeRunnerConfiguration.Unselected -> null
+            },
+            modelSummary = trigger.modelSummary,
+            offline = acpOffline && !acpUnavailable,
         ),
     )
 }
@@ -356,9 +395,7 @@ private fun buildGeminiRoot(
             ?: provider.defaultModel?.takeIf { model -> provider.models.any { it.model == model } }
             ?: provider.models.firstOrNull()?.model ?: provider.providerId,
         enabled = provider.models.isNotEmpty(),
-        description = if (provider.models.isEmpty()) {
-            "Refresh the model catalog in Providers or add extra model IDs."
-        } else null,
+        description = null,
         children = {
             provider.models.map { row ->
                 val current = active?.takeIf { it.model == row.model }
@@ -418,24 +455,74 @@ public actual fun formatResponsesTriggerLabel(
     modelLabel: String,
     reasoning: ReasoningEffort.Known,
     tier: ServiceTier?,
-    unavailableReason: ExecutionUnavailableReason.ProviderUnavailable?,
 ): String {
-    val prefix = responsesPrefix(providerLabel, showProviderPrefix, unavailableReason)
+    val prefix = if (showProviderPrefix && !providerLabel.isNullOrBlank()) "$providerLabel / " else ""
     return "$prefix$modelLabel ${responsesSuffix(reasoning, tier)}"
 }
 
-private fun responsesPrefix(
+private data class AdmissionDecoration(
+    val prefix: String = "",
+    val warning: Boolean = false,
+    val warningDetail: String? = null,
+)
+
+private fun LlmAdmission<*>?.toDecoration(): AdmissionDecoration = when (this) {
+    null, is LlmAdmission.Ready -> AdmissionDecoration()
+    LlmAdmission.Pending -> AdmissionDecoration(
+        prefix = "目录加载中 / ",
+        warning = false,
+        warningDetail = null,
+    )
+    LlmAdmission.Unknown -> AdmissionDecoration(
+        prefix = "目录状态未知 / ",
+        warning = true,
+        warningDetail = "目录状态未知，稍后重试",
+    )
+    is LlmAdmission.Blocked -> AdmissionDecoration(
+        prefix = "${reason.shortLabel()} / ",
+        warning = true,
+        warningDetail = reason.actionableDetail(),
+    )
+}
+
+private fun LlmBlockReason.shortLabel(): String = when (this) {
+    LlmBlockReason.ProviderUnavailable -> "不可用"
+    LlmBlockReason.LlmDisabled -> "已禁用"
+    LlmBlockReason.CatalogDisconnected -> "目录未连接"
+    LlmBlockReason.ProtocolMismatch -> "协议不符"
+    LlmBlockReason.LegacyFieldUnset -> "旧设置未指定"
+    LlmBlockReason.ModelMissing -> "模型缺失"
+    LlmBlockReason.RowIneligible -> "模型不可用"
+    LlmBlockReason.ParameterUnsupported -> "参数不支持"
+}
+
+private fun LlmBlockReason.actionableDetail(): String = when (this) {
+    LlmBlockReason.ProviderUnavailable -> "Provider 不可用，请检查配置或重选"
+    LlmBlockReason.LlmDisabled -> "Provider 未启用 LLM 能力，请在设置中修复或重选"
+    LlmBlockReason.CatalogDisconnected -> "模型目录未装配，请检查 Provider 配置或重选"
+    LlmBlockReason.ProtocolMismatch -> "Provider 协议不匹配，请重选"
+    LlmBlockReason.LegacyFieldUnset -> "旧配置子项未设置，请显式重选"
+    LlmBlockReason.ModelMissing -> "当前目录缺少该模型，请重选或修复配置"
+    LlmBlockReason.RowIneligible -> "该模型不满足当前协议要求，请重选"
+    LlmBlockReason.ParameterUnsupported -> "当前模型不支持所选参数，请修复设置或重选"
+}
+
+private fun cloudProviderPrefix(
     providerLabel: String?,
+    providerId: String,
     showProviderPrefix: Boolean,
-    unavailableReason: ExecutionUnavailableReason.ProviderUnavailable?,
-): String = when {
-    unavailableReason != null -> {
-        val name = providerLabel?.takeIf(String::isNotBlank)
-            ?: if (unavailableReason.providerId == "automatic") "Automatic" else unavailableReason.providerId
-        "$name (unavailable) / "
+    decoration: AdmissionDecoration,
+): String {
+    val basePrefix = when {
+        decoration.prefix.isNotEmpty() -> {
+            val name = providerLabel?.takeIf(String::isNotBlank)
+                ?: if (providerId == "automatic") "Automatic" else providerId
+            "$name / "
+        }
+        showProviderPrefix && !providerLabel.isNullOrBlank() -> "$providerLabel / "
+        else -> ""
     }
-    showProviderPrefix && !providerLabel.isNullOrBlank() -> "$providerLabel / "
-    else -> ""
+    return "${decoration.prefix}$basePrefix"
 }
 
 private fun responsesSuffix(reasoning: ReasoningEffort, tier: ServiceTier?): String =
@@ -465,6 +552,11 @@ private fun configuredModelNote(protocol: ProviderProtocol, source: ModelCatalog
     }
 }
 
+private data class TriggerDisplay(
+    val triggerLabel: String,
+    val modelSummary: String?,
+)
+
 private fun modelTrigger(
     provider: RuntimeConfigurationProviderOption?,
     id: String,
@@ -472,15 +564,20 @@ private fun modelTrigger(
     prefix: String,
     suffix: String,
     availableSuffix: (RuntimeConfigurationModelOption) -> String?,
-): String {
-    val fallback = "$prefix${saved?.label ?: id} $suffix"
-    if (provider == null || saved == null || provider.models.size < 2) return fallback
+): TriggerDisplay {
+    val fallbackSummary = "${saved?.label ?: id} $suffix"
+    val fallback = "$prefix$fallbackSummary"
+    if (provider == null || saved == null || provider.models.size < 2) {
+        return TriggerDisplay(fallback, fallbackSummary)
+    }
     val index = provider.models.indexOfFirst { it.model == saved.model }
-    if (index < 0) return fallback
+    if (index < 0) return TriggerDisplay(fallback, fallbackSummary)
     val base = provider.baseLabels()
     val labels = if (firstLineTrigger) {
         fun firstLine(text: String): String = text.lineSequence().first()
-        if (firstLine(prefix) != prefix) return "#${index + 1} $fallback"
+        if (firstLine(prefix) != prefix) {
+            return TriggerDisplay("#${index + 1} $fallback", fallbackSummary)
+        }
         val suffixes = provider.models.associate { it.model.value to availableSuffix(it) }
         allocateLabels(base, ::runtimeTriggerText, button = { key, label ->
             suffixes[key]?.let { firstLine("$label $it") }
@@ -488,7 +585,8 @@ private fun modelTrigger(
     } else {
         allocateLabels(base, ::runtimeTriggerText)
     }
-    return "$prefix${labels.getValue(id)} $suffix"
+    val summary = "${labels.getValue(id)} $suffix"
+    return TriggerDisplay("$prefix$summary", summary)
 }
 
 private fun buildResponsesRoot(
@@ -510,9 +608,7 @@ private fun buildResponsesRoot(
         initialChildKey = initialModel?.menuKey(provider.protocol) ?: provider.providerId,
         children = { buildResponsesModelOptions(provider.providerId, provider.protocol, models, labels, current) },
         enabled = first != null,
-        description = if (first == null) {
-            "Refresh the model catalog in Providers or add extra model IDs."
-        } else null,
+        description = null,
     )
 }
 
@@ -949,21 +1045,24 @@ private fun acpTriggerLabel(
     unavailable: Boolean,
     offline: Boolean,
     displayedOptions: () -> List<AcpDisplayedOption>,
-): String {
+): TriggerDisplay {
     val name = runner.clientName?.takeIf(String::isNotBlank) ?: client?.name?.takeIf(String::isNotBlank) ?: "Provider"
-    if (unavailable) return "ACP ${runner.config.clientConfigId} (unavailable)"
-    if (offline) return "$name (offline)"
+    if (unavailable) return TriggerDisplay("ACP ${runner.config.clientConfigId} (unavailable)", null)
+    if (offline) return TriggerDisplay("$name (offline)", null)
     val segments = displayedOptions().mapNotNull { displayed ->
         val value = displayed.raw.effectiveValueOrNull(client, runner) ?: return@mapNotNull null
         AcpSummarySegment(displayed.displayValue(value), displayed.raw.isModel)
     }.filter { it.text.isNotBlank() }
-    if (segments.isEmpty()) return name
+    if (segments.isEmpty()) return TriggerDisplay(name, null)
     val lastModelIndex = segments.indexOfLast { it.isModel }
-    if (lastModelIndex < 0) return "$name / ${segments.joinToString(" ") { it.text }}"
+    if (lastModelIndex < 0) {
+        val summary = segments.joinToString(" ") { it.text }
+        return TriggerDisplay("$name / $summary", summary)
+    }
     val summary = segments.mapIndexed { index, segment ->
         if (index < lastModelIndex) foldAcpLineBreaks(segment.text) else segment.text
     }.joinToString(" ")
-    return "${foldAcpLineBreaks(name)} / $summary"
+    return TriggerDisplay("${foldAcpLineBreaks(name)} / $summary", summary)
 }
 
 private fun ServiceTier.label(): String = when (this) {

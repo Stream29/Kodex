@@ -15,7 +15,8 @@ import io.github.stream29.kodex.frontend.component.requestuserinput.viewmodel.co
 import io.github.stream29.kodex.app.history.contract.AgentHistoryViewModel
 import io.github.stream29.kodex.app.history.contract.item.HistoryItemViewModel
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationState
-import io.github.stream29.kodex.app.settings.contract.ExecutionUnavailableReason
+import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationViewModel
+import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeMenuControl
 import io.github.stream29.kodex.app.settings.contract.SessionSettingsDataState
 import io.github.stream29.kodex.app.settings.contract.SessionSettingsViewModel
 import io.github.stream29.kodex.app.settings.contract.hasConfigurableSettings
@@ -57,8 +58,8 @@ public actual fun AgentRuntimeScreen(
     composerFocusRequester: FocusRequester?,
     historyViewState: AgentHistoryViewState,
 ) {
-    val runtimeState = viewModel.runtimeConfiguration.state.collectAsState().value
-    val executionUnavailable = viewModel.executionUnavailable.collectAsState().value
+    val runtimeConfiguration = viewModel.runtimeConfiguration
+    val runtimeControls = key(runtimeConfiguration) { runtimeConfiguration.controls.collectAsState().value }
     val sessionState = key(sessionSettings) { sessionSettings.state.collectAsState().value }
     val configurable = sessionState is SessionSettingsDataState.Available && sessionState.snapshot.hasConfigurableSettings()
     var showConfig by remember(sessionSettings, configurable) { mutableStateOf(false) }
@@ -71,8 +72,8 @@ public actual fun AgentRuntimeScreen(
                 rows = rows,
                 dropdowns = dropdowns,
                 sessionConfigEnabled = configurable,
-                runtimeState = runtimeState,
-                executionUnavailable = executionUnavailable,
+                runtimeConfiguration = runtimeConfiguration,
+                runtimeControls = runtimeControls,
                 onOpenHistoryEntryContextMenu = onOpenHistoryEntryContextMenu,
                 composerFocusRequester = composerFocusRequester,
                 historyViewState = historyViewState,
@@ -117,8 +118,8 @@ private class MosaicAgentPageRenderer(
     private val rows: Int,
     dropdowns: RuntimeConfigurationDropdowns,
     sessionConfigEnabled: Boolean,
-    private val runtimeState: RuntimeConfigurationState,
-    private val executionUnavailable: ExecutionUnavailableReason?,
+    private val runtimeConfiguration: RuntimeConfigurationViewModel,
+    private val runtimeControls: List<RuntimeMenuControl>,
     private val onOpenHistoryEntryContextMenu: (Long, Long, HistoryItemViewModel, TuiPopupAnchor, IntOffset?) -> Unit,
     private val composerFocusRequester: FocusRequester?,
     private val historyViewState: AgentHistoryViewState,
@@ -128,13 +129,14 @@ private class MosaicAgentPageRenderer(
         dropdowns = dropdowns,
         settingsLabel = SessionConfigLabel,
         settingsEnabled = sessionConfigEnabled,
-        executionUnavailable = executionUnavailable,
+        runtimeControlsOwner = runtimeConfiguration,
+        runtimeControls = runtimeControls,
     )
     override val separator = MosaicHistorySeparatorRenderer(columns)
 
     @Composable
     override fun Frame(inputs: AgentPageMeasureInputs, content: @Composable (AgentPageRenderScope) -> Unit) {
-        val layout = measureAgentPage(inputs, columns, rows, runtimeState, executionUnavailable)
+        val layout = measureAgentPage(inputs, columns, rows, runtimeControls = runtimeControls)
         val requester = composerFocusRequester ?: remember { FocusRequester() }
         val hasInput by rememberUpdatedState(layout.composerInputRows > 0)
         var mountedAsk by remember { mutableStateOf<MosaicAskFocus?>(null) }
@@ -293,7 +295,7 @@ internal fun measureAgentPage(
     columns: Int,
     rows: Int,
     runtimeState: RuntimeConfigurationState? = null,
-    executionUnavailable: ExecutionUnavailableReason? = null,
+    runtimeControls: List<RuntimeMenuControl>? = null,
 ): AgentPageLayout {
     val composerText = inputs.composer.text
     val fullComposerLayout = TextInputLayout.create(
@@ -312,7 +314,7 @@ internal fun measureAgentPage(
         environment = inputs.environment,
         coreSync = inputs.coreSync,
         runtimeState = runtimeState,
-        executionUnavailable = executionUnavailable,
+        runtimeControls = runtimeControls,
         canStopParked = inputs.canStopParked,
         awaitingParentReply = inputs.awaitingParentReply,
     )

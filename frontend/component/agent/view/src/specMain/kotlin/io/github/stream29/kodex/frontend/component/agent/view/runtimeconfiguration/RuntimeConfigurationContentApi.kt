@@ -14,6 +14,7 @@ public data class RuntimeMenuControlEntry(
     public val roots: List<RuntimeMenuEntry>,
     public val enabled: Boolean = true,
     public val warning: Boolean = false,
+    public val warningDetail: String? = null,
 )
 
 public data class RuntimeConfigurationMenu(

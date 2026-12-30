@@ -9,12 +9,12 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Recorded
 import io.github.stream29.kodex.app.settings.contract.ProviderCapability
 import io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry
+import io.github.stream29.kodex.app.settings.contract.LlmAdmission
 import io.github.stream29.kodex.app.settings.contract.ProviderProtocol
-import io.github.stream29.kodex.app.settings.contract.accepts
-import io.github.stream29.kodex.app.settings.contract.exactCatalogRow
+import io.github.stream29.kodex.app.settings.contract.admit
+import io.github.stream29.kodex.app.settings.contract.admitLegacyResponses
 import io.github.stream29.kodex.app.settings.contract.maxCapabilities
 import io.github.stream29.kodex.app.settings.contract.remoteModels
-import io.github.stream29.kodex.app.settings.contract.resolveLegacyResponses
 import io.github.stream29.kodex.app.settings.contract.resolveModel
 import io.github.stream29.kodex.app.settings.contract.webSearchUnavailableReason
 import io.github.stream29.kodex.openai.ModelCatalogSource
@@ -26,7 +26,7 @@ import io.github.stream29.kodex.identity.UserContext
 import io.github.stream29.kodex.identity.isVisibleTo
 import io.github.stream29.kodex.rpc.models.BoundSetting
 import io.github.stream29.kodex.rpc.models.SettingChoice
-import io.github.stream29.kodex.rpc.models.resolve
+import io.github.stream29.kodex.rpc.models.admit
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.withLock
@@ -72,6 +72,7 @@ public class ProviderExecutionResolver internal constructor(
     private fun llmTargetLocked(
         record: StoredProvider,
         expectedStore: OpenAiModelCatalogStore? = null,
+        allowAwaitInitial: Boolean = expectedStore == null,
     ): ProviderExecutionTarget? {
         val providerId = record.id
         val target = record.toLlmExecutionTarget(manager.defaultChatGptBaseUrl, manager.defaultChatGptAccountBaseUrl)
@@ -80,7 +81,7 @@ public class ProviderExecutionResolver internal constructor(
         if (expectedStore != null && store !== expectedStore) return null
         val entry = manager.catalogEntry(record, snapshot, hasLiveStore = true)
         val status = entry.catalogStatus
-        val initialPending = status.source == ModelCatalogSource.BuiltIn && status.lastAttempt == null
+        val initialPending = allowAwaitInitial && status.source == ModelCatalogSource.BuiltIn && status.lastAttempt == null
         return target.copy(
             baseModels = entry.remoteModels,
             effectiveExtraModelIds = entry.effectiveExtraModelIds,
@@ -105,6 +106,7 @@ public class ProviderExecutionResolver internal constructor(
     private fun geminiTargetLocked(
         record: StoredProvider,
         expectedStore: OpenAiModelCatalogStore? = null,
+        allowAwaitInitial: Boolean = expectedStore == null,
     ): GeminiExecutionTarget? {
         val providerId = record.id
         if (record.protocol != ProviderProtocol.GeminiInteractions) return null
@@ -115,7 +117,7 @@ public class ProviderExecutionResolver internal constructor(
         if (expectedStore != null && catalog !== expectedStore) return null
         val entry = manager.catalogEntry(record, snapshot, hasLiveStore = true)
         val status = entry.catalogStatus
-        val initialPending = status.source == ModelCatalogSource.BuiltIn && status.lastAttempt == null
+        val initialPending = allowAwaitInitial && status.source == ModelCatalogSource.BuiltIn && status.lastAttempt == null
         return GeminiExecutionTarget(
             providerId = record.id,
             apiKey = apiKey,
@@ -180,15 +182,24 @@ public class ProviderExecutionResolver internal constructor(
         return manager.writes.withLock {
             val entry = creationCatalogResolutionLocked(id, responsesOnly = true)?.entry ?: return@withLock null
             when (recorded) {
-                is Recorded.Current -> recorded.value.takeIf(entry::accepts)
-                is Recorded.Legacy -> entry.resolveLegacyResponses(recorded.value)
+                is Recorded.Current -> when (val admission = entry.admit(recorded.value)) {
+                    is LlmAdmission.Ready -> admission.config as? LlmConfig.Responses
+                    else -> null
+                }
+                is Recorded.Legacy -> when (val admission = entry.admitLegacyResponses(recorded.value)) {
+                    is LlmAdmission.Ready -> admission.config
+                    else -> null
+                }
             }
         }
     }
 
     public suspend fun resolveGemini(config: LlmConfig.Gemini): LlmConfig.Gemini? = manager.writes.withLock {
         val entry = creationCatalogResolutionLocked(config.providerId)?.entry ?: return@withLock null
-        config.takeIf(entry::accepts)
+        when (val admission = entry.admit(config)) {
+            is LlmAdmission.Ready -> admission.config as? LlmConfig.Gemini
+            else -> null
+        }
     }
 
     public suspend fun resolveDefaultExecutionLlmProviderId(): String? =
@@ -251,14 +262,16 @@ public class ProviderExecutionResolver internal constructor(
         return withCurrentProvider(providerId) { record ->
             val resolved = creationCatalogResolutionLocked(providerId, responsesOnly = false)
                 ?: return@withCurrentProvider null
-            val config: LlmConfig.Structured = when (recorded) {
-                is Recorded.Current -> recorded.value.takeIf(resolved.entry::accepts)
-                    ?: return@withCurrentProvider null
-                is Recorded.Legacy -> recorded.value.resolve(resolved.entry)
-                    ?: return@withCurrentProvider null
+            val admission = when (recorded) {
+                is Recorded.Current -> resolved.entry.admit(recorded.value)
+                is Recorded.Legacy -> recorded.value.admit(resolved.entry)
             }
-            val rowSource = resolved.entry.exactCatalogRow(config.model)?.source
-                ?: return@withCurrentProvider null
+            val ready = when (admission) {
+                is LlmAdmission.Ready -> admission
+                else -> return@withCurrentProvider null
+            }
+            val config: LlmConfig.Structured = ready.config
+            val rowSource = ready.row.source
             val executionTarget: SessionTitleExecutionTarget = when (config) {
                 is LlmConfig.Responses ->
                     llmTargetLocked(record, resolved.store)?.let(SessionTitleExecutionTarget::Responses)

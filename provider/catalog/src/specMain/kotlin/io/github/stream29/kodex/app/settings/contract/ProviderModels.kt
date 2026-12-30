@@ -4,6 +4,7 @@ package io.github.stream29.kodex.app.settings.contract
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.FixedLegacyResponses
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Recorded
 import io.github.stream29.kodex.identity.ResourceOwner
 import io.github.stream29.kodex.identity.ResourceScope
 import io.github.stream29.kodex.openai.CatalogModelRow
@@ -282,14 +283,145 @@ public expect fun ProviderCatalogEntry.modelPickerRows(): List<ProviderModelPick
 /** Runtime hint: the exact new-session Responses choice's effort, or Gemini's remote metadata default. */
 public expect val ProviderModelPickerRow.defaultEffort: ReasoningEffort?
 
+/**
+ * Static reason why a cloud LLM selection is blocked on the current visible catalog snapshot.
+ * Missing and invisible provider IDs collapse to [ProviderUnavailable] to avoid leaking hidden resources.
+ */
+public enum class LlmBlockReason {
+    ProviderUnavailable,
+    LlmDisabled,
+    CatalogDisconnected,
+    ProtocolMismatch,
+    LegacyFieldUnset,
+    ModelMissing,
+    RowIneligible,
+    ParameterUnsupported,
+}
+
+/**
+ * Non-wire static admission result for one cloud LLM selection against a caller-visible snapshot.
+ * [Ready] certifies static configuration and catalog eligibility only, never upstream reachability
+ * or command acceptance.
+ */
+public sealed interface LlmAdmission<out C : LlmConfig.Structured> {
+    public data class Ready<out C : LlmConfig.Structured>(
+        public val config: C,
+        public val row: CatalogModelRow,
+    ) : LlmAdmission<C>
+
+    public data object Pending : LlmAdmission<Nothing>
+
+    public data object Unknown : LlmAdmission<Nothing>
+
+    public data class Blocked(public val reason: LlmBlockReason) : LlmAdmission<Nothing>
+}
+
+/** Non-wire failure reason for validating one Responses selection against an already resolved row. */
+public enum class ResponsesRowFailure {
+    RowIneligible,
+    ProtocolMismatch,
+    LegacyEffortInvalid,
+    LegacyTierUnsupported,
+    ParameterUnsupported,
+}
+
+/** Non-wire outcome of validating one Responses selection against an exact [CatalogModelRow]. */
+public sealed interface ResponsesRowResult {
+    public data class Admitted(public val config: LlmConfig.Responses) : ResponsesRowResult
+
+    public data class Rejected(public val reason: ResponsesRowFailure) : ResponsesRowResult
+}
+
+/** Non-wire failure reason for validating one Gemini selection against an already resolved row. */
+public enum class GeminiRowFailure {
+    ThinkingLevelUnsupported,
+}
+
+/** Non-wire outcome of validating one Gemini selection against an exact [CatalogModelRow]. */
+public sealed interface GeminiRowResult {
+    public data class Admitted(public val config: LlmConfig.Gemini) : GeminiRowResult
+
+    public data class Rejected(public val reason: GeminiRowFailure) : GeminiRowResult
+}
+
+/**
+ * Validates a Responses selection against an exact already-effective [row] and [protocol]
+ * without re-applying overrides. Checks API, text, and required image support before mapping
+ * protocol family, normalized effort, and service tier.
+ */
+public expect fun admitResponsesRow(
+    recorded: Recorded<LlmConfig.Responses, FixedLegacyResponses>,
+    protocol: OpenAiResponsesProtocol,
+    row: CatalogModelRow,
+    requireImage: Boolean = false,
+): ResponsesRowResult
+
+/** Validates a Gemini selection against an exact already-effective [row] without re-applying overrides. */
+public expect fun admitGeminiRow(
+    config: LlmConfig.Gemini,
+    row: CatalogModelRow,
+): GeminiRowResult
+
+/**
+ * Evaluates static admission for [config] against this snapshot using `exactCatalogRow(applyOverrides = true)`.
+ * ACP selections are not cloud catalog members and return [LlmBlockReason.ProtocolMismatch].
+ */
+public expect fun ProviderCatalogEntry.admit(config: LlmConfig): LlmAdmission<LlmConfig.Structured>
+
+/**
+ * Evaluates static admission for [config] against a caller-visible catalog snapshot.
+ * Missing and invisible provider IDs return [LlmBlockReason.ProviderUnavailable];
+ * visible non-LLM providers return [LlmBlockReason.LlmDisabled].
+ */
+public expect fun List<ProviderCatalogEntry>.admit(config: LlmConfig): LlmAdmission<LlmConfig.Structured>
+
 /** Checks a complete selection against this exact snapshot. ACP is not a cloud catalog member. */
 public expect fun ProviderCatalogEntry.accepts(config: LlmConfig): Boolean
 
 /** Suggests a remote selection only. Never use as a fallback for an unavailable selection. */
 public expect fun ProviderCatalogEntry.recommend(forTitle: Boolean = false): LlmConfig.Structured?
 
-/** Read a legacy settings reference after resolving its layer and rejecting unset fields.
+/**
+ * Evaluates static admission for a legacy Responses settings reference against this snapshot.
+ *
+ * @param effort Explicit legacy effort, or `null` to resolve the purpose default lazily on the exact row.
+ * @param tier Explicit special tier, or `null` for standard routing.
+ */
+public expect fun ProviderCatalogEntry.admitLegacyResponses(
+    providerId: String,
+    model: OpenAiModelId,
+    effort: ReasoningEffort?,
+    tier: ServiceTier?,
+    forTitle: Boolean,
+): LlmAdmission<LlmConfig.Responses>
+
+/**
+ * Evaluates static admission for a legacy Responses settings reference against a caller-visible snapshot.
+ *
+ * @param effort Explicit legacy effort, or `null` to resolve the purpose default lazily on the exact row.
+ * @param tier Explicit special tier, or `null` for standard routing.
+ */
+public expect fun List<ProviderCatalogEntry>.admitLegacyResponses(
+    providerId: String,
+    model: OpenAiModelId,
+    effort: ReasoningEffort?,
+    tier: ServiceTier?,
+    forTitle: Boolean,
+): LlmAdmission<LlmConfig.Responses>
+
+/** Evaluates static admission for fixed legacy Responses history against this snapshot. */
+public expect fun ProviderCatalogEntry.admitLegacyResponses(legacy: FixedLegacyResponses): LlmAdmission<LlmConfig.Responses>
+
+/** Evaluates static admission for fixed legacy Responses history against a caller-visible snapshot. */
+public expect fun List<ProviderCatalogEntry>.admitLegacyResponses(legacy: FixedLegacyResponses): LlmAdmission<LlmConfig.Responses>
+
+/**
+ * Read a legacy settings reference after resolving its layer and rejecting unset fields.
  * Null effort requests the original purpose's default on this row; null tier means standard routing.
+ *
+ * @param effort Explicit legacy effort, or `null` to resolve the purpose default lazily on the exact row.
+ * @param tier Explicit special tier, or `null` for standard routing.
+ * @return Resolved config when [admitLegacyResponses] is [LlmAdmission.Ready]; `null` otherwise.
  */
 public expect fun ProviderCatalogEntry.resolveLegacyResponses(
     providerId: String,
@@ -299,7 +431,11 @@ public expect fun ProviderCatalogEntry.resolveLegacyResponses(
     forTitle: Boolean,
 ): LlmConfig.Responses?
 
-/** Fixed history has no inherited fields. Only this provider's protocol can identify its family. */
+/**
+ * Fixed history has no inherited fields. Only this provider's protocol can identify its family.
+ *
+ * @return Resolved config when [admitLegacyResponses] is [LlmAdmission.Ready]; `null` otherwise.
+ */
 public expect fun ProviderCatalogEntry.resolveLegacyResponses(legacy: FixedLegacyResponses): LlmConfig.Responses?
 
 /** Global cloud tool routing configuration (`null` means disabled). */

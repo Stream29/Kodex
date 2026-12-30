@@ -2,11 +2,15 @@ package io.github.stream29.kodex.app.settings.contract
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.FixedLegacyResponses
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Recorded
 import io.github.stream29.kodex.cli.sessiontitle.DefaultSessionTitleModel
+import io.github.stream29.kodex.identity.ResourceOwner
 import io.github.stream29.kodex.openai.CatalogModelRow
 import io.github.stream29.kodex.openai.ModelCatalogRowSource
+import io.github.stream29.kodex.openai.ModelCatalogSource
 import io.github.stream29.kodex.openai.ModelInfo
 import io.github.stream29.kodex.openai.OpenAiModelId
+import io.github.stream29.kodex.openai.OpenAiResponsesProtocol
 import io.github.stream29.kodex.openai.ProviderModelOverrideRule
 import io.github.stream29.kodex.openai.ReasoningEffort
 import io.github.stream29.kodex.openai.ServiceTier
@@ -14,6 +18,7 @@ import io.github.stream29.kodex.openai.availableReasoningEfforts
 import io.github.stream29.kodex.openai.availableServiceTiers
 import io.github.stream29.kodex.openai.isResponsesEligible
 import io.github.stream29.kodex.openai.normalizeEffort
+import io.github.stream29.kodex.openai.supportsImageInput
 import io.github.stream29.kodex.openai.validateExtraModelIds
 import io.github.stream29.kodex.openai.validateGeminiExtraModelIds
 import io.github.stream29.kodex.openai.validateModelOverrideRules
@@ -37,6 +42,31 @@ private val DeepSeekRecommendedModel = OpenAiModelId("deepseek-flash")
 
 private val ProviderProtocol.isCodex: Boolean
     get() = this == ProviderProtocol.ChatGptOAuth || this == ProviderProtocol.CodexApi
+
+private val OpenAiResponsesProtocol.isCodex: Boolean
+    get() = this == OpenAiResponsesProtocol.ChatGptOAuth || this == OpenAiResponsesProtocol.CodexApi
+
+private fun List<ProviderCatalogEntry>.findAdmissionEntry(providerId: String): ProviderCatalogEntry? =
+    llmProviderFor(providerId) ?: firstOrNull { it.provider.id == providerId }
+
+private fun ProviderCatalogEntry.discoveryOutcome(): LlmAdmission<Nothing> {
+    val platformRedacted = provider.owner == ResourceOwner.Platform && provider.readOnly
+    return if (catalogStatus.refreshing || (!platformRedacted && catalogStatus.lastAttempt == null)) {
+        LlmAdmission.Pending
+    } else {
+        LlmAdmission.Unknown
+    }
+}
+
+private fun ProviderCatalogEntry.missingOrParameterOutcome(reason: LlmBlockReason): LlmAdmission<Nothing> =
+    if (catalogStatus.source == ModelCatalogSource.BuiltIn) discoveryOutcome() else LlmAdmission.Blocked(reason)
+
+private fun ProviderCatalogEntry.admitProviderHeader(providerId: String): LlmAdmission.Blocked? = when {
+    provider.id != providerId -> LlmAdmission.Blocked(LlmBlockReason.ProviderUnavailable)
+    ProviderCapability.Llm !in provider.capabilities -> LlmAdmission.Blocked(LlmBlockReason.LlmDisabled)
+    !isLlmCatalogConnected -> LlmAdmission.Blocked(LlmBlockReason.CatalogDisconnected)
+    else -> null
+}
 
 private fun responsesDefaults(forTitle: Boolean): ResponsesRecommendationDefaults =
     if (forTitle) SessionTitleResponsesDefaults else NewSessionResponsesDefaults
@@ -152,27 +182,147 @@ private fun ProviderModelPickerRow.buildResponsesConfig(
     }
 }
 
-public actual fun ProviderCatalogEntry.accepts(config: LlmConfig): Boolean {
-    if (!isLlmCatalogConnected) return false
-    return when (config) {
-        is LlmConfig.Acp -> false
-        is LlmConfig.Gemini -> {
-            if (config.providerId != provider.id || provider.protocol != ProviderProtocol.GeminiInteractions) return false
-            val row = exactCatalogRow(config.model) ?: return false
-            config.thinkingLevel == null || config.thinkingLevel in row.model.availableReasoningEfforts()
+public actual fun admitResponsesRow(
+    recorded: Recorded<LlmConfig.Responses, FixedLegacyResponses>,
+    protocol: OpenAiResponsesProtocol,
+    row: CatalogModelRow,
+    requireImage: Boolean,
+): ResponsesRowResult {
+    if (!row.model.isResponsesEligible(protocol, row.source, requireImage = requireImage) ||
+        (requireImage && !row.model.supportsImageInput(row.source))
+    ) {
+        return ResponsesRowResult.Rejected(ResponsesRowFailure.RowIneligible)
+    }
+    val efforts = row.model.availableReasoningEfforts(protocol, row.source)
+    val tiers = row.model.availableServiceTiers(protocol, row.source)
+    return when (recorded) {
+        is Recorded.Current -> when (val value = recorded.value) {
+            is LlmConfig.Codex -> when {
+                !protocol.isCodex -> ResponsesRowResult.Rejected(ResponsesRowFailure.ProtocolMismatch)
+                value.effort !in efforts || (value.tier != null && value.tier !in tiers) ->
+                    ResponsesRowResult.Rejected(ResponsesRowFailure.ParameterUnsupported)
+                else -> ResponsesRowResult.Admitted(value)
+            }
+            is LlmConfig.DeepSeek -> when {
+                protocol != OpenAiResponsesProtocol.DeepSeekResponses ->
+                    ResponsesRowResult.Rejected(ResponsesRowFailure.ProtocolMismatch)
+                value.effort !in efforts -> ResponsesRowResult.Rejected(ResponsesRowFailure.ParameterUnsupported)
+                else -> ResponsesRowResult.Admitted(value)
+            }
         }
-        is LlmConfig.Codex -> {
-            if (config.providerId != provider.id || !provider.protocol.isCodex) return false
-            val row = exactCatalogRow(config.model) ?: return false
-            provider.pickerRow(row).buildResponsesConfig(config.effort, config.tier) != null
-        }
-        is LlmConfig.DeepSeek -> {
-            if (config.providerId != provider.id || provider.protocol != ProviderProtocol.DeepSeekResponses) return false
-            val row = exactCatalogRow(config.model) ?: return false
-            provider.pickerRow(row).buildResponsesConfig(config.effort, tier = null) != null
+        is Recorded.Legacy -> {
+            val legacy = recorded.value
+            val normalized = protocol.normalizeEffort(legacy.effort) as? ReasoningEffort.Known
+                ?: return ResponsesRowResult.Rejected(ResponsesRowFailure.LegacyEffortInvalid)
+            when {
+                protocol.isCodex -> when {
+                    normalized !in efforts || (legacy.tier != null && legacy.tier !in tiers) ->
+                        ResponsesRowResult.Rejected(ResponsesRowFailure.ParameterUnsupported)
+                    else -> ResponsesRowResult.Admitted(
+                        LlmConfig.Codex(legacy.providerId, legacy.model, normalized, legacy.tier),
+                    )
+                }
+                protocol == OpenAiResponsesProtocol.DeepSeekResponses -> when {
+                    legacy.tier != null -> ResponsesRowResult.Rejected(ResponsesRowFailure.LegacyTierUnsupported)
+                    normalized !in efforts -> ResponsesRowResult.Rejected(ResponsesRowFailure.ParameterUnsupported)
+                    else -> ResponsesRowResult.Admitted(
+                        LlmConfig.DeepSeek(legacy.providerId, legacy.model, normalized),
+                    )
+                }
+                else -> ResponsesRowResult.Rejected(ResponsesRowFailure.ProtocolMismatch)
+            }
         }
     }
 }
+
+public actual fun admitGeminiRow(
+    config: LlmConfig.Gemini,
+    row: CatalogModelRow,
+): GeminiRowResult =
+    if (config.thinkingLevel == null || config.thinkingLevel in row.model.availableReasoningEfforts()) {
+        GeminiRowResult.Admitted(config)
+    } else {
+        GeminiRowResult.Rejected(GeminiRowFailure.ThinkingLevelUnsupported)
+    }
+
+public actual fun ProviderCatalogEntry.admit(config: LlmConfig): LlmAdmission<LlmConfig.Structured> {
+    val structured = config as? LlmConfig.Structured
+        ?: return LlmAdmission.Blocked(LlmBlockReason.ProtocolMismatch)
+    admitProviderHeader(structured.providerId)?.let { return it }
+    return when (structured) {
+        is LlmConfig.Gemini -> {
+            if (provider.protocol != ProviderProtocol.GeminiInteractions) {
+                return LlmAdmission.Blocked(LlmBlockReason.ProtocolMismatch)
+            }
+            val row = exactCatalogRow(structured.model, applyOverrides = true)
+                ?: return missingOrParameterOutcome(LlmBlockReason.ModelMissing)
+            when (val result = admitGeminiRow(structured, row)) {
+                is GeminiRowResult.Admitted -> LlmAdmission.Ready(result.config, row)
+                is GeminiRowResult.Rejected -> missingOrParameterOutcome(LlmBlockReason.ParameterUnsupported)
+            }
+        }
+        is LlmConfig.Codex -> {
+            if (!provider.protocol.isCodex) {
+                return LlmAdmission.Blocked(LlmBlockReason.ProtocolMismatch)
+            }
+            val protocol = checkNotNull(provider.protocol.responsesProtocol)
+            val row = exactCatalogRow(structured.model, applyOverrides = true)
+                ?: return missingOrParameterOutcome(LlmBlockReason.ModelMissing)
+            when (val result = admitResponsesRow(Recorded.Current(structured), protocol, row, requireImage = false)) {
+                is ResponsesRowResult.Admitted -> LlmAdmission.Ready(result.config, row)
+                is ResponsesRowResult.Rejected -> when (result.reason) {
+                    ResponsesRowFailure.RowIneligible -> LlmAdmission.Blocked(LlmBlockReason.RowIneligible)
+                    ResponsesRowFailure.ProtocolMismatch -> LlmAdmission.Blocked(LlmBlockReason.ProtocolMismatch)
+                    ResponsesRowFailure.LegacyEffortInvalid,
+                    ResponsesRowFailure.LegacyTierUnsupported,
+                    -> LlmAdmission.Blocked(LlmBlockReason.ParameterUnsupported)
+                    ResponsesRowFailure.ParameterUnsupported ->
+                        missingOrParameterOutcome(LlmBlockReason.ParameterUnsupported)
+                }
+            }
+        }
+        is LlmConfig.DeepSeek -> {
+            if (provider.protocol != ProviderProtocol.DeepSeekResponses) {
+                return LlmAdmission.Blocked(LlmBlockReason.ProtocolMismatch)
+            }
+            if (structured.effort == ReasoningEffort.None || structured.effort == ReasoningEffort.Auto) {
+                return LlmAdmission.Blocked(LlmBlockReason.ParameterUnsupported)
+            }
+            val row = exactCatalogRow(structured.model, applyOverrides = true)
+                ?: return missingOrParameterOutcome(LlmBlockReason.ModelMissing)
+            when (
+                val result = admitResponsesRow(
+                    Recorded.Current(structured),
+                    OpenAiResponsesProtocol.DeepSeekResponses,
+                    row,
+                    requireImage = false,
+                )
+            ) {
+                is ResponsesRowResult.Admitted -> LlmAdmission.Ready(result.config, row)
+                is ResponsesRowResult.Rejected -> when (result.reason) {
+                    ResponsesRowFailure.RowIneligible -> LlmAdmission.Blocked(LlmBlockReason.RowIneligible)
+                    ResponsesRowFailure.ProtocolMismatch -> LlmAdmission.Blocked(LlmBlockReason.ProtocolMismatch)
+                    ResponsesRowFailure.LegacyEffortInvalid,
+                    ResponsesRowFailure.LegacyTierUnsupported,
+                    -> LlmAdmission.Blocked(LlmBlockReason.ParameterUnsupported)
+                    ResponsesRowFailure.ParameterUnsupported ->
+                        missingOrParameterOutcome(LlmBlockReason.ParameterUnsupported)
+                }
+            }
+        }
+    }
+}
+
+public actual fun List<ProviderCatalogEntry>.admit(config: LlmConfig): LlmAdmission<LlmConfig.Structured> {
+    val structured = config as? LlmConfig.Structured
+        ?: return LlmAdmission.Blocked(LlmBlockReason.ProtocolMismatch)
+    val entry = findAdmissionEntry(structured.providerId)
+        ?: return LlmAdmission.Blocked(LlmBlockReason.ProviderUnavailable)
+    return entry.admit(structured)
+}
+
+public actual fun ProviderCatalogEntry.accepts(config: LlmConfig): Boolean =
+    admit(config) is LlmAdmission.Ready
 
 public actual fun ProviderCatalogEntry.recommend(forTitle: Boolean): LlmConfig.Structured? {
     if (!isLlmCatalogConnected) return null
@@ -198,30 +348,94 @@ public actual fun ProviderCatalogEntry.recommend(forTitle: Boolean): LlmConfig.S
     return remote.firstNotNullOfOrNull { selectRemote(it) }
 }
 
-public actual fun ProviderCatalogEntry.resolveLegacyResponses(
+public actual fun ProviderCatalogEntry.admitLegacyResponses(
     providerId: String,
     model: OpenAiModelId,
     effort: ReasoningEffort?,
     tier: ServiceTier?,
     forTitle: Boolean,
-): LlmConfig.Responses? {
-    if (!isLlmCatalogConnected || provider.id != providerId) return null
-    val protocol = provider.protocol.responsesProtocol ?: return null
-    val row = exactCatalogRow(model) ?: return null
-    val picker = provider.pickerRow(row)
-    val resolvedEffort = if (effort == null) {
-        picker.defaultResponsesEffort(forTitle) ?: return null
-    } else {
-        protocol.normalizeEffort(effort) as? ReasoningEffort.Known ?: return null
+): LlmAdmission<LlmConfig.Responses> {
+    admitProviderHeader(providerId)?.let { return it }
+    val protocol = provider.protocol.responsesProtocol
+        ?: return LlmAdmission.Blocked(LlmBlockReason.ProtocolMismatch)
+    if (protocol == OpenAiResponsesProtocol.DeepSeekResponses && tier != null) {
+        return LlmAdmission.Blocked(LlmBlockReason.ParameterUnsupported)
     }
-    return picker.buildResponsesConfig(resolvedEffort, tier)
+    if (effort != null) {
+        val normalized = protocol.normalizeEffort(effort) as? ReasoningEffort.Known
+            ?: return LlmAdmission.Blocked(LlmBlockReason.ParameterUnsupported)
+        if (protocol == OpenAiResponsesProtocol.DeepSeekResponses &&
+            (normalized == ReasoningEffort.None || normalized == ReasoningEffort.Auto)
+        ) {
+            return LlmAdmission.Blocked(LlmBlockReason.ParameterUnsupported)
+        }
+    }
+    val row = exactCatalogRow(model, applyOverrides = true)
+        ?: return missingOrParameterOutcome(LlmBlockReason.ModelMissing)
+    if (effort != null) {
+        val legacy = FixedLegacyResponses(providerId, model, effort, tier)
+        return when (val result = admitResponsesRow(Recorded.Legacy(legacy), protocol, row, requireImage = false)) {
+            is ResponsesRowResult.Admitted -> LlmAdmission.Ready(result.config, row)
+            is ResponsesRowResult.Rejected -> when (result.reason) {
+                ResponsesRowFailure.RowIneligible -> LlmAdmission.Blocked(LlmBlockReason.RowIneligible)
+                ResponsesRowFailure.ProtocolMismatch -> LlmAdmission.Blocked(LlmBlockReason.ProtocolMismatch)
+                ResponsesRowFailure.LegacyEffortInvalid,
+                ResponsesRowFailure.LegacyTierUnsupported,
+                -> LlmAdmission.Blocked(LlmBlockReason.ParameterUnsupported)
+                ResponsesRowFailure.ParameterUnsupported ->
+                    missingOrParameterOutcome(LlmBlockReason.ParameterUnsupported)
+            }
+        }
+    }
+    val picker = provider.pickerRow(row)
+    if (!row.model.isResponsesEligible(protocol, row.source)) {
+        return LlmAdmission.Blocked(LlmBlockReason.RowIneligible)
+    }
+    val resolvedEffort = picker.defaultResponsesEffort(forTitle)
+        ?: return missingOrParameterOutcome(LlmBlockReason.ParameterUnsupported)
+    val resolved = picker.buildResponsesConfig(resolvedEffort, tier)
+        ?: return missingOrParameterOutcome(LlmBlockReason.ParameterUnsupported)
+    return LlmAdmission.Ready(resolved, row)
 }
 
-public actual fun ProviderCatalogEntry.resolveLegacyResponses(legacy: FixedLegacyResponses): LlmConfig.Responses? =
-    resolveLegacyResponses(
+public actual fun List<ProviderCatalogEntry>.admitLegacyResponses(
+    providerId: String,
+    model: OpenAiModelId,
+    effort: ReasoningEffort?,
+    tier: ServiceTier?,
+    forTitle: Boolean,
+): LlmAdmission<LlmConfig.Responses> {
+    val entry = findAdmissionEntry(providerId)
+        ?: return LlmAdmission.Blocked(LlmBlockReason.ProviderUnavailable)
+    return entry.admitLegacyResponses(providerId, model, effort, tier, forTitle)
+}
+
+public actual fun ProviderCatalogEntry.admitLegacyResponses(legacy: FixedLegacyResponses): LlmAdmission<LlmConfig.Responses> =
+    admitLegacyResponses(
         providerId = legacy.providerId,
         model = legacy.model,
         effort = legacy.effort,
         tier = legacy.tier,
         forTitle = false,
     )
+
+public actual fun List<ProviderCatalogEntry>.admitLegacyResponses(legacy: FixedLegacyResponses): LlmAdmission<LlmConfig.Responses> =
+    admitLegacyResponses(
+        providerId = legacy.providerId,
+        model = legacy.model,
+        effort = legacy.effort,
+        tier = legacy.tier,
+        forTitle = false,
+    )
+
+public actual fun ProviderCatalogEntry.resolveLegacyResponses(
+    providerId: String,
+    model: OpenAiModelId,
+    effort: ReasoningEffort?,
+    tier: ServiceTier?,
+    forTitle: Boolean,
+): LlmConfig.Responses? =
+    (admitLegacyResponses(providerId, model, effort, tier, forTitle) as? LlmAdmission.Ready)?.config
+
+public actual fun ProviderCatalogEntry.resolveLegacyResponses(legacy: FixedLegacyResponses): LlmConfig.Responses? =
+    (admitLegacyResponses(legacy) as? LlmAdmission.Ready)?.config

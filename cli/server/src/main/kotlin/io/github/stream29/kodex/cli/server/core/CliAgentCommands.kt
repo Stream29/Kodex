@@ -10,10 +10,10 @@ import io.github.stream29.kodex.agentsession.toAgentStateValue
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
 import io.github.stream29.kodex.agentturn.contract.StopResult
+import io.github.stream29.kodex.app.settings.contract.LlmAdmission
 import io.github.stream29.kodex.app.settings.contract.ProviderCapability
-import io.github.stream29.kodex.app.settings.contract.accepts
-import io.github.stream29.kodex.app.settings.contract.exactCatalogRow
-import io.github.stream29.kodex.app.settings.contract.resolveLegacyResponses
+import io.github.stream29.kodex.app.settings.contract.admit
+import io.github.stream29.kodex.app.settings.contract.admitLegacyResponses
 import io.github.stream29.kodex.cli.usage.contract.CliCommandId
 import io.github.stream29.kodex.cli.server.contract.ParsedStaticArgs
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
@@ -450,13 +450,12 @@ private suspend fun buildAgentStatus(backend: CliCoreBackend, agentId: AgentId):
         is Recorded.Legacy -> Triple(recorded.value.providerId, recorded.value.model, true)
     }
     val contextWindow = if (providerId != null && model != null) {
-        val entry = backend.getProviderCatalogs().firstOrNull { it.provider.id == providerId }
-        val modelInfo = entry?.takeIf {
-            when (recorded) {
-                is Recorded.Current -> it.accepts(recorded.value)
-                is Recorded.Legacy -> it.resolveLegacyResponses(recorded.value) != null
-            }
-        }?.exactCatalogRow(model, applyOverrides = true)?.model
+        val catalogs = backend.getProviderCatalogs()
+        val admission = when (recorded) {
+            is Recorded.Current -> catalogs.admit(recorded.value)
+            is Recorded.Legacy -> catalogs.admitLegacyResponses(recorded.value)
+        }
+        val modelInfo = (admission as? LlmAdmission.Ready)?.row?.model
         val effective = modelInfo?.effectiveContextWindow()?.takeIf { it > 0L }
         val threshold = modelInfo?.compactionThreshold()
         val used = snapshot.tokenMeta?.totalTokens

@@ -27,6 +27,7 @@ kotlin {
             api(project(":openai-model-catalog"))
             implementation(project(":agent-core-context"))
             implementation(project(":mcp-contract"))
+            implementation(project(":provider-catalog"))
             implementation(project(":tool-apply-patch"))
             implementation(project(":tool-await-event"))
             implementation(project(":tool-read-media-contract"))

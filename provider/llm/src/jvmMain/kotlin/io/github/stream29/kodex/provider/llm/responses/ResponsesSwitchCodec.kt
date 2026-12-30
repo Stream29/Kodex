@@ -7,6 +7,9 @@ import io.github.stream29.kodex.agentstate.contract.ProviderUnavailableException
 import io.github.stream29.kodex.agentstate.contract.ResponsesCompactionMode
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
+import io.github.stream29.kodex.app.settings.contract.ResponsesRowFailure
+import io.github.stream29.kodex.app.settings.contract.ResponsesRowResult
+import io.github.stream29.kodex.app.settings.contract.admitResponsesRow
 import io.github.stream29.kodex.openai.*
 import io.github.stream29.kodex.provider.llm.*
 
@@ -68,55 +71,46 @@ internal class ResponsesBinding(
     }
 }
 
-private fun OpenAiResponsesProtocol.isCodexFamily(): Boolean =
-    this == OpenAiResponsesProtocol.ChatGptOAuth || this == OpenAiResponsesProtocol.CodexApi
-
-private fun resolveResponsesConfigOrError(
+private fun responsesRowErrorDetail(
     recorded: Recorded<LlmConfig.Responses, FixedLegacyResponses>,
     protocol: OpenAiResponsesProtocol,
+    reason: ResponsesRowFailure,
     row: CatalogModelRow,
-): Pair<LlmConfig.Responses?, String?> {
+    requireImage: Boolean,
+): String {
     val providerId = recorded.providerId
-    val efforts = row.model.availableReasoningEfforts(protocol, row.source)
-    return when (recorded) {
-        is Recorded.Current -> when (val value = recorded.value) {
-            is LlmConfig.Codex -> when {
-                !protocol.isCodexFamily() ->
-                    null to "Codex configuration does not match protocol '$protocol' for provider '$providerId'."
-                value.effort !in efforts ||
-                    (value.tier != null && value.tier !in row.model.availableServiceTiers(protocol, row.source)) ->
-                    null to "The selected model, reasoning effort, or service tier is unavailable for provider '$providerId'."
-                else -> value to null
-            }
-            is LlmConfig.DeepSeek -> when {
-                protocol != OpenAiResponsesProtocol.DeepSeekResponses ->
-                    null to "DeepSeek configuration does not match protocol '$protocol' for provider '$providerId'."
-                value.effort !in efforts ->
-                    null to "The selected model or reasoning effort is unavailable for provider '$providerId'."
-                else -> value to null
-            }
+    val model = recorded.model
+    return when (reason) {
+        ResponsesRowFailure.RowIneligible -> when {
+            !row.model.isApiSupported(protocol, row.source) ->
+                "Model '${model.value}' is not supported in the API for provider '$providerId'."
+            !row.model.supportsTextInput(row.source) ->
+                "Model '${model.value}' does not support text input for provider '$providerId'."
+            requireImage && !row.model.supportsImageInput(row.source) ->
+                "Model '${model.value}' does not support image input for provider '$providerId'."
+            else ->
+                "Model '${model.value}' is not eligible for Responses execution on provider '$providerId'."
         }
-        is Recorded.Legacy -> {
-            val legacy = recorded.value
-            val normalized = protocol.normalizeEffort(legacy.effort) as? ReasoningEffort.Known
-                ?: return null to "The legacy reasoning effort is unavailable for provider '$providerId'."
-            when {
-                protocol.isCodexFamily() -> when {
-                    normalized !in efforts ||
-                        (legacy.tier != null && legacy.tier !in row.model.availableServiceTiers(protocol, row.source)) ->
-                        null to "The selected model, reasoning effort, or service tier is unavailable for provider '$providerId'."
-                    else -> LlmConfig.Codex(legacy.providerId, legacy.model, normalized, legacy.tier) to null
-                }
-                protocol == OpenAiResponsesProtocol.DeepSeekResponses -> when {
-                    legacy.tier != null ->
-                        null to "Legacy service tier is not supported on DeepSeek provider '$providerId'."
-                    normalized !in efforts ->
-                        null to "The selected model or reasoning effort is unavailable for provider '$providerId'."
-                    else -> LlmConfig.DeepSeek(legacy.providerId, legacy.model, normalized) to null
-                }
-                else -> null to "Unsupported protocol '$protocol' for provider '$providerId'."
+        ResponsesRowFailure.ProtocolMismatch -> when (recorded) {
+            is Recorded.Current -> when (recorded.value) {
+                is LlmConfig.Codex ->
+                    "Codex configuration does not match protocol '$protocol' for provider '$providerId'."
+                is LlmConfig.DeepSeek ->
+                    "DeepSeek configuration does not match protocol '$protocol' for provider '$providerId'."
             }
+            is Recorded.Legacy ->
+                "Unsupported protocol '$protocol' for provider '$providerId'."
         }
+        ResponsesRowFailure.LegacyEffortInvalid ->
+            "The legacy reasoning effort is unavailable for provider '$providerId'."
+        ResponsesRowFailure.LegacyTierUnsupported ->
+            "Legacy service tier is not supported on DeepSeek provider '$providerId'."
+        ResponsesRowFailure.ParameterUnsupported ->
+            if (protocol == OpenAiResponsesProtocol.DeepSeekResponses) {
+                "The selected model or reasoning effort is unavailable for provider '$providerId'."
+            } else {
+                "The selected model, reasoning effort, or service tier is unavailable for provider '$providerId'."
+            }
     }
 }
 
@@ -133,13 +127,10 @@ internal fun tryResolveResponsesBinding(
     } ?: return null
     val protocol = target.protocol
     val row = target.catalogRow(recorded.model) ?: return null
-    if (!row.model.isResponsesEligible(protocol, row.source, requireImage = requireImage) ||
-        (requireImage && !row.model.supportsImageInput(row.source))
-    ) {
-        return null
+    val config = when (val result = admitResponsesRow(recorded, protocol, row, requireImage = requireImage)) {
+        is ResponsesRowResult.Admitted -> result.config
+        is ResponsesRowResult.Rejected -> return null
     }
-    val (config, _) = resolveResponsesConfigOrError(recorded, protocol, row)
-    if (config == null) return null
     return ResponsesBinding(
         config = config,
         recordedConfig = recorded,
@@ -169,24 +160,12 @@ internal fun resolveResponsesBinding(
         providerId,
         "Model '${model.value}' is unavailable for provider '$providerId'. Refresh the catalog or select another model.",
     )
-    if (!row.model.isResponsesEligible(protocol, row.source, requireImage = requireImage) ||
-        (requireImage && !row.model.supportsImageInput(row.source))
-    ) {
-        val detail = when {
-            !row.model.isApiSupported(protocol, row.source) ->
-                "Model '${model.value}' is not supported in the API for provider '$providerId'."
-            !row.model.supportsTextInput(row.source) ->
-                "Model '${model.value}' does not support text input for provider '$providerId'."
-            requireImage && !row.model.supportsImageInput(row.source) ->
-                "Model '${model.value}' does not support image input for provider '$providerId'."
-            else ->
-                "Model '${model.value}' is not eligible for Responses execution on provider '$providerId'."
-        }
-        throw ProviderUnavailableException(providerId, detail)
-    }
-    val (config, error) = resolveResponsesConfigOrError(recorded, protocol, row)
-    if (config == null) {
-        throw ProviderUnavailableException(providerId, checkNotNull(error))
+    val config = when (val result = admitResponsesRow(recorded, protocol, row, requireImage = requireImage)) {
+        is ResponsesRowResult.Admitted -> result.config
+        is ResponsesRowResult.Rejected -> throw ProviderUnavailableException(
+            providerId,
+            responsesRowErrorDetail(recorded, protocol, result.reason, row, requireImage),
+        )
     }
     return ResponsesBinding(
         config = config,

@@ -25,10 +25,8 @@ import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationSta
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationViewModel
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeMenuControl
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeMenuSelection
-import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeRunnerConfiguration
 import io.github.stream29.kodex.app.runtimeconfiguration.projectRuntimeMenuControls
 import io.github.stream29.kodex.app.runtimeconfiguration.singleLineMenuText
-import io.github.stream29.kodex.app.settings.contract.ExecutionUnavailableReason
 import io.github.stream29.kodex.app.tui.components.TuiDropdownMenu
 import io.github.stream29.kodex.app.tui.components.TuiDropdownState
 import io.github.stream29.kodex.app.tui.components.TuiDropdownTrigger
@@ -60,40 +58,16 @@ public actual class RuntimeConfigurationDropdowns private constructor(
     }
 }
 
-internal fun RuntimeConfigurationState.withExecutionUnavailable(
-    reason: ExecutionUnavailableReason?,
-): RuntimeConfigurationState {
-    if (reason == null) return this
-    return when (val current = runner) {
-        is RuntimeRunnerConfiguration.Responses ->
-            if (current.unavailableReason != null || reason !is ExecutionUnavailableReason.ProviderUnavailable) this
-            else copy(runner = current.copy(unavailableReason = reason))
-        is RuntimeRunnerConfiguration.Gemini ->
-            if (current.unavailableReason != null || reason !is ExecutionUnavailableReason.ProviderUnavailable) this
-            else copy(runner = current.copy(unavailableReason = reason))
-        is RuntimeRunnerConfiguration.Acp ->
-            if (current.unavailableReason != null || reason !is ExecutionUnavailableReason.AcpClientUnavailable) this
-            else copy(runner = current.copy(unavailableReason = reason))
-        is RuntimeRunnerConfiguration.LegacyResponses -> this
-        is RuntimeRunnerConfiguration.Unselected -> this
-    }
-}
-
 @Composable
 internal fun RuntimeConfigurationStatusItemsWithoutSpacing(
     viewModel: RuntimeConfigurationViewModel,
     dropdowns: RuntimeConfigurationDropdowns,
     enabled: Boolean = true,
-    executionUnavailable: ExecutionUnavailableReason? = null,
 ) {
     key(viewModel) {
-        val state by viewModel.state.collectAsState()
         val controls by viewModel.controls.collectAsState()
-        val effectiveState = state.withExecutionUnavailable(executionUnavailable)
         RuntimeConfigurationStatusItemsWithoutSpacing(
-            controls = if (effectiveState === state) controls else remember(effectiveState) {
-                projectRuntimeMenuControls(effectiveState)
-            },
+            controls = controls,
             dropdowns = dropdowns,
             enabled = enabled,
         )
@@ -112,7 +86,7 @@ internal fun RuntimeConfigurationStatusItemsWithoutSpacing(
 }
 
 @Composable
-private fun RuntimeConfigurationStatusItemsWithoutSpacing(
+internal fun RuntimeConfigurationStatusItemsWithoutSpacing(
     controls: List<RuntimeMenuControl>,
     dropdowns: RuntimeConfigurationDropdowns,
     enabled: Boolean,

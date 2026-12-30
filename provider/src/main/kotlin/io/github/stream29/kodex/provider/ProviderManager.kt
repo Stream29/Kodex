@@ -8,11 +8,12 @@ import io.github.stream29.kodex.app.settings.contract.ProviderCapability
 import io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry
 import io.github.stream29.kodex.app.settings.contract.ProviderHealth
 import io.github.stream29.kodex.app.settings.contract.ProviderProtocol
+import io.github.stream29.kodex.app.settings.contract.LlmAdmission
 import io.github.stream29.kodex.app.settings.contract.ProviderSummary
 import io.github.stream29.kodex.app.settings.contract.TestProviderConnectionResult
 import io.github.stream29.kodex.app.settings.contract.UpdateProviderRequest
 import io.github.stream29.kodex.app.settings.contract.UpsertApiKeyProviderRequest
-import io.github.stream29.kodex.app.settings.contract.accepts
+import io.github.stream29.kodex.app.settings.contract.admit
 import io.github.stream29.kodex.app.settings.contract.maxCapabilities
 import io.github.stream29.kodex.provider.catalog.ProviderRejectionReason
 import io.github.stream29.kodex.backend.http.credentialFailure
@@ -175,12 +176,14 @@ public class ProviderManager(
         if (!record.protocol.matchesStructured(config) || !isRecordLlmUsable(record)) return@withLock null
         val store = catalogManager.storeOrNull(config.providerId) ?: return@withLock null
         val initialSnapshot = catalogManager.currentSnapshot(config.providerId, store) ?: return@withLock null
-        if (!catalogEntry(record, initialSnapshot, hasLiveStore = true).accepts(config)) return@withLock null
+        if (catalogEntry(record, initialSnapshot, hasLiveStore = true).admit(config) !is LlmAdmission.Ready) {
+            return@withLock null
+        }
         return@withLock { locked: StoredProvider ->
             require(record.matchesForAdmission(locked))
             require(!closed && childScope.isActive)
             val snapshot = requireNotNull(catalogManager.currentSnapshot(config.providerId, store))
-            require(catalogEntry(locked, snapshot, hasLiveStore = true).accepts(config))
+            require(catalogEntry(locked, snapshot, hasLiveStore = true).admit(config) is LlmAdmission.Ready)
         }
     }
 

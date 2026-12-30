@@ -3,7 +3,6 @@ package io.github.stream29.kodex.app.runtimeconfiguration
 import io.github.stream29.kodex.acp.contract.AcpClientConfig
 import io.github.stream29.kodex.acp.contract.AcpConfigOptionMetadata
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmConfig
-import io.github.stream29.kodex.app.settings.contract.ExecutionUnavailableReason
 import io.github.stream29.kodex.openai.ReasoningEffort
 import io.github.stream29.kodex.openai.ServiceTier
 
@@ -75,7 +74,15 @@ public sealed interface RuntimeMenuControl {
         public const val ProviderModelId: String = "provider_model"
     }
 
-    /** Multi-level cascading menu trigger. */
+    /**
+     * Multi-level cascading menu trigger.
+     *
+     * @property modelSummary Read-only model summary without binding prefix, provider/client name,
+     *   or availability modifiers; `null` when no model summary applies (for example unselected,
+     *   unavailable, offline, or name-only ACP states).
+     * @property offline Whether the current trigger represents an offline ACP client binding
+     *   (unavailable takes precedence, so `offline` is `false` when unavailable).
+     */
     public data class Cascade(
         override val id: String,
         override val fieldLabel: String,
@@ -83,6 +90,9 @@ public sealed interface RuntimeMenuControl {
         public val roots: List<RuntimeMenuOption>,
         override val enabled: Boolean = roots.isNotEmpty(),
         public val warning: Boolean = false,
+        public val warningDetail: String? = null,
+        public val modelSummary: String? = null,
+        public val offline: Boolean = false,
     ) : RuntimeMenuControl
 
     /** Single-level flat option picker trigger. */
@@ -169,5 +179,4 @@ public expect fun formatResponsesTriggerLabel(
     modelLabel: String,
     reasoning: ReasoningEffort.Known,
     tier: ServiceTier? = null,
-    unavailableReason: ExecutionUnavailableReason.ProviderUnavailable? = null,
 ): String

@@ -11,14 +11,17 @@ import io.github.stream29.kodex.app.session.contract.*
 import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.*
 import io.github.stream29.kodex.frontend.component.session.contract.*
 import io.github.stream29.kodex.app.settings.contract.ExecutionUnavailableReason
+import io.github.stream29.kodex.app.settings.contract.LlmAdmission
+import io.github.stream29.kodex.app.settings.contract.LlmBlockReason
 import io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry
-import io.github.stream29.kodex.app.settings.contract.accepts
-import io.github.stream29.kodex.app.settings.contract.llmProviderFor
-import io.github.stream29.kodex.app.settings.contract.responsesProviderFor
+import io.github.stream29.kodex.app.settings.contract.admit
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.env.protocol.UnknownEnvironmentLabel
 import io.github.stream29.kodex.env.protocol.daemonRegistrationCommand
+import io.github.stream29.kodex.openai.ReasoningEffort
+import io.github.stream29.kodex.rpc.models.LegacyServiceTier
+import io.github.stream29.kodex.rpc.models.SettingChoice
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
 
@@ -81,51 +84,17 @@ private class DefaultNewSessionViewModel(
     private data class Probe(val target: ProbeTarget, val result: Result<AcpClientConfig>? = null)
     private val probe = MutableStateFlow<Probe?>(null)
 
-    private val onlineClients = combine(clients, environments) { configs, envs ->
-        configs?.withWorkspaceOnlineStatus(envs)
-    }.stateIn(local, SharingStarted.Eagerly, clients.value?.withWorkspaceOnlineStatus(environments.value))
-    private val menuClients = combine(onlineClients, settings, probe) { configs, currentSettings, currentProbe ->
-        val target = onlineProbeTarget(currentSettings, configs) ?: return@combine configs
-        val result = currentProbe
-            ?.takeIf { it.target == target }
-            ?.result
-            ?.getOrNull()
-            ?.takeIf(target::matchesLaunchIdentity)
-            ?: return@combine configs
-        configs?.map { client ->
-            if (target.matchesLaunchIdentity(client)) {
-                client.copy(cachedConfigOptions = result.cachedConfigOptions, defaults = result.defaults)
-            } else client
-        }
-    }.stateIn(local, SharingStarted.Eagerly, onlineClients.value)
+    override val submissionBlock = draft.frame
+        .map(::submissionBlock)
+        .stateIn(local, SharingStarted.Eagerly, submissionBlock(draft.frame.value))
 
-    override val submissionBlock = combine(
-        settings,
-        clients,
-        environments,
-        providerCatalog,
-        draft.hasMatchingPendingFirstSubmit,
-    ) { currentSettings, currentClients, currentEnvironments, currentCatalog, hasMatchingPending ->
-        if (hasMatchingPending) null
-        else submissionBlock(currentSettings, currentClients, currentEnvironments, currentCatalog)
-    }.stateIn(
-        local,
-        SharingStarted.Eagerly,
-        if (draft.hasMatchingPendingFirstSubmit.value) null
-        else submissionBlock(settings.value, clients.value, environments.value, providerCatalog.value),
-    )
-
-    private val runner = combine(settings, menuClients, probe, providerCatalog, ::projectRunner)
-        .stateIn(local, SharingStarted.Eagerly, projectRunner(settings.value, menuClients.value, null, providerCatalog.value))
+    private val runtimeInput = combine(draft.frame, clients, probe, ::buildRuntimeInput)
+        .stateIn(local, SharingStarted.Eagerly, buildRuntimeInput(draft.frame.value, clients.value, probe.value))
 
     override val runtimeConfiguration = createRuntimeConfigurationViewModel(
         object : RuntimeConfigurationDependencies {
-            override val runner = this@DefaultNewSessionViewModel.runner
-            override val providerCatalog = this@DefaultNewSessionViewModel.providerCatalog
-            override val effectiveEnvironmentId = environmentId
+            override val input = runtimeInput
             override val canApplyAndResume: Boolean get() = false
-            override val acpClients = menuClients.map { it.orEmpty() }
-                .stateIn(local, SharingStarted.Eagerly, menuClients.value.orEmpty())
 
             override suspend fun select(
                 config: LlmConfig,
@@ -134,17 +103,25 @@ private class DefaultNewSessionViewModel(
                 if (resume) {
                     throw UnsupportedOperationException("Continuing is not available for this configuration owner.")
                 }
-                val cwd = settings.value.cwd
+                val frame = draft.frame.value
+                val cwd = frame.settings.cwd
                 when (config) {
                     is LlmConfig.Structured -> {
-                        val entry = providerCatalog.value.llmProviderFor(config.providerId)
-                        check(entry?.accepts(config) == true) {
-                            "The selected provider, model or parameters are unavailable. Refresh the catalog or change the selection."
+                        val admission = frame.providerCatalog.admit(config)
+                        check(admission is LlmAdmission.Ready) {
+                            admission.selectRejectionMessage()
                         }
                         draft.selectProvider(cwd, config)
                     }
                     is LlmConfig.Acp -> {
-                        check(cwd != null && canUseAcp(cwd, config)) {
+                        val rawClients = if (observableAcpPort != null) frame.acpClients else clients.value
+                        check(
+                            cwd != null && rawClients.orEmpty().hasOnlineAcpClient(
+                                frame.environments,
+                                cwd.environmentId,
+                                config.clientConfigId,
+                            ),
+                        ) {
                             "Select an online ACP provider for this workspace."
                         }
                         draft.selectProvider(cwd, config)
@@ -242,15 +219,8 @@ private class DefaultNewSessionViewModel(
         }
     }
 
-    private fun canUseAcp(cwd: AgentCwd, config: LlmConfig.Acp): Boolean =
-        clients.value.orEmpty().hasOnlineAcpClient(
-            environments.value,
-            cwd.environmentId,
-            config.clientConfigId,
-        )
-
-    private fun canSubmit(snapshot: NewSessionDraftSettings): Boolean =
-        submissionBlock(snapshot, clients.value, environments.value, providerCatalog.value) == null
+    private fun canSubmit(snapshot: NewSessionDraftFrame): Boolean =
+        submissionBlock(snapshot) == null
 
     override fun refreshAcpClients() = refresh.update { it + 1 }
 
@@ -330,36 +300,70 @@ private class DefaultNewSessionViewModel(
         return if (shouldProbe) ProbeRequest(target, refreshRevision) else null
     }
 
-    private fun projectRunner(
-        settings: NewSessionDraftSettings, configs: List<AcpClientConfig>?, probe: Probe?,
-        catalog: List<ProviderCatalogEntry>,
-    ): RuntimeRunnerConfiguration = when (val selection = settings.providerSelection) {
-        DraftProviderSelection.Unselected, is DraftProviderSelection.Unavailable ->
-            RuntimeRunnerConfiguration.Unselected(settings.cwd?.environmentId.orEmpty())
-        is DraftProviderSelection.Following ->
-            projectSelectedRunner(selection.configuration, settings, configs, probe, catalog)
-        is DraftProviderSelection.Selected ->
-            projectSelectedRunner(selection.configuration, settings, configs, probe, catalog)
+    private fun overlayProbedClients(
+        frame: NewSessionDraftFrame,
+        fallbackConfigs: List<AcpClientConfig>?,
+        currentProbe: Probe?,
+    ): List<AcpClientConfig>? {
+        val rawConfigs = if (observableAcpPort != null) frame.acpClients else fallbackConfigs
+        val onlineConfigs = rawConfigs?.withWorkspaceOnlineStatus(frame.environments) ?: return null
+        val target = onlineProbeTarget(frame.settings, onlineConfigs) ?: return onlineConfigs
+        val result = currentProbe
+            ?.takeIf { it.target == target }
+            ?.result
+            ?.getOrNull()
+            ?.takeIf(target::matchesLaunchIdentity)
+            ?: return onlineConfigs
+        return onlineConfigs.map { client ->
+            if (target.matchesLaunchIdentity(client)) {
+                client.copy(cachedConfigOptions = result.cachedConfigOptions, defaults = result.defaults)
+            } else client
+        }
+    }
+
+    private fun buildRuntimeInput(
+        frame: NewSessionDraftFrame,
+        fallbackConfigs: List<AcpClientConfig>?,
+        probe: Probe?,
+    ): RuntimeConfigurationInput {
+        val settings = frame.settings
+        val configs = overlayProbedClients(frame, fallbackConfigs, probe)
+        val runner = when (val selection = settings.providerSelection) {
+            DraftProviderSelection.Unselected, is DraftProviderSelection.Unavailable ->
+                RuntimeRunnerConfiguration.Unselected(settings.cwd?.environmentId.orEmpty())
+            is DraftProviderSelection.Following ->
+                projectSelectedRunner(selection.configuration, settings, configs, probe)
+            is DraftProviderSelection.FollowingLegacy -> {
+                val resolved = selection.configuration
+                if (resolved != null) {
+                    projectSelectedRunner(resolved, settings, configs, probe)
+                } else {
+                    val legacy = selection.reference
+                    RuntimeRunnerConfiguration.UnresolvedLegacyDefault(
+                        providerId = legacy.providerId,
+                        model = legacy.model,
+                        effortLabel = formatLegacyEffortChoice(legacy.reasoningEffort),
+                        tierLabel = formatLegacyTierChoice(legacy.serviceTier),
+                        admission = selection.admission,
+                    )
+                }
+            }
+            is DraftProviderSelection.Selected ->
+                projectSelectedRunner(selection.configuration, settings, configs, probe)
+        }
+        return RuntimeConfigurationInput(
+            runner = runner,
+            providerCatalog = frame.providerCatalog,
+            effectiveEnvironmentId = frame.environmentId,
+            acpClients = configs.orEmpty(),
+        )
     }
 
     private fun projectSelectedRunner(
         provider: LlmConfig, settings: NewSessionDraftSettings, configs: List<AcpClientConfig>?, probe: Probe?,
-        catalog: List<ProviderCatalogEntry>,
     ): RuntimeRunnerConfiguration = when (provider) {
-        is LlmConfig.Responses -> {
-            val valid = catalog.responsesProviderFor(provider.providerId)?.accepts(provider) == true
-            RuntimeRunnerConfiguration.Responses(
-                config = provider,
-                unavailableReason = if (valid) null else ExecutionUnavailableReason.ProviderUnavailable(provider.providerId),
-            )
-        }
-        is LlmConfig.Gemini -> {
-            val valid = catalog.llmProviderFor(provider.providerId)?.accepts(provider) == true
-            RuntimeRunnerConfiguration.Gemini(
-                config = provider,
-                unavailableReason = if (valid) null else ExecutionUnavailableReason.ProviderUnavailable(provider.providerId),
-            )
-        }
+        is LlmConfig.Responses -> RuntimeRunnerConfiguration.Responses(config = provider)
+        is LlmConfig.Gemini -> RuntimeRunnerConfiguration.Gemini(config = provider)
         is LlmConfig.Acp -> {
             val matchingById = configs?.firstOrNull { it.id == provider.clientConfigId }
             val client = matchingById?.takeIf { it.environmentId == settings.cwd?.environmentId }
@@ -410,10 +414,79 @@ private fun formatAcpMismatchMessage(
         "but the selected workspace is on \"$workspaceEnv\". Change the provider or workspace to send."
 }
 
-private fun submissionBlock(
-    settings: NewSessionDraftSettings, clients: List<AcpClientConfig>?, environments: List<EnvironmentDescriptor>,
-    catalog: List<ProviderCatalogEntry>,
+private fun formatLegacyEffortChoice(choice: SettingChoice<ReasoningEffort>): String = when (choice) {
+    SettingChoice.Default -> "default effort"
+    SettingChoice.Unset -> "effort unset"
+    is SettingChoice.Set -> choice.value.wireName
+}
+
+private fun formatLegacyTierChoice(choice: SettingChoice<LegacyServiceTier>): String? = when (choice) {
+    SettingChoice.Default -> null
+    SettingChoice.Unset -> "tier unset"
+    is SettingChoice.Set -> when (choice.value) {
+        LegacyServiceTier.Default -> "default (legacy)"
+        LegacyServiceTier.Fast -> "fast"
+        LegacyServiceTier.Flex -> "flex"
+        LegacyServiceTier.Ultrafast -> "ultrafast"
+    }
+}
+
+private fun LlmAdmission<*>.selectRejectionMessage(): String = when (this) {
+    is LlmAdmission.Ready -> error("Expected non-ready admission result.")
+    LlmAdmission.Pending -> "Model catalog is loading. Retry after it finishes or change the selection."
+    LlmAdmission.Unknown -> "Model catalog status is unknown. Retry later or change the selection."
+    is LlmAdmission.Blocked -> "The selected provider, model or parameters are unavailable (${reason.draftBlockLabel()}). Change the selection."
+}
+
+private fun LlmBlockReason.draftBlockLabel(): String = when (this) {
+    LlmBlockReason.ProviderUnavailable -> "provider unavailable"
+    LlmBlockReason.LlmDisabled -> "LLM disabled"
+    LlmBlockReason.CatalogDisconnected -> "catalog unavailable"
+    LlmBlockReason.ProtocolMismatch -> "protocol mismatch"
+    LlmBlockReason.LegacyFieldUnset -> "legacy setting unset"
+    LlmBlockReason.ModelMissing -> "model missing"
+    LlmBlockReason.RowIneligible -> "model ineligible"
+    LlmBlockReason.ParameterUnsupported -> "unsupported parameters"
+}
+
+private fun pendingLegacyBlockMessage(
+    pending: PendingFirstSubmit,
+    selection: DraftProviderSelection,
 ): String? {
+    val legacyRef = pending.legacyReference ?: return null
+    val id = pending.rootAgentId.value
+    if (selection !is DraftProviderSelection.FollowingLegacy || selection.reference != legacyRef) {
+        return "The pending session (#$id) is preserved because the followed legacy default no longer matches. " +
+            "Retry after it recovers or explicitly select a provider."
+    }
+    return when (val admission = selection.admission) {
+        is LlmAdmission.Ready ->
+            if (admission.config == pending.capturedProvider) null
+            else "The pending session (#$id) is preserved because the followed legacy default now resolves " +
+                "to a different configuration. Retry after it recovers or explicitly select a provider."
+        LlmAdmission.Pending ->
+            "The pending session (#$id) is preserved while the model catalog is loading. " +
+                "Retry after it recovers or explicitly select a provider."
+        LlmAdmission.Unknown ->
+            "The pending session (#$id) is preserved because the model catalog status is unknown. " +
+                "Retry after it recovers or explicitly select a provider."
+        is LlmAdmission.Blocked ->
+            "The pending session (#$id) is preserved because the followed legacy default is unavailable " +
+                "(${admission.reason.draftBlockLabel()}). Retry after it recovers or explicitly select a provider."
+    }
+}
+
+private fun submissionBlock(frame: NewSessionDraftFrame): String? {
+    val settings = frame.settings
+    val clients = frame.acpClients
+    val environments = frame.environments
+    val catalog = frame.providerCatalog
+    val pending = frame.pendingFirstSubmit
+    if (pending != null) {
+        return if (pending.followProvider && pending.legacyReference != null) {
+            pendingLegacyBlockMessage(pending, settings.providerSelection)
+        } else null
+    }
     val provider = when (val selection = settings.providerSelection) {
         DraftProviderSelection.Unselected -> return SelectProviderToSend
         is DraftProviderSelection.Unavailable -> return when (val conflict = selection.conflict) {
@@ -435,22 +508,45 @@ private fun submissionBlock(
                 null -> "The saved provider selection is unavailable or must be selected again. $SelectProviderToSend"
             }
         }
+        is DraftProviderSelection.FollowingLegacy -> when (val admission = selection.admission) {
+            is LlmAdmission.Ready -> admission.config
+            LlmAdmission.Pending ->
+                return "Model catalog is loading for the default provider (${selection.reference.providerId})."
+            LlmAdmission.Unknown ->
+                return "Model catalog status is unknown for the default provider (${selection.reference.providerId}). " +
+                    "Retry after catalog discovery or select a provider."
+            is LlmAdmission.Blocked ->
+                return "The default legacy provider (${selection.reference.providerId}) is unavailable " +
+                    "(${admission.reason.draftBlockLabel()}). $SelectProviderToSend"
+        }
         is DraftProviderSelection.Following -> selection.configuration
         is DraftProviderSelection.Selected -> selection.configuration
     }
     val cwd = settings.cwd ?: return "Select an online workspace to send."
     when (provider) {
-        is LlmConfig.Responses -> {
-            val entry = catalog.responsesProviderFor(provider.providerId)
-                ?: return "No matching Responses provider is available. $SelectProviderToSend"
-            if (!entry.accepts(provider)) {
-                return "The selected Responses model, reasoning effort or service tier is unavailable. Refresh the catalog or change the selection. $SelectProviderToSend"
+        is LlmConfig.Responses -> if (settings.providerSelection !is DraftProviderSelection.FollowingLegacy) {
+            when (val admission = catalog.admit(provider)) {
+                is LlmAdmission.Ready -> Unit
+                LlmAdmission.Pending ->
+                    return "Model catalog is loading for '${provider.providerId}'."
+                LlmAdmission.Unknown ->
+                    return "Model catalog status is unknown for '${provider.providerId}'. " +
+                        "Retry after catalog discovery or change the selection."
+                is LlmAdmission.Blocked ->
+                    return "The selected Responses provider or configuration is unavailable " +
+                        "(${admission.reason.draftBlockLabel()}). Refresh the catalog or change the selection. $SelectProviderToSend"
             }
         }
-        is LlmConfig.Gemini -> {
-            if (catalog.llmProviderFor(provider.providerId)?.accepts(provider) != true) {
-                return "The selected Gemini provider, model or reasoning effort is unavailable. Refresh the catalog or change the selection. $SelectProviderToSend"
-            }
+        is LlmConfig.Gemini -> when (val admission = catalog.admit(provider)) {
+            is LlmAdmission.Ready -> Unit
+            LlmAdmission.Pending ->
+                return "Model catalog is loading for '${provider.providerId}'."
+            LlmAdmission.Unknown ->
+                return "Model catalog status is unknown for '${provider.providerId}'. " +
+                    "Retry after catalog discovery or change the selection."
+            is LlmAdmission.Blocked ->
+                return "The selected Gemini provider or configuration is unavailable " +
+                    "(${admission.reason.draftBlockLabel()}). Refresh the catalog or change the selection. $SelectProviderToSend"
         }
         is LlmConfig.Acp -> {
             val catalogClients = clients ?: return "Loading ACP providers..."

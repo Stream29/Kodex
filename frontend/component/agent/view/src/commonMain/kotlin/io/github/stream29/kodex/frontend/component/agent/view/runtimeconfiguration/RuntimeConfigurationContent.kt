@@ -59,6 +59,7 @@ private fun projectMenu(
             roots = options.map { it.toEntry(canApplyAndResume, onSelect) },
             enabled = control.enabled,
             warning = (control as? RuntimeMenuControl.Cascade)?.warning == true,
+            warningDetail = (control as? RuntimeMenuControl.Cascade)?.warningDetail,
         )
     },
 )

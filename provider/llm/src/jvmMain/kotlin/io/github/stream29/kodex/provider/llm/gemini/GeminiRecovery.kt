@@ -8,6 +8,9 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
 import io.github.stream29.kodex.agentstorage.contract.*
 import io.github.stream29.kodex.agentstorage.contract.ext.*
+import io.github.stream29.kodex.app.settings.contract.GeminiRowFailure
+import io.github.stream29.kodex.app.settings.contract.GeminiRowResult
+import io.github.stream29.kodex.app.settings.contract.admitGeminiRow
 import io.github.stream29.kodex.openai.*
 import io.github.stream29.kodex.provider.llm.*
 import io.github.stream29.kodex.provider.llm.responses.ReplaySlot
@@ -41,11 +44,12 @@ internal class GeminiRecovery(
             it.providerId == config.providerId && it.apiKey.isNotBlank() && it.catalogIdentity != null
         } ?: return null
         val row = target.catalogRow(config.model) ?: return null
-        if (config.thinkingLevel != null && row.model.availableReasoningEfforts().none { it == config.thinkingLevel }) {
-            return null
+        val admitted = when (val result = admitGeminiRow(config, row)) {
+            is GeminiRowResult.Admitted -> result.config
+            is GeminiRowResult.Rejected -> return null
         }
         return Binding(
-            config = config,
+            config = admitted,
             target = target,
             rowSource = row.source,
             effectiveWindow = row.model.effectiveContextWindow()?.takeIf { it > 0L },
@@ -61,11 +65,15 @@ internal class GeminiRecovery(
             ?: throw ProviderUnavailableException(config.providerId)
         val row = target.catalogRow(config.model)
             ?: throw ProviderUnavailableException(config.providerId, "Gemini model unavailable. Refresh the catalog or select another model.")
-        if (config.thinkingLevel != null && row.model.availableReasoningEfforts().none { it == config.thinkingLevel }) {
-            throw ProviderUnavailableException(config.providerId, "Unsupported Gemini thinking level for this model.")
+        val admitted = when (val result = admitGeminiRow(config, row)) {
+            is GeminiRowResult.Admitted -> result.config
+            is GeminiRowResult.Rejected -> when (result.reason) {
+                GeminiRowFailure.ThinkingLevelUnsupported ->
+                    throw ProviderUnavailableException(config.providerId, "Unsupported Gemini thinking level for this model.")
+            }
         }
         return Binding(
-            config = config,
+            config = admitted,
             target = target,
             rowSource = row.source,
             effectiveWindow = row.model.effectiveContextWindow()?.takeIf { it > 0L },

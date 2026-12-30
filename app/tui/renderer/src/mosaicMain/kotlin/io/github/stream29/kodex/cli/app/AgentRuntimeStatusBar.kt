@@ -2,17 +2,17 @@ package io.github.stream29.kodex.cli.app
 
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.compositionLocalOf
+import androidx.compose.runtime.key
 import com.jakewharton.mosaic.layout.background
 import com.jakewharton.mosaic.modifier.Modifier
 import com.jakewharton.mosaic.ui.Text as MosaicText
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.frontend.component.agent.contract.AgentCoreSyncState
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationState
-import io.github.stream29.kodex.app.settings.contract.ExecutionUnavailableReason
+import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeMenuControl
 import io.github.stream29.kodex.app.tui.renderer.runtimeconfiguration.RuntimeConfigurationDropdowns
 import io.github.stream29.kodex.app.tui.renderer.runtimeconfiguration.RuntimeConfigurationStatusItemsWithoutSpacing
 import io.github.stream29.kodex.app.tui.renderer.runtimeconfiguration.runtimeConfigurationButtonWidths
-import io.github.stream29.kodex.app.tui.renderer.runtimeconfiguration.withExecutionUnavailable
 import io.github.stream29.kodex.frontend.component.agent.view.agent.AgentIdleControl
 import io.github.stream29.kodex.frontend.component.agent.view.agent.label
 import io.github.stream29.kodex.app.tui.components.SessionButtonBackground
@@ -38,9 +38,10 @@ internal val LocalStatusMetricsFollowingWidths = compositionLocalOf<List<Int>> {
 internal class MosaicAgentStatusRenderer(
     private val columns: Int,
     private val dropdowns: RuntimeConfigurationDropdowns,
-    private val executionUnavailable: ExecutionUnavailableReason? = null,
     private val settingsLabel: String = SettingsLabel,
     private val settingsEnabled: Boolean = true,
+    private val runtimeControlsOwner: io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationViewModel? = null,
+    private val runtimeControls: List<RuntimeMenuControl>? = null,
 ) : AgentStatusRenderer {
     @Composable
     override fun Frame(regular: @Composable () -> Unit, settings: @Composable () -> Unit) {
@@ -77,12 +78,21 @@ internal class MosaicAgentStatusRenderer(
         viewModel: io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationViewModel,
         enabled: Boolean,
     ) {
-        RuntimeConfigurationStatusItemsWithoutSpacing(
-            viewModel = viewModel,
-            dropdowns = dropdowns,
-            enabled = enabled,
-            executionUnavailable = executionUnavailable,
-        )
+        if (runtimeControls != null && (runtimeControlsOwner == null || runtimeControlsOwner === viewModel)) {
+            key(viewModel) {
+                RuntimeConfigurationStatusItemsWithoutSpacing(
+                    controls = runtimeControls,
+                    dropdowns = dropdowns,
+                    enabled = enabled,
+                )
+            }
+        } else {
+            RuntimeConfigurationStatusItemsWithoutSpacing(
+                viewModel = viewModel,
+                dropdowns = dropdowns,
+                enabled = enabled,
+            )
+        }
     }
 
     @Composable
@@ -151,7 +161,7 @@ internal fun agentRuntimeStatusBarRows(
     environment: EnvironmentDescriptor? = null,
     coreSync: AgentCoreSyncState = AgentCoreSyncState.Ready,
     runtimeState: RuntimeConfigurationState? = null,
-    executionUnavailable: ExecutionUnavailableReason? = null,
+    runtimeControls: List<RuntimeMenuControl>? = null,
     pendingWorkspace: io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd? = null,
     canStopParked: Boolean = false,
 ): Int {
@@ -159,10 +169,10 @@ internal fun agentRuntimeStatusBarRows(
     val width = statusBarWidth(columns)
     val settingsWidth = buttonWidth(SessionConfigLabel)
     val descriptor = environment?.takeIf { it.environmentId.value == resolvedEnvironmentId }
-    val configurationWidths = if (runtimeState != null) {
-        runtimeConfigurationButtonWidths(runtimeState.withExecutionUnavailable(executionUnavailable))
-    } else {
-        runtimeConfigurationButtonWidths(settings)
+    val configurationWidths = when {
+        runtimeControls != null -> runtimeConfigurationButtonWidths(runtimeControls)
+        runtimeState != null -> runtimeConfigurationButtonWidths(runtimeState)
+        else -> runtimeConfigurationButtonWidths(settings)
     }
     val followingWidths = statusMetricsFollowingWidths(columns, awaitingParentReply, turnState, idleControls, canStopParked)
     val widths = buildList {

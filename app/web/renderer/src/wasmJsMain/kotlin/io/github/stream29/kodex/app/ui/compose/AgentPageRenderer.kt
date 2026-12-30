@@ -30,7 +30,6 @@ import io.github.stream29.kodex.app.history.contract.AgentHistoryViewModel
 import io.github.stream29.kodex.app.history.contract.HistoryStreamingItem
 import io.github.stream29.kodex.app.history.contract.item.HistoryItemViewModel
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationState
-import io.github.stream29.kodex.app.settings.contract.ExecutionUnavailableReason
 import io.github.stream29.kodex.frontend.component.widgets.ui.UiEditorFocusHandle
 import io.github.stream29.kodex.frontend.component.widgets.ui.isUiEditorObscured
 import io.github.stream29.kodex.frontend.component.widgets.ui.rememberUiEditorFocusHandle
@@ -52,13 +51,11 @@ internal fun rememberComposeAgentPageRenderer(
     composerFocus: UiEditorFocusHandle? = null,
     onOpenStreamingHistoryContextMenu: ((generation: Long, item: HistoryStreamingItem.Output, placement: ApplicationHistoryMenuPlacement) -> Unit)? = null,
     sessionTitle: String? = null,
-    executionUnavailable: ExecutionUnavailableReason? = null,
     runtimeConfiguration: RuntimeConfigurationState? = null,
     agent: AgentViewModel,
     sessionConfigExpanded: Boolean = false,
 ): AgentPageRenderer {
     val currentTitle = rememberUpdatedState(sessionTitle)
-    val currentUnavailable = rememberUpdatedState(executionUnavailable)
     val currentRuntimeConfiguration = rememberUpdatedState(runtimeConfiguration)
     val currentConfigExpanded = rememberUpdatedState(sessionConfigExpanded)
     val separator = rememberComposeAgentHistorySeparatorRenderer(historyState)
@@ -70,7 +67,6 @@ internal fun rememberComposeAgentPageRenderer(
             composerFocus = composerFocus,
             onOpenStreamingHistoryContextMenu = onOpenStreamingHistoryContextMenu,
             sessionTitle = currentTitle,
-            executionUnavailable = currentUnavailable,
             runtimeConfiguration = currentRuntimeConfiguration,
             agent = agent,
             sessionConfigExpanded = currentConfigExpanded,
@@ -85,7 +81,6 @@ private class ComposeAgentPageRenderer(
     private val composerFocus: UiEditorFocusHandle?,
     private val onOpenStreamingHistoryContextMenu: ((Long, HistoryStreamingItem.Output, ApplicationHistoryMenuPlacement) -> Unit)?,
     private val sessionTitle: State<String?>,
-    private val executionUnavailable: State<ExecutionUnavailableReason?>,
     private val runtimeConfiguration: State<RuntimeConfigurationState?>,
     private val agent: AgentViewModel,
     private val sessionConfigExpanded: State<Boolean>,
@@ -115,7 +110,6 @@ private class ComposeAgentPageRenderer(
                 ComposeBuiltInSessionHeader(
                     sessionTitle = sessionTitle.value,
                     inputs = inputs,
-                    executionUnavailable = executionUnavailable.value,
                     runtimeConfiguration = runtimeConfiguration.value,
                     agent = agent,
                     sessionConfigExpanded = sessionConfigExpanded.value,

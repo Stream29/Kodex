@@ -11,11 +11,12 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Recorded
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.RecordedLlmConfig
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAtOrNull
+import io.github.stream29.kodex.app.settings.contract.LlmAdmission
+import io.github.stream29.kodex.app.settings.contract.LlmBlockReason
 import io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry
-import io.github.stream29.kodex.app.settings.contract.accepts
+import io.github.stream29.kodex.app.settings.contract.admit
+import io.github.stream29.kodex.app.settings.contract.admitLegacyResponses
 import io.github.stream29.kodex.app.settings.contract.exactCatalogRow
-import io.github.stream29.kodex.app.settings.contract.isLlmCatalogConnected
-import io.github.stream29.kodex.app.settings.contract.resolveLegacyResponses
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.identity.currentUser
 import io.github.stream29.kodex.identity.isVisibleTo
@@ -101,9 +102,14 @@ private fun resolveSelectedCreation(
         is CreationSelection.Rejected -> return AgentCreation.Rejected(input.reason)
         is CreationSelection.LegacySource -> {
             val legacy = input.legacy
-            val entry = catalog?.takeIf { it.provider.id == legacy.providerId && it.isLlmCatalogConnected }
-                ?: return AgentCreation.Rejected(Rejection.ProviderUnavailable)
-            entry.resolveLegacyResponses(legacy) ?: return AgentCreation.Rejected(Rejection.InvalidConfiguration)
+            val entry = catalog ?: return AgentCreation.Rejected(Rejection.ProviderUnavailable)
+            when (val admission = entry.admitLegacyResponses(legacy)) {
+                is LlmAdmission.Ready -> admission.config
+                is LlmAdmission.Blocked -> return AgentCreation.Rejected(admission.reason.toCreationRejection())
+                LlmAdmission.Pending,
+                LlmAdmission.Unknown,
+                -> return AgentCreation.Rejected(Rejection.InvalidConfiguration)
+            }
         }
         is CreationSelection.Current -> when (val config = input.config) {
             is LlmConfig.Acp -> {
@@ -119,10 +125,14 @@ private fun resolveSelectedCreation(
                 config
             }
             is LlmConfig.Structured -> {
-                val entry = catalog?.takeIf { it.provider.id == config.providerId && it.isLlmCatalogConnected }
-                    ?: return AgentCreation.Rejected(Rejection.ProviderUnavailable)
-                if (!entry.accepts(config)) return AgentCreation.Rejected(Rejection.InvalidConfiguration)
-                config
+                val entry = catalog ?: return AgentCreation.Rejected(Rejection.ProviderUnavailable)
+                when (val admission = entry.admit(config)) {
+                    is LlmAdmission.Ready -> admission.config
+                    is LlmAdmission.Blocked -> return AgentCreation.Rejected(admission.reason.toCreationRejection())
+                    LlmAdmission.Pending,
+                    LlmAdmission.Unknown,
+                    -> return AgentCreation.Rejected(Rejection.InvalidConfiguration)
+                }
             }
         }
     }
@@ -231,11 +241,16 @@ public class AgentCreationResolver private constructor(
             revalidateCatalog.invoke(providerId, identity)
         } else {
             resolveCatalog(providerId)
-        }?.takeIf { it.provider.id == providerId && it.isLlmCatalogConnected }
-            ?: return Rejection.ProviderUnavailable
-        val valid = entry.accepts(config) &&
-            (decision.rowSource == null || entry.exactCatalogRow(config.model)?.source == decision.rowSource)
-        return if (valid) null else Rejection.InvalidConfiguration
+        } ?: return Rejection.ProviderUnavailable
+        return when (val admission = entry.admit(config)) {
+            is LlmAdmission.Ready ->
+                if (decision.rowSource == null || admission.row.source == decision.rowSource) null
+                else Rejection.InvalidConfiguration
+            is LlmAdmission.Blocked -> admission.reason.toCreationRejection()
+            LlmAdmission.Pending,
+            LlmAdmission.Unknown,
+            -> Rejection.InvalidConfiguration
+        }
     }
 
     public suspend fun resolve(
@@ -304,6 +319,19 @@ public class AgentCreationResolver private constructor(
             null -> AgentCreation.Rejected(Rejection.EnvironmentOffline)
         }
     }
+}
+
+private fun LlmBlockReason.toCreationRejection(): Rejection = when (this) {
+    LlmBlockReason.ProviderUnavailable,
+    LlmBlockReason.LlmDisabled,
+    LlmBlockReason.CatalogDisconnected,
+    -> Rejection.ProviderUnavailable
+    LlmBlockReason.ProtocolMismatch,
+    LlmBlockReason.LegacyFieldUnset,
+    LlmBlockReason.ModelMissing,
+    LlmBlockReason.RowIneligible,
+    LlmBlockReason.ParameterUnsupported,
+    -> Rejection.InvalidConfiguration
 }
 
 private fun DirectoryQueryFailure.toSpawnRejection(): Rejection = when (this) {
