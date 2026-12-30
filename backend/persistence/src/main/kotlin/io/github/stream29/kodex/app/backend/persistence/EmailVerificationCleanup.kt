@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.app.backend.persistence
 
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
+import io.github.stream29.kodex.auth.EmailVerificationPolicy
 import io.github.stream29.kodex.identity.UserId
 import java.sql.Connection
 import kotlinx.coroutines.currentCoroutineContext
@@ -58,18 +59,20 @@ internal fun JdbcTransaction.deleteExpiredEmailChallengesBatch(batchSize: Int = 
 }
 
 /**
- * Deletes one bounded batch of send-limit buckets whose 1-hour window and 60-second cooldown
- * have both ended. Uses `statement_timestamp()` (STABLE) for the `window_start` index scan,
- * locks candidates with `FOR UPDATE SKIP LOCKED`, and re-checks both bounds against `clock_timestamp()`.
+ * Deletes one bounded batch of send-limit buckets whose [EmailVerificationPolicy.SendWindowSeconds]
+ * window and [EmailVerificationPolicy.CooldownSeconds] cooldown have both ended. Uses
+ * `statement_timestamp()` (STABLE) for the `window_start` index scan, locks candidates with
+ * `FOR UPDATE SKIP LOCKED`, and re-checks both bounds against `clock_timestamp()`.
  */
 internal fun JdbcTransaction.deleteExpiredEmailSendLimitsBatch(batchSize: Int = EmailCleanupBatchSize): Int {
     require(batchSize > 0) { "batchSize must be positive: $batchSize" }
+    fun expiredAt(clock: String): String =
+        "l.window_start <= $clock - make_interval(secs => ?) AND l.last_sent_at <= $clock - make_interval(secs => ?)"
     return (connection.connection as Connection).prepareStatement(
         """WITH picked AS MATERIALIZED (
                SELECT dimension, key_digest
-               FROM email_send_limits
-               WHERE window_start <= statement_timestamp() - interval '1 hour'
-                 AND last_sent_at <= statement_timestamp() - interval '60 seconds'
+               FROM email_send_limits l
+               WHERE ${expiredAt("statement_timestamp()")}
                ORDER BY window_start ASC
                LIMIT ?
                FOR UPDATE SKIP LOCKED
@@ -78,10 +81,15 @@ internal fun JdbcTransaction.deleteExpiredEmailSendLimitsBatch(batchSize: Int = 
            USING picked p
            WHERE l.dimension = p.dimension
              AND l.key_digest = p.key_digest
-             AND l.window_start <= clock_timestamp() - interval '1 hour'
-             AND l.last_sent_at <= clock_timestamp() - interval '60 seconds'""",
+             AND ${expiredAt("clock_timestamp()")}""",
     ).use { stmt ->
-        stmt.setInt(1, batchSize)
+        fun bindBounds(startIndex: Int) {
+            stmt.setLong(startIndex, EmailVerificationPolicy.SendWindowSeconds)
+            stmt.setInt(startIndex + 1, EmailVerificationPolicy.CooldownSeconds)
+        }
+        bindBounds(1)
+        stmt.setInt(3, batchSize)
+        bindBounds(4)
         stmt.executeUpdate()
     }
 }

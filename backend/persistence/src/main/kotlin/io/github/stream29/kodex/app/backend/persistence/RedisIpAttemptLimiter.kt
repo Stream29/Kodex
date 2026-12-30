@@ -14,9 +14,9 @@ public const val CommandAdmissionRedisRoot: String = "kodex:frontend-command-adm
 
 private val countIpAttempt = RedisLuaScript(
     """
-    local count = redis.call('INCR', KEYS[1])
-    if count == 1 then redis.call('EXPIRE', KEYS[1], ARGV[1]) end
-    return count
+    if redis.call('SET', KEYS[1], '1', 'EX', ARGV[1], 'NX') then return 1 end
+    if redis.call('PTTL', KEYS[1]) == -1 then redis.call('EXPIRE', KEYS[1], ARGV[1]) end
+    return redis.call('INCR', KEYS[1])
     """.trimIndent()
 )
 

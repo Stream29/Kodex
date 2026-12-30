@@ -16,12 +16,16 @@ import java.time.OffsetDateTime
 import java.time.ZoneOffset
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.Instant
+import kotlin.time.TimeSource
 import kotlin.time.toJavaInstant
 import kotlin.time.toKotlinInstant
 import org.jetbrains.exposed.v1.jdbc.JdbcTransaction
 
 /** Thrown inside an issuing transaction so the caller rolls back both send-limit rows and returns RateLimited. */
 internal class EmailRateLimited : RuntimeException()
+
+/** Thrown inside an invitation issuing transaction so the caller rolls back and returns SubjectRejected. */
+internal class InvitationIssueSubjectRejected : RuntimeException()
 
 private class SendLimitKey(
     val dimension: EmailSendLimitDimension,
@@ -78,14 +82,19 @@ private fun EmailPurpose.subjectLimitDimension(): EmailSendLimitDimension = when
  * via `INSERT ... ON CONFLICT DO UPDATE ... RETURNING`, locks any existing challenge row, then evaluates
  * expiry, 60-second cross-window cooldown, and 5-per-hour window against a single post-lock `clock_timestamp()`.
  *
- * @throws EmailRateLimited when either bucket violates cooldown or window quota, so the caller rolls back outside the tx.
+ * Both [EmailRateLimited] and [InvitationIssueSubjectRejected] must escape the enclosing top-level
+ * transaction so the caller rolls back the entire transaction (including any inserted send-limit rows)
+ * and maps them outside the transaction boundary.
+ *
+ * @throws EmailRateLimited when either bucket violates cooldown or window quota.
+ * @throws InvitationIssueSubjectRejected when an invitation expires before or while waiting for locks.
  */
 internal fun JdbcTransaction.issueEmailCode(
     scope: EmailChallengeScope,
     emailDigest: ByteArray,
     invitationExpiresAt: Instant?,
     prepare: (EmailChallengeScope, Instant) -> PreparedEmailChallenge,
-): EmailChallengeIssueOutcome {
+): EmailChallengeIssueOutcome.Issued {
     require(emailDigest.size == EmailVerificationPolicy.TargetDigestBytes) {
         "emailDigest must be ${EmailVerificationPolicy.TargetDigestBytes} bytes."
     }
@@ -101,11 +110,9 @@ internal fun JdbcTransaction.issueEmailCode(
 
     val conn = connection.connection as Connection
     if (invitationExpiresAt != null && invitationExpiresAt <= queryClockTimestamp(conn)) {
-        return EmailChallengeIssueOutcome.SubjectRejected
+        throw InvitationIssueSubjectRejected()
     }
 
-    // Roll back limit upserts without throwing if lock waiting pushes an invitation past expiry.
-    val savepoint = if (invitationExpiresAt != null) conn.setSavepoint() else null
     val emailKey = SendLimitKey(EmailSendLimitDimension.Email, emailDigest)
     val subjectDimension = scope.purpose.subjectLimitDimension()
     val subjectKey = SendLimitKey(subjectDimension, emailSendLimitKeyDigest(subjectDimension, scope.subjectId))
@@ -116,12 +123,9 @@ internal fun JdbcTransaction.issueEmailCode(
     val challengeExists = lockExistingChallenge(conn, scope)
 
     val now = queryClockTimestamp(conn)
+    val issueMark = TimeSource.Monotonic.markNow()
     if (invitationExpiresAt != null && invitationExpiresAt <= now) {
-        if (savepoint != null) {
-            conn.rollback(savepoint)
-            conn.releaseSavepoint(savepoint)
-        }
-        return EmailChallengeIssueOutcome.SubjectRejected
+        throw InvitationIssueSubjectRejected()
     }
 
     val nextEmailLimit = evaluateSendLimit(emailLimit, now)
@@ -137,16 +141,12 @@ internal fun JdbcTransaction.issueEmailCode(
     val prepared = prepare(scope, expiresAt)
     require(prepared.expiresAt == expiresAt) { "Prepared challenge expiresAt must match the issued expiry." }
 
-    updateSendLimit(conn, nextEmailLimit, now)
-    updateSendLimit(conn, nextSubjectLimit, now)
+    updateSendLimits(conn, nextEmailLimit, nextSubjectLimit, now)
     replaceChallenge(conn, scope, challengeExists, prepared)
-    if (savepoint != null) {
-        conn.releaseSavepoint(savepoint)
-    }
 
     return EmailChallengeIssueOutcome.Issued(
         expiresAt = expiresAt,
-        cooldownSeconds = EmailVerificationPolicy.CooldownSeconds,
+        issueMark = issueMark,
     )
 }
 
@@ -250,18 +250,29 @@ private fun evaluateSendLimit(current: LockedSendLimit, now: Instant): NextSendL
     return NextSendLimit(key = current.key, windowStart = current.windowStart, sendCount = current.sendCount + 1)
 }
 
-private fun updateSendLimit(conn: Connection, next: NextSendLimit, now: Instant) {
+private fun updateSendLimits(
+    conn: Connection,
+    emailLimit: NextSendLimit,
+    subjectLimit: NextSendLimit,
+    now: Instant,
+) {
     conn.prepareStatement(
-        """UPDATE email_send_limits
-           SET window_start = ?, send_count = ?, last_sent_at = ?
-           WHERE dimension = ? AND key_digest = ?""",
+        """UPDATE email_send_limits AS l
+           SET window_start = v.ws, send_count = v.n, last_sent_at = ?::timestamptz
+           FROM (VALUES (?::text, ?::bytea, ?::timestamptz, ?::integer),
+                        (?::text, ?::bytea, ?::timestamptz, ?::integer)) AS v(dim, digest, ws, n)
+           WHERE l.dimension = v.dim AND l.key_digest = v.digest""",
     ).use { stmt ->
-        stmt.setObject(1, next.windowStart.toOffsetDateTime())
-        stmt.setInt(2, next.sendCount)
-        stmt.setObject(3, now.toOffsetDateTime())
-        stmt.setString(4, next.key.dimension.wireName)
-        stmt.setBytes(5, next.key.keyDigest)
-        check(stmt.executeUpdate() == 1) { "Updating locked email_send_limits row affected unexpected row count." }
+        stmt.setObject(1, now.toOffsetDateTime())
+        fun bindLimit(startIndex: Int, next: NextSendLimit) {
+            stmt.setString(startIndex, next.key.dimension.wireName)
+            stmt.setBytes(startIndex + 1, next.key.keyDigest)
+            stmt.setObject(startIndex + 2, next.windowStart.toOffsetDateTime())
+            stmt.setInt(startIndex + 3, next.sendCount)
+        }
+        bindLimit(2, emailLimit)
+        bindLimit(6, subjectLimit)
+        check(stmt.executeUpdate() == 2) { "Updating locked email_send_limits rows affected unexpected row count." }
     }
 }
 

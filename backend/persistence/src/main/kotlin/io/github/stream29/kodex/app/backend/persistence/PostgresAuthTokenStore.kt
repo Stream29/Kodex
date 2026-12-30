@@ -59,6 +59,7 @@ import org.jetbrains.exposed.v1.core.isNull
 import org.jetbrains.exposed.v1.core.leftJoin
 import org.jetbrains.exposed.v1.core.lessEq
 import org.jetbrains.exposed.v1.core.or
+import org.jetbrains.exposed.v1.core.vendors.ForUpdateOption
 import org.jetbrains.exposed.v1.jdbc.JdbcTransaction
 import org.jetbrains.exposed.v1.jdbc.UnionAll
 import org.jetbrains.exposed.v1.jdbc.deleteWhere
@@ -143,7 +144,7 @@ public class PostgresAuthTokenStore(
         hostname: String,
         expiresAt: Instant,
     ): Pair<IssuedDeviceToken, IssuedDeviceToken> = database.transaction {
-        val current = activeUser(caller.userId, lock = true)?.takeIf { it.tenantId == caller.tenantId }
+        val current = activeUser(caller.userId, lock = ForUpdateOption.ForUpdate)?.takeIf { it.tenantId == caller.tenantId }
             ?: throw AuthRejected(AuthReason.FORBIDDEN)
         if (accountCreatedAt(current.userId) != createdAt) throw AuthRejected(AuthReason.FORBIDDEN)
         val name = displayName.trim().take(64).ifEmpty { environmentId.value.take(64) }

@@ -126,13 +126,8 @@ internal class SmtpDelivery(
     }
 
     init {
-        require(isValidHost(config.host)) { "Invalid SMTP host configuration." }
-        require(config.port in 1..65535) { "Invalid SMTP port configuration." }
         fromAddress = parseSingleAddress(config.from)
             ?: throw IllegalArgumentException("Invalid SMTP sender configuration.")
-        require(isValidAuthField(config.username) && isValidAuthField(config.password)) {
-            "Invalid SMTP credential configuration."
-        }
         defaultSslSocketFactory = SSLContext.getDefault().socketFactory
     }
 
@@ -243,8 +238,8 @@ internal class SmtpDelivery(
         purpose: EmailPurpose,
         expiresAt: Instant,
         handle: SmtpAttemptHandle,
-    ): EmailDelivery {
-        if (handle.isAborted()) return EmailDelivery.DeliveryRejected
+    ) {
+        if (handle.isAborted()) return
         val plainFactory = TrackedPlainSocketFactory(handle, deadlineScheduler)
         val sslFactory = TrackedSslSocketFactory(handle, config.host, defaultSslSocketFactory)
         val session = Session.getInstance(buildSmtpProperties(config, fromAddress, plainFactory, sslFactory)).apply {
@@ -253,12 +248,12 @@ internal class SmtpDelivery(
         val message = try {
             buildVerificationMessage(session, fromAddress, toAddress, code, purpose, expiresAt)
         } catch (_: Throwable) {
-            return EmailDelivery.DeliveryRejected
+            return
         }
-        if (handle.isAborted()) return EmailDelivery.DeliveryRejected
+        if (handle.isAborted()) return
 
         val transport = SMTPTransport(session, SMTP_PROTOCOL_URL)
-        return try {
+        try {
             transport.connect(config.host, config.port, config.username, config.password)
 
             if (handle.isAborted() ||
@@ -267,25 +262,24 @@ internal class SmtpDelivery(
                 !transport.supportsExtension("AUTH") ||
                 transport.lastReturnCode != SMTP_AUTH_SUCCESS_CODE
             ) {
-                return EmailDelivery.DeliveryRejected
+                return
             }
 
             if (!handle.markEnteringSendMessage()) {
-                return EmailDelivery.DeliveryRejected
+                return
             }
 
-            transport.sendMessage(message, arrayOf<Address>(toAddress))
-            if (!handle.isAborted() && transport.lastReturnCode == SMTP_DATA_ACCEPTED_CODE) {
-                EmailDelivery.Submitted
-            } else {
-                EmailDelivery.DeliveryUnknown
-            }
-        } catch (failure: Throwable) {
-            if (handle.hasEnteredSendMessage()) {
+            val sendOutcome = try {
+                transport.sendMessage(message, arrayOf<Address>(toAddress))
+                if (transport.lastReturnCode == SMTP_DATA_ACCEPTED_CODE) {
+                    EmailDelivery.Submitted
+                } else {
+                    EmailDelivery.DeliveryUnknown
+                }
+            } catch (failure: Throwable) {
                 classifySendFailure(failure, handle.isAborted())
-            } else {
-                EmailDelivery.DeliveryRejected
             }
+            handle.recordSendOutcome(sendOutcome)
         } finally {
             // On abort/timeout, handle.abort() already closed the raw socket; do not block on Transport.close().
             if (handle.limitTlsCloseReadTimeout() && !handle.isAborted()) {
@@ -296,8 +290,7 @@ internal class SmtpDelivery(
 
     private enum class SlotState {
         Reserved,
-        Starting,
-        Running,
+        Claimed,
         Released,
     }
 
@@ -312,24 +305,13 @@ internal class SmtpDelivery(
             expiresAt: Instant,
         ): EmailDelivery {
             val attemptHandle = SmtpAttemptHandle()
-            val blockedByDrain: Boolean
-            val claimed = synchronized(lock) {
-                if (state != SlotState.Reserved) {
-                    blockedByDrain = false
-                    false
-                } else if (drainTimedOut) {
-                    blockedByDrain = true
-                    state = SlotState.Starting
-                    true
-                } else {
-                    blockedByDrain = false
-                    state = SlotState.Starting
+            val blockedByDrain = synchronized(lock) {
+                check(state == SlotState.Reserved) { "SMTP delivery slot is no longer available." }
+                state = SlotState.Claimed
+                if (!drainTimedOut) {
                     handle = attemptHandle
-                    true
                 }
-            }
-            if (!claimed) {
-                throw IllegalStateException("SMTP delivery slot is no longer available.")
+                drainTimedOut
             }
             if (blockedByDrain) {
                 releaseSlot(this)
@@ -347,7 +329,7 @@ internal class SmtpDelivery(
                 deadlineScheduler.schedule(
                     {
                         attemptHandle.abort()
-                        completion.complete(attemptHandle.outcomeOnDeadline())
+                        completion.complete(attemptHandle.currentOutcome())
                     },
                     TOTAL_WAIT_MS,
                     TimeUnit.MILLISECONDS,
@@ -360,26 +342,16 @@ internal class SmtpDelivery(
 
             try {
                 smtpExecutor.execute {
-                    var delivery = EmailDelivery.DeliveryRejected
                     try {
-                        synchronized(lock) {
-                            if (state == SlotState.Starting) {
-                                state = SlotState.Running
-                            }
-                        }
-                        delivery = executeSmtpAttempt(toAddress, code, purpose, expiresAt, attemptHandle)
+                        executeSmtpAttempt(toAddress, code, purpose, expiresAt, attemptHandle)
                     } catch (_: Throwable) {
-                        delivery = if (attemptHandle.hasEnteredSendMessage()) {
-                            EmailDelivery.DeliveryUnknown
-                        } else {
-                            EmailDelivery.DeliveryRejected
-                        }
+                        // Preserve attemptHandle's outcome without leaking failure details.
                     } finally {
-                        deadlineFuture.cancel(false)
                         attemptHandle.closeRemainingSockets()
                         // Release only after the blocking transport call has returned and sockets are closed.
                         releaseSlot(this@Slot)
-                        completion.complete(delivery)
+                        completion.complete(attemptHandle.currentOutcome())
+                        deadlineFuture.cancel(false)
                     }
                 }
             } catch (_: RejectedExecutionException) {
@@ -412,18 +384,14 @@ internal class SmtpDelivery(
 private class SmtpAttemptHandle {
     private val lock = Any()
     private var aborted: Boolean = false
-    private var enteredSendMessage: Boolean = false
+    private var outcome: EmailDelivery = EmailDelivery.DeliveryRejected
     private var plainSocketCreated: Boolean = false
     private var tlsSocket: SSLSocket? = null
     private val rawSockets: MutableList<Socket> = ArrayList(2)
 
     fun isAborted(): Boolean = synchronized(lock) { aborted }
 
-    fun hasEnteredSendMessage(): Boolean = synchronized(lock) { enteredSendMessage }
-
-    fun outcomeOnDeadline(): EmailDelivery = synchronized(lock) {
-        if (enteredSendMessage) EmailDelivery.DeliveryUnknown else EmailDelivery.DeliveryRejected
-    }
+    fun currentOutcome(): EmailDelivery = synchronized(lock) { outcome }
 
     fun registerPlainSocket(socket: Socket) {
         val rejected = synchronized(lock) {
@@ -474,8 +442,16 @@ private class SmtpAttemptHandle {
         if (aborted) {
             false
         } else {
-            enteredSendMessage = true
+            outcome = EmailDelivery.DeliveryUnknown
             true
+        }
+    }
+
+    fun recordSendOutcome(candidate: EmailDelivery) {
+        synchronized(lock) {
+            if (!aborted) {
+                outcome = candidate
+            }
         }
     }
 
@@ -796,14 +772,6 @@ private fun parseSingleAddress(raw: String): InternetAddress? {
         null
     }
 }
-
-private fun isValidHost(host: String): Boolean =
-    host.length in 1..255 &&
-        host.all { it in '!'..'~' } &&
-        host.none { it == '/' || it == '\\' || it == '@' || it == '?' || it == '#' }
-
-private fun isValidAuthField(value: String): Boolean =
-    value.isNotEmpty() && value.none { it == '\u0000' || it == '\r' || it == '\n' }
 
 private fun isValidVerificationCode(code: String): Boolean =
     code.length == 8 && code.all { it in '0'..'9' }

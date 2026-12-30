@@ -8,16 +8,18 @@ import io.github.stream29.kodex.auth.AuthRejected
 import io.github.stream29.kodex.auth.AuthTransaction
 import io.github.stream29.kodex.auth.BusinessCredentialKey
 import io.github.stream29.kodex.auth.RemovalFence
-import io.github.stream29.kodex.auth.TenantMembership
 import io.github.stream29.kodex.auth.TenantStore
 import io.github.stream29.kodex.auth.UserPasswordRecord
 import io.github.stream29.kodex.auth.UserSessionProfile
 import io.github.stream29.kodex.auth.UserStore
 import io.github.stream29.kodex.auth.requireMemberTransition
 import io.github.stream29.kodex.auth.requireOwnershipTransfer
-import io.github.stream29.kodex.eventbus.contract.DynamicEventId
+import io.github.stream29.kodex.eventbus.contract.PendingEvent
 import io.github.stream29.kodex.eventbus.contract.parseDynamicEventIdOrNull
+import io.github.stream29.kodex.eventbus.postgres.PostgresEventLedger
 import io.github.stream29.kodex.eventbus.postgres.cancelScheduleJobsInOrder
+import io.github.stream29.kodex.eventbus.postgres.normalizeToPostgresMicros
+import io.github.stream29.kodex.eventbus.postgres.sourceAgent
 import io.github.stream29.kodex.identity.ResourceOwner
 import io.github.stream29.kodex.identity.TenantId
 import io.github.stream29.kodex.identity.TenantRole
@@ -28,9 +30,11 @@ import io.github.stream29.kodex.rpc.models.TenantInfo
 import io.github.stream29.kodex.rpc.models.TenantMemberInfo
 import io.github.stream29.kodex.rpc.models.normalizeDisplayName
 import io.github.stream29.kodex.scheduler.contract.JobKind
+import io.github.stream29.kodex.scheduler.postgres.hintAfterCommit
 import java.sql.Connection
 import java.sql.SQLException
 import java.sql.Types
+import java.time.OffsetDateTime
 import kotlin.time.Clock
 import org.jetbrains.exposed.v1.core.ResultRow
 import org.jetbrains.exposed.v1.core.SortOrder
@@ -39,12 +43,11 @@ import org.jetbrains.exposed.v1.core.eq
 import org.jetbrains.exposed.v1.core.innerJoin
 import org.jetbrains.exposed.v1.core.isNotNull
 import org.jetbrains.exposed.v1.core.isNull
+import org.jetbrains.exposed.v1.core.vendors.ForUpdateOption
 import org.jetbrains.exposed.v1.jdbc.JdbcTransaction
 import org.jetbrains.exposed.v1.jdbc.deleteWhere
 import org.jetbrains.exposed.v1.jdbc.select
-import org.jetbrains.exposed.v1.jdbc.selectAll
 import org.jetbrains.exposed.v1.jdbc.update
-import org.jetbrains.exposed.v1.jdbc.updateReturning
 import org.postgresql.util.PSQLException
 
 internal class PostgresAuthTransaction(val transaction: JdbcTransaction, override val user: UserContext) : AuthTransaction
@@ -140,9 +143,13 @@ internal fun ResultRow.userContext(): UserContext = UserContext(
     UserId(this[AuthUsers.userId]), TenantId(this[AuthUsers.tenantId]), tenantRole(this[AuthUsers.role]),
 )
 
-internal fun activeUser(id: UserId, lock: Boolean = false): UserContext? = with(AuthUsers) {
+/**
+ * @param lock row-lock option to apply to the query; `null` performs an ordinary read.
+ * @return the matching active user context, or `null` if no active user matches.
+ */
+internal fun activeUser(id: UserId, lock: ForUpdateOption? = null): UserContext? = with(AuthUsers) {
     val query = select(userId, tenantId, role).where { (userId eq id.value) and isActive() }
-    (if (lock) query.forUpdate() else query).singleOrNull()?.userContext()
+    (if (lock != null) query.forUpdate(lock) else query).singleOrNull()?.userContext()
 }
 
 internal fun JdbcTransaction.lockTenant(tenantId: TenantId, forUpdate: Boolean = false) {
@@ -158,7 +165,7 @@ internal fun JdbcTransaction.lockTenant(tenantId: TenantId, forUpdate: Boolean =
 }
 
 internal fun lockCaller(caller: UserContext, managerOnly: Boolean = false, ownerOnly: Boolean = false): UserContext {
-    val current = activeUser(caller.userId, lock = true)
+    val current = activeUser(caller.userId, lock = ForUpdateOption.ForUpdate)
     if (current != caller ||
         (managerOnly && !current.role.canManageTenant) ||
         (ownerOnly && current.role != TenantRole.Owner)
@@ -166,10 +173,10 @@ internal fun lockCaller(caller: UserContext, managerOnly: Boolean = false, owner
     return current
 }
 
-/** Settle TargetDeleted and enqueue wakeups in this transaction; capture Redis/OSS cleanup before cascade. */
+/** Record post-commit member-removal hints and capture Redis/catalog cleanup before cascade. */
 public fun interface MemberDeletionEffects {
-    public fun settle(
-        tx: JdbcTransaction, fence: RemovalFence, agents: Set<AgentId>, pendingTargets: List<String>,
+    public fun prepareCleanup(
+        tx: JdbcTransaction, fence: RemovalFence, agents: Set<AgentId>,
     ): suspend () -> Unit
 }
 
@@ -234,10 +241,30 @@ public class PostgresUserTenantStore(
         onRevoked(caller.userId)
     }
 
-    override suspend fun membership(caller: UserContext): TenantMembership = database.suspendTransaction {
-        if (activeUser(caller.userId) != caller) throw AuthRejected(AuthReason.FORBIDDEN)
-        val tenant = AuthTenants.selectAll().where { AuthTenants.tenantId eq caller.tenantId.value }.single()
-        val members = with(AuthUsers) {
+    /**
+     * @param lock row-lock option for the caller check; `null` performs an ordinary read.
+     */
+    private fun checkedTenantRow(caller: UserContext, lock: ForUpdateOption? = null): ResultRow {
+        if (activeUser(caller.userId, lock = lock) != caller) throw AuthRejected(AuthReason.FORBIDDEN)
+        return AuthTenants.select(AuthTenants.name, AuthTenants.createdAt, AuthTenants.updatedAt)
+            .where { AuthTenants.tenantId eq caller.tenantId.value }
+            .single()
+    }
+
+    override suspend fun tenant(caller: UserContext): TenantInfo = database.suspendTransaction {
+        val tenant = checkedTenantRow(caller)
+        TenantInfo(caller.tenantId, tenant[AuthTenants.name], tenant[AuthTenants.createdAt], tenant[AuthTenants.updatedAt])
+    }
+
+    override suspend fun members(caller: UserContext): List<TenantMemberInfo> = database.suspendTransaction {
+        if (caller.role.canManageTenant) {
+            // G127 holds FOR UPDATE on the caller's users row until commit; wait under READ COMMITTED before reading the roster.
+            exec("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            checkedTenantRow(caller, lock = ForUpdateOption.PostgreSQL.ForKeyShare)
+        } else {
+            checkedTenantRow(caller)
+        }
+        with(AuthUsers) {
             select(userId, username, displayName, role, createdAt)
                 .where { (tenantId eq caller.tenantId.value) and deletingAt.isNull() }
                 .orderBy(username to SortOrder.ASC)
@@ -251,10 +278,6 @@ public class PostgresUserTenantStore(
                     )
                 }
         }
-        TenantMembership(
-            TenantInfo(caller.tenantId, tenant[AuthTenants.name], tenant[AuthTenants.createdAt], tenant[AuthTenants.updatedAt]),
-            members,
-        )
     }
 
     override suspend fun sessionProfile(caller: UserContext): UserSessionProfile? = database.suspendTransaction {
@@ -305,23 +328,30 @@ public class PostgresUserTenantStore(
         }
     }
 
-    private fun lockMembers(caller: UserContext, ownerOnly: Boolean = false): List<ResultRow> = with(AuthUsers) {
-        val rows = select(userId, tenantId, role, deletingAt).where { tenantId eq caller.tenantId.value }
-            .orderBy(userId).forUpdate().toList()
-        val allowed = if (ownerOnly) caller.role == TenantRole.Owner else caller.role.canManageTenant
-        if (!allowed || rows.none { it[deletingAt] == null && it.userContext() == caller }) {
-            throw AuthRejected(AuthReason.FORBIDDEN)
+    private fun lockMembers(caller: UserContext, target: UserId, ownerOnly: Boolean = false): List<ResultRow> =
+        with(AuthUsers) {
+            val rows = select(userId, tenantId, role, deletingAt).where { tenantId eq caller.tenantId.value }
+                .orderBy(userId).forUpdate()
+                .filterTo(ArrayList(2)) { row ->
+                    val id = row[userId]
+                    id == caller.userId.value || id == target.value
+                }
+            val allowed = if (ownerOnly) caller.role == TenantRole.Owner else caller.role.canManageTenant
+            if (!allowed || rows.none { it[deletingAt] == null && it.userContext() == caller }) {
+                throw AuthRejected(AuthReason.FORBIDDEN)
+            }
+            rows
         }
-        rows
-    }
 
     private fun List<ResultRow>.active(): List<UserContext> = filter { it[AuthUsers.deletingAt] == null }.map { it.userContext() }
 
     override suspend fun changeRole(caller: UserContext, target: UserId, role: TenantRole) {
-        database.suspendTransaction {
+        database.suspendTransaction<Unit> {
             lockTenant(caller.tenantId, forUpdate = false)
-            requireMemberTransition(caller, lockMembers(caller).active(), target, role)
-            AuthUsers.update({ AuthUsers.userId eq target.value }) { it[AuthUsers.role] = role.name.lowercase() }
+            val previousRole = requireMemberTransition(caller, lockMembers(caller, target).active(), target, role)
+            if (previousRole != role) {
+                AuthUsers.update({ AuthUsers.userId eq target.value }) { it[AuthUsers.role] = role.name.lowercase() }
+            }
         }
         onRevoked(target)
     }
@@ -329,7 +359,7 @@ public class PostgresUserTenantStore(
     override suspend fun transferOwnership(caller: UserContext, target: UserId) {
         database.suspendTransaction {
             lockTenant(caller.tenantId, forUpdate = true)
-            val active = lockMembers(caller, ownerOnly = true).active()
+            val active = lockMembers(caller, target, ownerOnly = true).active()
             requireOwnershipTransfer(caller, active, target)
             // Demote the outgoing owner before promoting the target so the partial unique index holds throughout.
             check(
@@ -351,15 +381,13 @@ public class PostgresUserTenantStore(
 
     override suspend fun beginRemoval(caller: UserContext, target: UserId): RemovalFence = database.suspendTransaction {
         lockTenant(caller.tenantId, forUpdate = false)
-        val members = lockMembers(caller)
+        val members = lockMembers(caller, target)
         val existing = members.singleOrNull { it[AuthUsers.userId] == target.value }?.get(AuthUsers.deletingAt)
-        val timestamp = existing ?: run {
+        val timestamp = markLockedUserDeleting(target, existing) {
             requireMemberTransition(caller, members.active(), target, null)
-            AuthUsers.updateReturning(listOf(AuthUsers.deletingAt), where = { AuthUsers.userId eq target.value }) {
-                it[deletingAt] = Clock.System.now()
-            }.single()[AuthUsers.deletingAt]!!
+            Clock.System.now().normalizeToPostgresMicros()
         }
-        deleteEmailChallengesForUser(target)
+        hintAfterCommit(MemberRemovalsPending)
         RemovalFence(ResourceOwner.User(target, caller.tenantId), timestamp)
     }.also { onRevoked(target) }
 
@@ -386,8 +414,8 @@ public class PostgresUserTenantStore(
             stmt.setObject(1, roots.map { it.value }.toIntArray())
             stmt.executeQuery().use { rows -> buildList { while (rows.next()) add(rows.getLong(1)) } }
         }
-        val targets = jdbc.removeListeners(owner.tenantId, agents)
-        val cleanup = effects.settle(this, fence, agents, targets)
+        val targets = settleMemberEvents(owner.tenantId, agents)
+        val cleanup = effects.prepareCleanup(this, fence, agents)
         if (targets.isNotEmpty()) {
             jdbc.prepareStatement("SELECT 1 FROM pending_events WHERE event_id = ANY(?) AND payload IS NULL LIMIT 1").use { stmt ->
                 stmt.setObject(1, targets.toTypedArray())
@@ -434,44 +462,77 @@ private fun Connection.ownedAgents(owner: ResourceOwner.User, rootsOnly: Boolean
     }
 }
 
-private fun Connection.removeListeners(tenant: TenantId, agents: Set<AgentId>): List<String> {
+private const val STRIP_LISTENERS_SQL: String =
+    "ARRAY(SELECT x FROM unnest(listeners) x WHERE x <> ALL(?))"
+
+private fun JdbcTransaction.settleMemberEvents(tenant: TenantId, agents: Set<AgentId>): List<String> {
+    val ledger = PostgresEventLedger(this, tenant)
     if (agents.isEmpty()) return emptyList()
+    val jdbc = connection.connection as Connection
     val ids = agents.map { it.value }.toIntArray()
-    val candidates = prepareStatement(
-        """SELECT event_id FROM pending_events WHERE tenant_id = ? AND payload IS NULL AND
-           (listeners && ? OR split_part(event_id, ':', 2) = ANY(?)) ORDER BY event_id FOR UPDATE""",
-    ).use { stmt ->
-        stmt.setString(1, tenant.value)
-        stmt.setObject(2, ids)
-        stmt.setObject(3, ids.map { it.toString() }.toTypedArray())
-        stmt.executeQuery().use { rows -> buildList { while (rows.next()) add(rows.getString(1)) } }
-    }
-    if (candidates.isEmpty()) return emptyList()
-    prepareStatement(
-        """UPDATE pending_events SET listeners = ARRAY(SELECT x FROM unnest(listeners) x WHERE x <> ALL(?)),
-           updated_at = now() WHERE event_id = ANY(?) AND listeners && ?""",
+    val idTexts = ids.map(Int::toString).toTypedArray()
+    val targets = ArrayList<PendingEvent>()
+    val stripIds = ArrayList<String>()
+    jdbc.prepareStatement(
+        """SELECT event_id, deadline, listeners && ?,
+                  CASE WHEN split_part(event_id, ':', 2) = ANY(?)
+                       THEN CASE WHEN listeners && ? THEN $STRIP_LISTENERS_SQL ELSE listeners END
+                       ELSE NULL
+                  END
+           FROM pending_events
+           WHERE tenant_id = ? AND payload IS NULL
+             AND (listeners && ? OR split_part(event_id, ':', 2) = ANY(?))
+           ORDER BY event_id COLLATE "C" FOR UPDATE""",
     ).use { stmt ->
         stmt.setObject(1, ids)
-        stmt.setObject(2, candidates.toTypedArray())
+        stmt.setObject(2, idTexts)
         stmt.setObject(3, ids)
-        stmt.executeUpdate()
-    }
-    return prepareStatement("SELECT event_id FROM pending_events WHERE event_id = ANY(?) AND cardinality(listeners) > 0 ORDER BY event_id").use { stmt ->
-        stmt.setObject(1, candidates.toTypedArray())
+        stmt.setObject(4, ids)
+        stmt.setString(5, tenant.value)
+        stmt.setObject(6, ids)
+        stmt.setObject(7, idTexts)
         stmt.executeQuery().use { rows ->
-            buildList {
-                while (rows.next()) {
-                    val id = rows.getString(1)
-                    val target = when (val event = parseDynamicEventIdOrNull(id)) {
-                        is DynamicEventId.Completed -> event.agent
-                        is DynamicEventId.Resolved -> event.agent
-                        is DynamicEventId.Stopped -> event.agent
-                        is DynamicEventId.Exited -> event.ref.parseAgentAddressOrNull()?.agentId?.let(::AgentId)
-                        null -> null
+            while (rows.next()) {
+                val id = rows.getString(1)
+                val deadline = rows.getObject(2, OffsetDateTime::class.java)
+                val overlaps = rows.getBoolean(3)
+                val source = parseDynamicEventIdOrNull(id)?.sourceAgent()
+                if (source != null && source in agents) {
+                    val sqlArray = checkNotNull(rows.getArray(4)) {
+                        "Locked target event $id is missing listener projection."
                     }
-                    if (target in agents) add(id)
+                    val remaining = try {
+                        val elements = sqlArray.array as? Array<*>
+                            ?: error("Unexpected listener array for event $id.")
+                        elements.map { AgentId(it as Int) }
+                    } finally {
+                        sqlArray.free()
+                    }
+                    if (remaining.isNotEmpty()) {
+                        check(deadline == null) { "Pending target event $id has a deadline." }
+                        targets.add(PendingEvent(id, remaining))
+                        continue
+                    }
                 }
+                if (overlaps) stripIds.add(id)
             }
         }
     }
+    if (stripIds.isNotEmpty()) {
+        jdbc.prepareStatement(
+            """UPDATE pending_events SET listeners = $STRIP_LISTENERS_SQL,
+               updated_at = now()
+               WHERE event_id = ANY(?) AND tenant_id = ? AND payload IS NULL AND listeners && ?""",
+        ).use { stmt ->
+            stmt.setObject(1, ids)
+            stmt.setObject(2, stripIds.toTypedArray())
+            stmt.setString(3, tenant.value)
+            stmt.setObject(4, ids)
+            check(stmt.executeUpdate() == stripIds.size) {
+                "Member event listener strip count mismatch."
+            }
+        }
+    }
+    ledger.emitTargetDeleted(targets, Clock.System.now())
+    return targets.map(PendingEvent::eventId)
 }

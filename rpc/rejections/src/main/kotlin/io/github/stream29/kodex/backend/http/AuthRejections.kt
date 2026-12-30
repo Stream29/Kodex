@@ -13,6 +13,7 @@ public fun AuthRejected.toBusinessRejected(): BusinessRejected = BusinessRejecte
         AuthReason.EMAIL_VERIFICATION_DISABLED -> BusinessErrorCode.EMAIL_VERIFICATION_DISABLED
         AuthReason.RATE_LIMITED -> BusinessErrorCode.RATE_LIMITED
         AuthReason.BUSY -> BusinessErrorCode.BUSY
+        AuthReason.IP_ATTEMPT_UNAVAILABLE -> BusinessErrorCode.UNAVAILABLE
     },
     effect = BusinessEffect.NotApplied,
     message = message,

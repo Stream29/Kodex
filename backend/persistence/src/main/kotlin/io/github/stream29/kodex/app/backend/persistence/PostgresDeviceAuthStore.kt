@@ -18,6 +18,7 @@ import io.github.stream29.kodex.identity.UserContext
 import io.github.stream29.kodex.identity.UserId
 import java.sql.Connection
 import kotlinx.serialization.json.jsonObject
+import org.jetbrains.exposed.v1.core.vendors.ForUpdateOption
 
 private class ClaimExpired : Exception()
 private data class DeviceApproval(val request: DeviceAuthRequest, val userId: UserId, val scope: ResourceScope)
@@ -143,7 +144,7 @@ public class PostgresDeviceAuthStore(
                 }
             }
             val issued = decision?.let { approval ->
-                val user = activeUser(approval.userId, lock = true) ?: return@let null
+                val user = activeUser(approval.userId, lock = ForUpdateOption.ForUpdate) ?: return@let null
                 if (approval.request.target.approvedOwner(user, approval.scope) == null) return@let null
                 claim(PostgresAuthTransaction(this, user), approval.request, approval.scope)
             }

@@ -137,6 +137,9 @@ public enum class EmailDelivery {
  * @property cooldownSeconds Cooldown window in seconds after issuance, or null when rejected.
  * @property expiresAt Challenge expiration timestamp after issuance, or null when rejected.
  * @property status Wire status discriminator: `"Rejected"` when [delivery] is null, or `delivery.name` otherwise.
+ * @property cooldownRemainingMillis Remaining cooldown duration in milliseconds when the issued receipt is
+ * assembled, required in `0..cooldownSeconds * 1000` (compared as [Long]) when issued, or null (omitted on wire)
+ * when rejected.
  */
 @OptIn(ExperimentalSerializationApi::class)
 @Serializable
@@ -146,11 +149,13 @@ public data class EmailCodeResult(
     public val expiresAt: Instant? = null,
     @EncodeDefault(EncodeDefault.Mode.ALWAYS)
     public val status: String = delivery?.name ?: "Rejected",
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    public val cooldownRemainingMillis: Int? = null,
 ) {
     init {
         if (delivery == null) {
-            require(cooldownSeconds == null && expiresAt == null) {
-                "Rejected email code results must not include cooldownSeconds or expiresAt."
+            require(cooldownSeconds == null && expiresAt == null && cooldownRemainingMillis == null) {
+                "Rejected email code results must not include cooldownSeconds, expiresAt, or cooldownRemainingMillis."
             }
             require(status == "Rejected") {
                 "Rejected email code results must have status 'Rejected'."
@@ -158,6 +163,12 @@ public data class EmailCodeResult(
         } else {
             require(cooldownSeconds != null && cooldownSeconds > 0 && expiresAt != null) {
                 "Issued email code results must include positive cooldownSeconds and expiresAt."
+            }
+            require(
+                cooldownRemainingMillis != null &&
+                    cooldownRemainingMillis.toLong() in 0L..(cooldownSeconds.toLong() * 1000L),
+            ) {
+                "Issued email code results must include cooldownRemainingMillis within 0..cooldownSeconds * 1000."
             }
             require(status == delivery.name) {
                 "Issued email code results must have status matching delivery."

@@ -18,7 +18,10 @@ import java.security.SecureRandom
 import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
 import kotlin.time.Instant
+import kotlin.time.TimeMark
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 
 private val emailVerificationLogger = KotlinLogging.logger {}
 private val emailCodeRandom: SecureRandom = SecureRandom()
@@ -83,41 +86,7 @@ public data class EmailChallengeScope(
     public val tenantId: TenantId,
 )
 
-public class PreparedEmailChallenge(
-    targetDigest: ByteArray,
-    generationSalt: ByteArray,
-    codeMac: ByteArray,
-    public val expiresAt: Instant,
-    public val attemptsLeft: Int = EmailVerificationPolicy.MaxAttempts,
-) {
-    private val targetDigestBytes: ByteArray = targetDigest.copyOf()
-    private val generationSaltBytes: ByteArray = generationSalt.copyOf()
-    private val codeMacBytes: ByteArray = codeMac.copyOf()
-
-    init {
-        require(targetDigestBytes.size == EmailVerificationPolicy.TargetDigestBytes) {
-            "targetDigest must be ${EmailVerificationPolicy.TargetDigestBytes} bytes."
-        }
-        require(generationSaltBytes.size == EmailVerificationPolicy.GenerationSaltBytes) {
-            "generationSalt must be ${EmailVerificationPolicy.GenerationSaltBytes} bytes."
-        }
-        require(codeMacBytes.size == EmailVerificationPolicy.CodeMacBytes) {
-            "codeMac must be ${EmailVerificationPolicy.CodeMacBytes} bytes."
-        }
-        require(attemptsLeft in 1..EmailVerificationPolicy.MaxAttempts) {
-            "attemptsLeft must be in 1..${EmailVerificationPolicy.MaxAttempts}."
-        }
-    }
-
-    public val targetDigest: ByteArray get() = targetDigestBytes.copyOf()
-    public val generationSalt: ByteArray get() = generationSaltBytes.copyOf()
-    public val codeMac: ByteArray get() = codeMacBytes.copyOf()
-
-    override fun toString(): String =
-        "PreparedEmailChallenge(expiresAt=$expiresAt, attemptsLeft=$attemptsLeft, secrets=<redacted>)"
-}
-
-public class StoredEmailChallenge(
+public sealed class EmailChallenge protected constructor(
     targetDigest: ByteArray,
     generationSalt: ByteArray,
     codeMac: ByteArray,
@@ -147,9 +116,37 @@ public class StoredEmailChallenge(
     public val generationSalt: ByteArray get() = generationSaltBytes.copyOf()
     public val codeMac: ByteArray get() = codeMacBytes.copyOf()
 
-    override fun toString(): String =
-        "StoredEmailChallenge(expiresAt=$expiresAt, attemptsLeft=$attemptsLeft, secrets=<redacted>)"
+    final override fun toString(): String =
+        "${javaClass.simpleName}(expiresAt=$expiresAt, attemptsLeft=$attemptsLeft, secrets=<redacted>)"
 }
+
+public class PreparedEmailChallenge(
+    targetDigest: ByteArray,
+    generationSalt: ByteArray,
+    codeMac: ByteArray,
+    expiresAt: Instant,
+    attemptsLeft: Int = EmailVerificationPolicy.MaxAttempts,
+) : EmailChallenge(
+    targetDigest = targetDigest,
+    generationSalt = generationSalt,
+    codeMac = codeMac,
+    expiresAt = expiresAt,
+    attemptsLeft = attemptsLeft,
+)
+
+public class StoredEmailChallenge(
+    targetDigest: ByteArray,
+    generationSalt: ByteArray,
+    codeMac: ByteArray,
+    expiresAt: Instant,
+    attemptsLeft: Int,
+) : EmailChallenge(
+    targetDigest = targetDigest,
+    generationSalt = generationSalt,
+    codeMac = codeMac,
+    expiresAt = expiresAt,
+    attemptsLeft = attemptsLeft,
+)
 
 public enum class EmailChallengeMatch {
     Matched,
@@ -158,15 +155,15 @@ public enum class EmailChallengeMatch {
 }
 
 public sealed interface EmailChallengeIssueOutcome {
-    /** Committed in PostgreSQL with connection released. Caller performs at most one SMTP attempt. */
+    /**
+     * Committed in PostgreSQL with connection released. Caller performs at most one SMTP attempt.
+     *
+     * @property issueMark Monotonic mark taken immediately after the post-lock PostgreSQL clock read.
+     */
     public data class Issued(
         public val expiresAt: Instant,
-        public val cooldownSeconds: Int = EmailVerificationPolicy.CooldownSeconds,
-    ) : EmailChallengeIssueOutcome {
-        init {
-            require(cooldownSeconds > 0) { "cooldownSeconds must be positive: $cooldownSeconds" }
-        }
-    }
+        public val issueMark: TimeMark,
+    ) : EmailChallengeIssueOutcome
 
     /** Subject missing, expired, inactive, fenced, disabled, or password snapshot changed; nothing mutated. */
     public data object SubjectRejected : EmailChallengeIssueOutcome
@@ -291,7 +288,6 @@ internal fun prepareEmailChallenge(
         generationSalt = salt,
         codeMac = codeMac,
         expiresAt = expiresAt,
-        attemptsLeft = EmailVerificationPolicy.MaxAttempts,
     )
 }
 
@@ -368,6 +364,18 @@ private fun lengthPrefixed(vararg parts: ByteArray): ByteArray {
     return buffer.array()
 }
 
+internal suspend fun IpAttemptLimiter.requireEmailAttempt(ip: String) {
+    val allowed = try {
+        tryAcquire(ip)
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (_: Exception) {
+        currentCoroutineContext().ensureActive()
+        throw AuthRejected(AuthReason.IP_ATTEMPT_UNAVAILABLE)
+    }
+    if (!allowed) throw AuthRejected(AuthReason.RATE_LIMITED)
+}
+
 public class EmailVerificationService(
     private val mode: EmailVerificationMode,
     private val accountStore: EmailAccountStore,
@@ -394,9 +402,10 @@ public class EmailVerificationService(
      * Callers should run this on the blocking IO dispatcher because password lookup uses [UserStore.read].
      *
      * @throws AuthRejected with [AuthReason.EMAIL_VERIFICATION_DISABLED] when disabled,
-     * [AuthReason.RATE_LIMITED] on IP/password/PG send limits, [AuthReason.INVALID_INPUT] on invalid email,
-     * [AuthReason.UNAUTHENTICATED] when the caller snapshot is missing/mismatched, or [AuthReason.BUSY]
-     * when hash permits or SMTP delivery slots are full.
+     * [AuthReason.IP_ATTEMPT_UNAVAILABLE] when the send or password IP limiter fails without confirming
+     * admission, [AuthReason.RATE_LIMITED] on IP/password/PG send limits, [AuthReason.INVALID_INPUT] on
+     * invalid email, [AuthReason.UNAUTHENTICATED] when the caller snapshot is missing/mismatched, or
+     * [AuthReason.BUSY] when hash permits or SMTP delivery slots are full.
      */
     public suspend fun sendAccountEmailCode(
         caller: UserContext,
@@ -418,8 +427,9 @@ public class EmailVerificationService(
      * Callers should run this on the blocking IO dispatcher because password lookup uses [UserStore.read].
      *
      * @throws AuthRejected with [AuthReason.EMAIL_VERIFICATION_DISABLED] when disabled,
-     * [AuthReason.RATE_LIMITED] on IP/password limits, [AuthReason.INVALID_INPUT] on invalid email or code
-     * format, [AuthReason.UNAUTHENTICATED] when the caller snapshot is missing/mismatched, or
+     * [AuthReason.IP_ATTEMPT_UNAVAILABLE] when the verify or password IP limiter fails without confirming
+     * admission, [AuthReason.RATE_LIMITED] on IP/password limits, [AuthReason.INVALID_INPUT] on invalid
+     * email or code format, [AuthReason.UNAUTHENTICATED] when the caller snapshot is missing/mismatched, or
      * [AuthReason.BUSY] when hash permits are full.
      */
     public suspend fun confirmAccountEmail(
@@ -442,11 +452,11 @@ public class EmailVerificationService(
         mode as? EmailVerificationMode.Enabled ?: throw AuthRejected(AuthReason.EMAIL_VERIFICATION_DISABLED)
 
     internal suspend fun acquireSendAttempt(ip: String) {
-        if (!sendIpLimiter.tryAcquire(ip)) throw AuthRejected(AuthReason.RATE_LIMITED)
+        sendIpLimiter.requireEmailAttempt(ip)
     }
 
     internal suspend fun acquireVerifyAttempt(ip: String) {
-        if (!verifyIpLimiter.tryAcquire(ip)) throw AuthRejected(AuthReason.RATE_LIMITED)
+        verifyIpLimiter.requireEmailAttempt(ip)
     }
 
     internal suspend fun issueCode(
@@ -480,10 +490,16 @@ public class EmailVerificationService(
                         }
                         EmailDelivery.DeliveryUnknown
                     }
+                    val cooldownSeconds = EmailVerificationPolicy.CooldownSeconds
+                    val cooldownMillis = cooldownSeconds * 1000L
+                    val cooldownRemainingMillis = (cooldownMillis - outcome.issueMark.elapsedNow().inWholeMilliseconds)
+                        .coerceIn(0L, cooldownMillis)
+                        .toInt()
                     EmailCodeResult(
                         delivery = delivery,
-                        cooldownSeconds = outcome.cooldownSeconds,
+                        cooldownSeconds = cooldownSeconds,
                         expiresAt = outcome.expiresAt,
+                        cooldownRemainingMillis = cooldownRemainingMillis,
                     )
                 }
             }

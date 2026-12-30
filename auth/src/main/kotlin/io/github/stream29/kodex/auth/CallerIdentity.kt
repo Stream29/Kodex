@@ -3,6 +3,7 @@ package io.github.stream29.kodex.auth
 import io.github.stream29.kodex.backend.http.DeviceTokenRecord
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.identity.ResourceOwner
+import io.github.stream29.kodex.identity.TenantRole
 import io.github.stream29.kodex.identity.UserContext
 import io.github.stream29.kodex.rpc.models.AgentCliHostKey
 import kotlin.time.Instant
@@ -57,8 +58,10 @@ public class BusinessCredential(
     public val key: BusinessCredentialKey,
     public val parentDeviceId: String?,
     public val expiresAt: Instant?,
-    public val verify: suspend () -> Boolean,
-)
+    private val recheck: suspend (Boolean) -> Boolean,
+) {
+    public suspend fun verify(afterOwnershipTransfer: Boolean = false): Boolean = recheck(afterOwnershipTransfer)
+}
 
 public suspend fun resolvePrincipal(
     bearer: String?, authorizationPresent: Boolean, readCookie: () -> String?,
@@ -121,6 +124,13 @@ public suspend fun classifyCaller(
     val sessionId = principal.sessionId
     val cli = principal.agentCliCredential
     val tokenId = principal.tokenId
+    fun matches(current: UserContext?, afterOwnershipTransfer: Boolean): Boolean =
+        current == user || (
+            current != null &&
+                afterOwnershipTransfer &&
+                user.role == TenantRole.Owner &&
+                current == user.copy(role = TenantRole.Admin)
+            )
     return when {
         sessionId != null -> {
             requireCookieOrigin()
@@ -128,7 +138,7 @@ public suspend fun classifyCaller(
                 user,
                 BusinessCredential(
                     BusinessCredentialKey.Browser(sha256Hex(sessionId)), tokenId, principal.expiresAt,
-                ) { browserUser(sessionId) == user },
+                ) { afterOwnershipTransfer -> matches(browserUser(sessionId), afterOwnershipTransfer) },
             )
         }
         cli != null -> {
@@ -138,15 +148,15 @@ public suspend fun classifyCaller(
             CallerIdentity.AgentCli(
                 user,
                 cli.hostKey,
-                BusinessCredential(BusinessCredentialKey.AgentCli(cli.credentialId), null, cli.expiresAt) {
+                BusinessCredential(BusinessCredentialKey.AgentCli(cli.credentialId), null, cli.expiresAt) { _ ->
                     agentCli.isAuthorized(cli, isLiveHost)
                 },
             )
         }
         principal.device?.isFrontend == true && tokenId != null -> CallerIdentity.OperatorBearer(
             user,
-            BusinessCredential(BusinessCredentialKey.Device(tokenId), tokenId, principal.expiresAt) {
-                tokenUser(tokenId) == user
+            BusinessCredential(BusinessCredentialKey.Device(tokenId), tokenId, principal.expiresAt) { afterOwnershipTransfer ->
+                matches(tokenUser(tokenId), afterOwnershipTransfer)
             },
         )
         // A durable AgentCli row alone cannot establish a live execution host.

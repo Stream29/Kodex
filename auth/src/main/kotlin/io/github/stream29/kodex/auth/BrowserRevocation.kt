@@ -25,7 +25,7 @@ public enum class AuthRevocationScope {
 
 /** Slow SSE readers and Redis reconnects must never stall the daemon recheck deadline. */
 public suspend fun monitorAuthRevocations(
-    listen: suspend ((AuthRevocationScope) -> Unit) -> Unit,
+    listen: suspend (onRevocation: (AuthRevocationScope) -> Unit, wakeSockets: () -> Unit) -> Unit,
     authReverifyIntervalMs: Long,
     reverifyConnections: suspend () -> Unit,
     reverifySubscriptions: suspend (AuthRevocationScope) -> Unit,
@@ -48,19 +48,23 @@ public suspend fun monitorAuthRevocations(
             verify = reverifySubscriptions,
         )
     }
-    listen { scope ->
-        if (scope == AuthRevocationScope.All) {
-            sockets.trySend(Unit)
-        }
-        pendingSubscriptions.updateAndGet { current ->
-            if (current == AuthRevocationScope.All || scope == AuthRevocationScope.All) {
-                AuthRevocationScope.All
-            } else {
-                AuthRevocationScope.AgentCli
+    val wakeSockets: () -> Unit = { sockets.trySend(Unit) }
+    listen(
+        { scope ->
+            if (scope == AuthRevocationScope.All) {
+                wakeSockets()
             }
-        }
-        subscriptions.trySend(Unit)
-    }
+            pendingSubscriptions.updateAndGet { current ->
+                if (current == AuthRevocationScope.All || scope == AuthRevocationScope.All) {
+                    AuthRevocationScope.All
+                } else {
+                    AuthRevocationScope.AgentCli
+                }
+            }
+            subscriptions.trySend(Unit)
+        },
+        wakeSockets,
+    )
 }
 
 private suspend fun Channel<Unit>.recheckEvery(interval: Duration, verify: suspend () -> Unit) {

@@ -6,12 +6,11 @@ import io.github.stream29.kodex.auth.AuthReason
 import io.github.stream29.kodex.auth.AuthRejected
 import io.github.stream29.kodex.auth.AuthTransaction
 import io.github.stream29.kodex.auth.EmailChallengeIssueOutcome
-import io.github.stream29.kodex.auth.EmailChallengeMatch
 import io.github.stream29.kodex.auth.EmailChallengeScope
 import io.github.stream29.kodex.auth.EmailPurpose
 import io.github.stream29.kodex.auth.PreparedEmailChallenge
-import io.github.stream29.kodex.auth.StoredEmailChallenge
 import io.github.stream29.kodex.auth.EmailVerificationService
+import io.github.stream29.kodex.auth.InvitationEmailCheck
 import io.github.stream29.kodex.auth.TenantInvitationService
 import io.github.stream29.kodex.auth.TenantInvitationStore
 import io.github.stream29.kodex.identity.TenantId
@@ -40,6 +39,9 @@ import org.jetbrains.exposed.v1.core.eq
 import org.jetbrains.exposed.v1.core.greater
 import org.jetbrains.exposed.v1.core.innerJoin
 import org.jetbrains.exposed.v1.core.isNull
+import org.jetbrains.exposed.v1.core.neq
+import org.jetbrains.exposed.v1.core.notExists
+import org.jetbrains.exposed.v1.core.or
 import org.jetbrains.exposed.v1.jdbc.JdbcTransaction
 import org.jetbrains.exposed.v1.jdbc.deleteWhere
 import org.jetbrains.exposed.v1.jdbc.insert
@@ -155,34 +157,51 @@ public class PostgresTenantInvitationStore(private val database: PostgresDatabas
         }
     }
 
-    private fun JdbcTransaction.pendingRecord(hash: String, lock: Boolean): TenantInvitationInfo? = with(AuthInvitations) {
+    private class LockedInvitation(
+        val inviteId: String,
+        val tenantId: TenantId,
+        val role: TenantRole,
+        val expiresAt: Instant,
+    )
+
+    /**
+     * @return the locked pending invitation projection, or `null` if no row matches or post-lock revalidation fails.
+     */
+    private fun JdbcTransaction.pendingRecord(hash: String): LockedInvitation? = with(AuthInvitations) {
         val now = CustomFunction<Instant>("statement_timestamp", expiresAt.columnType)
-        val query = select(fields).where {
+        val row = select(inviteId, tenantId, role, expiresAt).where {
             (tokenHash eq hash) and acceptedAt.isNull() and (expiresAt greater now)
+        }.forUpdate().singleOrNull() ?: return null
+        val stillValid = (connection.connection as Connection).prepareStatement(
+            "SELECT 1 FROM tenant_invitations WHERE invite_id = ? AND accepted_at IS NULL AND expires_at > clock_timestamp()",
+        ).use { stmt ->
+            stmt.setString(1, row[inviteId])
+            stmt.executeQuery().use { it.next() }
         }
-        val row = (if (lock) query.forUpdate() else query).singleOrNull() ?: return null
-        if (lock) {
-            val stillValid = (connection.connection as Connection).prepareStatement(
-                "SELECT 1 FROM tenant_invitations WHERE invite_id = ? AND accepted_at IS NULL AND expires_at > clock_timestamp()",
-            ).use { stmt ->
-                stmt.setString(1, row[inviteId])
-                stmt.executeQuery().use { it.next() }
-            }
-            if (!stillValid) return null
-        }
-        invitation(row)
+        if (!stillValid) return null
+        LockedInvitation(row[inviteId], TenantId(row[tenantId]), tenantRole(row[role]), row[expiresAt])
     }
 
-    override suspend fun pending(hash: String): TenantInvitationPreview? = database.suspendTransaction {
+    override suspend fun pending(hash: String, forPreview: Boolean): TenantInvitationPreview? = database.suspendTransaction {
         if (!isInvitationsEnabled(lock = false)) return@suspendTransaction null
         val now = CustomFunction<Instant>("statement_timestamp", AuthInvitations.expiresAt.columnType)
         AuthInvitations.innerJoin(AuthTenants, { AuthInvitations.tenantId }, { AuthTenants.tenantId })
             .select(AuthTenants.name, AuthInvitations.role, AuthInvitations.expiresAt)
             .where {
-                (AuthInvitations.tokenHash eq hash) and
+                val base = (AuthInvitations.tokenHash eq hash) and
                     AuthInvitations.acceptedAt.isNull() and
                     (AuthInvitations.expiresAt greater now) and
                     AuthTenants.deletingAt.isNull()
+                if (!forPreview) {
+                    base
+                } else {
+                    val activeOwner = AuthUsers.select(AuthUsers.userId).where {
+                        (AuthUsers.tenantId eq AuthInvitations.tenantId) and
+                            (AuthUsers.role eq "owner") and
+                            AuthUsers.isActive()
+                    }
+                    base and ((AuthInvitations.role neq "owner") or notExists(activeOwner))
+                }
             }
             .singleOrNull()
             ?.let {
@@ -197,38 +216,73 @@ public class PostgresTenantInvitationStore(private val database: PostgresDatabas
     override suspend fun <T : Any> accept(
         hash: String,
         username: LoginIdentity.Username,
+        emailCheck: InvitationEmailCheck?,
         displayName: String,
         passwordHash: String,
         issue: AuthTransaction.() -> T,
-    ): AcceptedTenantInvitation<T> = database.suspendTransaction {
-        val (targetTenantId, targetRole) = peekInvitation(hash)
-            ?: throw AuthRejected(AuthReason.INVALID_INVITATION)
-        // Lock policy then tenants before locking the invitation so owner invitations serialize with transfers, deletes, and policy toggles.
-        if (!isInvitationsEnabled(lock = true)) throw AuthRejected(AuthReason.INVALID_INVITATION)
-        lockTenant(targetTenantId, forUpdate = targetRole == TenantRole.Owner)
-        val invitation = pendingRecord(hash, lock = true)
-            ?: throw AuthRejected(AuthReason.INVALID_INVITATION)
-        if (invitation.tenantId != targetTenantId || invitation.role != targetRole) {
-            throw AuthRejected(AuthReason.INVALID_INVITATION)
+    ): AcceptedTenantInvitation<T>? {
+        fun reject(reason: AuthReason): AcceptedTenantInvitation<T>? =
+            if (emailCheck == null) throw AuthRejected(reason) else null
+
+        return try {
+            database.suspendTransaction {
+                val (targetTenantId, targetRole) = peekInvitation(hash)
+                    ?: return@suspendTransaction reject(AuthReason.INVALID_INVITATION)
+                // Lock policy then tenants before locking the invitation so owner invitations serialize with transfers, deletes, and policy toggles.
+                if (!isInvitationsEnabled(lock = true)) {
+                    return@suspendTransaction reject(AuthReason.INVALID_INVITATION)
+                }
+                if (!lockActiveTenant(targetTenantId, forUpdate = targetRole == TenantRole.Owner)) {
+                    return@suspendTransaction reject(AuthReason.FORBIDDEN)
+                }
+                val invitation = pendingRecord(hash)
+                    ?: return@suspendTransaction reject(AuthReason.INVALID_INVITATION)
+                if (invitation.tenantId != targetTenantId || invitation.role != targetRole) {
+                    return@suspendTransaction reject(AuthReason.INVALID_INVITATION)
+                }
+                if (invitation.role == TenantRole.Owner && hasActiveOwner(invitation.tenantId)) {
+                    return@suspendTransaction reject(AuthReason.INVALID_INVITATION)
+                }
+                val challengeExpiresAt = if (emailCheck == null) {
+                    null
+                } else {
+                    val scope = EmailChallengeScope(EmailPurpose.Invite, invitation.inviteId, invitation.tenantId)
+                    // On WrongCode or TargetMismatch, consumeEmailCode returns null after any decrement so this commit persists it.
+                    consumeEmailCode(scope, emailCheck::verify) ?: return@suspendTransaction null
+                }
+                val userId = insertUser(
+                    tenantId = invitation.tenantId,
+                    username = username,
+                    email = emailCheck?.email,
+                    displayName = displayName,
+                    passwordHash = passwordHash,
+                    role = invitation.role,
+                )
+                if (emailCheck != null) {
+                    val verified = (connection.connection as Connection).prepareStatement(
+                        "UPDATE users SET email_verified_at = clock_timestamp() WHERE user_id = ? AND email = ?",
+                    ).use { stmt ->
+                        stmt.setString(1, userId.value)
+                        stmt.setString(2, emailCheck.email.value)
+                        stmt.executeUpdate()
+                    }
+                    if (verified != 1) throw InvitationAcceptRejected()
+                }
+                // Recheck invitation expiry (and challenge expiry when emailCheck != null) with PG real-time clock after potentially blocking unique-key writes.
+                if (!consumeInvitation(invitation.inviteId, userId, challengeExpiresAt)) {
+                    throw InvitationAcceptRejected()
+                }
+                val user = UserContext(userId, invitation.tenantId, invitation.role)
+                val issued = checkNotNull(issue(PostgresAuthTransaction(this, user))) {
+                    "Invitation acceptance issuer returned null."
+                }
+                AcceptedTenantInvitation(user, issued)
+            }
+        } catch (_: InvitationAcceptRejected) {
+            reject(AuthReason.INVALID_INVITATION)
+        } catch (failure: AuthRejected) {
+            if (emailCheck != null && failure.reason == AuthReason.LOGIN_IDENTITY_UNAVAILABLE) null else throw failure
         }
-        if (invitation.role == TenantRole.Owner && hasActiveOwner(invitation.tenantId)) {
-            throw AuthRejected(AuthReason.INVALID_INVITATION)
-        }
-        val userId = insertUser(
-            tenantId = invitation.tenantId,
-            username = username,
-            email = null,
-            displayName = displayName,
-            passwordHash = passwordHash,
-            role = invitation.role,
-        )
-        // A concurrent lock wait may have crossed expiry. Roll back the inserted user too.
-        if (!consumeInvitation(invitation.inviteId, userId)) throw AuthRejected(AuthReason.INVALID_INVITATION)
-        val user = UserContext(userId, invitation.tenantId, invitation.role)
-        val issued = checkNotNull(issue(PostgresAuthTransaction(this, user))) {
-            "Invitation acceptance issuer returned null."
-        }
-        AcceptedTenantInvitation(user, issued)
     }
 
     override suspend fun issueEmailChallenge(
@@ -244,82 +298,24 @@ public class PostgresTenantInvitationStore(private val database: PostgresDatabas
             if (!lockActiveTenant(targetTenantId, forUpdate = false)) {
                 return@suspendTransaction EmailChallengeIssueOutcome.SubjectRejected
             }
-            val invitation = pendingRecord(tokenHash, lock = true)
+            val invitation = pendingRecord(tokenHash)
                 ?: return@suspendTransaction EmailChallengeIssueOutcome.SubjectRejected
             if (invitation.tenantId != targetTenantId || invitation.role != targetRole) {
                 return@suspendTransaction EmailChallengeIssueOutcome.SubjectRejected
             }
-            val scope = EmailChallengeScope(EmailPurpose.Invite, invitation.inviteId, invitation.tenantId)
-            when (val outcome = issueEmailCode(scope, emailDigest, invitation.expiresAt, prepare)) {
-                is EmailChallengeIssueOutcome.Issued -> outcome
-                EmailChallengeIssueOutcome.RateLimited -> throw EmailRateLimited()
-                EmailChallengeIssueOutcome.SubjectRejected -> throw InvitationIssueSubjectRejected()
+            if (invitation.role == TenantRole.Owner && hasActiveOwner(invitation.tenantId)) {
+                return@suspendTransaction EmailChallengeIssueOutcome.SubjectRejected
             }
+            val scope = EmailChallengeScope(EmailPurpose.Invite, invitation.inviteId, invitation.tenantId)
+            issueEmailCode(scope, emailDigest, invitation.expiresAt, prepare)
         }
     } catch (_: EmailRateLimited) {
         EmailChallengeIssueOutcome.RateLimited
     } catch (_: InvitationIssueSubjectRejected) {
         EmailChallengeIssueOutcome.SubjectRejected
     }
-
-    override suspend fun <T : Any> acceptWithEmail(
-        hash: String,
-        username: LoginIdentity.Username,
-        email: LoginIdentity.Email,
-        displayName: String,
-        passwordHash: String,
-        verify: (EmailChallengeScope, StoredEmailChallenge) -> EmailChallengeMatch,
-        issue: AuthTransaction.() -> T,
-    ): AcceptedTenantInvitation<T>? = try {
-        database.suspendTransaction {
-            val (targetTenantId, targetRole) = peekInvitation(hash) ?: return@suspendTransaction null
-            // Lock policy then tenants before locking the invitation so owner invitations serialize with transfers, deletes, and policy toggles.
-            if (!isInvitationsEnabled(lock = true)) return@suspendTransaction null
-            if (!lockActiveTenant(targetTenantId, forUpdate = targetRole == TenantRole.Owner)) {
-                return@suspendTransaction null
-            }
-            val invitation = pendingRecord(hash, lock = true) ?: return@suspendTransaction null
-            if (invitation.tenantId != targetTenantId || invitation.role != targetRole) {
-                return@suspendTransaction null
-            }
-            if (invitation.role == TenantRole.Owner && hasActiveOwner(invitation.tenantId)) {
-                return@suspendTransaction null
-            }
-            val scope = EmailChallengeScope(EmailPurpose.Invite, invitation.inviteId, invitation.tenantId)
-            // On WrongCode or TargetMismatch, consumeEmailCode returns null after any decrement so this commit persists it.
-            val challengeExpiresAt = consumeEmailCode(scope, verify) ?: return@suspendTransaction null
-            val userId = insertUser(
-                tenantId = invitation.tenantId,
-                username = username,
-                email = email,
-                displayName = displayName,
-                passwordHash = passwordHash,
-                role = invitation.role,
-            )
-            val verified = (connection.connection as Connection).prepareStatement(
-                "UPDATE users SET email_verified_at = clock_timestamp() WHERE user_id = ? AND email = ?",
-            ).use { stmt ->
-                stmt.setString(1, userId.value)
-                stmt.setString(2, email.value)
-                stmt.executeUpdate()
-            }
-            if (verified != 1) throw InvitationAcceptRejected()
-            // Recheck both invitation and challenge expiry with PG real-time clock after potentially blocking unique-key writes.
-            if (!consumeInvitation(invitation.inviteId, userId, challengeExpiresAt)) throw InvitationAcceptRejected()
-            val user = UserContext(userId, invitation.tenantId, invitation.role)
-            val issued = checkNotNull(issue(PostgresAuthTransaction(this, user))) {
-                "Invitation acceptance issuer returned null."
-            }
-            AcceptedTenantInvitation(user, issued)
-        }
-    } catch (_: InvitationAcceptRejected) {
-        null
-    } catch (failure: AuthRejected) {
-        if (failure.reason == AuthReason.LOGIN_IDENTITY_UNAVAILABLE) null else throw failure
-    }
 }
 
 private class InvitationAcceptRejected : RuntimeException()
-private class InvitationIssueSubjectRejected : RuntimeException()
 
 private fun Instant.toOffsetDateTime(): OffsetDateTime = toJavaInstant().atOffset(ZoneOffset.UTC)

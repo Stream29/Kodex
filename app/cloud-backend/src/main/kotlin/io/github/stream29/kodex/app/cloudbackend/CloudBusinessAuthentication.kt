@@ -136,7 +136,7 @@ internal class CloudBusinessIdentity(
     val host: AgentCliHostKey? = null,
 ) {
     suspend fun recheckProcessCredential() {
-        if (caller == BusinessCaller.AgentCli && credential?.verify?.invoke() != true) {
+        if (caller == BusinessCaller.AgentCli && credential?.verify() != true) {
             rejectBusiness(BusinessErrorCode.UNAUTHENTICATED)
         }
     }

@@ -113,6 +113,19 @@ public data class UpdateMemberRoleRequest(public val userId: UserId, public val 
 @Serializable
 public data class RemoveMemberRequest(public val userId: UserId)
 
+/**
+ * Receipt returned by member removal (G128).
+ *
+ * - [Marked]: proves a deletion fence was written or observed; final deletion is not confirmed,
+ *   and this does not guarantee the fence still exists or that every cancel signal succeeded.
+ * - [Removed]: preserves final-deletion success semantics; does not guarantee best-effort external cleanup.
+ */
+@Serializable
+public enum class MemberRemovalResult {
+    Marked,
+    Removed,
+}
+
 @Serializable
 public data class UpdateProfileRequest(public val displayName: String)
 

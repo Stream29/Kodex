@@ -187,6 +187,7 @@ public class AuthService(
      *
      * @return the verified account snapshot, or null when [password] does not match.
      * @throws AuthRejected with [AuthReason.BUSY] when hash permits are exhausted,
+     * [AuthReason.IP_ATTEMPT_UNAVAILABLE] when the password IP limiter fails without confirming admission,
      * [AuthReason.RATE_LIMITED] when the password IP limiter rejects, or
      * [AuthReason.UNAUTHENTICATED] when [caller] is missing or no longer matches.
      */
@@ -199,7 +200,7 @@ public class AuthService(
             throw AuthRejected(AuthReason.BUSY, "Authentication service is busy. Try again shortly.")
         }
         try {
-            if (!limiter.tryAcquire(ip)) throw AuthRejected(AuthReason.RATE_LIMITED)
+            limiter.requireEmailAttempt(ip)
             val account = store.read(caller.userId)?.takeIf { it.user == caller }
                 ?: throw AuthRejected(AuthReason.UNAUTHENTICATED)
             val matches = withContext(Dispatchers.Default) {
