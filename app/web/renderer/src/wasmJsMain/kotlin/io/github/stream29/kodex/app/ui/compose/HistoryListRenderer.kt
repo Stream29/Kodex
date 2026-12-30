@@ -651,7 +651,6 @@ private class ComposeHistoryListRenderer(
         }
         val messageIndex = message?.index
         CompositionLocalProvider(
-            LocalEnvironmentHistoryGeneration provides generation,
             LocalAssistantMarkdownRaw provides (messageIndex != null && state.markdownModes.storedIsRaw(generation, messageIndex)),
         ) {
             HistoryItemContent(item, rememberComposeHistoryItemRenderer(callback))
@@ -840,7 +839,7 @@ private fun PinnedHistoryFailureBanner(
     }
 }
 
-private data class CommittedRowKey(val generation: Long, val rowKey: Any)
+internal data class CommittedRowKey(val generation: Long, val rowKey: Any)
 
 private class HistoryViewportFocus {
     var row: CommittedRowKey? = null
@@ -944,11 +943,12 @@ private class ComposeHistoryListScope(
             val older = if (pos + 1 < window.size) window.peek(pos + 1) else null
             val olderIsAssistant = (older as? MessageHistoryItemViewModel)?.message is HistoryMessageEvent.Assistant
             val depth = window.nestingDepthAt(pos)
+            val key = CommittedRowKey(window.generation, window.keyAt(pos))
             CompositionLocalProvider(
+                LocalEnvironmentHistoryRow provides key,
                 LocalSuppressAssistantHeading provides olderIsAssistant,
                 LocalHistoryNestingDepth provides depth,
             ) {
-                val key = CommittedRowKey(window.generation, window.keyAt(pos))
                 Box(Modifier.onGloballyPositioned { onRowPositioned() }.onFocusChanged {
                     if (it.hasFocus) focus.row = key
                     else if (focus.row == key) focus.row = null

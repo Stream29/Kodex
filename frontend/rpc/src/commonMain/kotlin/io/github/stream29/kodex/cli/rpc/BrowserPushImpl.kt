@@ -102,7 +102,8 @@ public actual fun browserPush(
                     BrowserPushState("Checking browser subscription…", phase = BrowserPushPhase.Busy)
                 } else {
                     BrowserPushState(
-                        "${previous.message} Checking again…", enabled = previous.enabled, phase = BrowserPushPhase.Busy,
+                        listOfNotNull(previous.message, "Checking again…").joinToString(" "),
+                        enabled = previous.enabled, phase = BrowserPushPhase.Busy,
                     )
                 }
                 if (reconcile(null) && settingsAdmitted() && visibleDemand()) recoverRead()
@@ -318,9 +319,10 @@ private fun unknownStatus(change: FailedChange?, read: WebPushRequestException?)
 /**
  * @param check Null if push is not configured or local inspection failed.
  * @param change Null unless reconciling an unconfirmed change.
+ * @return Supporting text, or null when the switch alone conveys the current status.
  */
-private fun WebPushStatus.message(check: BrowserPushCheck?, matched: Boolean, change: FailedChange?): String {
-    if (matched && change?.enabling != false) return "New questions in root sessions only. Message text stays private."
+private fun WebPushStatus.message(check: BrowserPushCheck?, matched: Boolean, change: FailedChange?): String? {
+    if (matched && change?.enabling != false) return null
     val stopping = change?.enabling == false
     val condition = when {
         publicKey == null -> "Push is not configured on this server."
@@ -346,7 +348,7 @@ private fun WebPushStatus.message(check: BrowserPushCheck?, matched: Boolean, ch
         requestAdvice != null -> requestAdvice
         enabled -> "Turn on again to reconnect."
         change != null -> "Try turning notifications on again."
-        else -> "Get a private reminder when a root session needs an answer."
+        else -> return null
     }
     return listOfNotNull(change?.description(), if (stopping) "Still registered." else null, condition, advice)
         .joinToString(" ")

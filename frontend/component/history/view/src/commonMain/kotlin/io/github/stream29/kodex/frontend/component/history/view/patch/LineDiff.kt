@@ -2,33 +2,51 @@ package io.github.stream29.kodex.frontend.component.history.view.patch
 
 private const val MaximumDynamicDiffCells: Long = 1_000_000
 
-internal fun diffPatchLines(
+internal fun MutableList<PatchPresentationLine>.appendPatchLineDiff(
     oldLines: List<String>,
     newLines: List<String>,
-): List<PatchPresentationLine> = buildList {
-    appendLineDiff(
-        oldLines = oldLines,
-        oldStart = 0,
-        oldEnd = oldLines.size,
-        newLines = newLines,
-        newStart = 0,
-        newEnd = newLines.size,
-    )
+) {
+    val pending = ArrayDeque<DiffStep>()
+    pending.addLast(DiffStep.Gap(DiffRange(0, oldLines.size, 0, newLines.size)))
+    while (pending.isNotEmpty()) {
+        when (val step = pending.removeLast()) {
+            is DiffStep.Context -> {
+                for (index in step.start until step.end) addContext(oldLines[index])
+            }
+            is DiffStep.Gap -> appendLineDiff(oldLines, newLines, step, pending)
+        }
+    }
+}
+
+private class DiffRange(
+    val oldStart: Int,
+    val oldEnd: Int,
+    val newStart: Int,
+    val newEnd: Int,
+) {
+    val oldSize: Int get() = oldEnd - oldStart
+    val newSize: Int get() = newEnd - newStart
+    val weight: Long get() = oldSize.toLong() + newSize
+}
+
+private sealed interface DiffStep {
+    /** @property inherited Parent counts for the heavy gap, or `null` to count after trimming. */
+    class Gap(val range: DiffRange, val inherited: SharedLines? = null) : DiffStep
+    class Context(val start: Int, val end: Int) : DiffStep
 }
 
 private fun MutableList<PatchPresentationLine>.appendLineDiff(
     oldLines: List<String>,
-    oldStart: Int,
-    oldEnd: Int,
     newLines: List<String>,
-    newStart: Int,
-    newEnd: Int,
+    gap: DiffStep.Gap,
+    pending: ArrayDeque<DiffStep>,
 ) {
-    var oldPrefixEnd = oldStart
-    var newPrefixEnd = newStart
+    val range = gap.range
+    var oldPrefixEnd = range.oldStart
+    var newPrefixEnd = range.newStart
     while (
-        oldPrefixEnd < oldEnd &&
-        newPrefixEnd < newEnd &&
+        oldPrefixEnd < range.oldEnd &&
+        newPrefixEnd < range.newEnd &&
         oldLines[oldPrefixEnd] == newLines[newPrefixEnd]
     ) {
         addContext(oldLines[oldPrefixEnd])
@@ -36,8 +54,8 @@ private fun MutableList<PatchPresentationLine>.appendLineDiff(
         newPrefixEnd++
     }
 
-    var oldSuffixStart = oldEnd
-    var newSuffixStart = newEnd
+    var oldSuffixStart = range.oldEnd
+    var newSuffixStart = range.newEnd
     while (
         oldSuffixStart > oldPrefixEnd &&
         newSuffixStart > newPrefixEnd &&
@@ -61,65 +79,59 @@ private fun MutableList<PatchPresentationLine>.appendLineDiff(
         }
 
         else -> {
-            val anchors = patienceAnchors(
-                oldLines = oldLines,
-                oldStart = oldPrefixEnd,
-                oldEnd = oldSuffixStart,
-                newLines = newLines,
-                newStart = newPrefixEnd,
-                newEnd = newSuffixStart,
-            )
-            if (anchors.isNotEmpty()) {
-                var previousOld = oldPrefixEnd
-                var previousNew = newPrefixEnd
-                anchors.forEach { anchor ->
-                    appendLineDiff(
-                        oldLines = oldLines,
-                        oldStart = previousOld,
-                        oldEnd = anchor.oldIndex,
-                        newLines = newLines,
-                        newStart = previousNew,
-                        newEnd = anchor.newIndex,
-                    )
-                    addContext(oldLines[anchor.oldIndex])
-                    previousOld = anchor.oldIndex + 1
-                    previousNew = anchor.newIndex + 1
+            val middle = DiffRange(oldPrefixEnd, oldSuffixStart, newPrefixEnd, newSuffixStart)
+            val shared = gap.inherited ?: SharedLines()
+            val anchors = shared.patienceAnchors(oldLines, newLines, middle)
+            if (!anchors.isNullOrEmpty()) {
+                if (oldSuffixStart < range.oldEnd) {
+                    pending.addLast(DiffStep.Context(oldSuffixStart, range.oldEnd))
                 }
-                appendLineDiff(
+                pending.pushSplit(middle, anchors, shared)
+                return
+            }
+            if (anchors != null && middle.oldSize.toLong() * middle.newSize <= MaximumDynamicDiffCells) {
+                appendDynamicDiff(
                     oldLines = oldLines,
-                    oldStart = previousOld,
+                    oldStart = oldPrefixEnd,
                     oldEnd = oldSuffixStart,
                     newLines = newLines,
-                    newStart = previousNew,
+                    newStart = newPrefixEnd,
                     newEnd = newSuffixStart,
                 )
             } else {
-                val oldSize = oldSuffixStart - oldPrefixEnd
-                val newSize = newSuffixStart - newPrefixEnd
-                if (oldSize.toLong() * newSize <= MaximumDynamicDiffCells) {
-                    appendDynamicDiff(
-                        oldLines = oldLines,
-                        oldStart = oldPrefixEnd,
-                        oldEnd = oldSuffixStart,
-                        newLines = newLines,
-                        newStart = newPrefixEnd,
-                        newEnd = newSuffixStart,
-                    )
-                } else {
-                    for (index in oldPrefixEnd until oldSuffixStart) {
-                        addRemoval(oldLines[index])
-                    }
-                    for (index in newPrefixEnd until newSuffixStart) {
-                        addAddition(newLines[index])
-                    }
+                for (index in oldPrefixEnd until oldSuffixStart) {
+                    addRemoval(oldLines[index])
+                }
+                for (index in newPrefixEnd until newSuffixStart) {
+                    addAddition(newLines[index])
                 }
             }
         }
     }
 
-    for (index in oldSuffixStart until oldEnd) {
+    for (index in oldSuffixStart until range.oldEnd) {
         addContext(oldLines[index])
     }
+}
+
+private fun ArrayDeque<DiffStep>.pushSplit(middle: DiffRange, anchors: List<LineAnchor>, shared: SharedLines) {
+    var oldEnd = middle.oldEnd
+    var newEnd = middle.newEnd
+    fun pushGap(oldStart: Int, newStart: Int) {
+        if (oldStart == oldEnd && newStart == newEnd) return
+        val range = DiffRange(oldStart, oldEnd, newStart, newEnd)
+        // At most one gap can own the mutable counts, even before it is trimmed.
+        val heavy = range.oldSize > 0 && range.newSize > 0 && range.weight > middle.weight / 2
+        addLast(DiffStep.Gap(range, if (heavy) shared else null))
+    }
+    for (index in anchors.indices.reversed()) {
+        val anchor = anchors[index]
+        pushGap(anchor.oldIndex + 1, anchor.newIndex + 1)
+        addLast(DiffStep.Context(anchor.oldIndex, anchor.oldIndex + 1))
+        oldEnd = anchor.oldIndex
+        newEnd = anchor.newIndex
+    }
+    pushGap(middle.oldStart, middle.newStart)
 }
 
 private fun MutableList<PatchPresentationLine>.appendDynamicDiff(
@@ -189,41 +201,97 @@ private data class LineAnchor(
     val newIndex: Int,
 )
 
-private fun patienceAnchors(
-    oldLines: List<String>,
-    oldStart: Int,
-    oldEnd: Int,
-    newLines: List<String>,
-    newStart: Int,
-    newEnd: Int,
-): List<LineAnchor> {
-    val oldCounts = mutableMapOf<String, Int>()
-    for (index in oldStart until oldEnd) {
-        val line = oldLines[index]
-        oldCounts[line] = (oldCounts[line] ?: 0) + 1
+private class LineCounts {
+    var oldCount = 0
+    var newCount = 0
+    // XOR cancels removed positions, leaving the exact index when the count reaches one.
+    var oldXor = 0
+    var newXor = 0
+    val unique: Boolean get() = oldCount == 1 && newCount == 1
+}
+
+private class SharedLines {
+    private val counts = mutableMapOf<String, LineCounts>()
+
+    /** @property bounds Middle covered by [counts], or `null` before the first scan. */
+    private var bounds: DiffRange? = null
+
+    /**
+     * @return `null` if the ranges share no lines, an empty list if they share lines
+     * but have no unique anchors, or the ordered anchors for splitting the diff.
+     */
+    fun patienceAnchors(oldLines: List<String>, newLines: List<String>, middle: DiffRange): List<LineAnchor>? {
+        val parent = bounds
+        val candidates = if (parent == null) {
+            scan(oldLines, newLines, middle)
+        } else {
+            shrink(oldLines, newLines, parent, middle)
+        }
+        bounds = middle
+        if (counts.isEmpty()) return null
+        return increasingAnchors(candidates)
     }
 
-    val newCounts = mutableMapOf<String, Int>()
-    val newIndexes = mutableMapOf<String, Int>()
-    for (index in newStart until newEnd) {
-        val line = newLines[index]
-        newCounts[line] = (newCounts[line] ?: 0) + 1
-        newIndexes[line] = index
-    }
-
-    val candidates = buildList {
-        for (oldIndex in oldStart until oldEnd) {
-            val line = oldLines[oldIndex]
-            if (oldCounts[line] == 1 && newCounts[line] == 1) {
-                add(
-                    LineAnchor(
-                        oldIndex = oldIndex,
-                        newIndex = checkNotNull(newIndexes[line]),
-                    ),
-                )
+    private fun scan(oldLines: List<String>, newLines: List<String>, middle: DiffRange): List<LineAnchor> {
+        val oldCounts = mutableMapOf<String, LineCounts>()
+        for (index in middle.oldStart until middle.oldEnd) {
+            val entry = oldCounts.getOrPut(oldLines[index]) { LineCounts() }
+            entry.oldCount++
+            entry.oldXor = entry.oldXor xor index
+        }
+        for (index in middle.newStart until middle.newEnd) {
+            val line = newLines[index]
+            val entry = oldCounts[line] ?: continue
+            if (entry.newCount == 0) counts[line] = entry
+            entry.newCount++
+            entry.newXor = entry.newXor xor index
+        }
+        if (counts.isEmpty()) return emptyList()
+        return buildList {
+            for (index in middle.oldStart until middle.oldEnd) {
+                val entry = counts[oldLines[index]] ?: continue
+                if (entry.unique) add(LineAnchor(index, entry.newXor))
             }
         }
     }
+
+    private fun shrink(
+        oldLines: List<String>,
+        newLines: List<String>,
+        parent: DiffRange,
+        middle: DiffRange,
+    ): List<LineAnchor> {
+        // No parent candidate survives on both sides of one gap: it would extend the LIS.
+        val candidates = mutableListOf<LineAnchor>()
+        fun remove(line: String, index: Int, oldSide: Boolean) {
+            val entry = counts[line] ?: return
+            if (oldSide) {
+                entry.oldCount--
+                entry.oldXor = entry.oldXor xor index
+            } else {
+                entry.newCount--
+                entry.newXor = entry.newXor xor index
+            }
+            if (entry.oldCount == 0 || entry.newCount == 0) {
+                counts.remove(line)
+            } else if (
+                entry.unique &&
+                entry.oldXor in middle.oldStart until middle.oldEnd &&
+                entry.newXor in middle.newStart until middle.newEnd
+            ) {
+                candidates.add(LineAnchor(entry.oldXor, entry.newXor))
+            }
+        }
+        for (i in parent.oldStart until middle.oldStart) remove(oldLines[i], i, oldSide = true)
+        for (i in middle.oldEnd until parent.oldEnd) remove(oldLines[i], i, oldSide = true)
+        for (i in parent.newStart until middle.newStart) remove(newLines[i], i, oldSide = false)
+        for (i in middle.newEnd until parent.newEnd) remove(newLines[i], i, oldSide = false)
+        candidates.sortBy { it.oldIndex }
+        return candidates
+    }
+}
+
+private fun increasingAnchors(candidates: List<LineAnchor>): List<LineAnchor> {
     if (candidates.isEmpty()) return emptyList()
 
     val previous = IntArray(candidates.size) { -1 }

@@ -133,6 +133,14 @@ public interface OpenAiAttemptObservation {
     public fun finish(result: OpenAiAttemptResult)
 }
 
+public fun ProviderTarget.observationProviderBucket(): String =
+    if (protocol == OpenAiResponsesProtocol.DeepSeekResponses) "deepseek"
+    else when (runCatching { URI(baseUrl).host?.lowercase() }.getOrNull()) {
+        "api.openai.com", "chatgpt.com" -> "openai"
+        "code4ai.top", "api.code4ai.top" -> "code4ai"
+        else -> "other"
+    }
+
 internal fun OpenAiTransportObserver?.begin(
     request: ResponsesApiRequest,
     target: ProviderTarget,
@@ -141,12 +149,7 @@ internal fun OpenAiTransportObserver?.begin(
     trace: ResponsesRequestTrace? = null,
     clock: TimeSource.WithComparableMarks = TimeSource.Monotonic,
 ): ObservedOpenAiCall {
-    val provider = if (target.protocol == OpenAiResponsesProtocol.DeepSeekResponses) "deepseek"
-    else when (runCatching { URI(target.baseUrl).host?.lowercase() }.getOrNull()) {
-        "api.openai.com", "chatgpt.com" -> "openai"
-        "code4ai.top", "api.code4ai.top" -> "code4ai"
-        else -> "other"
-    }
+    val provider = target.observationProviderBucket()
     val tools = request.tools
     val observer = runCatching { this?.start(OpenAiRequestShape(
         provider, request.model.value, operation, request.input.size, tools.size,

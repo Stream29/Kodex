@@ -40,6 +40,15 @@ public sealed interface OpenAiRetryAfter {
     public data class Until(public val instant: Instant) : OpenAiRetryAfter
 }
 
+/** Local observation only; neither the stage nor the exception establishes whether a request was sent. */
+public data class CatalogTransportDiagnostic(
+    public val stage: Stage,
+    public val exceptionGroup: ExceptionGroup,
+) {
+    public enum class Stage { Prepare, Execute, Response }
+    public enum class ExceptionGroup { Dns, Connect, Tls, Io, Other }
+}
+
 /** Structured `/models` transport outcome that preserves HTTP status and separates decode failures. */
 public sealed interface OpenAiModelCatalogFetchResult {
     public data class Success(
@@ -59,6 +68,7 @@ public sealed interface OpenAiModelCatalogFetchResult {
     public data class TransportFailure(
         public val timedOut: Boolean,
         public val detail: String? = null,
+        public val diagnostic: CatalogTransportDiagnostic? = null,
     ) : OpenAiModelCatalogFetchResult
     /** Decode details are reported at the client boundary; this marker preserves existing consumers. */
     public data object DecodeFailure : OpenAiModelCatalogFetchResult

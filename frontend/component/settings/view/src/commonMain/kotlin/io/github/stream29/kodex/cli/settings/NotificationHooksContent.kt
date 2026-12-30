@@ -53,9 +53,6 @@ internal fun NotificationHooksContent(
                 UiAction("Add hook", { page.begin(state.token, HookDraft(kind)) }, hooks != null && !state.busy, role = UiActionRole.Secondary)
             }
         }
-        if (kind == UserNotificationHookKind.Notification) {
-            UiText("Hooks receive all notifications. Filter events in your script.", UiTextRole.Supporting)
-        }
         if (hooks == null) return@GovernanceBody
         val labels = checkNotNull(targets).labels
         if (hooks.isEmpty()) UiText("No hooks configured.", UiTextRole.Supporting)

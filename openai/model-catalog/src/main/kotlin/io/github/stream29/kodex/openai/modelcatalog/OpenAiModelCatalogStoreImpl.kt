@@ -36,6 +36,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.random.Random
 import kotlin.time.Clock
 import kotlin.time.ComparableTimeMark
@@ -46,6 +47,12 @@ import kotlin.time.Instant
 import kotlin.time.TimeSource
 
 private val logger = KotlinLogging.logger {}
+private val storeSequence = AtomicLong()
+private enum class FetchTrigger { Search, Manual, Initial, Reschedule, Timer }
+
+/** Process-local diagnostic identity, not a provider ID or a request counter. */
+public val OpenAiModelCatalogStore.storeSeq: Long?
+    get() = (this as? OpenAiModelCatalogStoreImpl)?.storeSeq
 
 /**
  * In-memory single-account model metadata catalog backed by provider `/models`
@@ -64,6 +71,7 @@ internal class OpenAiModelCatalogStoreImpl(
     private val manualRefreshCooldown: Duration = DefaultManualRefreshCooldown,
     sharedReference: Lazy<ModelsDevCatalogClient>? = null,
 ) : OpenAiModelCatalogStore {
+    internal val storeSeq: Long = storeSequence.incrementAndGet()
 
     private data class CatalogState(
         val autoRefresh: Boolean,
@@ -89,6 +97,10 @@ internal class OpenAiModelCatalogStoreImpl(
             lastAttempt = lastAttempt,
             nextAutoRefreshAt = nextAutoRefreshAt,
         )
+
+        fun failureCacheFields(closed: Boolean): String =
+            if (closed) "cacheSource=closed effectiveExtraCount=na"
+            else "cacheSource=${source.name} effectiveExtraCount=${effectiveExtras?.size ?: "na"}"
     }
 
     private class ActiveFetch(
@@ -261,7 +273,7 @@ internal class OpenAiModelCatalogStoreImpl(
                 retryAfterDeadline?.let { now < it } == true ||
                 lastRequestStartedMark?.let { now - it < manualRefreshCooldown } == true
             ) return@withStateLock null
-            startFetchLocked(generation, effects)?.completion
+            startFetchLocked(generation, effects, FetchTrigger.Search)?.completion
         }
         // This deferred is owned by the store. Cancelling a search only stops its own wait.
         return when (pending?.await()?.outcome) {
@@ -310,7 +322,7 @@ internal class OpenAiModelCatalogStoreImpl(
                 )
                 return@withStateLock
             }
-            val started = startFetchLocked(generation, effects)
+            val started = startFetchLocked(generation, effects, FetchTrigger.Manual)
             if (started == null) {
                 immediateResult = ModelCatalogRefreshResult(
                     outcome = ModelCatalogRefreshOutcome.Unavailable,
@@ -404,7 +416,7 @@ internal class OpenAiModelCatalogStoreImpl(
             retryAfterWall = null
             firstRemoteCatalogSnapshot = null
             updateStateLocked(emptyInitialState(nextConfig))
-            if (nextConfig.autoRefresh) startFetchLocked(generation, effects)
+            if (nextConfig.autoRefresh) startFetchLocked(generation, effects, FetchTrigger.Initial)
             return
         }
 
@@ -484,7 +496,7 @@ internal class OpenAiModelCatalogStoreImpl(
         }
     }
 
-    private fun startFetchLocked(targetGeneration: Long, effects: PendingEffects): ActiveFetch? {
+    private fun startFetchLocked(targetGeneration: Long, effects: PendingEffects, trigger: FetchTrigger): ActiveFetch? {
         if (closed || !scope.isActive) {
             closeLocked(effects, cancelScope = false)
             return null
@@ -495,7 +507,7 @@ internal class OpenAiModelCatalogStoreImpl(
         )
         val startedMark = timeSource.markNow()
         val job = scope.launch(start = CoroutineStart.LAZY) {
-            runFetch(fetch, startedMark)
+            runFetch(fetch, startedMark, trigger)
         }
         if (job.isCancelled) {
             closeLocked(effects, cancelScope = false)
@@ -555,7 +567,7 @@ internal class OpenAiModelCatalogStoreImpl(
         }
     }
 
-    private suspend fun runFetch(fetch: ActiveFetch, startedMark: ComparableTimeMark) {
+    private suspend fun runFetch(fetch: ActiveFetch, startedMark: ComparableTimeMark, trigger: FetchTrigger) {
         val google = fetch.config.google
         val budget = refreshBudget - startedMark.elapsedNow()
         val googleResult: GoogleModelCatalogFetchResult? = if (google != null) {
@@ -646,6 +658,7 @@ internal class OpenAiModelCatalogStoreImpl(
             )
             val providerId = currentProviderConfig.providerId
             val service = if (google == null) "OpenAI" else "Google"
+            val origin = "storeSeq=$storeSeq generation=${fetch.generation} trigger=${trigger.name.lowercase()}"
 
             val previousRejection = rejectionStreak
             val rejectedStatus = (result as? OpenAiModelCatalogFetchResult.HttpFailure)?.statusCode
@@ -700,11 +713,13 @@ internal class OpenAiModelCatalogStoreImpl(
                         ),
                         finishedMark, nextDelay, nextWall, effects,
                     )
-                    val statusSnapshot = state.toStatus()
+                    val settled = state
+                    val statusSnapshot = settled.toStatus()
                     val modelCount = statusSnapshot.modelCount
+                    val closedField = if (closed) " cacheSource=closed" else ""
                     effects.log {
                         logger.info {
-                            "$service model catalog refreshed: source=remote modelCount=$modelCount elapsedMs=$elapsedMs$suppressionSummary providerId=$providerId"
+                            "$service model catalog refreshed: source=remote modelCount=$modelCount elapsedMs=$elapsedMs$suppressionSummary $origin$closedField providerId=$providerId"
                         }
                     }
                     effects.completeFetch(
@@ -742,12 +757,15 @@ internal class OpenAiModelCatalogStoreImpl(
                         ),
                         finishedMark, nextDelay, nextWall, effects,
                     )
-                    val statusSnapshot = state.toStatus()
+                    val settled = state
+                    val statusSnapshot = settled.toStatus()
                     val retryAfterAt = activeRetryAfterAtLocked(timeSource.markNow(), wallClock())
                     if (!repeatingRejection) {
+                        val cache = settled.failureCacheFields(closed)
+                        val page = googleResult?.http400Page?.let { " page=$it" }.orEmpty()
                         effects.log {
                             logger.warn {
-                                "$service model catalog refresh failed: reason=http_status status=$statusCode elapsedMs=$elapsedMs modelCount=${statusSnapshot.modelCount}$suppressionSummary providerId=$providerId"
+                                "$service model catalog refresh failed: reason=http_status status=$statusCode elapsedMs=$elapsedMs modelCount=${statusSnapshot.modelCount}$suppressionSummary $origin $cache$page providerId=$providerId"
                             }
                         }
                     }
@@ -781,11 +799,16 @@ internal class OpenAiModelCatalogStoreImpl(
                         ),
                         finishedMark, nextDelay, nextWall, effects,
                     )
-                    val statusSnapshot = state.toStatus()
+                    val settled = state
+                    val statusSnapshot = settled.toStatus()
+                    val cache = settled.failureCacheFields(closed)
+                    val transport = result.diagnostic?.let {
+                        " stage=${it.stage.name.lowercase()} exceptionGroup=${it.exceptionGroup.name.lowercase()}"
+                    }.orEmpty()
                     val reasonName = if (result.timedOut) "timeout" else "connection_failed"
                     effects.log {
                         logger.warn {
-                            "$service model catalog refresh failed: reason=$reasonName elapsedMs=$elapsedMs modelCount=${statusSnapshot.modelCount}$suppressionSummary providerId=$providerId"
+                            "$service model catalog refresh failed: reason=$reasonName elapsedMs=$elapsedMs modelCount=${statusSnapshot.modelCount}$suppressionSummary $origin $cache$transport providerId=$providerId"
                         }
                     }
                     effects.completeFetch(
@@ -812,10 +835,12 @@ internal class OpenAiModelCatalogStoreImpl(
                         ),
                         finishedMark, nextDelay, nextWall, effects,
                     )
-                    val statusSnapshot = state.toStatus()
+                    val settled = state
+                    val statusSnapshot = settled.toStatus()
+                    val cache = settled.failureCacheFields(closed)
                     effects.log {
                         logger.warn {
-                            "$service model catalog refresh failed: reason=decode_failed elapsedMs=$elapsedMs modelCount=${statusSnapshot.modelCount}$suppressionSummary providerId=$providerId"
+                            "$service model catalog refresh failed: reason=decode_failed elapsedMs=$elapsedMs modelCount=${statusSnapshot.modelCount}$suppressionSummary $origin $cache providerId=$providerId"
                         }
                     }
                     effects.completeFetch(
@@ -883,7 +908,7 @@ internal class OpenAiModelCatalogStoreImpl(
         if (scheduledWall == null && delayDuration == Duration.ZERO) {
             // A newly enabled catalog with no previous list must already be joinable when sync returns.
             updateStateLocked(next)
-            startFetchLocked(generation, effects)
+            startFetchLocked(generation, effects, FetchTrigger.Reschedule)
             return
         }
         val wall = scheduledWall?.takeIf { deadline == nextRefreshMark } ?: (wallClock() + delayDuration)
@@ -903,7 +928,7 @@ internal class OpenAiModelCatalogStoreImpl(
                 if (!state.autoRefresh || targetGeneration != generation || activeFetch != null) {
                     return@withStateLock
                 }
-                startFetchLocked(targetGeneration, timerEffects)
+                startFetchLocked(targetGeneration, timerEffects, FetchTrigger.Timer)
             }
         }
         if (timer.isCancelled) {

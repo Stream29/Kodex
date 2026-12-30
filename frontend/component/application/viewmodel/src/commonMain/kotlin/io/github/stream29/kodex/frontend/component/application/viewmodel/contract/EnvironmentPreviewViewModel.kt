@@ -260,7 +260,9 @@ internal class EnvironmentPreviewViewModelImpl(
         if (!acceptsInteraction() || patches.isEmpty()) return
         requestReplacement(Replacement.OpenReview(EnvironmentPreviewState.Review(
             sourceAgentId, sourceTitle, environmentName, turnLabel,
-            patches.map { it.copy(patches = it.patches.toList()) },
+            patches.map { file ->
+                file.copy(changes = file.changes.map { change -> change.copy(hunks = change.hunks.toList()) })
+            },
             selectedIndex = selectedIndex.takeIf { it in patches.indices } ?: 0,
         )))
     }

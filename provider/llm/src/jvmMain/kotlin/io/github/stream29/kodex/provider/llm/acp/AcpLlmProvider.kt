@@ -97,6 +97,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Resume
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableScriptRunExitedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAcpToolCall
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingPatch
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
 import io.github.stream29.kodex.agentstorage.contract.AcpNativeAskFenceMismatchException
 import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
@@ -2452,18 +2453,21 @@ internal class AcpLlmProvider(
                 }
             }
 
-                val tool = AcpToolProjection(callId.withoutNul(), merged.withoutAcpNul())
+            val reusablePatch = if (call?.pendingPatchCurrent == true && previous is PendingPatch && deltaObj.preservesPatchInput()) {
+                previous.diff
+            } else null
+            val tool = AcpToolProjection(callId.withoutNul(), merged.withoutAcpNul(), reusablePatch)
             if (status in ActiveToolStatuses) {
                 val next = tool.pending(status)
                 outputWriteMutex.withLock {
                     if (previous == null) host.addPending(next)
                     else if (next != previous) host.replacePending(previous, next)
                 }
-                toolCalls[callId] = ToolCall(merged, next)
+                toolCalls[callId] = ToolCall(merged, next, pendingPatchCurrent = next is PendingPatch)
             } else if (status == "completed" || status == "failed") {
                 finishToolCall(callId, previous, tool.completed(status))
             } else {
-                toolCalls[callId] = ToolCall(merged, previous)
+                toolCalls[callId] = ToolCall(merged, previous, pendingPatchCurrent = reusablePatch != null)
             }
         }
 
@@ -2625,6 +2629,8 @@ internal class AcpLlmProvider(
         val startedAsRequest: Boolean = false,
         val effectiveStatus: String? = null,
         val isPersistedAsk: Boolean = false,
+        // An unknown status can change the payload while retaining the previous pending record.
+        val pendingPatchCurrent: Boolean = false,
     )
 
     private enum class Part { Message, Reasoning }

@@ -78,8 +78,8 @@ internal class CatalogHttp : AutoCloseable {
 }
 
 /** Cumulative decompressed bytes, per enumeration, before strict UTF-8 decoding. */
-internal class CatalogBody(private val context: CoroutineContext) {
-    private var remaining = 16 * 1024 * 1024
+internal class CatalogBody(private val context: CoroutineContext, maxBytes: Int = 16 * 1024 * 1024) {
+    private var remaining = maxBytes
 
     fun reader(response: Response): JsonReader {
         context.ensureActive()
@@ -115,6 +115,7 @@ public data class GoogleModelCatalogFetchResult(
      * Always empty unless [fetchResult] is [OpenAiModelCatalogFetchResult.Success].
      */
     public val thinkingDisabledIds: Set<OpenAiModelId> = emptySet(),
+    public val http400Page: Int? = null,
 ) {
     init {
         require(fetchResult is OpenAiModelCatalogFetchResult.Success || thinkingDisabledIds.isEmpty()) {
@@ -150,7 +151,12 @@ public class GoogleModelCatalogClient : AutoCloseable {
                         listing.consume(it)
                         null
                     }
-                }?.let { return GoogleModelCatalogFetchResult(it) }
+                }?.let { failure ->
+                    return GoogleModelCatalogFetchResult(
+                        failure,
+                        http400Page = if (failure.statusCode == 400) listing.pageNumber else null,
+                    )
+                }
             } while (listing.next != null)
             context.ensureActive()
             return listing.result()
@@ -176,6 +182,7 @@ private class InvalidPage(val reason: String) : IOException()
 
 private class Listing(private val context: CoroutineContext) {
     private val tokens = hashSetOf<String>()
+    val pageNumber: Int get() = tokens.size + 1
     private val explicitIds = hashMapOf<String, String>()
     private class Row(
         val segment: String,

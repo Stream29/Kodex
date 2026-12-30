@@ -15,8 +15,6 @@ public actual fun Patch.toPendingPatchPresentation(): PatchPresentation =
         action = PatchPresentationAction.Editing,
         target = toPatchPresentationTarget(),
         status = PatchPresentationStatus.Running,
-        bodyLines = toInputPresentationLines(),
-        emptyMessage = "No patch hunks",
     )
 
 public actual fun StablePatch.toStablePatchPresentation(): PatchPresentation =
@@ -26,8 +24,6 @@ public actual fun StablePatch.toStablePatchPresentation(): PatchPresentation =
                 action = PatchPresentationAction.Edit,
                 target = diff.toPatchPresentationTarget(),
                 status = PatchPresentationStatus.Completed,
-                bodyLines = diff.toInputPresentationLines(),
-                emptyMessage = "No patch hunks",
             )
 
         is StablePatchToolExecutionResult.Failure ->
@@ -35,8 +31,6 @@ public actual fun StablePatch.toStablePatchPresentation(): PatchPresentation =
                 action = PatchPresentationAction.FailedToEdit,
                 target = diff.toPatchPresentationTarget(),
                 status = PatchPresentationStatus.Failed,
-                bodyLines = diff.toInputPresentationLines(),
-                emptyMessage = "No patch hunks",
                 failure = result.reason,
             )
     }
@@ -45,8 +39,6 @@ private fun Patch.toPatchPresentation(
     action: PatchPresentationAction,
     target: PatchPresentationTarget,
     status: PatchPresentationStatus,
-    bodyLines: List<PatchPresentationLine>,
-    emptyMessage: String,
     failure: String? = null,
 ): PatchPresentation =
     PatchPresentation(
@@ -64,9 +56,10 @@ private fun Patch.toPatchPresentation(
             failure?.takeIf(String::isNotBlank)?.let { failure ->
                 add(PatchPresentationLine("Error: $failure", PatchPresentationLineKind.Failure))
             }
-            addAll(bodyLines)
-            if (bodyLines.isEmpty()) {
-                add(PatchPresentationLine(emptyMessage, PatchPresentationLineKind.Metadata))
+            if (hunks.isEmpty()) {
+                add(PatchPresentationLine("No patch hunks", PatchPresentationLineKind.Metadata))
+            } else {
+                appendPatchBody(this@toPatchPresentation)
             }
         },
     )
@@ -77,13 +70,17 @@ private fun Patch.toPatchPresentationTarget(): PatchPresentationTarget =
         is PatchHistoryItemTarget.FileCount -> PatchPresentationTarget.FileCount(target.count)
     }
 
-private fun Patch.toInputPresentationLines(): List<PatchPresentationLine> = buildList {
-    hunks.forEach { hunk ->
+private fun MutableList<PatchPresentationLine>.appendPatchBody(patch: Patch) {
+    patch.hunks.forEach { hunk ->
         when (hunk) {
             is AddFileHunk -> {
                 add(PatchPresentationLine("A ${hunk.path}", PatchPresentationLineKind.File))
-                hunk.contents.toFileLines().forEach { line ->
-                    add(PatchPresentationLine("+ $line", PatchPresentationLineKind.Addition))
+                val lines = hunk.contents.splitToSequence('\n').iterator()
+                while (lines.hasNext()) {
+                    val line = lines.next()
+                    if (line.isNotEmpty() || lines.hasNext()) {
+                        add(PatchPresentationLine("+ $line", PatchPresentationLineKind.Addition))
+                    }
                 }
             }
 
@@ -96,37 +93,23 @@ private fun Patch.toInputPresentationLines(): List<PatchPresentationLine> = buil
                 } ?: "M ${hunk.path}"
                 add(PatchPresentationLine(fileHeader, PatchPresentationLineKind.File))
                 hunk.chunks.forEach { chunk ->
-                    addAll(chunk.toPresentationLines())
+                    appendPatchChunk(chunk)
                 }
             }
         }
     }
 }
 
-private fun UpdateFileChunk.toPresentationLines(): List<PatchPresentationLine> = buildList {
+private fun MutableList<PatchPresentationLine>.appendPatchChunk(chunk: UpdateFileChunk) {
     val chunkHeader = buildString {
         append("@@")
-        changeContext?.takeIf(String::isNotBlank)?.let { context ->
+        chunk.changeContext?.takeIf(String::isNotBlank)?.let { context ->
             append(" $context")
         }
-        if (isEndOfFile) {
+        if (chunk.isEndOfFile) {
             append(" (end of file)")
         }
     }
     add(PatchPresentationLine(chunkHeader, PatchPresentationLineKind.Context))
-    addAll(
-        diffPatchLines(
-            oldLines = oldLines,
-            newLines = newLines,
-        ),
-    )
-}
-
-private fun String.toFileLines(): List<String> {
-    val lines = split('\n')
-    return if (lines.lastOrNull().isNullOrEmpty()) {
-        lines.dropLast(1)
-    } else {
-        lines
-    }
+    appendPatchLineDiff(oldLines = chunk.oldLines, newLines = chunk.newLines)
 }

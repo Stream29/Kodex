@@ -4,13 +4,7 @@ import io.github.stream29.kodex.agentstate.contract.RecoverableTurnInterruptionE
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
 import io.github.stream29.kodex.agentstorage.contract.*
 import io.github.stream29.kodex.agentstorage.contract.ext.modelWindowAt
-import io.github.stream29.kodex.openai.AgentMessageInputContent
-import io.github.stream29.kodex.openai.ContentItem
-import io.github.stream29.kodex.openai.FunctionCallOutputBody
-import io.github.stream29.kodex.openai.FunctionCallOutputContentItem
-import io.github.stream29.kodex.openai.FunctionCallOutputPayload
 import io.github.stream29.kodex.openai.OpenAiResponsesProtocol
-import io.github.stream29.kodex.openai.ResponseItem
 import io.github.stream29.kodex.openai.ToolSpec
 import io.github.stream29.kodex.provider.llm.*
 
@@ -32,23 +26,6 @@ internal data class HandoffRefusal(
         }
     }
 }
-
-// An image or opaque checkpoint can exhaust the server window without adding visible text tokens.
-internal fun ResponsesRequestInput.unmeteredParts(): Int = input.sumOf { item ->
-    when (item) {
-        is ResponseItem.Message -> item.content.count { it is ContentItem.InputImage }
-        is ResponseItem.ImageGenerationCall -> if (item.result.isEmpty()) 0 else 1
-        is ResponseItem.AgentMessage -> item.content.count { it is AgentMessageInputContent.EncryptedContent }
-        is ResponseItem.Compaction -> 1
-        is ResponseItem.Reasoning -> if (item.encryptedContent.isNullOrBlank()) 0 else 1
-        is ResponseItem.FunctionCallOutput -> item.output.unmeteredParts()
-        is ResponseItem.CustomToolCallOutput -> item.output.unmeteredParts()
-        else -> 0
-    }
-}
-
-private fun FunctionCallOutputPayload.unmeteredParts(): Int =
-    (body as? FunctionCallOutputBody.ContentItems)?.items?.count { it !is FunctionCallOutputContentItem.InputText } ?: 0
 
 internal suspend fun ModelRequest.replaceResponsesWindow(
     frontier: MainTrackFrontier,

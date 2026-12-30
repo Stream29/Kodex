@@ -6,9 +6,15 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatch
 import kotlinx.coroutines.flow.StateFlow
 import kotlin.time.Duration
 
-/** One completed apply-patch interaction. */
+/**
+ * One completed apply-patch interaction.
+ *
+ * @property patchEvent The event resolved for this row, or null if unavailable. Its presence alone
+ * does not mean Review can be opened.
+ */
 public interface PatchHistoryItemViewModel : WorkGroupChildHistoryItemViewModel {
     public override val index: Long
+    public val patchEvent: StablePatch?
     public val state: StateFlow<PatchHistoryItemState>
 
     /** Requests `Collapsed -> Expanded`; all other states are unchanged. */

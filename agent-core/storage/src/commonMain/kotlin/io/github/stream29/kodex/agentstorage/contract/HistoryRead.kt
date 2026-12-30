@@ -67,12 +67,25 @@ public actual suspend fun KodexAgentStorage.readHistory(
             head.checkIndex(query.patchIndex)
             val patches = setOf(CommitType.WorkCompletedTool)
             val index = query.patchIndex
-            require(getFirstCommitsIn(index..index, patches, 1, clock).any { it.commit is StablePatch }) { "No patch at index $index." }
+            val snapshot = this as? CompletedToolSnapshot
+            var pending = getFirstCommitsIn(index..index, patches, 1, clock).let { anchor ->
+                require(anchor.any { it.commit is StablePatch }) { "No patch at index $index." }
+                if (snapshot == null) emptyList() else anchor.mapNotNull { it.successfulPatch() }
+            }
             val terminals = turnTerminals
             val first = getLastCommitsIn(1L until index, terminals, 1, clock).lastOrNull()?.commitIndex?.plus(1) ?: 1L
             val last = getFirstCommitsIn(index..head.headIndex, terminals, 1, clock).firstOrNull()?.commitIndex ?: head.headIndex
-            val successful = getFirstCommitsIn(first..last, patches, expectedRevertClock = clock).mapNotNull {
-                (it.commit as? StablePatch)?.takeIf { patch -> patch.result is StablePatchToolExecutionResult.Success }
+            val tools = snapshot?.readOtherCompletedTools(first..last, index, clock)
+                ?: getFirstCommitsIn(first..last, patches, expectedRevertClock = clock)
+            val successful = buildList<StablePatch> {
+                for (tool in tools) {
+                    if (pending.isNotEmpty() && tool.commitIndex > index) {
+                        addAll(pending)
+                        pending = emptyList()
+                    }
+                    tool.successfulPatch()?.let { add(it) }
+                }
+                addAll(pending)
             }
             AgentHistoryResult.TurnPatches(head, successful)
         }
@@ -98,6 +111,10 @@ public actual suspend fun KodexAgentStorage.readHistory(
         }
     }
 }
+
+/** @return The successful patch, or `null` for other tools and unsuccessful patches. */
+private fun IndexedAgentCommit.successfulPatch(): StablePatch? =
+    (commit as? StablePatch)?.takeIf { it.result is StablePatchToolExecutionResult.Success }
 
 private fun IndexedAgentCommit.forHistoryDisplay(): HistoryDisplayRow {
     val event = when (val value = commit) {

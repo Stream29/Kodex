@@ -1548,8 +1548,12 @@ self.addEventListener("push", (event) => {
     try { payload = event.data?.json(); } catch { return; }
     const target = questionTarget(payload);
     if (!target || payload.scope !== scopeHref) return;
-    event.waitUntil(self.registration.showNotification("Kodex", {
-        body: "A session needs your answer.", data: target,
+    const hasContent = typeof payload.title === "string" && payload.title.trim() !== "" &&
+        typeof payload.body === "string" && payload.body.trim() !== "";
+    const title = hasContent ? payload.title : "Kodex";
+    const body = hasContent ? payload.body : "A session needs your answer.";
+    event.waitUntil(self.registration.showNotification(title, {
+        body, data: target,
     }));
 });
 

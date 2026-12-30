@@ -420,7 +420,10 @@ internal class TurnRunner(
                 else -> TurnExecutionObservation.Outcome.Failure
             }
             if (e !is CancellationException || e.cause != null) {
-                logger.warn(e) { "Turn $leaseId for agent $agentId ended: ${e.failureMessage()}" }
+                logger.warn(e) {
+                    val summary = e.responsesExitSummary()?.let { "$it " }.orEmpty()
+                    "Turn $leaseId for agent $agentId ended: $summary${e.failureMessage()}"
+                }
                 currentCoroutineContext()[TurnReportedFailures]?.markReported(e)
             }
             throw e
@@ -2862,34 +2865,14 @@ internal class TurnRunner(
             )
         }
 
-        private suspend fun settleNonHeadCompactYieldIfNeeded(): Boolean {
-            val postYieldFrontier = host.currentFrontier()
-            val postYieldPosition = storage.getStateAndPendingAt(
-                postYieldFrontier.revertClock, postYieldFrontier.mainTrackIndex,
-            )
-            val postYieldSnapshot = controls.refresh()
-            val postYieldSelected = selectRunnable(
-                postYieldPosition.state,
-                postYieldPosition.pending,
-                postYieldSnapshot,
-                postYieldFrontier.revertClock,
-            )
-            if (postYieldPosition.state is AgentState.ToolPending &&
-                postYieldSelected == null &&
-                postYieldSnapshot.commands.any {
-                    it is TurnControl.Compact &&
-                        storage.isValidPendingManualCompact(it, postYieldFrontier)
-                }
-            ) {
-                settleInterruptedTools(host, cleanup = false)
-                return true
+        private suspend fun RawControlsSnapshot.hasPendingManualCompact(frontier: MainTrackFrontier): Boolean =
+            commands.any {
+                it is TurnControl.Compact && storage.isValidPendingManualCompact(it, frontier)
             }
-            return false
-        }
 
         private suspend fun advanceBoundTurn() {
             var beforeInputs: Long? = null
-            // Keep the grant only for this provider-produced batch, including a rejected Revert.
+            // Only a pre-dispatch pause can retain the original provider batch across control selection.
             var dispatchTools: KodexToolRuntime? = null
             var obligation = ContinuationObligation.None
             var pendingSampling: SamplingContinuation? = null
@@ -3257,19 +3240,20 @@ internal class TurnRunner(
 
                 if (phase is AgentState.ToolPending) {
                     abandonPendingSampling()
+                    // No runnable control took ownership. A queued manual compact can interrupt
+                    // ordinary calls here, but cannot overtake the preceding control or settle its waits.
+                    val interruptForCompact = snapshot.hasPendingManualCompact(frontier)
                     val batch = dispatchTools
-                    if (batch != null) {
+                    if (batch != null && !interruptForCompact) {
                         host.phase(TurnPhase.ExecuteTool)
                         val dispatchOutcome = batch.handlePendingTools()
                         host.phase(TurnPhase.Running)
                         noProgress = 0
                         lastNoProgressFact = null
                         when (dispatchOutcome) {
-                            ToolDispatchOutcome.YieldedForControl -> {
-                                if (settleNonHeadCompactYieldIfNeeded()) {
-                                    dispatchTools = null
-                                    obligation = ContinuationObligation.InterruptedWork
-                                }
+                            ToolDispatchOutcome.YieldedForControl -> continue
+                            ToolDispatchOutcome.DispatchRevoked -> {
+                                dispatchTools = null
                                 continue
                             }
                             ToolDispatchOutcome.BatchCompleted -> {
@@ -3290,10 +3274,9 @@ internal class TurnRunner(
                             }
                         }
                     } else {
-                        // No runnable control owns this batch and no tool dispatch was armed.
-                        // Retire interrupted ordinary tools before returning to FIFO or publishing idle.
                         settleInterruptedTools(host, cleanup = false)
                         resetObligations(resetNoProgress = true)
+                        if (interruptForCompact) obligation = ContinuationObligation.InterruptedWork
                     }
                     continue
                 }
@@ -3494,9 +3477,7 @@ internal class TurnRunner(
                 val compact = (selected.entry as? QueuedControlEntry.Valid)?.control as? TurnControl.Compact
                 return compact == null || storage.isValidPendingManualCompact(compact, currentFrontier)
             }
-            return refreshed.commands.any {
-                it is TurnControl.Compact && storage.isValidPendingManualCompact(it, currentFrontier)
-            }
+            return refreshed.hasPendingManualCompact(currentFrontier)
         }
 
         // Only the current execution position can authorize a resume, never an older request.

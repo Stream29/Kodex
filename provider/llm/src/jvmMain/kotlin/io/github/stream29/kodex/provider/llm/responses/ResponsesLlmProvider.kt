@@ -119,6 +119,7 @@ internal class ResponsesLlmProvider(
         val trace: ResponsesRequestTrace,
         val logicalId: String,
         val budget: AutoMaintenanceBudget = AutoMaintenanceBudget(),
+        val exitEvidence: ResponsesExitEvidence = ResponsesExitEvidence(),
         var retries: Int = 0,
         var assessedRecovery: Boolean = false,
         var evidence: SamplingEvidence? = null,
@@ -167,7 +168,10 @@ internal class ResponsesLlmProvider(
         )
         withContext(NonCancellable) {
             // A failed diagnostic write (including a lost lease) must not replace the real failure.
-            runCatching { host.recordResponsesObservation(state.standalone(summary)) }
+            val write = runCatching { host.recordResponsesObservation(state.standalone(summary)) }
+            runCatching {
+                state.exitEvidence.attach(exitFailure, state.prepared, summary.outcome, write.isSuccess)
+            }
         }
     }
 
@@ -332,7 +336,7 @@ internal class ResponsesLlmProvider(
                 writes = fallback.handoffWrites,
                 capacity = capacity,
                 beforeCommit = { writeRequiresImage ->
-                    revalidate(settings, binding, requireImage = originalRequiresImage || writeRequiresImage)
+                    revalidate(settings, binding, BindingEntry.MaintenanceCheck, requireImage = originalRequiresImage || writeRequiresImage)
                 },
                 allowImages = binding.supportsImage,
                 allowSuffixOpaque = allowSuffixOpaque,
@@ -357,7 +361,7 @@ internal class ResponsesLlmProvider(
                         settings = settings,
                         binding = binding,
                         revalidate = { currentSettings, requireImage ->
-                            revalidate(currentSettings, binding, requireImage = requireImage)
+                            revalidate(currentSettings, binding, BindingEntry.MaintenanceCheck, requireImage = requireImage)
                         },
                         trigger = CompactionTrigger.Auto,
                         reason = CompactionReason.ContextLimit,
@@ -467,6 +471,7 @@ internal class ResponsesLlmProvider(
             val sampling = modelWindow.samplingEvidence().also { state.evidence = it }
             if (!state.assessedRecovery) {
                 val initialRetries = sampling.decide(RemoteEffectMutability.Pure, MAX_RETRIES).requireRetries("Responses")
+                runCatching { state.exitEvidence.start(initialRetries, sampling.pending.size) }
                 state.retries = maxOf(state.retries, initialRetries)
                 state.assessedRecovery = true
             }
@@ -476,7 +481,9 @@ internal class ResponsesLlmProvider(
             }
             val windowRequiresImage = modelWindow.checkpoint?.commit?.containsImageInput() == true ||
                 modelWindow.suffix.containsImageRowInput()
-            val binding = state.prepared?.also { revalidate(state.settings, it, requireImage = windowRequiresImage) }
+            val binding = state.prepared?.also {
+                revalidate(state.settings, it, BindingEntry.SamplingCheck, requireImage = windowRequiresImage)
+            }
                 ?: preemptable { resolveInitialBinding(state.settings, requireImage = windowRequiresImage) }.also { state.prepared = it }
             val target = binding.executionTarget
             val config = binding.config
@@ -499,7 +506,7 @@ internal class ResponsesLlmProvider(
                         state.frontier.turnClock, state.frontier.mainTrackIndex, currentFrontier,
                     )
                 }
-                revalidate(state.settings, binding, requireImage = windowRequiresImage)
+                revalidate(state.settings, binding, BindingEntry.SamplingCheck, requireImage = windowRequiresImage)
                 currentCoroutineContext().ensureActive()
                 host.requireActiveTurn()
                 if (isPreempted() || host.hasValidPreemptingControl()) {
@@ -557,9 +564,15 @@ internal class ResponsesLlmProvider(
                 state.settings = state.settingsEntry.commit as KodexAgentSettings
                 state.runner = state.settings.responsesRunner()
             }
+            // Selection and dispatch use the same inclusive bound on the full projection.
+            // Read it again on recovery: this attempt may just have recorded a rejection.
+            fun requestCeiling(): Long? {
+                val rejected = state.budget.lastRejectedCost ?: return capacity
+                return if (capacity == null) rejected - 1L else minOf(capacity, rejected - 1L)
+            }
             suspend fun localReplacement(cause: HandoffCause, originalRequiresImage: Boolean): Boolean {
                 resetTurnSession()
-                revalidate(state.settings, binding, requireImage = originalRequiresImage)
+                revalidate(state.settings, binding, BindingEntry.RequestWindowCheck, requireImage = originalRequiresImage)
                 return compactionFallback.historyHandoff {
                     host.replaceResponsesWindow(
                         frontier = state.frontier,
@@ -572,9 +585,12 @@ internal class ResponsesLlmProvider(
                         cause = cause,
                         automatic = true,
                         writes = compactionFallback.handoffWrites,
-                        capacity = capacity,
+                        capacity = requestCeiling(),
                         beforeCommit = { writeRequiresImage ->
-                            revalidate(state.settings, binding, requireImage = originalRequiresImage || writeRequiresImage)
+                            revalidate(
+                                state.settings, binding, BindingEntry.RequestWindowCheck,
+                                requireImage = originalRequiresImage || writeRequiresImage,
+                            )
                         },
                         allowImages = binding.supportsImage,
                         allowSuffixOpaque = allowSuffixOpaque,
@@ -628,7 +644,7 @@ internal class ResponsesLlmProvider(
                     settings = state.settings,
                     binding = binding,
                     revalidate = { currentSettings, requireImage ->
-                        revalidate(currentSettings, binding, requireImage = requireImage)
+                        revalidate(currentSettings, binding, BindingEntry.RequestWindowCheck, requireImage = requireImage)
                     },
                     trigger = CompactionTrigger.Auto,
                     reason = CompactionReason.ContextLimit,
@@ -636,6 +652,7 @@ internal class ResponsesLlmProvider(
                     renderedPrefix = renderedPrefix,
                     cause = cause,
                     fallback = compactionFallback,
+                    handoffCapacity = requestCeiling(),
                     initialRequiresImage = originalRequiresImage,
                     allowEncryptedCompactionSelfHeal = !(turnSession?.hasHealedEncryptedCompaction() ?: false),
                     onHealedEncryptedCompaction = { turnSession?.markHealedEncryptedCompaction() },
@@ -664,7 +681,7 @@ internal class ResponsesLlmProvider(
                 return yieldOutcome(SamplingYieldReason.WindowMaintenance)
             }
             val requestRequiresImage = slotsRequireImage || request.containsImageInput()
-            revalidate(state.settings, binding, requireImage = requestRequiresImage)
+            revalidate(state.settings, binding, BindingEntry.SamplingCheck, requireImage = requestRequiresImage)
             suspend fun recoverFromContextLengthExceeded(): Boolean {
                 if (isPureEmptyHandoff || sampling.blocksCompaction) return false
                 val changed = when (binding.compactionMode) {
@@ -684,28 +701,32 @@ internal class ResponsesLlmProvider(
                 return changeWindow(changed)
             }
             val requestCost = request.cost(protocol)
-            state.budget.lastRejectedCost?.let { rejectedCost ->
-                if (requestCost >= rejectedCost) {
+            val ceiling = requestCeiling()
+            if (ceiling != null && requestCost > ceiling) {
+                val rejected = state.budget.lastRejectedCost != null
+                val cause = if (rejected) HandoffCause.Rejected else HandoffCause.Soft
+                if (!isPureEmptyHandoff && !sampling.blocksCompaction &&
+                    changeWindow(localReplacement(cause, requestRequiresImage))
+                ) {
+                    return yieldOutcome(SamplingYieldReason.WindowMaintenance)
+                }
+                if (rejected || isPureEmptyHandoff) {
                     throw ProviderUnavailableException(
                         state.providerId,
-                        "Responses window did not strictly shrink after context-length rejection; refusing to resend.",
+                        if (rejected) "Responses window did not strictly shrink after context-length rejection; refusing to resend."
+                        else "Responses window still exceeds target capacity; refusing to send.",
                     )
                 }
-            }
-            if (capacity != null && requestCost > capacity) {
-                if (isPureEmptyHandoff) {
-                    throw ProviderUnavailableException(
-                        state.providerId,
-                        "Responses window still exceeds target capacity; refusing to send.",
-                    )
-                }
-                check(compactionFallback.handoffWrites == 0 && changeWindow(localReplacement(HandoffCause.Soft, requestRequiresImage))) {
-                    "Responses window still exceeds target capacity; refusing to send."
-                }
-                return yieldOutcome(SamplingYieldReason.WindowMaintenance)
+                error("Responses window still exceeds target capacity; refusing to send.")
             }
             val scopeIdentity = target.turnScopeIdentity(state.frontier, state.settings, config)
             if (confirmedUsage?.first != scopeIdentity) confirmedUsage = null
+            val step = runCatching {
+                ResponsesExitStep(
+                    state.retries, state.budget.primaryCompactionAttempted, state.budget.handoffWrites,
+                    requestCost, sampling.blocksCompaction, state.trace.snapshot().size,
+                )
+            }.getOrNull()
             val finish = try {
                 preemptable { withContext(state.trace) {
                     host.withStreamingOutput {
@@ -725,7 +746,7 @@ internal class ResponsesLlmProvider(
                                 if (isPreempted() || host.hasValidPreemptingControl()) {
                                     throw SamplingPreemptedCancellation("Responses sampling preempted.")
                                 }
-                                revalidate(state.settings, binding, requireImage = requestRequiresImage)
+                                revalidate(state.settings, binding, BindingEntry.SamplingCheck, requireImage = requestRequiresImage)
                                 // This non-main-track receipt survives a crash without changing the sampled frontier.
                                 host.commit(
                                     state.frontier,
@@ -744,7 +765,7 @@ internal class ResponsesLlmProvider(
                                 if (isPreempted() || host.hasValidPreemptingControl()) {
                                     throw SamplingPreemptedCancellation("Responses sampling preempted.")
                                 }
-                                revalidate(state.settings, binding, requireImage = requestRequiresImage)
+                                revalidate(state.settings, binding, BindingEntry.SamplingCheck, requireImage = requestRequiresImage)
                             },
                             onSent = {
                                 state.sentAnyAttempt = true
@@ -856,6 +877,15 @@ internal class ResponsesLlmProvider(
                     }
                 } }
             } catch (failure: ResponsesAttemptFailure) {
+                fun yieldFailure(reason: SamplingYieldReason, delay: Long? = null): SamplingOutcome {
+                    val outcome = yieldOutcome(reason, delay)
+                    runCatching { state.exitEvidence.yielded(step, state.trace, failure, reason, delay) }
+                    return outcome
+                }
+                fun terminate(error: Throwable): Nothing {
+                    runCatching { state.exitEvidence.ending(step, state.trace, failure, error, slots, request) }
+                    throw error
+                }
                 if (!failure.rejected) {
                     state.logicalIdHasUnknown = true
                 }
@@ -864,7 +894,8 @@ internal class ResponsesLlmProvider(
                     val wrapWithDiagnostic = exception == null ||
                         (exception is OpenAiResponseStreamIncompleteException && failure.diagnostic != null) ||
                         (exception is OpenAiFailureDiagnosticCarrier && exception.failureDiagnostic == null && failure.diagnostic != null)
-                    throw if (wrapWithDiagnostic) failure else exception
+                    if (wrapWithDiagnostic) terminate(failure)
+                    throw exception
                 }
                 val allowSpecialRecovery = !failure.diagnostic.blocksSpecialRecovery()
                 if (failure.rejected) {
@@ -881,7 +912,7 @@ internal class ResponsesLlmProvider(
                     ) {
                         state.budget.lastRejectedCost = minOf(state.budget.lastRejectedCost ?: Long.MAX_VALUE, requestCost)
                         if (recoverFromContextLengthExceeded()) {
-                            return yieldOutcome(SamplingYieldReason.WindowMaintenance)
+                            return yieldFailure(SamplingYieldReason.WindowMaintenance)
                         }
                     }
                     if (allowSpecialRecovery &&
@@ -898,7 +929,7 @@ internal class ResponsesLlmProvider(
                             state.invalidEncryptedHealed = true
                             state.budget.cipherRecoveryAttempted = true
                             state.retries += 1
-                            return yieldOutcome(SamplingYieldReason.ProtocolRecovery)
+                            return yieldFailure(SamplingYieldReason.ProtocolRecovery)
                         }
                     }
                 }
@@ -915,16 +946,16 @@ internal class ResponsesLlmProvider(
                     state.retries += 1
                     // Only a rejected turn state may also be bound to the connection by the handshake.
                     if (failure.diagnostic.isInvalidTurnState()) resetTurnSession()
-                    return yieldOutcome(SamplingYieldReason.ProtocolRecovery)
+                    return yieldFailure(SamplingYieldReason.ProtocolRecovery)
                 }
                 val retry = failure.nextRetry(state.retries)
                 if (retry != null) {
                     state.retries = retry.attempt
                     host.commit(state.frontier, listOf(retry), replayThrough = headIndex)
-                    return yieldOutcome(SamplingYieldReason.RetryBackoff, retryDelayMs = failure.delayMillis(retry, clock))
+                    return yieldFailure(SamplingYieldReason.RetryBackoff, failure.delayMillis(retry, clock))
                 }
-                if (failure.retryable) throw ResponsesRetriesExhausted(state.retries, failure)
-                throw failure
+                if (failure.retryable) terminate(ResponsesRetriesExhausted(state.retries, failure))
+                terminate(failure)
             }
             return SamplingOutcome.Finished(ModelResponse(finish, null))
         } catch (failure: ProviderUnavailableException) {
@@ -1026,6 +1057,14 @@ internal class ResponsesLlmProvider(
         var diagnostic: OpenAiFailureDiagnostic? = null
         var observedResponseId: String? = null
         val evidence = ResponsesAttemptEvidence()
+
+        fun exitFacts(details: OpenAiFailureDiagnostic?, httpError: Boolean = false): ResponsesExitFacts? =
+            runCatching {
+                responsesExitFacts(
+                    evidence, details, httpError, wsSession != null && requestToken != null,
+                    lastDispatch, lastWireSelection, request.input.size,
+                )
+            }.getOrNull()
 
         val observeHeaders: suspend (OpenAiResponseHeaders) -> Unit = { headers = it }
 
@@ -1202,6 +1241,7 @@ internal class ResponsesLlmProvider(
             val sentFullInput = sentFullInputOrNull()
             throw ResponsesAttemptFailure(
                 diagnostic = details,
+                exitFacts = exitFacts(details, failure is OpenAiHttpStreamException),
                 exception = failure,
                 allowUnmappedRetry = failure is OpenAiRetryableStreamException,
                 mayResample = evidence.terminal == null && failure is OpenAiRetryableStreamException,
@@ -1309,6 +1349,7 @@ internal class ResponsesLlmProvider(
                 val sentFullInput = sentFullInputOrNull()
                 throw ResponsesAttemptFailure(
                     diagnostic = failureDiagnostic,
+                    exitFacts = exitFacts(failureDiagnostic),
                     allowUnmappedRetry = allowUnmappedRetry,
                     mayResample = completionFailure == null || completionFailure.termination == OpenAiFailureTermination.ResponseFailed,
                     retryAfter = headers?.retryAfter,
@@ -1351,10 +1392,11 @@ internal class ResponsesLlmProvider(
                 settings,
                 providerResolver?.invoke(settings.responsesRunner().providerConfig.providerId),
                 requireImage = originalRequiresImage,
+                entry = BindingEntry.Compact,
             )
             val turnSession = sessionFor(binding.protocol, binding.executionTarget.catalogIdentity)
             val renderedPrefix = prefix.resolve(settings).renderBuiltIn()
-            revalidate(settings, binding, requireImage = originalRequiresImage)
+            revalidate(settings, binding, BindingEntry.ManualCheck, requireImage = originalRequiresImage)
             var refusal: HandoffRefusal? = null
             compactAt(
                 host = host,
@@ -1363,7 +1405,7 @@ internal class ResponsesLlmProvider(
                 settings = settings,
                 binding = binding,
                 revalidate = { currentSettings, requireImage ->
-                    revalidate(currentSettings, binding, requireImage = requireImage)
+                    revalidate(currentSettings, binding, BindingEntry.ManualCheck, requireImage = requireImage)
                 },
                 trigger = trigger,
                 reason = reason,
@@ -1415,6 +1457,7 @@ internal class ResponsesLlmProvider(
                     settings,
                     providerResolver?.invoke(runner.providerConfig.providerId),
                     requireImage = originalRequiresImage,
+                    entry = null,
                 )
             } catch (_: ProviderUnavailableException) {
                 null
@@ -1543,7 +1586,7 @@ internal class ResponsesLlmProvider(
                     allowSuffixOpaque = onlineAllowSuffixOpaque,
                     privateBindingGeneration = binding.executionTarget.privateBindingGeneration,
                     beforeCommit = { writeRequiresImage ->
-                        revalidate(settings, binding, requireImage = originalRequiresImage || writeRequiresImage)
+                        revalidate(settings, binding, BindingEntry.ManualCheck, requireImage = originalRequiresImage || writeRequiresImage)
                     },
                 )
             }
@@ -1551,7 +1594,7 @@ internal class ResponsesLlmProvider(
             var refusal: HandoffRefusal? = null
             var nonCheckpointWriteAttempted = false
             val committed = try {
-                revalidate(settings, binding, requireImage = originalRequiresImage)
+                revalidate(settings, binding, BindingEntry.ManualCheck, requireImage = originalRequiresImage)
                 compactAt(
                     host = host,
                     frontier = frontier,
@@ -1559,7 +1602,7 @@ internal class ResponsesLlmProvider(
                     settings = settings,
                     binding = binding,
                     revalidate = { currentSettings, requireImage ->
-                        revalidate(currentSettings, binding, requireImage = requireImage)
+                        revalidate(currentSettings, binding, BindingEntry.ManualCheck, requireImage = requireImage)
                     },
                     trigger = CompactionTrigger.Manual,
                     reason = CompactionReason.UserRequested,
@@ -1596,7 +1639,7 @@ internal class ResponsesLlmProvider(
                         allowSuffixOpaque = onlineAllowSuffixOpaque,
                         privateBindingGeneration = binding.executionTarget.privateBindingGeneration,
                         beforeCommit = { writeRequiresImage ->
-                            revalidate(settings, binding, requireImage = originalRequiresImage || writeRequiresImage)
+                            revalidate(settings, binding, BindingEntry.ManualCheck, requireImage = originalRequiresImage || writeRequiresImage)
                         },
                     )
                 }
@@ -1690,6 +1733,7 @@ internal class ResponsesLlmProvider(
         renderedPrefix: String,
         cause: HandoffCause,
         fallback: LocalCompactionFallback,
+        handoffCapacity: Long? = binding.effectiveWindow,
         initialRequiresImage: Boolean = false,
         allowEncryptedCompactionSelfHeal: Boolean = true,
         onHealedEncryptedCompaction: () -> Unit = {},
@@ -1746,7 +1790,7 @@ internal class ResponsesLlmProvider(
                     cause = handoffCause,
                     automatic = trigger == CompactionTrigger.Auto,
                     writes = fallback.handoffWrites,
-                    capacity = binding.effectiveWindow,
+                    capacity = handoffCapacity,
                     beforeCommit = { writeRequiresImage ->
                         revalidate(handoffSettings, baseRequiresImage || writeRequiresImage)
                     },
@@ -1967,18 +2011,20 @@ internal class ResponsesLlmProvider(
         } else {
             current
         }
-        return resolveResponsesBinding(settings, target, requireImage = requireImage)
+        return resolveResponsesBinding(settings, target, requireImage = requireImage, entry = BindingEntry.Initial)
     }
 
     private suspend fun revalidate(
         settings: KodexAgentSettings,
         expected: ResponsesBinding,
+        entry: BindingEntry,
         requireImage: Boolean = false,
     ) {
         val actual = resolveResponsesBinding(
             settings,
             providerResolver?.invoke(expected.providerId),
             requireImage = requireImage,
+            entry = entry,
         )
         expected.requireSame(actual)
     }
@@ -2061,7 +2107,9 @@ internal class ResponsesAttemptFailure(
     val emittedVisibleOutput: Boolean = false,
     val sentFullEncryptedReasoning: Boolean = false,
     val sentFullNativeCompaction: Boolean = false,
+    val exitFacts: ResponsesExitFacts? = null,
 ) : IllegalStateException(exception), OpenAiSelfFormattedFailure {
+    var exitSummary: String? = null
     override val failureDiagnostic: OpenAiFailureDiagnostic? get() = diagnostic
     override val retries: Int? get() = (exception as? OpenAiFailureDiagnosticCarrier)?.retries
     override val operationId: Long? get() = (exception as? OpenAiFailureDiagnosticCarrier)?.operationId
@@ -2110,7 +2158,7 @@ internal class ResponsesAttemptFailure(
         }
 }
 
-private class ResponsesRetriesExhausted(
+internal class ResponsesRetriesExhausted(
     override val retries: Int,
     val lastResponseFailure: ResponsesAttemptFailure,
 ) : IllegalStateException("Responses retries exhausted after $retries retries. ${lastResponseFailure.message}", lastResponseFailure),

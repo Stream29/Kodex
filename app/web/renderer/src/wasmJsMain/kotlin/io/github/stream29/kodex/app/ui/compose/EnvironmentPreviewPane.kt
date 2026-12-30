@@ -279,9 +279,10 @@ internal fun EnvironmentPreviewPane(
             is EnvironmentPreviewState.Review -> if (patch == null) {
                 EnvironmentPaneMessage("No recorded file changes.")
             } else {
-                key(state.sourceAgentId, state.turnLabel, state.selectedIndex, patch.path) {
+                val fileKey = reviewFileKey(patch.changes.firstOrNull()?.event, patch.path)
+                key(state.sourceAgentId, state.turnLabel, state.selectedIndex, fileKey) {
                     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
-                        EnvironmentPatchDiff(patch.patches, patch.path)
+                        EnvironmentPatchDiff(patch.changes, patch.path)
                     }
                 }
             }
@@ -456,6 +457,10 @@ private fun EnvironmentReviewSelector(
     val duplicateNames = remember(review.patches) {
         review.patches.groupingBy { environmentFileName(it.path) }.eachCount()
     }
+    val duplicatePaths = remember(review.patches) {
+        review.patches.mapTo(mutableSetOf()) { it.path }.size < review.patches.size
+    }
+    fun prefix(index: Int): String = if (duplicatePaths) "#${index + 1} " else ""
     val name = environmentFileName(selected.path)
     if (review.patches.size == 1) {
         Text(
@@ -464,13 +469,14 @@ private fun EnvironmentReviewSelector(
         )
     } else {
         var expanded by remember(review.sourceAgentId, review.turnLabel, review.patches) { mutableStateOf(false) }
+        val selectedPrefix = prefix(review.selectedIndex)
         Box(modifier) {
             CompactTextButton(
                 { expanded = true },
-                Modifier.semantics { contentDescription = "Changed files: ${selected.path}" },
+                Modifier.semantics { contentDescription = "Changed files: $selectedPrefix${selected.path}" },
                 contentPadding = PaddingValues(horizontal = 4.dp),
             ) {
-                Text(name, Modifier.weight(1f, fill = false), maxLines = 1, overflow = TextOverflow.Ellipsis,
+                Text(selectedPrefix + name, Modifier.weight(1f, fill = false), maxLines = 1, overflow = TextOverflow.Ellipsis,
                     style = MaterialTheme.typography.bodySmall)
                 Icon(ToolWindowIcon.ChevronDown.vector, contentDescription = null, modifier = Modifier.size(16.dp))
             }
@@ -484,7 +490,7 @@ private fun EnvironmentReviewSelector(
                     DropdownMenuItem(
                         text = {
                             Text(
-                                label, maxLines = 2, overflow = TextOverflow.Ellipsis,
+                                prefix(index) + label, maxLines = 2, overflow = TextOverflow.Ellipsis,
                                 color = if (isSelected) colors.onSecondaryContainer else LocalContentColor.current,
                             )
                         },

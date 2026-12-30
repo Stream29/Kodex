@@ -215,6 +215,14 @@ public actual fun projectRuntimeMenuControls(state: RuntimeConfigurationState): 
         ?: legacy?.legacy?.providerId
         ?: unresolvedLegacy?.providerId
     val activeProvider = providers.firstOrNull { it.providerId == activeId }
+    val triggerClient = activeClient ?: acp?.let { bound ->
+        state.acpClients.firstOrNull { it.id == bound.config.clientConfigId }
+    }
+    val bindingName = if (acp != null) {
+        acp.clientName?.takeIf(String::isNotBlank) ?: triggerClient?.name?.takeIf(String::isNotBlank)
+    } else {
+        activeProvider?.label?.takeIf(String::isNotBlank)
+    }
     val showProvider = providers.size > 1
     val trigger = when (runner) {
         is RuntimeRunnerConfiguration.Responses -> {
@@ -259,8 +267,7 @@ public actual fun projectRuntimeMenuControls(state: RuntimeConfigurationState): 
             TriggerDisplay("$prefix$summary", summary)
         }
         is RuntimeRunnerConfiguration.Acp -> {
-            val triggerClient = activeClient ?: state.acpClients.firstOrNull { it.id == runner.config.clientConfigId }
-            acpTriggerLabel(runner, triggerClient, acpUnavailable, acpOffline) {
+            acpTriggerLabel(runner, triggerClient, bindingName ?: "Provider", acpUnavailable, acpOffline) {
                 acpContext(
                     client = triggerClient,
                     active = runner,
@@ -323,7 +330,9 @@ public actual fun projectRuntimeMenuControls(state: RuntimeConfigurationState): 
                 -> decoration.warningDetail
                 is RuntimeRunnerConfiguration.Unselected -> null
             },
-            modelSummary = trigger.modelSummary,
+            modelSummary = trigger.modelSummary?.takeIf(String::isNotBlank)?.let { summary ->
+                if (bindingName == null) summary else "${foldAcpLineBreaks(bindingName)} / $summary"
+            },
             offline = acpOffline && !acpUnavailable,
         ),
     )
@@ -1045,11 +1054,11 @@ private data class AcpSummarySegment(val text: String, val isModel: Boolean)
 private fun acpTriggerLabel(
     runner: RuntimeRunnerConfiguration.Acp,
     client: AcpClientConfig?,
+    name: String,
     unavailable: Boolean,
     offline: Boolean,
     displayedOptions: () -> List<AcpDisplayedOption>,
 ): TriggerDisplay {
-    val name = runner.clientName?.takeIf(String::isNotBlank) ?: client?.name?.takeIf(String::isNotBlank) ?: "Provider"
     if (unavailable) return TriggerDisplay("ACP ${runner.config.clientConfigId} (unavailable)", null)
     if (offline) return TriggerDisplay("$name (offline)", null)
     val segments = displayedOptions().mapNotNull { displayed ->

@@ -204,18 +204,18 @@ private fun PatchBody(
         check(constraints.hasBoundedWidth) {
             "Patch text must be measured with a finite maximum width."
         }
-        val lines = presentation.lines.take(visibleLineCountState.value)
-        val styledLines = lines.map { line ->
-            StyledPatchLine(
-                text = line.text,
-                style = SpanStyle(
+        val visible = minOf(visibleLineCountState.value, presentation.lines.size)
+        val width = constraints.maxWidth.coerceAtLeast(1)
+        val text = buildAnnotatedString {
+            for (index in 0 until visible) {
+                val line = presentation.lines[index]
+                val style = SpanStyle(
                     color = line.kind.color(colorScheme),
                     textStyle = line.kind.textStyle(),
-                ),
-            )
+                )
+                appendWrappedPatchLine(index, line.text, style, width)
+            }
         }
-        val width = constraints.maxWidth.coerceAtLeast(1)
-        val text = styledLines.toWrappedAnnotatedString(width)
         val placeable = subcompose(PatchBodySlot(text)) {
             Text(text)
         }.single().measure(
@@ -240,24 +240,14 @@ private fun WrappedPatchText(
     textStyle: TextStyle,
     color: Color = Color.Unspecified,
 ) {
-    WrappedPatchLines(
-        lines = listOf(
-            StyledPatchLine(
-                text = value,
-                style = SpanStyle(color = color, textStyle = textStyle),
-            ),
-        ),
-    )
-}
-
-@Composable
-private fun WrappedPatchLines(lines: List<StyledPatchLine>) {
     SubcomposeLayout(modifier = Modifier.fillMaxWidth()) { constraints ->
         check(constraints.hasBoundedWidth) {
             "Patch text must be measured with a finite maximum width."
         }
         val width = constraints.maxWidth.coerceAtLeast(1)
-        val text = lines.toWrappedAnnotatedString(width)
+        val text = buildAnnotatedString {
+            appendWrappedPatchLine(0, value, SpanStyle(color = color, textStyle = textStyle), width)
+        }
         val placeable = subcompose(WrappedPatchLinesSlot(text)) {
             Text(text)
         }.single().measure(
@@ -276,33 +266,25 @@ private fun WrappedPatchLines(lines: List<StyledPatchLine>) {
     }
 }
 
-private data class StyledPatchLine(
-    val text: String,
-    val style: SpanStyle,
-)
-
 private data class PatchShowMoreSlot(
     val remainingLineCount: Int,
 )
 
-private fun List<StyledPatchLine>.toWrappedAnnotatedString(width: Int): AnnotatedString =
-    buildAnnotatedString {
-        var hasWrittenLine = false
-        this@toWrappedAnnotatedString.forEach { sourceLine ->
-            sourceLine.text.wrapPatchText(
-                width = width,
-                continuationPrefix = "  ",
-            ).forEach { wrappedLine ->
-                if (hasWrittenLine) {
-                    append('\n')
-                }
-                withStyle(sourceLine.style) {
-                    append(wrappedLine)
-                }
-                hasWrittenLine = true
-            }
+private fun AnnotatedString.Builder.appendWrappedPatchLine(
+    sourceIndex: Int,
+    text: String,
+    style: SpanStyle,
+    width: Int,
+) {
+    text.wrapPatchText(width = width, continuationPrefix = "  ").forEachIndexed { wrapIndex, wrappedLine ->
+        if (sourceIndex != 0 || wrapIndex != 0) {
+            append('\n')
+        }
+        withStyle(style) {
+            append(wrappedLine)
         }
     }
+}
 
 private fun String.wrapPatchText(
     width: Int,

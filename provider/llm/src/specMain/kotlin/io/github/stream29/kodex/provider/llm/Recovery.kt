@@ -37,4 +37,6 @@ public expect fun PendingRecord.settleInterrupted(message: String): AgentCommit?
 
 public class CompactionFailure internal constructor(public val reason: String?, public val message: String)
 public expect fun Throwable.failureMessage(): String
+/** Bounded diagnostic for the terminal runtime warning only. */
+public expect fun Throwable.responsesExitSummary(): String?
 public expect fun Throwable.compactionFailure(): CompactionFailure

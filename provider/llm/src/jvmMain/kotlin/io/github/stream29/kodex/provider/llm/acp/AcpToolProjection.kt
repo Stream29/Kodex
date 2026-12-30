@@ -41,7 +41,16 @@ internal fun JsonObject.stringField(name: String): String? = get(name).textOrNul
 private fun JsonElement?.textOrNull(): String? =
     (this as? JsonPrimitive)?.takeIf { it.isString }?.content
 
-internal class AcpToolProjection(private val callId: String, call: JsonObject) {
+private val patchInputKeys = setOf("kind", "name", "content", "rawInput", "args")
+
+internal fun JsonObject.preservesPatchInput(): Boolean = keys.none { it.withoutNul() in patchInputKeys }
+
+/** @param reusablePatch A pending diff for the current inputs, or null if no parsed patch can be reused. */
+internal class AcpToolProjection(
+    private val callId: String,
+    call: JsonObject,
+    private val reusablePatch: Patch? = null,
+) {
     private val name = call.stringField("name")
     private val kind = call.stringField("kind")
     private val explicitTitle = call.stringField("title")?.takeIf { it.isNotBlank() && it != callId }
@@ -56,25 +65,26 @@ internal class AcpToolProjection(private val callId: String, call: JsonObject) {
     private val input = rawInput as? JsonObject
     private val output = rawOutput as? JsonObject
     private val command = if (kind == "execute" || name == "run_command") commandArgs() else null
-    private val patchProjection = if (kind == "edit" || name in setOf("edit_file", "write_file") ||
+    private fun patchProjection(): Result<Patch?>? = if (kind == "edit" || name in setOf("edit_file", "write_file") ||
         content.orEmpty().any { (it as? JsonObject)?.stringField("type") == "diff" }
     ) {
         try {
-            Result.success(patch())
+            Result.success(reusablePatch ?: patch())
         } catch (failure: ApplyPatchException) {
             Result.failure(failure)
         }
     } else null
-    private val patch = patchProjection?.getOrNull()
-    private val projectedSummary = patchProjection?.exceptionOrNull()?.let { failure ->
+
+    private fun projectedSummary(projection: Result<Patch?>?): String? = projection?.exceptionOrNull()?.let { failure ->
         val diagnostic = "Could not parse the projected ACP patch: ${formatMcpDiagnostic(failure).withoutNul()}"
         summary?.takeIf(String::isNotBlank)?.let { "$it\n$diagnostic" } ?: diagnostic
     } ?: summary
 
-    fun pending(status: String): PendingRecord = when {
-        command != null -> PendingSpawnTerminal(callId, arguments = command)
-        patch != null -> PendingPatch(callId, diff = patch)
-        else -> PendingAcpToolCall(callId, title, kind, status, projectedSummary, rawInput, rawOutput, content, locations)
+    fun pending(status: String): PendingRecord {
+        if (command != null) return PendingSpawnTerminal(callId, arguments = command)
+        val projection = patchProjection()
+        projection?.getOrNull()?.let { return PendingPatch(callId, diff = it) }
+        return PendingAcpToolCall(callId, title, kind, status, projectedSummary(projection), rawInput, rawOutput, content, locations)
     }
 
     fun completed(status: String): AgentCommit {
@@ -82,6 +92,8 @@ internal class AcpToolProjection(private val callId: String, call: JsonObject) {
         if (command != null) commandResult(failed)?.let {
             return StableSpawnTerminal(callId, arguments = command, result = it)
         }
+        val projection = patchProjection()
+        val patch = projection?.getOrNull()
         if (patch != null) return StablePatch(
             callId, diff = patch,
             result = if (failed) StablePatchToolExecutionResult.Failure(failureMessage())
@@ -90,7 +102,7 @@ internal class AcpToolProjection(private val callId: String, call: JsonObject) {
         if (kind == "search" || name == "search_web") searchAction()?.let {
             return StableWebSearchCall(ResponseItem.WebSearchCall(ResponseItemId(callId), status, it))
         }
-        return StableAcpToolCall(callId, title, kind, status, projectedSummary, rawInput, rawOutput, content, locations)
+        return StableAcpToolCall(callId, title, kind, status, projectedSummary(projection), rawInput, rawOutput, content, locations)
     }
 
     private fun commandArgs(): SpawnTerminalArguments? {

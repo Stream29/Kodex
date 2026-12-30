@@ -19,9 +19,7 @@ import io.github.stream29.kodex.agentsession.contract.SessionTitleGenerationResu
 import io.github.stream29.kodex.agentsession.contract.SessionTitleGenerator
 import io.github.stream29.kodex.agentsession.contract.sanitizeGeneratedSessionTitle
 import io.github.stream29.kodex.agentsession.contract.truncateSessionTitleInput
-import io.github.stream29.kodex.agentsession.notification.Notification
 import io.github.stream29.kodex.agentsession.notification.TurnNotificationSource
-import io.github.stream29.kodex.agentsession.notification.resolveNotification
 import io.github.stream29.kodex.agentsession.postgres.PostgresKodexSessionRepository
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.postgres.AgentTurnSettlement
@@ -527,9 +525,7 @@ internal class CloudBackendAssembly(
                 config = pushConfig,
                 store = pushStore,
                 ownerOf = database::activeAgentOwner,
-                resolvePendingQuestion = { fact ->
-                    resolveNotification(repository, fact) is Notification.QuestionAsked
-                },
+                sessions = repository,
             ).also { webPush = it; it.start() }
         }
         notificationSource.onFact = { fact ->

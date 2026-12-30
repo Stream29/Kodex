@@ -45,6 +45,7 @@ import io.github.stream29.kodex.app.history.contract.HistoryRowKey
 import io.github.stream29.kodex.app.ui.browser.browserMonospaceFontFamily
 import io.github.stream29.kodex.app.web.renderer.ui.success
 import io.github.stream29.kodex.app.web.renderer.ui.warning
+import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.EnvironmentReviewChange
 import io.github.stream29.kodex.frontend.component.history.view.*
 import io.github.stream29.kodex.frontend.component.history.viewmodel.*
 import io.github.stream29.kodex.frontend.component.history.view.patch.*
@@ -655,14 +656,15 @@ private class ComposeHistoryContentRenderer(
 }
 
 @Composable
-internal fun EnvironmentPatchDiff(patches: List<StablePatch>, path: String) {
-    patches.forEachIndexed { index, patch ->
-        key(index, patch.callId, path) {
-            val presentation = remember(patch, path) {
-                patch.copy(diff = patch.diff.copy(hunks = patch.diff.hunks.filter { it.path == path }))
+internal fun EnvironmentPatchDiff(changes: List<EnvironmentReviewChange>, path: String) {
+    changes.forEachIndexed { index, change ->
+        val event = change.event
+        key(index, event.callId, path) {
+            val presentation = remember(change) {
+                event.copy(diff = event.diff.copy(hunks = change.hunks))
                     .toStablePatchPresentation()
             }
-            PatchDiffLines(presentation, patch)
+            PatchDiffLines(presentation, event)
         }
     }
 }
@@ -673,7 +675,8 @@ private fun PatchDiffLines(presentation: PatchPresentation, identity: Any) {
                 val mono = browserMonospaceFontFamily()
                 KodexSelectionContainer {
                     Column {
-                        presentation.lines.take(visible).forEach { line ->
+                        for (index in 0 until minOf(visible, presentation.lines.size)) {
+                            val line = presentation.lines[index]
                         val lineBg = when (line.kind) {
                             PatchPresentationLineKind.Addition -> MaterialTheme.colorScheme.success.copy(alpha = 0.08f)
                             PatchPresentationLineKind.Removal -> MaterialTheme.colorScheme.error.copy(alpha = 0.08f)

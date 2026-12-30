@@ -329,7 +329,7 @@ private val ConfigSpecs: Map<String, LeafOptionSpec?> = mapOf(
         kind = LocalInvocation.Leaf.Kind.ConfigLogin,
         hasBackendUrl = true,
         hasConfig = true,
-        otherValueOptions = setOf("--token", "--username", "--file"),
+        otherValueOptions = setOf("--token", "--login", "--file"),
         otherFlagOptions = setOf("--password", "--no-verify"),
     ),
     "status" to LeafOptionSpec(
@@ -351,7 +351,7 @@ private val DaemonSpecs: Map<String, LeafOptionSpec?> = mapOf(
         hasAllowInsecureLocal = true,
         otherValueOptions = setOf(
             "--token", "--name", "--backend-id", "--hostname",
-            "--reconnect-delay-ms", "--username", "--file",
+            "--reconnect-delay-ms", "--login", "--file",
         ),
         otherFlagOptions = setOf("--password"),
     ),

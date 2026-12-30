@@ -552,9 +552,7 @@ internal class ResponsesWindow(
             val size = input.cost(protocol)
             val overCapacity = capacity != null && size > capacity
             val overSoft = cause == HandoffCause.Soft && limit != null && size >= limit
-            val noShrink = !needsRepair && currentInput != null && currentCost != null &&
-                size >= currentCost &&
-                !(cause == HandoffCause.Rejected && input.unmeteredParts() < currentInput.unmeteredParts())
+            val noShrink = !needsRepair && currentCost != null && size >= currentCost
             if (!overCapacity && !noShrink) {
                 if (!overSoft) return candidatePoint
                 if (allowFallback && fallback == null) fallback = candidatePoint

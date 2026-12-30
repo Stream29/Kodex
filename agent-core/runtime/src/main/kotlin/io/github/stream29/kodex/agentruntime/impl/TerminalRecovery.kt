@@ -201,8 +201,11 @@ internal data class TerminalObservation(
             result != null && result.value.status == TerminalExecutionStatus.Running && timedOut ->
                 StableSpawnTerminalResult.Output(result.value.copy(timedOut = true))
             result != null -> result
-            else -> when (val current = sample) {
-                is Sample.Failed -> throw current.error
+            else -> when (sample) {
+                is Sample.Failed -> StableSpawnTerminalResult.Failure(
+                    "Failed to read output for run_id=${ref.value} (exited_event_id=${scriptRunExitedEventId(ref)}). " +
+                        "Process state is unknown. The command was not re-dispatched.",
+                )
                 Sample.BudgetExhausted -> {
                     val exitedEventId = DynamicEventId.Exited(ref).encode()
                     StableSpawnTerminalResult.Failure(

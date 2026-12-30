@@ -12,7 +12,7 @@ internal class PatchHistoryItemViewModelImpl(
     private val descriptor: HistoryItemDescriptor,
     private val context: HistoryItemLoadContext,
 ) : PatchHistoryItemViewModel, ReleasableHistoryItem {
-    private val patchEvent: StablePatch?
+    override val patchEvent: StablePatch?
     val historyCallId: String? get() = patchEvent?.callId
     private val mutableState: MutableStateFlow<PatchHistoryItemState>
 

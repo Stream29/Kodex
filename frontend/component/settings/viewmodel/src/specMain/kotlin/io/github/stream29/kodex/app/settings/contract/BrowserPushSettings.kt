@@ -4,8 +4,11 @@ import kotlinx.coroutines.flow.StateFlow
 
 public enum class BrowserPushPhase { Idle, Busy, UpgradeRequired }
 
+/**
+ * @property message Supporting text, or null when the current state needs no explanation.
+ */
 public class BrowserPushState(
-    public val message: String,
+    public val message: String?,
     public val enabled: Boolean = false,
     public val canEnable: Boolean = false,
     public val canDisable: Boolean = false,

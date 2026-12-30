@@ -3,6 +3,7 @@ package io.github.stream29.kodex.frontend.component.application.viewmodel.contra
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatch
 import io.github.stream29.kodex.rpc.models.EnvironmentFileOpenLocalResult
+import io.github.stream29.kodex.utils.applypatch.Hunk
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -80,8 +81,14 @@ public sealed interface EnvironmentOpenLocalState {
     public data class Failed(val message: String) : EnvironmentOpenLocalState
 }
 
-/** All recorded patch events that affect this file, in turn order. */
-public data class EnvironmentReviewPatch(val path: String, val patches: List<StablePatch>)
+/** One change per occurrence of a patch event affecting this file, in turn order. */
+public data class EnvironmentReviewPatch(val path: String, val changes: List<EnvironmentReviewChange>)
+
+/**
+ * @property event The complete original patch event, not a file-specific copy.
+ * @property hunks All hunks for this file in that occurrence, nonempty and in original order, including duplicates.
+ */
+public data class EnvironmentReviewChange(val event: StablePatch, val hunks: List<Hunk>)
 
 public sealed interface EnvironmentPreviewState {
     public data object Empty : EnvironmentPreviewState

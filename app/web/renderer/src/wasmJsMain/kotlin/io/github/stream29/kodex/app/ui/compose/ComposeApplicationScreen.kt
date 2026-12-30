@@ -846,7 +846,9 @@ private fun GraphicalApplication(
                                                 openEnlargedImage(conversationOrigin, bitmap, title, imageActions, requester)
                                             },
                                         ) {
-                                            WithEnvironmentConversationPreview(viewModel, selected, agent, referenceEnvironments, previewBusy) {
+                                            WithEnvironmentConversationPreview(
+                                                viewModel, selected, agent, referenceEnvironments, previewBusy, previewActivation,
+                                            ) {
                                                 AgentPageContent(
                                                     agent, currentNewLineKey, renderer,
                                                     {

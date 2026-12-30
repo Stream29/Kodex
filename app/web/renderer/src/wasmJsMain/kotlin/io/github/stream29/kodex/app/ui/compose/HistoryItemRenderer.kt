@@ -249,7 +249,7 @@ private class ComposeHistoryItemRenderer(
         val patchReviewAction: (@Composable () -> Unit)? =
             patchItem?.takeIf {
                 LocalEnvironmentConversationPreview.current != null &&
-                    LocalEnvironmentHistoryGeneration.current != null &&
+                    LocalEnvironmentHistoryRow.current != null &&
                     when (patchState) {
                         is PatchHistoryItemState.Collapsed -> patchState.header.status == PatchHistoryItemStatus.Completed
                         is PatchHistoryItemState.Expanded -> patchState.header.status == PatchHistoryItemStatus.Completed
@@ -300,7 +300,7 @@ private class ComposeHistoryItemRenderer(
                     } else {
                         Column(Modifier.fillMaxWidth()) {
                             content()
-                            if (item is PatchHistoryItemViewModel) EnvironmentReviewFailure(item)
+                            if (item is PatchHistoryItemViewModel) EnvironmentReviewFailure()
                         }
                     }
                 }

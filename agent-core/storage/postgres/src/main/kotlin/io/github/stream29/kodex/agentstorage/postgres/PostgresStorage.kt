@@ -936,12 +936,27 @@ public fun JdbcTransaction.agentSnapshotStorage(
     requireReader: suspend () -> Unit,
 ): KodexAgentStorage? {
     val head = timelineHeadOrNull(agentId.value) ?: return null
-    return object : AgentReads(agentId, head) {
+    return object : AgentReads(agentId, head), CompletedToolSnapshot {
         override suspend fun <T> read(expectedRevertClock: RevertClock?, block: JdbcTransaction.() -> T): T {
             requireReader()
             expectedRevertClock?.let { checkRevertClock(it, head.revertClock) }
             return block(this@agentSnapshotStorage)
         }
+
+        override suspend fun readOtherCompletedTools(
+            range: LongRange,
+            excludedIndex: Long,
+            expectedRevertClock: RevertClock,
+        ): List<IndexedAgentCommit> = decodeIndexedRows(
+            readCommitGroups(
+                range,
+                setOf(CommitType.WorkCompletedTool),
+                Int.MAX_VALUE,
+                expectedRevertClock,
+                SortOrder.ASC,
+                excludedIndex = excludedIndex,
+            ).second,
+        )
     }
 }
 
@@ -3530,16 +3545,21 @@ private abstract class AgentReads(
         }
     }
 
-    /** @param expectedRevertClock null skips the generation check for unguarded raw reads. */
-    private suspend fun readCommitGroups(
+    /**
+     * @param expectedRevertClock null skips the generation check for unguarded raw reads.
+     * @param excludedIndex Commit to skip in an unlimited raw read, or null to keep every matching group.
+     */
+    protected suspend fun readCommitGroups(
         range: LongRange,
         types: Set<CommitType>,
         limit: Int,
         expectedRevertClock: RevertClock?,
         groupOrder: SortOrder,
         indexDisplay: Boolean = false,
+        excludedIndex: Long? = null,
     ): Pair<Boolean, ArrayDeque<RawIndexedCommitRow>> {
         require(limit >= 0) { "Limit $limit must be non-negative." }
+        require(excludedIndex == null || (limit == Int.MAX_VALUE && !indexDisplay))
         return read(expectedRevertClock) {
             if (limit == 0 || range.isEmpty() || types.isEmpty()) return@read false to ArrayDeque()
             require(range.first >= 0) { "Index lower bound ${range.first} must be non-negative." }
@@ -3548,7 +3568,7 @@ private abstract class AgentReads(
             val jdbc = connection.connection as Connection
             val wireTypes = types.map { it.wireName }.toTypedArray()
             val payloadSql = if (indexDisplay) historyDisplayPayloadSql("c") else "c.payload"
-            val isSingleCommit = range.first == upper
+            val isSingleCommit = range.first == upper && excludedIndex == null
             val probeIndexDisplay = indexDisplay && !isSingleCommit && limit != Int.MAX_VALUE
             val sql = if (isSingleCommit) {
                 """
@@ -3560,12 +3580,13 @@ private abstract class AgentReads(
                 ORDER BY c.commit_index ASC, c.part_index ASC
                 """.trimIndent()
             } else if (limit == Int.MAX_VALUE) {
+                val exclusion = if (excludedIndex == null) "" else " AND c.commit_index <> ?"
                 """
                 SELECT c.commit_index, c.part_index, c.commit_type, $payloadSql AS payload, c.created_at
                 FROM agent_commits c
                 WHERE c.agent_id = ?
                   AND c.commit_index BETWEEN ? AND ?
-                  AND c.commit_type = ANY(?::text[])
+                  AND c.commit_type = ANY(?::text[])$exclusion
                 ORDER BY c.commit_index ASC, c.part_index ASC
                 """.trimIndent()
             } else if (probeIndexDisplay) {
@@ -3644,7 +3665,8 @@ private abstract class AgentReads(
                         stmt.setInt(idx++, sqlAgentId)
                         stmt.setLong(idx++, range.first)
                         stmt.setLong(idx++, upper)
-                        stmt.setArray(idx, typeArray)
+                        stmt.setArray(idx++, typeArray)
+                        if (excludedIndex != null) stmt.setLong(idx, excludedIndex)
                     } else if (probeIndexDisplay) {
                         val probeLimit = limit.toLong() + 1L
                         stmt.setLong(idx++, limit.toLong())
@@ -3792,15 +3814,15 @@ private abstract class AgentReads(
         decode: (RawIndexedCommitRow) -> R,
     ): List<R> {
         if (rows.isEmpty()) return emptyList()
-        fun drain(context: CoroutineContext?): List<R> {
+        fun drain(context: CoroutineContext): List<R> {
             val result = ArrayList<R>(rows.size)
             while (rows.isNotEmpty()) {
-                context?.ensureActive()
+                context.ensureActive()
                 result.add(decode(rows.removeFirst()))
             }
             return result
         }
-        if (snapshot != null) return drain(null)
+        if (snapshot != null) return drain(currentCoroutineContext())
         return withContext(Dispatchers.Default) { drain(coroutineContext) }
     }
 
@@ -3815,7 +3837,7 @@ private abstract class AgentReads(
             HistoryDisplayRow(commitIndex = row.index, commit = event, createdAt = row.createdAt, partIndex = row.partIndex)
         }
 
-    private suspend fun decodeIndexedRows(rows: ArrayDeque<RawIndexedCommitRow>): List<IndexedAgentCommit> =
+    protected suspend fun decodeIndexedRows(rows: ArrayDeque<RawIndexedCommitRow>): List<IndexedAgentCommit> =
         decodeRows(rows) { row ->
             val type = CommitType.fromWireName(row.wireType)
             IndexedAgentCommit(

@@ -77,9 +77,10 @@ public sealed interface RuntimeMenuControl {
     /**
      * Multi-level cascading menu trigger.
      *
-     * @property modelSummary Read-only model summary without binding prefix, provider/client name,
-     *   or availability modifiers; `null` when no model summary applies (for example unselected,
-     *   unavailable, offline, or name-only ACP states).
+     * @property modelSummary Read-only model or ACP option summary, prefixed with the bound provider
+     *   or client name and ` / ` when available. Names include generated ChatGPT OAuth labels.
+     *   Adds no binding ID or status. `null` without a summary body, including unselected bindings
+     *   and unavailable or offline ACP clients. Display only; do not parse for selection.
      * @property offline Whether the current trigger represents an offline ACP client binding
      *   (unavailable takes precedence, so `offline` is `false` when unavailable).
      */

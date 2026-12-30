@@ -24,7 +24,7 @@ private val BuiltInInstructions = buildString {
     appendLine("<built_in_session_runtime_instructions>")
     appendProgressInstructions()
     appendAgentInstructions()
-    appendLine("- Use `spawn_script(script, name, timeout, notify_on_exit?, workdir?, interpreter?, max_output_tokens?)` with the correct `interpreter` and combine related operations in one call.")
+    appendLine("- Use `spawn_script(script, name, timeout, notify_on_exit?, workdir?, interpreter?, max_output_tokens?)` with the correct `interpreter`. For independent reads, prefer separate `spawn_script` calls in one response.")
     appendLine("- When work is pending, use `await_event(message, timeout, event_ids?)`. Always provide a short, single-line `message` and a positive integer `timeout` in seconds.")
     appendWaitTargets("event_ids")
     appendLine("  Any listed event, another event, or the timeout can wake you. Never run `kodex event await` in `spawn_script` to suspend your own turn.")

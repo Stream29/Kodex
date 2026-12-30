@@ -6,8 +6,16 @@ import io.github.stream29.kodex.openai.OpenAiFailureReason
 import io.github.stream29.kodex.openai.client.contract.OpenAiSelfFormattedFailure
 import io.github.stream29.kodex.openai.client.contract.formatOpenAiFailureDiagnostic
 import io.github.stream29.kodex.openai.client.contract.openAiFailureSummary
+import io.github.stream29.kodex.provider.llm.responses.ResponsesAttemptFailure
+import io.github.stream29.kodex.provider.llm.responses.ResponsesRetriesExhausted
 import java.util.Collections
 import java.util.IdentityHashMap
+
+public actual fun Throwable.responsesExitSummary(): String? = when (this) {
+    is ResponsesAttemptFailure -> exitSummary
+    is ResponsesRetriesExhausted -> lastResponseFailure.exitSummary
+    else -> null
+}
 
 public actual fun Throwable.failureMessage(): String {
     val raw = message?.takeIf(String::isNotBlank)

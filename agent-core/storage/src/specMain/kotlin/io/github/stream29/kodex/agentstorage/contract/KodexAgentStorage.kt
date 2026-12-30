@@ -139,6 +139,24 @@ public data class HistoryIndexLocation(
     }
 }
 
+/** Reads completed tools within a single stable history snapshot. */
+public interface CompletedToolSnapshot : KodexAgentStorage {
+    /**
+     * Returns all [CommitType.WorkCompletedTool] parts in the closed [range] through the snapshot
+     * head, excluding every part at [excludedIndex], in ascending commit and part index order.
+     * Checks [expectedRevertClock] even for empty reads. An empty range returns an empty list
+     * after that check. Read and decoding failures and cancellation propagate unchanged.
+     *
+     * @throws RevertClockMismatchException if [expectedRevertClock] differs from the snapshot clock.
+     * @throws IllegalArgumentException after the clock check if [range] is nonempty with a negative lower bound.
+     */
+    public suspend fun readOtherCompletedTools(
+        range: LongRange,
+        excludedIndex: Long,
+        expectedRevertClock: RevertClock,
+    ): List<IndexedAgentCommit>
+}
+
 public interface KodexAgentStorage {
     public val agentId: AgentId?
         get() = null

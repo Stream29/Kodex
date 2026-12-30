@@ -9,6 +9,8 @@ import io.github.stream29.kodex.openai.ReasoningEffort
 import kotlinx.coroutines.currentCoroutineContext
 import okhttp3.Request
 
+internal const val ModelsDevMaxBytes = 24 * 1024 * 1024
+
 private val OfficialReferenceVendors: Set<String> = setOf("openai", "google", "deepseek")
 
 private val KnownReferenceEffortsByWireName: Map<String, ReasoningEffort.Known> = listOf(
@@ -25,7 +27,7 @@ private val KnownReferenceEffortsByWireName: Map<String, ReasoningEffort.Known> 
 /** Anonymous transport only. No provider client, cookies, conditional requests or shared result cache. */
 public class ModelsDevCatalogClient : AutoCloseable {
     private val http = CatalogHttp()
-    private val request = Request.Builder().url("https://models.dev/api.json").build()
+    private val request = Request.Builder().url("https://models.dev/experimental/v2.0/api.json").build()
 
     /**
      * Resolves online reference facts by exact full model slug across the official peer partitions
@@ -43,7 +45,7 @@ public class ModelsDevCatalogClient : AutoCloseable {
     public suspend fun fetch(
         wanted: Set<OpenAiModelId>,
     ): Map<OpenAiModelId, ExtraModelMetadata?> {
-        val body = CatalogBody(currentCoroutineContext())
+        val body = CatalogBody(currentCoroutineContext(), maxBytes = ModelsDevMaxBytes)
         return http.read(request) { response ->
             check(response.code == 200)
             body.reader(response).use { readModelsDev(it, wanted) }
@@ -291,10 +293,8 @@ private class ReferenceRow(private val json: JsonReader) {
                         else -> json.skipValue()
                     }
                 }
-                "reasoning_options" -> if (expect(JsonToken.BEGIN_ARRAY)) {
-                    json.beginArray()
-                    while (json.hasNext()) option()
-                    json.endArray()
+                "capabilities" -> fields { capability ->
+                    if (capability == "reasoning") reasoning() else json.skipValue()
                 }
                 else -> json.skipValue()
             }
@@ -330,44 +330,25 @@ private class ReferenceRow(private val json: JsonReader) {
         return value
     }
 
-    private fun option() {
-        var type: String? = null
-        var hasValues = false
-        var validValues = true
-        val levels = linkedSetOf<String>()
+    private fun reasoning() {
+        var supported: Boolean? = null
         fields { name ->
-            when {
-                name == "type" -> if (expect(JsonToken.STRING)) type = json.nextString()
-                name != "values" || (type != null && type != "effort") -> json.skipValue()
-                json.peek() != JsonToken.BEGIN_ARRAY -> {
-                    hasValues = true
-                    validValues = false
-                    json.skipValue()
-                }
-                else -> {
-                    // The type may follow values. Ignore the shape of values for other option types.
-                    hasValues = true
+            when (name) {
+                "supported" -> if (expect(JsonToken.BOOLEAN)) supported = json.nextBoolean()
+                "effort" -> if (expect(JsonToken.BEGIN_ARRAY)) {
+                    val levels = linkedSetOf<String>()
                     json.beginArray()
                     while (json.hasNext()) {
-                        if (json.peek() == JsonToken.STRING) {
-                            val raw = json.nextString()
-                            if (raw.isBlank()) {
-                                validValues = false
-                            } else {
-                                levels.add(raw)
-                            }
-                        } else {
-                            validValues = false
-                            json.skipValue()
-                        }
+                        if (!expect(JsonToken.STRING)) continue
+                        val raw = json.nextString()
+                        if (raw.isBlank()) valid = false else levels.add(raw)
                     }
                     json.endArray()
+                    efforts = levels.toList()
                 }
+                else -> json.skipValue()
             }
         }
-        if (type == "effort") {
-            if (efforts != null || !hasValues || !validValues) valid = false
-            efforts = levels.toList()
-        }
+        if (supported == null || (supported == false && efforts != null)) valid = false
     }
 }

@@ -43,6 +43,8 @@ import io.github.stream29.kodex.openai.ToolSpec
 import io.github.stream29.kodex.openai.client.contract.ObservedResponseEvent
 import io.github.stream29.kodex.openai.client.contract.OpenAiDiagnosticText
 import io.github.stream29.kodex.openai.client.contract.OpenAiClient as OpenAiClientContract
+import io.github.stream29.kodex.openai.client.contract.CatalogTransportDiagnostic
+import io.github.stream29.kodex.openai.client.contract.CatalogTransportDiagnostic.ExceptionGroup
 import io.github.stream29.kodex.openai.client.contract.OpenAiModelCatalogFetchResult
 import io.github.stream29.kodex.openai.client.contract.OpenAiResponseHeaders
 import io.github.stream29.kodex.openai.client.contract.TransportResponseStream
@@ -134,6 +136,8 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
 import okhttp3.OkHttpClient
+import java.net.ConnectException
+import java.net.UnknownHostException
 import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
 import java.time.format.DateTimeParseException
@@ -143,6 +147,7 @@ import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
+import javax.net.ssl.SSLException
 import kotlin.random.Random
 import kotlin.time.Clock
 import kotlin.time.ComparableTimeMark
@@ -431,15 +436,19 @@ public class OpenAiClient internal constructor(
 
     override suspend fun fetchModelCatalog(target: ProviderTarget): OpenAiModelCatalogFetchResult {
         var text = OpenAiDiagnosticText(target.bearerToken)
+        var stage = CatalogTransportDiagnostic.Stage.Prepare
         return try {
-            httpClient.prepareGet(endpoint(target, "models")) {
+            val request = httpClient.prepareGet(endpoint(target, "models")) {
                 authenticate(target, endpoint = ResponsesEndpoint.Models)
                 text = diagnosticText()
                 accept(ContentType.Application.Json)
                 if (shouldSendCodexClientVersion(target)) {
                     parameter("client_version", config.clientVersion)
                 }
-            }.execute { response ->
+            }
+            stage = CatalogTransportDiagnostic.Stage.Execute
+            request.execute { response ->
+                stage = CatalogTransportDiagnostic.Stage.Response
                 if (response.status == HttpStatusCode.OK) {
                     if (response.headers[HttpHeaders.ContentRange] != null) {
                         reportModelCatalogDecodeFailure("Unexpected Content-Range header on HTTP 200 /models response.")
@@ -464,7 +473,7 @@ public class OpenAiClient internal constructor(
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: Exception) {
-            modelCatalogTransportFailure(failure, text)
+            modelCatalogTransportFailure(failure, text, stage)
         }
     }
 
@@ -2128,11 +2137,15 @@ internal fun reportModelCatalogDecodeFailure(detail: String): OpenAiModelCatalog
 internal fun modelCatalogTransportFailure(
     failure: Throwable,
     text: OpenAiDiagnosticText,
-): OpenAiModelCatalogFetchResult.TransportFailure =
-    OpenAiModelCatalogFetchResult.TransportFailure(
-        timedOut = failure.isModelCatalogTimeout(),
+    stage: CatalogTransportDiagnostic.Stage,
+): OpenAiModelCatalogFetchResult.TransportFailure {
+    val group = failure.modelCatalogExceptionGroupUnlessTimeout()
+    return OpenAiModelCatalogFetchResult.TransportFailure(
+        timedOut = group == null,
         detail = text.summary(failure),
+        diagnostic = group?.let { CatalogTransportDiagnostic(stage, it) },
     )
+}
 
 private fun hasIncompletePaginationIndicator(obj: JsonObject): Boolean {
     val hasMore = obj["has_more"]
@@ -2315,17 +2328,27 @@ internal fun JsonObject.extractRetryAfterHeader(): OpenAiRetryAfter? {
     return null
 }
 
-private fun Throwable.isModelCatalogTimeout(): Boolean {
+private fun Throwable.modelCatalogExceptionGroupUnlessTimeout(): ExceptionGroup? {
     var current: Throwable? = this
+    var specific: ExceptionGroup? = null
+    var fallback = ExceptionGroup.Other
     while (current != null) {
         if (current is HttpRequestTimeoutException ||
             current is SocketTimeoutException ||
             current is ConnectTimeoutException ||
             current is java.net.SocketTimeoutException
         ) {
-            return true
+            return null
+        }
+        if (specific == null) {
+            when (current) {
+                is UnknownHostException -> specific = ExceptionGroup.Dns
+                is ConnectException -> specific = ExceptionGroup.Connect
+                is SSLException -> specific = ExceptionGroup.Tls
+                is IOException -> fallback = ExceptionGroup.Io
+            }
         }
         current = current.cause?.takeIf { it !== current }
     }
-    return false
+    return specific ?: fallback
 }

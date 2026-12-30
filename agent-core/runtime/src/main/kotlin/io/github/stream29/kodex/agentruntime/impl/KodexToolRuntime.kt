@@ -58,8 +58,11 @@ internal enum class ToolDispatchOutcome {
     /** All dispatchable ordinary calls in the current pending batch have been processed. */
     BatchCompleted,
 
-    /** Yielded before dispatching the next ordinary call because an actionable control candidate exists. */
+    /** Paused before dispatch. The original grant and any unsent attempt remain valid. */
     YieldedForControl,
+
+    /** Interruption won the operation. The owner must discard this batch's dispatch grant. */
+    DispatchRevoked,
 }
 
 private class YieldToControl : CancellationException("Control selected before tool dispatch.")
@@ -186,14 +189,15 @@ internal class KodexToolRuntime(
     suspend fun handlePendingTools(): ToolDispatchOutcome = try {
         drainBatch()
     } catch (_: YieldToControl) {
-        currentCoroutineContext().ensureActive()
-        host.requireActiveTurn()
-        ToolDispatchOutcome.YieldedForControl
+        controlYield()
     } catch (_: ToolOperationInterrupted) {
-        dispatchRevoked.set(true)
+        controlYield()
+    }
+
+    private suspend fun controlYield(): ToolDispatchOutcome {
         currentCoroutineContext().ensureActive()
         host.requireActiveTurn()
-        ToolDispatchOutcome.YieldedForControl
+        return if (dispatchRevoked.get()) ToolDispatchOutcome.DispatchRevoked else ToolDispatchOutcome.YieldedForControl
     }
 
     @OptIn(kotlin.uuid.ExperimentalUuidApi::class)
@@ -223,8 +227,8 @@ internal class KodexToolRuntime(
             }
             var currentPending: PendingToolCall = nextOrdinary
             suspend fun checkControl() {
+                // Observing a candidate before dispatch is not an in-flight cancellation.
                 if (dispatchRevoked.get() || recoveryOperation { hasActionableControl(expected ?: frontier, currentPending) }) {
-                    dispatchRevoked.set(true)
                     throw YieldToControl()
                 }
                 val currentFrontier = recoveryOperation { host.currentFrontier() }
@@ -336,7 +340,6 @@ internal class KodexToolRuntime(
             consumed++
             permit = null
             expected = null
-            if (dispatchRevoked.get()) return ToolDispatchOutcome.YieldedForControl
         }
     }
 

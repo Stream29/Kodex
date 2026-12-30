@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.provider.llm.responses
 
+import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.agentcontext.prefix.contract.ContextScanRejected
 import io.github.stream29.kodex.agentcontext.prefix.render.renderBuiltIn
 import io.github.stream29.kodex.agentstate.contract.ProviderExecutionTarget
@@ -11,6 +12,8 @@ import io.github.stream29.kodex.app.settings.contract.ResponsesRowFailure
 import io.github.stream29.kodex.app.settings.contract.ResponsesRowResult
 import io.github.stream29.kodex.app.settings.contract.admitResponsesRow
 import io.github.stream29.kodex.openai.*
+import io.github.stream29.kodex.openai.modelcatalog.OpenAiModelCatalogStore
+import io.github.stream29.kodex.openai.modelcatalog.storeSeq
 import io.github.stream29.kodex.provider.llm.*
 
 internal class SwitchTargetUnsupportedException(message: String) : IllegalArgumentException(message)
@@ -149,10 +152,17 @@ internal fun tryResolveResponsesBinding(
     )
 }
 
+internal enum class BindingEntry {
+    Initial, Compact, SwitchPrepare, SwitchRevalidate, MaintenanceCheck, RequestWindowCheck, SamplingCheck, ManualCheck,
+}
+
+private val bindingLogger = KotlinLogging.logger {}
+
 internal fun resolveResponsesBinding(
     settings: KodexAgentSettings,
     resolved: ProviderExecutionTarget?,
     requireImage: Boolean = false,
+    entry: BindingEntry? = null,
 ): ResponsesBinding {
     val recorded = (settings.runner as AgentRunnerSettings.Responses).providerConfig
     val providerId = recorded.providerId
@@ -163,10 +173,25 @@ internal fun resolveResponsesBinding(
             it.protocol != OpenAiResponsesProtocol.Unknown
     } ?: throw ProviderUnavailableException(providerId)
     val protocol = target.protocol
-    val row = target.catalogRow(model) ?: throw ProviderUnavailableException(
-        providerId,
-        "Model '${model.value}' is unavailable for provider '$providerId'. Refresh the catalog or select another model.",
-    )
+    val row = target.catalogRow(model) ?: run {
+        if (entry != null) bindingLogger.info {
+            val remote = target.baseModels
+            val extras = target.effectiveExtraModelIds
+            val baseSource = when {
+                remote?.any { it.slug == model } == true -> "remote"
+                remote == null || extras == null -> "unknown"
+                model in extras -> "configured"
+                else -> "absent"
+            }
+            val seq = (target.catalogIdentity as? OpenAiModelCatalogStore)?.storeSeq
+            "bindingRowMiss entry=${entry.name.replaceFirstChar { it.lowercaseChar() }} storeSeq=${seq ?: "na"} " +
+                "baseModelCount=${remote?.size ?: "na"} effectiveExtraCount=${extras?.size ?: "na"} baseSource=$baseSource"
+        }
+        throw ProviderUnavailableException(
+            providerId,
+            "Model '${model.value}' is unavailable for provider '$providerId'. Refresh the catalog or select another model.",
+        )
+    }
     val proj = row.effectiveProjection(protocol)
     val config = when (val result = admitResponsesRow(recorded, protocol, row, requireImage = requireImage)) {
         is ResponsesRowResult.Admitted -> result.config
@@ -248,7 +273,7 @@ internal class ResponsesSwitchCodec(
         val resolver = providerResolver ?: throw ProviderUnavailableException(targetConfig.providerId)
         val resolvedTarget = resolver(targetConfig.providerId)
         // Never veto a pure-text target based on old history images; check candidate content instead.
-        val binding = resolveResponsesBinding(target, resolvedTarget, requireImage = false)
+        val binding = resolveResponsesBinding(target, resolvedTarget, requireImage = false, entry = BindingEntry.SwitchPrepare)
         val resolvedProtocol = binding.protocol
         if (!resolvedProtocol.policy.supports(targetRunner, tools)) {
             throw SwitchTargetUnsupportedException("Unsupported DeepSeek request options or tools.")
@@ -364,7 +389,7 @@ internal class ResponsesSwitchCodec(
             }
         }
         if (finalRequiresImage) {
-            resolveResponsesBinding(target, resolvedTarget, requireImage = true)
+            resolveResponsesBinding(target, resolvedTarget, requireImage = true, entry = BindingEntry.SwitchPrepare)
         }
         return ResponsesSwitchCodec(
             contextBudgetTokens = contextBudgetTokens,
@@ -389,6 +414,7 @@ internal class ResponsesSwitchCodec(
                 target,
                 resolver(expected.providerId),
                 requireImage = preparedRequireImage,
+                entry = BindingEntry.SwitchRevalidate,
             ),
         )
     }
