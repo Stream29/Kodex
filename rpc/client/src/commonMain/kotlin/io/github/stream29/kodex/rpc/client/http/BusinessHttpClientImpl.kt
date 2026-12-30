@@ -3,7 +3,10 @@ package io.github.stream29.kodex.rpc.client.http
 import io.github.stream29.kodex.backend.http.*
 import io.github.stream29.kodex.rpc.contract.http.*
 import io.github.stream29.kodex.rpc.models.AttemptRef
+import io.github.stream29.kodex.rpc.models.HookListFrame
 import io.github.stream29.kodex.rpc.models.OAuthAttemptState
+import io.github.stream29.kodex.rpc.models.UserNotificationHook
+import io.github.stream29.kodex.rpc.models.UserNotificationHookKind
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
@@ -40,10 +43,22 @@ private class HttpBusinessClient(
             )
         }
         val canRetry = route.recovery == BusinessRecovery.RetrySameQuery
+        return retryReadOnce(route.id, canRetry, mayRetry, ::finalFailure) {
+            send(route, prepared.request())
+        }
+    }
+
+    private suspend fun <R> retryReadOnce(
+        routeId: String,
+        canRetry: Boolean,
+        mayRetry: () -> Boolean,
+        finalFailure: (RejectedReply) -> BusinessCallException,
+        attempt: suspend () -> R,
+    ): R {
         val failure = try {
-            return send(route, prepared.request())
+            return attempt()
         } catch (failure: BusinessTransportUnavailable) {
-            unconfirmedReply(route.id, failure)
+            unconfirmedReply(routeId, failure)
         } catch (failure: RejectedReply) {
             failure
         }
@@ -51,9 +66,9 @@ private class HttpBusinessClient(
         delay(backoff(1))
         if (!mayRetry()) throw finalFailure(failure)
         return try {
-            send(route, prepared.request())
+            attempt()
         } catch (failure: BusinessTransportUnavailable) {
-            throw finalFailure(unconfirmedReply(route.id, failure))
+            throw finalFailure(unconfirmedReply(routeId, failure))
         } catch (failure: RejectedReply) {
             throw finalFailure(failure)
         }
@@ -115,10 +130,76 @@ private class HttpBusinessClient(
         }
     }
 
+    override suspend fun listUserNotificationHooks(kind: UserNotificationHookKind): List<UserNotificationHook> {
+        val route = GlobalBusinessRoutes.listUserNotificationHooks
+        val prepared = prepare(protocolVersion, route, Unit, BusinessRequests.ListHooks(kind))
+        return retryReadOnce(
+            routeId = route.id,
+            canRetry = true,
+            mayRetry = { true },
+            finalFailure = { it.publicFailure() },
+        ) {
+            val hooks = mutableListOf<UserNotificationHook>()
+            val seenIds = mutableSetOf<String>()
+            val partBuffer = StringBuilder()
+            var endedCount: Int? = null
+            fun addHook(hook: UserNotificationHook) {
+                if (hook.kind != kind) invalidReply("Hook list frame contained unexpected hook kind")
+                if (!seenIds.add(hook.hookId)) invalidReply("Hook list frame contained duplicate hook ID")
+                hooks.add(hook)
+            }
+            try {
+                stream(
+                    route = route,
+                    request = prepared.request(),
+                    onEof = {
+                        if (endedCount == null) {
+                            throw BusinessTransportUnavailable("Unexpected EOF before end frame")
+                        }
+                    },
+                ) { frame ->
+                    if (endedCount != null) invalidReply("Unexpected hook list frame after end")
+                    when (frame) {
+                        is HookListFrame.Rows -> {
+                            if (partBuffer.isNotEmpty()) invalidReply("Hook list rows frame interrupted a part sequence")
+                            frame.items.forEach(::addHook)
+                        }
+                        is HookListFrame.Part -> {
+                            partBuffer.append(frame.text)
+                            if (frame.last) {
+                                val encoded = partBuffer.toString()
+                                partBuffer.clear()
+                                val hook = decodeReply("hook list part payload") {
+                                    BusinessJson.decode(UserNotificationHook.serializer(), encoded)
+                                }
+                                addHook(hook)
+                            }
+                        }
+                        is HookListFrame.End -> {
+                            if (partBuffer.isNotEmpty()) invalidReply("Hook list end frame interrupted a part sequence")
+                            if (frame.count != hooks.size) invalidReply("Hook list end frame count did not match received rows")
+                            endedCount = frame.count
+                        }
+                    }
+                    true
+                }
+            } catch (failure: BusinessTransportUnavailable) {
+                currentCoroutineContext().ensureActive()
+                throw failure
+            } catch (failure: RejectedReply) {
+                currentCoroutineContext().ensureActive()
+                throw failure
+            }
+            checkNotNull(endedCount)
+            hooks
+        }
+    }
+
     private suspend fun <P, B, R> stream(
         route: BusinessHttpRoute<P, B, R>,
         request: BusinessHttpRequest,
         healthy: () -> Unit = {},
+        onEof: suspend () -> Unit = {},
         onValue: suspend (R) -> Boolean,
     ) = withReplyContext(route.id, request) { coroutineScope {
         val first = TimeSource.Monotonic.markNow()
@@ -127,14 +208,36 @@ private class HttpBusinessClient(
         val idle = checkNotNull(route.budget.streamIdleTimeout)
         val reply = timed(firstBudget, "opening ${route.id} stream") { transport.open(this, request) }
         reply.use {
-            timed(firstBudget - first.elapsedNow(), "validating ${route.id} stream response") { reply.requireSuccess(route, request) }
+            try {
+                timed(firstBudget - first.elapsedNow(), "validating ${route.id} stream response") {
+                    reply.requireSuccess(route, request)
+                }
+            } catch (failure: BusinessTransportUnavailable) {
+                if (route === GlobalBusinessRoutes.listUserNotificationHooks && reply.status in 400..499) {
+                    currentCoroutineContext().ensureActive()
+                    throw RejectedReply(
+                        error = null,
+                        transient = false,
+                        routeId = route.id,
+                        detail = "${request.method} ${request.target}: HTTP ${reply.status} error response body failed before completion",
+                        cause = null,
+                        requestId = request.requestId,
+                        status = reply.status,
+                    )
+                }
+                throw failure
+            }
             val reader = SseReader(reply)
             val finite = route.recovery == BusinessRecovery.FiniteStream
             var ready = finite
+            var eof = false
             while (true) {
                 val frame = reader.frame(
                     route.budget.responseBytes, if (ready) idle else idle.coerceAtMost(firstBudget - first.elapsedNow()), finite,
-                ) ?: break
+                ) ?: run {
+                    eof = true
+                    break
+                }
                 when (val decoded = decodeReply("SSE frame (HTTP ${reply.status})") {
                     BusinessSse.decodeFrame(frame, checkNotNull(route.response.event), route.responseSerializer)
                 }) {
@@ -147,6 +250,7 @@ private class HttpBusinessClient(
                     }
                 }
             }
+            if (eof) onEof()
         }
     } }
 }
@@ -467,8 +571,16 @@ private suspend fun <P, B, R> prepare(
     }
     require(BusinessUtf8.byteCount(target) <= BusinessMaxUrlBytes.toUInt()) { "Request URL exceeds $BusinessMaxUrlBytes bytes" }
     val payload = route.requestSerializer?.let { BusinessJson.encode(it, body) }
-    require(payload == null || BusinessUtf8.byteCount(payload) <= route.requestBytes.toUInt()) {
-        "Request body exceeds ${route.requestBytes} bytes"
+    if (payload != null) {
+        val payloadBytes = BusinessUtf8.byteCount(payload)
+        require(route.acceptsRequestBytes(body, payloadBytes)) {
+            val requestBytes = route.requestBytesFor(body)
+            if (payloadBytes <= requestBytes.toUInt()) {
+                "Hook content exceeds the size limit."
+            } else {
+                "Request body exceeds $requestBytes bytes"
+            }
+        }
     }
     PreparedRequest(
         route.method, target, payload, if (route.response.event == null) BusinessJsonContentType else "text/event-stream",

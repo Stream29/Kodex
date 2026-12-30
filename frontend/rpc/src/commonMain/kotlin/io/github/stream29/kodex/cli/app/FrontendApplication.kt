@@ -29,6 +29,7 @@ import io.github.stream29.kodex.frontend.component.session.contract.AgentTabView
 import io.github.stream29.kodex.identity.UserContext
 import io.github.stream29.kodex.rpc.client.http.httpGlobalBusiness
 import io.github.stream29.kodex.rpc.client.http.withFailureObserver
+import io.github.stream29.kodex.rpc.contract.http.AuthRoutes
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusiness
 import io.github.stream29.kodex.rpc.models.AccessPasswordChangeResult
 import kotlinx.coroutines.*
@@ -71,6 +72,7 @@ public actual fun httpFrontendServices(
     environmentFiles: ((GlobalBusiness, (BusinessCallException) -> Unit) -> EnvironmentFilesPort)?,
     validateSession: (io.github.stream29.kodex.rpc.models.AuthSession) -> Unit,
     runPasswordChange: (suspend (UserContext, suspend () -> AccessPasswordChangeResult) -> AccessPasswordChangeResult)?,
+    refreshProfileRole: Boolean,
 ): FrontendApplicationServices =
     FrontendApplicationServices { context ->
         context.onlineWakeups = onlineWakeups
@@ -94,6 +96,42 @@ public actual fun httpFrontendServices(
             tenantName = checkNotNull(session.tenantName),
             role = checkNotNull(session.role),
         ))
+        suspend fun readProfileRole(caller: UserContext): UserContext {
+            val read = currentCoroutineContext()
+            val notifications = context.rpcReconnectNotifications()
+            fun eligible(current: SettingsIdentity): Boolean =
+                read.isActive && !notifications.isStopped && UserContext(current.userId, current.tenantId, current.role) == caller
+
+            fun requireCurrent(current: SettingsIdentity) {
+                if (eligible(current)) return
+                read.ensureActive()
+                if (notifications.isStopped) throw CancellationException("Workspace stopped.")
+                error("The workspace identity changed while checking the role. Reopen Profile to check again.")
+            }
+
+            requireCurrent(identity.value)
+            val latest = try {
+                observedClient.unary(AuthRoutes.session, Unit, Unit, mayRetry = { eligible(identity.value) })
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                read.ensureActive()
+                if (notifications.isStopped) throw CancellationException("Workspace stopped.")
+                throw failure
+            }
+            requireCurrent(identity.value)
+            check(latest.authenticated) { "The session is no longer signed in." }
+            check(latest.backendInstanceId == session.backendInstanceId &&
+                latest.userId == session.userId && latest.tenantId == session.tenantId &&
+                latest.userId == caller.userId && latest.tenantId == caller.tenantId
+            ) { "The session no longer matches this workspace." }
+            val role = checkNotNull(latest.role)
+            val accepted = identity.updateAndGet { current ->
+                requireCurrent(current)
+                if (current.role == role) current else current.copy(role = role)
+            }
+            return UserContext(accepted.userId, accepted.tenantId, accepted.role)
+        }
         val global = httpGlobalBusiness(observedClient, session)
         val agent = httpAgentBusiness(observedClient)
         val liveErrors = resilientRpcFlow("Turn errors", global::turnErrors, context.rpcReconnectNotifications())
@@ -111,7 +149,7 @@ public actual fun httpFrontendServices(
             onAccountEmailStatus = { caller, status ->
                 identity.update { current ->
                     if (UserContext(current.userId, current.tenantId, current.role) == caller) {
-                        current.copy(email = status.email)
+                        current.copy(email = status?.email)
                     } else current
                 }
             },
@@ -156,9 +194,13 @@ public actual fun httpFrontendServices(
                 rpc = global,
                 settings = domains.settings,
                 frontendScope = frontendScope,
+                governance = createGovernance(
+                    frontendScope, global, domains.settings, identity, context.rpcReconnectNotifications(),
+                ),
                 editSettings = domains.editSettings,
                 editAccess = domains.editAccess,
                 reportUnhandledError = context.reportUnhandledError,
+                readProfileRole = if (refreshProfileRole) ::readProfileRole else null,
             ),
             login = domains.login,
             directoryPicker = domains.directoryPicker,
@@ -195,15 +237,18 @@ private fun frontendSettingsFactory(
     rpc: GlobalBusiness,
     settings: RpcGlobalSettings,
     frontendScope: CoroutineScope,
+    governance: () -> GovernanceViewModel,
     editSettings: () -> GlobalSettingsViewModel,
     editAccess: () -> AccessSettingsViewModel,
     reportUnhandledError: (Throwable) -> Unit,
+    readProfileRole: (suspend (UserContext) -> UserContext)?,
 ): (root: () -> ApplicationViewModel) -> SettingsViewModelFactory = { root ->
     object : SettingsViewModelFactory {
         override val identity = principal.asStateFlow()
         override fun create(initialPage: SettingsNavState): SettingsViewModel = createSettingsViewModel(
-            initialPage, identity, editSettings(), createGovernance(frontendScope, rpc, settings, principal),
+            initialPage, identity, editSettings(), governance(),
             createSharedPreferences(frontendScope, rpc, settings, identity, root), editAccess(), frontendScope,
+            readProfileRole = readProfileRole,
         )
 
         override fun createSessionEditor(

@@ -276,19 +276,62 @@ class FrontendHttpModelGoldenTest {
         val codeResultCodec = EmailCodeResult.serializer()
         val codeRejected = EmailCodeResult()
         val codeRejectedWire = """{"delivery":null,"cooldownSeconds":null,"expiresAt":null,"status":"Rejected"}"""
-        assertJsonEquals(codeRejectedWire, BusinessJson.encode(codeResultCodec, codeRejected))
+        val encodedCodeRejected = BusinessJson.encode(codeResultCodec, codeRejected)
+        assertJsonEquals(codeRejectedWire, encodedCodeRejected)
+        assertFalse("cooldownRemainingMillis" in Json.parseToJsonElement(encodedCodeRejected).jsonObject)
         assertEquals(codeRejected, BusinessJson.decode(codeResultCodec, codeRejectedWire))
-        assertTrue(""""status":"Rejected"""" in Json.encodeToString(codeResultCodec, codeRejected))
-        val codeIssued = EmailCodeResult(EmailDelivery.Submitted, 60, timestamp)
-        val codeIssuedWire = """{"delivery":"Submitted","cooldownSeconds":60,"expiresAt":"2026-12-27T00:00:00Z","status":"Submitted"}"""
-        assertJsonEquals(codeIssuedWire, BusinessJson.encode(codeResultCodec, codeIssued))
-        assertEquals(codeIssued, BusinessJson.decode(codeResultCodec, codeIssuedWire))
+        val codeRejectedNullWire =
+            """{"delivery":null,"cooldownSeconds":null,"expiresAt":null,"status":"Rejected","cooldownRemainingMillis":null}"""
+        val decodedCodeRejectedNull = BusinessJson.decode(codeResultCodec, codeRejectedNullWire)
+        assertEquals(codeRejected, decodedCodeRejectedNull)
+        assertJsonEquals(codeRejectedWire, BusinessJson.encode(codeResultCodec, decodedCodeRejectedNull))
+        val codeRejectedDefaultJson = Json.encodeToString(codeResultCodec, codeRejected)
+        assertTrue(""""status":"Rejected"""" in codeRejectedDefaultJson)
+        assertFalse("cooldownRemainingMillis" in Json.parseToJsonElement(codeRejectedDefaultJson).jsonObject)
+        for (delivery in EmailDelivery.entries) {
+            for (remainingMillis in listOf(0, 50_000, 60_000)) {
+                val codeIssued = EmailCodeResult(
+                    delivery = delivery,
+                    cooldownSeconds = 60,
+                    expiresAt = timestamp,
+                    cooldownRemainingMillis = remainingMillis,
+                )
+                val codeIssuedWire =
+                    """{"delivery":"${delivery.name}","cooldownSeconds":60,"expiresAt":"2026-12-27T00:00:00Z","status":"${delivery.name}","cooldownRemainingMillis":$remainingMillis}"""
+                val encodedIssued = BusinessJson.encode(codeResultCodec, codeIssued)
+                assertJsonEquals(codeIssuedWire, encodedIssued)
+                assertEquals(codeIssued, BusinessJson.decode(codeResultCodec, codeIssuedWire))
+                assertFalse(
+                    Json.parseToJsonElement(encodedIssued).jsonObject
+                        .getValue("cooldownRemainingMillis").jsonPrimitive.isString,
+                )
+            }
+        }
+        val codeIssuedLargeWindow = EmailCodeResult(
+            delivery = EmailDelivery.Submitted,
+            cooldownSeconds = 3_000_000,
+            expiresAt = timestamp,
+            cooldownRemainingMillis = 1_000,
+        )
+        val codeIssuedLargeWindowWire =
+            """{"delivery":"Submitted","cooldownSeconds":3000000,"expiresAt":"2026-12-27T00:00:00Z","status":"Submitted","cooldownRemainingMillis":1000}"""
+        assertJsonEquals(codeIssuedLargeWindowWire, BusinessJson.encode(codeResultCodec, codeIssuedLargeWindow))
+        assertEquals(codeIssuedLargeWindow, BusinessJson.decode(codeResultCodec, codeIssuedLargeWindowWire))
         for (badCodeResult in listOf(
             """{"delivery":null,"cooldownSeconds":60,"expiresAt":null,"status":"Rejected"}""",
             """{"delivery":null,"cooldownSeconds":null,"expiresAt":"2026-12-27T00:00:00Z","status":"Rejected"}""",
             """{"delivery":null,"cooldownSeconds":null,"expiresAt":null,"status":"Submitted"}""",
-            """{"delivery":"Submitted","cooldownSeconds":0,"expiresAt":"2026-12-27T00:00:00Z","status":"Submitted"}""",
-            """{"delivery":"Submitted","cooldownSeconds":60,"expiresAt":"2026-12-27T00:00:00Z","status":"Rejected"}""",
+            """{"delivery":null,"cooldownSeconds":null,"expiresAt":null,"status":"Rejected","cooldownRemainingMillis":0}""",
+            """{"delivery":"Submitted","cooldownSeconds":0,"expiresAt":"2026-12-27T00:00:00Z","status":"Submitted","cooldownRemainingMillis":0}""",
+            """{"delivery":"Submitted","cooldownSeconds":60,"expiresAt":"2026-12-27T00:00:00Z","status":"Rejected","cooldownRemainingMillis":0}""",
+            """{"delivery":"Submitted","cooldownSeconds":60,"expiresAt":"2026-12-27T00:00:00Z","status":"Submitted"}""",
+            """{"delivery":"Submitted","cooldownSeconds":60,"expiresAt":"2026-12-27T00:00:00Z","status":"Submitted","cooldownRemainingMillis":null}""",
+            """{"delivery":"Submitted","cooldownSeconds":60,"expiresAt":"2026-12-27T00:00:00Z","status":"Submitted","cooldownRemainingMillis":-1}""",
+            """{"delivery":"Submitted","cooldownSeconds":60,"expiresAt":"2026-12-27T00:00:00Z","status":"Submitted","cooldownRemainingMillis":60001}""",
+            """{"delivery":"Submitted","cooldownSeconds":60,"expiresAt":"2026-12-27T00:00:00Z","status":"Submitted","cooldownRemainingMillis":2147483648}""",
+            """{"delivery":"Submitted","cooldownSeconds":60,"expiresAt":"2026-12-27T00:00:00Z","status":"Submitted","cooldownRemainingMillis":"50000"}""",
+            """{"delivery":"Submitted","cooldownSeconds":60,"expiresAt":"2026-12-27T00:00:00Z","status":"Submitted","cooldownRemainingMillis":50000.5}""",
+            """{"delivery":"Submitted","cooldownSeconds":60,"expiresAt":"2026-12-27T00:00:00Z","status":"Submitted","cooldownRemainingMillis":50000.0}""",
         )) {
             assertFailsWith<SerializationException>(badCodeResult) {
                 BusinessJson.decode(codeResultCodec, badCodeResult)

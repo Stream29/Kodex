@@ -38,13 +38,18 @@ public expect fun httpFrontendServices(
     environmentFiles: ((GlobalBusiness, (BusinessCallException) -> Unit) -> EnvironmentFilesPort)? = null,
 ): FrontendApplicationServices
 
-/** Check the host's preloaded partition before consuming seeds or starting business subscriptions. */
+/**
+ * Check the host's preloaded partition before consuming seeds or starting business subscriptions.
+ * @param refreshProfileRole Enable one session query per Profile entry for hosts that keep the
+ * workspace open across role changes. Disabled by default.
+ */
 public expect fun httpFrontendServices(
     client: BusinessHttpClient,
     onlineWakeups: Flow<Unit>,
     environmentFiles: ((GlobalBusiness, (BusinessCallException) -> Unit) -> EnvironmentFilesPort)? = null,
     validateSession: (io.github.stream29.kodex.rpc.models.AuthSession) -> Unit = {},
     runPasswordChange: (suspend (UserContext, suspend () -> AccessPasswordChangeResult) -> AccessPasswordChangeResult)? = null,
+    refreshProfileRole: Boolean = false,
 ): FrontendApplicationServices
 
 /** Returns whether a frontend startup read failed temporarily, rather than being rejected. */

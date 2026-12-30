@@ -52,7 +52,7 @@ import kotlinx.coroutines.flow.map
 @OptIn(ExperimentalCoroutinesApi::class)
 public actual suspend fun FrontendApplicationContext.openFrontendGlobalDomains(
     global: GlobalBusiness,
-    onAccountEmailStatus: (UserContext, AccountEmailStatus) -> Unit,
+    onAccountEmailStatus: (UserContext, AccountEmailStatus?) -> Unit,
     runPasswordChange: (suspend (suspend () -> AccessPasswordChangeResult) -> AccessPasswordChangeResult)?,
     startLogin: suspend (OAuthTarget, CoroutineScope, ResourceScope) -> KodexAuthLoginAttempt,
 ): FrontendGlobalDomains {

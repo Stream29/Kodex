@@ -420,3 +420,15 @@ public actual object BusinessSse {
         }
     }
 }
+
+public actual fun environmentTextMime(extension: String): String? = when (extension) {
+    "md", "markdown" -> "text/markdown"
+    "html", "htm" -> "text/html"
+    "svg" -> "image/svg+xml"
+    "css" -> "text/css"
+    "js", "mjs", "cjs" -> "text/javascript"
+    "json" -> "application/json"
+    "xml" -> "application/xml"
+    "txt" -> "text/plain"
+    else -> null
+}

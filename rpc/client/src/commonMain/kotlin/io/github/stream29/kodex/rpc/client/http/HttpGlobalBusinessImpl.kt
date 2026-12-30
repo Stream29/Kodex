@@ -97,10 +97,11 @@ private class HttpGlobalBusiness(
     override suspend fun compareAndSetTenantSettings(request: CompareAndSetTenantSettingsRequest) =
         withContext(subject) { call(G.compareAndSetTenantSettings, request) }
     override suspend fun listUserNotificationHooks(kind: UserNotificationHookKind) =
-        call(G.listUserNotificationHooks, B.ListHooks(kind))
+        withContext(subject) { http.listUserNotificationHooks(kind) }
     override suspend fun saveUserNotificationHook(request: SaveUserNotificationHookRequest) =
-        call(G.saveUserNotificationHook, request)
-    override suspend fun deleteUserNotificationHook(hookId: String) = call(G.deleteUserNotificationHook, B.DeleteHook(hookId))
+        withContext(subject) { call(G.saveUserNotificationHook, request) }
+    override suspend fun deleteUserNotificationHook(hookId: String) =
+        withContext(subject) { call(G.deleteUserNotificationHook, B.DeleteHook(hookId)) }
 
     override fun getProvidersFlow(): Flow<List<ProviderSummary>> = watch(G.getProvidersFlow)
     override suspend fun upsertApiKeyProvider(request: UpsertApiKeyProviderRequest): ProviderSummary =

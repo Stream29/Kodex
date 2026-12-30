@@ -91,14 +91,14 @@ public object GlobalBusinessRoutes {
             INVALID_REQUEST, FORBIDDEN, CREDENTIAL_NOT_FOUND, INVALID_ENVIRONMENT_OR_DIRECTORY,
             MCP_SERVER_NOT_FOUND, ACP_CLIENT_NOT_FOUND, RESOURCE_NAME_CONFLICT, CREDENTIAL_LABEL_CONFLICT)
             .post(BusinessRequests.TransferResourceScope.serializer(), ResourceOwner.serializer(), W)
-    public val removeMember: BusinessHttpRoute<Unit, RemoveMemberRequest, Unit> =
+    public val removeMember: BusinessHttpRoute<Unit, RemoveMemberRequest, MemberRemovalResult> =
         g("G128", GlobalBusiness::removeMember, "/tenant/members/remove", Access, LAST_OWNER_PROTECTED)
-            .command(noUrl, RemoveMemberRequest.serializer(), W)
+            .post(RemoveMemberRequest.serializer(), MemberRemovalResult.serializer(), W)
     public val listTenantInvitations: BusinessHttpRoute<Unit, Unit, List<TenantInvitationInfo>> =
         g("G129", GlobalBusiness::listTenantInvitations, "/tenant/invitations", Access)
             .get(ListSerializer(TenantInvitationInfo.serializer()), QX)
     public val createTenantInvitation: BusinessHttpRoute<Unit, CreateTenantInvitationRequest, IssuedTenantInvitation> =
-        g("G130", GlobalBusiness::createTenantInvitation, "/tenant/invitations", Access)
+        g("G130", GlobalBusiness::createTenantInvitation, "/tenant/invitations", Access, INVALID_INVITATION)
             .post(CreateTenantInvitationRequest.serializer(), IssuedTenantInvitation.serializer(), W)
     public val revokeTenantInvitation: BusinessHttpRoute<Unit, RevokeTenantInvitationRequest, Boolean> =
         g("G131", GlobalBusiness::revokeTenantInvitation, "/tenant/invitations/revoke", Access, INVALID_INVITATION)
@@ -116,12 +116,20 @@ public object GlobalBusinessRoutes {
     public val compareAndSetTenantSettings: BusinessHttpRoute<Unit, CompareAndSetTenantSettingsRequest, SharedSettingsSnapshot?> =
         g("G135", GlobalBusiness::compareAndSetTenantSettings, "/settings/shared/tenant/compare-and-set", Settings, INVALID_SETTINGS)
             .post(CompareAndSetTenantSettingsRequest.serializer(), SharedSettingsSnapshot.serializer().nullable, WX)
-    public val listUserNotificationHooks: BusinessHttpRoute<Unit, BusinessRequests.ListHooks, List<UserNotificationHook>> =
+    public val listUserNotificationHooks: BusinessHttpRoute<Unit, BusinessRequests.ListHooks, HookListFrame> =
         g("G136", GlobalBusiness::listUserNotificationHooks, "/user/notification-hooks/list", Settings)
-            .post(BusinessRequests.ListHooks.serializer(), ListSerializer(UserNotificationHook.serializer()), QX)
+            .post(
+                noUrl,
+                BusinessRequests.ListHooks.serializer(),
+                HookListFrame.serializer(),
+                S,
+                wait = 30.seconds,
+                recovery = BusinessRecovery.FiniteStream,
+                response = BusinessHttpResponse.Snapshot,
+            )
     public val saveUserNotificationHook: BusinessHttpRoute<Unit, SaveUserNotificationHookRequest, UserNotificationHook> =
         g("G137", GlobalBusiness::saveUserNotificationHook, "/user/notification-hooks/save", Settings,
-            RESOURCE_NAME_CONFLICT, INVALID_ENVIRONMENT_OR_DIRECTORY)
+            RESOURCE_NAME_CONFLICT, INVALID_ENVIRONMENT_OR_DIRECTORY, NOT_FOUND, USER_NOTIFICATION_HOOK_CONFLICT)
             .post(SaveUserNotificationHookRequest.serializer(), UserNotificationHook.serializer(), W)
     public val deleteUserNotificationHook: BusinessHttpRoute<Unit, BusinessRequests.DeleteHook, Boolean> =
         g("G138", GlobalBusiness::deleteUserNotificationHook, "/user/notification-hooks/delete", Settings)

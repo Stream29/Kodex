@@ -5,6 +5,8 @@ import io.github.stream29.kodex.rpc.contract.http.BusinessHttpMethod
 import io.github.stream29.kodex.rpc.contract.http.BusinessHttpRoute
 import io.github.stream29.kodex.rpc.models.AttemptRef
 import io.github.stream29.kodex.rpc.models.OAuthAttemptState
+import io.github.stream29.kodex.rpc.models.UserNotificationHook
+import io.github.stream29.kodex.rpc.models.UserNotificationHookKind
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.Flow
 
@@ -27,6 +29,9 @@ public interface BusinessHttpClient {
 
     /** Each bounded retry receives the current state of the same ref. Stops on a terminal value. */
     public fun oauthAttemptStates(ref: AttemptRef): Flow<OAuthAttemptState>
+
+    /** Reads one complete ordered hook snapshot over finite SSE without combining partial attempts. */
+    public suspend fun listUserNotificationHooks(kind: UserNotificationHookKind): List<UserNotificationHook>
 }
 
 /** Engine integration only. Must not redirect, perform auth challenges, or retry an ambiguous send. */

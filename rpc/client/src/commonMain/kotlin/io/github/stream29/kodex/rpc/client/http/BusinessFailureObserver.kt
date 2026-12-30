@@ -4,6 +4,8 @@ import io.github.stream29.kodex.backend.http.BusinessCallException
 import io.github.stream29.kodex.rpc.contract.http.BusinessHttpRoute
 import io.github.stream29.kodex.rpc.models.AttemptRef
 import io.github.stream29.kodex.rpc.models.OAuthAttemptState
+import io.github.stream29.kodex.rpc.models.UserNotificationHook
+import io.github.stream29.kodex.rpc.models.UserNotificationHookKind
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.emitAll
@@ -38,4 +40,7 @@ private class ObservedCalls(
 
     override fun oauthAttemptStates(ref: AttemptRef): Flow<OAuthAttemptState> =
         observeFlow { delegate.oauthAttemptStates(ref) }
+
+    override suspend fun listUserNotificationHooks(kind: UserNotificationHookKind): List<UserNotificationHook> =
+        observe { delegate.listUserNotificationHooks(kind) }
 }

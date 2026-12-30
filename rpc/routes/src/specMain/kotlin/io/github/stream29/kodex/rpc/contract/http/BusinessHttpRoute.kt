@@ -11,12 +11,18 @@ import kotlin.time.Duration.Companion.seconds
 
 public enum class BusinessHttpMethod { GET, POST }
 
-/** G132–G135 and G147–G149 require one exact match against the authenticated subject. Never log or trace its value. */
+/** G132–G138 and G147–G149 require one exact match against the authenticated subject. Never log or trace its value. */
 public const val SubjectHeader: String = "X-Kodex-Expected-Subject"
 public expect val BusinessHttpRoute<*, *, *>.requiresExpectedSubject: Boolean
 
 /** Concatenate the three padded Base64URL UTF-8 strings, each prefixed by its decimal encoded length and ':'. */
 public expect fun encodeExpectedSubject(backendInstanceId: String, userId: UserId, tenantId: TenantId): String
+
+/** Maximum request body bytes for [body], or the route's raw read limit when [body] is null. */
+public expect fun <B> BusinessHttpRoute<*, B, *>.requestBytesFor(body: B?): Int
+
+/** Returns whether [bytes] satisfies the route's request limit and any G137 edit content budget for [body]. */
+public expect fun <B> BusinessHttpRoute<*, B, *>.acceptsRequestBytes(body: B, bytes: UInt): Boolean
 
 public enum class BusinessHttpResponse(public val status: Int, public val event: BusinessSseEvent? = null) {
     Json(200), NoContent(204), Snapshot(200, BusinessSseEvent.Snapshot),
@@ -105,7 +111,7 @@ public class BusinessHttpRoute<P, B, R> internal constructor(
     public val successStatus: Int = response.status,
 ) {
     public val pathTemplate: String get() = BusinessHttpPrefix + relativePath
-    public val requestBytes: Int get() = if (requestSerializer == null) 0 else budget.requestBytes
+    public val requestBytes: Int get() = requestBytesFor(null)
     public val positiveTestId: String get() = "$id+"
     public val negativeTestId: String get() = "$id−"
 }

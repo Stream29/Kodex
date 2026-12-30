@@ -52,6 +52,38 @@ public actual fun cloudBrowserAuthClient(protocolVersion: String): AuthBusiness 
 public actual fun cloudBrowserGlobalClient(protocolVersion: String): GlobalBusiness =
     httpGlobalBusiness(businessHttpClient(protocolVersion, BrowserBusinessTransport))
 
+public actual fun copyBrowserBytes(
+    source: JsAny,
+    sourceOffset: Int,
+    destination: ByteArray,
+    destinationOffset: Int,
+    count: Int,
+): Unit {
+    val sourceSize = requireChunkSize(source)
+    require(count >= 0) { "Copy count must be non-negative: $count" }
+    require(sourceOffset in 0..(sourceSize - count)) {
+        "Source slice (offset=$sourceOffset, count=$count) exceeds Uint8Array length $sourceSize."
+    }
+    require(destinationOffset in 0..(destination.size - count)) {
+        "Destination slice (offset=$destinationOffset, count=$count) exceeds ByteArray size ${destination.size}."
+    }
+    var position = 0
+    while (position < count) {
+        val sliceLength = minOf(4, count - position)
+        val word = readBrowserByteWord(source, sourceOffset + position, sliceLength)
+        for (j in 0 until sliceLength) {
+            destination[destinationOffset + position + j] = (word ushr (j * 8)).toByte()
+        }
+        position += sliceLength
+    }
+}
+
+private fun requireChunkSize(chunk: JsAny): Int {
+    val size = chunkSize(chunk)
+    require(size >= 0) { "Browser byte source must be a Uint8Array with byteLength <= Int.MAX_VALUE." }
+    return size
+}
+
 private object BrowserBusinessTransport : BusinessHttpTransport {
     override suspend fun open(owner: CoroutineScope, request: BusinessHttpRequest): BusinessHttpReply {
         val controller = newAbortController()
@@ -101,9 +133,9 @@ private class BrowserBusinessReply(
         while (true) {
             val current = chunk
             if (current != null) {
-                val size = chunkSize(current)
+                val size = requireChunkSize(current)
                 val count = minOf(length, size - cursor)
-                for (index in 0 until count) destination[offset + index] = chunkByte(current, cursor + index).toByte()
+                if (count > 0) copyBrowserBytes(current, cursor, destination, offset, count)
                 cursor += count
                 if (cursor == size) chunk = null
                 if (count > 0) return count
@@ -206,8 +238,14 @@ private external fun responseReader(response: JsAny): JsAny?
 @JsFun("(reader) => reader.read().then(result => result.done ? null : result.value)")
 private external fun nextChunk(reader: JsAny): Promise<JsAny?>
 
-@JsFun("(chunk) => chunk.byteLength")
+@JsFun("(chunk) => chunk instanceof Uint8Array && chunk.byteLength <= 0x7fffffff ? chunk.byteLength : -1")
 private external fun chunkSize(chunk: JsAny): Int
 
-@JsFun("(chunk, i) => chunk[i]")
-private external fun chunkByte(chunk: JsAny, i: Int): Int
+@JsFun("""(source, offset, count) => {
+    let word = 0;
+    for (let j = 0; j < count; j++) {
+        word |= source[offset + j] << (j * 8);
+    }
+    return word;
+}""")
+private external fun readBrowserByteWord(source: JsAny, offset: Int, count: Int): Int

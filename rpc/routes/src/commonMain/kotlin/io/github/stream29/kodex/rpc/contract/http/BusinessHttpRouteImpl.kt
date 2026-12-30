@@ -2,9 +2,11 @@ package io.github.stream29.kodex.rpc.contract.http
 
 import io.github.stream29.kodex.backend.http.BusinessDecimal
 import io.github.stream29.kodex.backend.http.BusinessJson
+import io.github.stream29.kodex.backend.http.BusinessUtf8
 import io.github.stream29.kodex.backend.http.isBusinessOpaqueReference
 import io.github.stream29.kodex.identity.TenantId
 import io.github.stream29.kodex.identity.UserId
+import io.github.stream29.kodex.rpc.models.SaveUserNotificationHookRequest
 import io.github.stream29.kodex.tool.spawnterminal.ScriptRunRef
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.JsonObject
@@ -14,6 +16,8 @@ import kotlin.io.encoding.Base64
 public actual val BusinessHttpRoute<*, *, *>.requiresExpectedSubject: Boolean
     get() = this === GlobalBusinessRoutes.getSharedSettings || this === GlobalBusinessRoutes.getSharedSettingsFlow ||
         this === GlobalBusinessRoutes.compareAndSetUserSettings || this === GlobalBusinessRoutes.compareAndSetTenantSettings ||
+        this === GlobalBusinessRoutes.listUserNotificationHooks || this === GlobalBusinessRoutes.saveUserNotificationHook ||
+        this === GlobalBusinessRoutes.deleteUserNotificationHook ||
         this === GlobalBusinessRoutes.accountEmail || this === GlobalBusinessRoutes.sendAccountEmailCode ||
         this === GlobalBusinessRoutes.confirmAccountEmail
 
@@ -22,6 +26,40 @@ public actual fun encodeExpectedSubject(backendInstanceId: String, userId: UserI
         val encoded = Base64.UrlSafe.encode(field.encodeToByteArray(throwOnInvalidSequence = true))
         "${encoded.length}:$encoded"
     }
+
+// `,"hookId":null` (14 bytes) can be omitted by legacy create requests; `\f` (2) encodes as `\u000c` (6).
+private const val HookNullIdMemberBytes: Long = 14L
+private const val HookFormFeedExpansionBytes: Long = 4L
+
+public actual fun <B> BusinessHttpRoute<*, B, *>.requestBytesFor(body: B?): Int {
+    if (requestSerializer == null) return 0
+    val base = budget.requestBytes
+    if (this !== GlobalBusinessRoutes.saveUserNotificationHook) return base
+    val isEdit = body == null || (body as? SaveUserNotificationHookRequest)?.hookId != null
+    return if (isEdit) base * 3 else base
+}
+
+public actual fun <B> BusinessHttpRoute<*, B, *>.acceptsRequestBytes(body: B, bytes: UInt): Boolean {
+    if (bytes > requestBytesFor(body).toUInt()) return false
+    if (this !== GlobalBusinessRoutes.saveUserNotificationHook) return true
+    val limit = budget.requestBytes
+    if (bytes <= limit.toUInt()) return true
+    val hook = body as? SaveUserNotificationHookRequest ?: return false
+    if (hook.hookId == null) return false
+    val serializer = requestSerializer ?: return false
+    @Suppress("UNCHECKED_CAST")
+    val createForm = hook.copy(hookId = null, expectedSha256 = null, enabled = true) as B
+    val canonicalBytes = BusinessUtf8.byteCount(BusinessJson.encode(serializer, createForm)).toLong()
+    val formFeedCount = hook.name.countFormFeeds() + hook.environmentId.countFormFeeds() + hook.command.countFormFeeds()
+    val shortestCreateBytes = canonicalBytes - HookNullIdMemberBytes - formFeedCount * HookFormFeedExpansionBytes
+    return shortestCreateBytes <= limit.toLong()
+}
+
+private fun String.countFormFeeds(): Long {
+    var count = 0L
+    for (ch in this) if (ch == '\u000c') count++
+    return count
+}
 
 public actual fun <P> BusinessUrl<P>.decode(path: Map<String, List<String>>, query: Map<String, List<String>>): P {
     val fields = urlFields(this.path, path) + urlFields(this.query, query)

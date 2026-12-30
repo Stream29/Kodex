@@ -23,6 +23,32 @@ public const val EnvironmentFileSha256Header: String = "X-Kodex-File-Sha256"
 /** Opt in to metadata versioning; an empty value requests the initial version. A match returns 204. */
 public const val EnvironmentFileIfVersionParameter: String = "ifVersion"
 public const val EnvironmentFileVersionHeader: String = "X-Kodex-File-Version"
+/** Opt in to preview budget enforcement on GET, replacing maxBytes. Mutually exclusive with maxBytes; PUT rejects this key. */
+public const val EnvironmentFilePreviewParameter: String = "preview"
+
+/**
+ * Pure extraction of the lowercase trailing extension after the last `/`, `\`, and `.`.
+ * Does not validate the path.
+ */
+@Suppress("NOTHING_TO_INLINE")
+public inline fun String.environmentExtension(): String =
+    substringAfterLast('/').substringAfterLast('\\').substringAfterLast('.', "").lowercase()
+
+/**
+ * Pure lookup of the preview text MIME type for a normalized [extension], or `null` when unknown.
+ * Does not validate the path or extension casing.
+ */
+public expect fun environmentTextMime(extension: String): String?
+
+/**
+ * Pure effective preview byte limit for a canonical file path.
+ * Does not validate the path or budget; positive [maxBytes] is enforced by the entry point.
+ * Returns `minOf(maxBytes, EnvironmentTextMaxBytes)` when [environmentTextMime] matches the
+ * path's extension, otherwise [maxBytes].
+ */
+@Suppress("NOTHING_TO_INLINE")
+public inline fun String.environmentPreviewLimit(maxBytes: Long): Long =
+    if (environmentTextMime(environmentExtension()) != null) minOf(maxBytes, EnvironmentTextMaxBytes) else maxBytes
 
 public const val BusinessJsonContentType: String = "application/json"
 public const val BusinessSseContentType: String = "text/event-stream; charset=utf-8"
@@ -122,7 +148,7 @@ public enum class BusinessErrorCode(public val status: Int) {
     ASK_ALREADY_ANSWERED(409), SHELL_STDIN_CLOSED(409), OUTPUT_NOT_CURRENT(409),
     COMMAND_ATTEMPT_UNCONFIRMED(409), GENERATION_EXHAUSTED(409),
     UNISSUED_GENERATION(409), STALE_GENERATION(409), SCHEDULE_DEAD_LETTERED(409),
-    ACP_CLIENT_CONFIG_CONFLICT(409), MCP_SERVER_CONFLICT(409),
+    ACP_CLIENT_CONFIG_CONFLICT(409), MCP_SERVER_CONFLICT(409), USER_NOTIFICATION_HOOK_CONFLICT(409),
     ACP_CLIENT_NOT_FOUND(404),
     CONTROL_PAYLOAD_CONFLICT(409), REVERT_CLOCK_MISMATCH(409), STREAM_NOT_CURRENT(409),
     OAUTH_RESULT_UNAVAILABLE(410), OUTPUT_NOT_RETAINED(410), STREAM_NOT_RETAINED(410),

@@ -15,7 +15,16 @@ internal fun createGovernance(
     rpc: GlobalBusiness,
     settings: RpcGlobalSettings,
     identity: MutableStateFlow<SettingsIdentity>,
-): GovernanceViewModel = createGovernanceViewModel(scope, RpcGovernance(rpc), settings.environments, identity)
+    reconnectNotifications: RpcReconnectNotifications,
+): () -> GovernanceViewModel = createGovernanceViewModel(
+    scope = scope,
+    source = RpcGovernance(rpc),
+    environments = settings.environments,
+    identity = identity,
+    isStopped = { reconnectNotifications.isStopped },
+    awaitStop = reconnectNotifications::awaitStop,
+    isRetryableRead = { it.isRetryableRpcRead() },
+)
 
 private class RpcGovernance(private val rpc: GlobalBusiness) : GovernanceDataSource {
     override suspend fun updateProfile(request: UpdateProfileRequest) = rpc.updateProfile(request)
@@ -31,11 +40,19 @@ private class RpcGovernance(private val rpc: GlobalBusiness) : GovernanceDataSou
         rpc.revokeTenantInvitation(RevokeTenantInvitationRequest(inviteId))
 
     override suspend fun listHooks(kind: UserNotificationHookKind) = rpc.listUserNotificationHooks(kind)
-    override suspend fun saveHook(draft: HookDraft) = rpc.saveUserNotificationHook(
-        SaveUserNotificationHookRequest(
-            kind = draft.kind, name = draft.name, environmentId = draft.environmentId,
-            command = draft.command, enabled = draft.enabled, hookId = draft.original?.hookId,
-        ),
-    )
+    override suspend fun saveHook(draft: HookDraft): UserNotificationHook {
+        val original = draft.original
+        return rpc.saveUserNotificationHook(
+            SaveUserNotificationHookRequest(
+                kind = draft.kind,
+                name = draft.name,
+                environmentId = draft.environmentId,
+                command = draft.command,
+                enabled = draft.enabled,
+                hookId = original?.hookId,
+                expectedSha256 = original?.contentSha256(),
+            ),
+        )
+    }
     override suspend fun deleteHook(hookId: String) = rpc.deleteUserNotificationHook(hookId)
 }

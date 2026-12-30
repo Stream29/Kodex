@@ -41,9 +41,10 @@ public class FrontendGlobalDomains internal constructor(
     public val tabInvalidations: Flow<Pair<CatalogInvalidation, Long?>>? = null,
 )
 
+/** An outer null status in [onAccountEmailStatus] only notifies that the prior observation is invalidated. */
 public expect suspend fun FrontendApplicationContext.openFrontendGlobalDomains(
     global: GlobalBusiness,
-    onAccountEmailStatus: (UserContext, AccountEmailStatus) -> Unit = { _, _ -> },
+    onAccountEmailStatus: (UserContext, AccountEmailStatus?) -> Unit = { _, _ -> },
     runPasswordChange: (suspend (suspend () -> AccessPasswordChangeResult) -> AccessPasswordChangeResult)? = null,
     startLogin: suspend (OAuthTarget, CoroutineScope, ResourceScope) -> KodexAuthLoginAttempt,
 ): FrontendGlobalDomains

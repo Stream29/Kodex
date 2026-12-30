@@ -61,7 +61,7 @@ public interface GlobalBusiness {
     public suspend fun updateMemberRole(request: UpdateMemberRoleRequest)
     public suspend fun transferTenantOwnership(request: TransferTenantOwnershipRequest)
     public suspend fun transferResourceScope(resource: ResourceRef, targetScope: ResourceScope): ResourceOwner
-    public suspend fun removeMember(request: RemoveMemberRequest)
+    public suspend fun removeMember(request: RemoveMemberRequest): MemberRemovalResult
     public suspend fun listTenantInvitations(): List<TenantInvitationInfo>
     public suspend fun createTenantInvitation(request: CreateTenantInvitationRequest): IssuedTenantInvitation
     public suspend fun revokeTenantInvitation(request: RevokeTenantInvitationRequest): Boolean
