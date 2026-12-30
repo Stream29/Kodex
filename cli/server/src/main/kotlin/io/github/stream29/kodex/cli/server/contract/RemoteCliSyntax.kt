@@ -8,6 +8,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentSessionType
 import io.github.stream29.kodex.app.settings.contract.GeminiStorageDisclosure
 import io.github.stream29.kodex.cli.usage.contract.CliCommandId.*
+import io.github.stream29.kodex.cli.usage.contract.CliHookSection
 import io.github.stream29.kodex.cli.usage.contract.CliScope
 import io.github.stream29.kodex.openai.KnownReasoningEffortSerializer
 import io.github.stream29.kodex.openai.ReasoningEffort
@@ -118,6 +119,12 @@ private val runId = listOf(CliOperand("RUN-ID", help = "Script run ref AGENT:LOC
 private val askId = operand("ASK-ID")
 private val providerId = operand("ID")
 private val targetScopeOption = opt("target-scope", "user|tenant", "Target ownership scope (user or tenant).")
+private val defaultWriteHookSection: CliHookSection = CliHookSection.Backend
+private val hookWriteScopeOption = opt(
+    "scope",
+    CliHookSection.writeChoices,
+    "Settings section to update (default: ${defaultWriteHookSection.token}).",
+)
 private val shellName = operand("NAME")
 private val legacySession = opt("session", "ID", "Removed; use --agent <root-agent-id> instead.").copy(hidden = true)
 private const val cwdSyntax =
@@ -178,11 +185,23 @@ private val extraModelOption = opt(
     "Extra catalog model ID (repeatable; no '*' wildcards). Configured extra IDs are unverified, not proven supported, and may fail or incur billing.",
     repeat = true,
 )
+private val providerOverrideOptions = listOf(
+    extraModelOption,
+    opt(
+        "model-override",
+        "PATTERN:SPEC",
+        "Model override rule (repeatable; mutually exclusive with --model-override-json). Supports ctx, pct, auto_compact shorthand, e.g. 'gpt-6*:ctx=256k,pct=95,auto_compact=200k'. Unverified overrides may fail or incur billing.",
+        repeat = true,
+    ),
+    opt(
+        "model-override-json",
+        "JSON",
+        "Strict JSON object or array of ProviderModelOverrideRule objects (mutually exclusive with --model-override; duplicate keys rejected). Supports literal selectors, budget/capability/clear actions, empty sets, and member disable/allow (allow is Gemini only). Unverified overrides may fail or incur billing.",
+    ),
+)
 private val providerModelOptions = listOf(
     opt("summary-model", "MODEL", "Retired: local Handoff does not call a model.").copy(hidden = true),
-    extraModelOption,
-    opt("model-override", "PATTERN:SPEC", "Model override rule (repeatable), e.g. 'gpt-6*:ctx=256k,pct=95,auto_compact=200k'.", repeat = true),
-    opt("model-override-json", "JSON", "JSON array of ProviderModelOverrideRule objects."),
+) + providerOverrideOptions + listOf(
     opt("custom-model", "SPEC", "Retired: use --extra-model and --model-override instead.", repeat = true).copy(hidden = true),
 )
 private val fullProviderModelOptions = providerModelOptions + listOf(
@@ -502,23 +521,23 @@ internal val remoteCliLeaves: List<CliLeaf> = listOf(
         ParsedStaticArgs.EventAwait(timeout)
     },
     CliLeaf(HookList, "List notification hooks and their target environments as JSON.", listOf(
-        opt("scope", "all|backend|frontend", "Which hook section to list (default: all)."),
-    )) { validateHookSection(list = true) },
+        opt("scope", CliHookSection.listChoices, "Which hook section to list (default: ${CliHookSection.allToken})."),
+    )) { parseHookSection(list = true) },
     CliLeaf(HookAdd, "Add a personal hook. Filter events in the command.", listOf(
         opt("name", "NAME", "Unique hook name within the selected scope."),
         opt("env", "ENV_NAME", "Target client-agent environment name."),
         opt("command", "COMMAND", "Shell command executed on the target client-agent."),
-        opt("scope", "backend|frontend", "Settings section to update (default: backend)."),
+        hookWriteScopeOption,
     )) {
         required("--name", "--env", "--command")
-        validateHookSection()
+        parseHookSection()
     },
     CliLeaf(HookRemove, "Remove a configured notification hook by name.", listOf(
         opt("name", "NAME", "Name of the hook to remove."),
-        opt("scope", "backend|frontend", "Settings section to update (default: backend)."),
+        hookWriteScopeOption,
     )) {
         required("--name")
-        validateHookSection()
+        parseHookSection()
     },
     CliLeaf(Image, "Generate or edit a PNG or animated GIF image.", listOf(
         opt("prompt", "PROMPT", "Image generation or edit prompt.", "p"),
@@ -576,9 +595,12 @@ internal val remoteCliLeaves: List<CliLeaf> = listOf(
         opt("base-url", "URL", "Base URL of the Codex API / relay endpoint."),
         opt("capability", "CAP", "Repeatable capability (llm, image). Defaults to llm.", repeat = true),
     ) + providerSecretOptions + fullProviderModelOptions,
+        epilog = "Use either --model-override (ctx/pct/auto_compact shorthand) or strict --model-override-json (object or array; duplicate keys rejected). " +
+            "Extra IDs and overrides are unverified and may fail or incur billing. If creation outcome is unconfirmed, inspect 'provider list' in the same scope before creating again; do not blindly retry.",
     ) {
         required("--label", "--base-url")
         either("--api-key", "--file")
+        exclusive("--model-override", "--model-override-json")
         ParsedStaticArgs.None
     },
     CliLeaf(ProviderAddDeepSeekResponses, "Create a DeepSeek Responses provider.", listOf(
@@ -587,20 +609,26 @@ internal val remoteCliLeaves: List<CliLeaf> = listOf(
         opt("capability", "CAP", "Repeatable capability (llm, web_search). Defaults to llm.", repeat = true),
         opt("compaction", "MODE", "Compaction strategy: local_summary (local Handoff, default) or disabled."),
         providerKeyFile,
-    ) + providerModelOptions) {
+    ) + providerModelOptions,
+        epilog = "Use either --model-override (ctx/pct/auto_compact shorthand) or strict --model-override-json (object or array; duplicate keys rejected). " +
+            "Extra IDs and overrides are unverified and may fail or incur billing. If creation outcome is unconfirmed, inspect 'provider list' in the same scope before creating again; do not blindly retry.",
+    ) {
         required("--label", "--file")
         nonBlank("--base-url")
+        exclusive("--model-override", "--model-override-json")
         ParsedStaticArgs.None
     },
     CliLeaf(ProviderAddGeminiInteractions, "Create a Gemini Interactions provider.", listOf(
         opt("label", "LABEL", "Unique Provider label."),
         opt("store", "true|false", "Whether Google stores Gemini interactions (default true)."),
         providerKeyFile,
-        extraModelOption,
-    ), epilog = "Uses a Google API key from --file; only the fixed Google endpoint is supported (not Vertex AI or proxies). " +
-        "Configured --extra-model IDs must be exact single-segment model slugs (no 'models/' or '/'); they are unverified, " +
-        "allow the server default or a listed thinking level, and may fail or incur billing.\n\n$GeminiStorageDisclosure") {
+    ) + providerOverrideOptions, epilog = "Uses a Google API key from --file; only the fixed Google endpoint is supported (not Vertex AI or proxies). " +
+        "Configured --extra-model IDs and Gemini member override selectors must be exact single-segment model slugs (no 'models/' or '/'). " +
+        "Use either --model-override (ctx/pct/auto_compact shorthand) or strict --model-override-json (object or array; duplicate keys rejected; supports member disable/allow). " +
+        "Extras and overrides are unverified, allow the server default or a listed thinking level, and may fail or incur billing. " +
+        "If creation outcome is unconfirmed, inspect 'provider list' in the same scope before creating again; do not blindly retry.\n\n$GeminiStorageDisclosure") {
         required("--label", "--file")
+        exclusive("--model-override", "--model-override-json")
         ParsedStaticArgs.None
     },
     CliLeaf(ProviderUpdate, "Update provider settings, capabilities, credentials, or model overrides.", listOf(
@@ -613,6 +641,10 @@ internal val remoteCliLeaves: List<CliLeaf> = listOf(
         opt("store", "true|false", "Gemini only; omit to keep current. $GeminiStorageDisclosure"),
         flag("clear-custom-models", "Retired: use --clear-extra-models and/or --clear-model-overrides instead.").copy(hidden = true),
     ) + providerSecretOptions + fullProviderModelOptions, providerId,
+        epilog = "Each supplied list replaces the entire stored column; omit to keep current, or use --clear-extra-models / --clear-model-overrides to empty it. " +
+            "Use either --model-override (ctx/pct/auto_compact shorthand) or strict --model-override-json (object or array; duplicate keys rejected). " +
+            "Overrides and extra IDs are shared, unverified, and may fail or incur billing. " +
+            "If an update outcome is unconfirmed, inspect 'provider list' and 'provider models list ID' in the same scope without assuming the current value proves the receipt; do not blindly retry.",
     ) {
         exclusive("--api-key", "--file")
         exclusive("--image-model", "--clear-image-model")
@@ -641,7 +673,7 @@ internal val remoteCliLeaves: List<CliLeaf> = listOf(
         operands = providerId,
         epilog = "Returns ProviderCatalogEntry. webSearchModel comes only from the original remote list, not proof of access. OAuth uses the first text-compatible row without explicit effort. Search-only providers have empty baseModels but modelCount counts remote rows. LLM baseModels contains remote members before user overrides, including ineligible rows. " +
             "A null auto_compact_token_limit means the model declares no explicit limit. A threshold can still be derived from the context window. " +
-            "Missing budgets and reasoning options may come from models.dev or exact built-in data. effectiveExtraModelIds lists active configured extras (absent without a live LLM catalog); extraModelMetadata contains only online fields used for those IDs, not built-ins. Extras never supply search candidates. Supplemental data is unverified; requests may fail or incur billing. Choose by exact slug.",
+            "Missing budgets and reasoning options may come from models.dev or exact built-in data by exact model name (official openai/google/deepseek partitions take precedence). effectiveExtraModelIds lists active configured extras (absent without a live LLM catalog); extraModelMetadata contains only online fields used for those IDs (plus optional effortBlocked when upstream disables thinking), not built-ins. Extras never supply search candidates. Supplemental data, extra IDs, and override rules are unverified; requests may fail or incur billing. Choose by exact slug.",
     ),
     CliLeaf(
         ProviderModelsRefresh,
@@ -867,12 +899,18 @@ internal inline fun requireSyntax(condition: Boolean, message: () -> String) {
     if (!condition) throw UsageError(message())
 }
 
-private fun CliArguments.validateHookSection(list: Boolean = false): ParsedStaticArgs {
-    val scope = option("--scope")
-    requireSyntax(scope == null || scope == "backend" || scope == "frontend" || list && scope == "all") {
-        if (list) "Choose all, backend or frontend for --scope." else "Choose backend or frontend for --scope."
+private fun CliArguments.parseHookSection(list: Boolean = false): ParsedStaticArgs {
+    val raw = option("--scope") ?: if (list) CliHookSection.allToken else defaultWriteHookSection.token
+    if (list && raw == CliHookSection.allToken) {
+        return ParsedStaticArgs.HookList(CliHookSection.entries)
     }
-    return ParsedStaticArgs.None
+    val section = CliHookSection.entries.firstOrNull { it.token == raw }
+        ?: throw UsageError(
+            CliHookSection.entries.joinToString(" or ", transform = CliHookSection::token).let { choices ->
+                if (list) "Choose ${CliHookSection.allToken}, $choices for --scope." else "Choose $choices for --scope."
+            },
+        )
+    return if (list) ParsedStaticArgs.HookList(listOf(section)) else ParsedStaticArgs.HookWrite(section)
 }
 
 internal fun CliArguments.exclusive(vararg options: String) {

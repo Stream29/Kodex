@@ -5,12 +5,12 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <string.h>
-/* Negative results: missing, descriptor path, special file, IO failure, overflow. */
+/* Negative results: missing, descriptor path, special file, IO failure, overflow, confirmed non-regular before read. */
 #ifdef _WIN32
 #include <windows.h>
 #include <io.h>
 static inline int kodex_process_path(const char *path) { (void)path; return 0; }
-static inline int kodex_open_regular(const char *path) {
+static inline int kodex_open_regular_impl(const char *path, int before_read) {
     int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, NULL, 0);
     if (!n) return -4;
     WCHAR *wide = (WCHAR *)malloc(sizeof(WCHAR) * n);
@@ -21,12 +21,21 @@ static inline int kodex_open_regular(const char *path) {
     DWORD err = GetLastError();
     free(wide);
     if (h == INVALID_HANDLE_VALUE) {
-        if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) return -1;
+        if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND ||
+            (before_read && err == ERROR_DIRECTORY)) return -1;
         return err == ERROR_PIPE_BUSY ? -3 : -4;
     }
+    DWORD type = GetFileType(h);
+    if (type != FILE_TYPE_DISK) {
+        CloseHandle(h);
+        return before_read && (type == FILE_TYPE_PIPE || type == FILE_TYPE_CHAR) ? -6 : -3;
+    }
     BY_HANDLE_FILE_INFORMATION info;
-    if (GetFileType(h) != FILE_TYPE_DISK || !GetFileInformationByHandle(h, &info) ||
-        (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) { CloseHandle(h); return -3; }
+    if (!GetFileInformationByHandle(h, &info)) { CloseHandle(h); return -3; }
+    if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+        CloseHandle(h);
+        return before_read ? -6 : -3;
+    }
     int fd = _open_osfhandle((intptr_t)h, _O_RDONLY | _O_BINARY | _O_NOINHERIT);
     if (fd < 0) { CloseHandle(h); return -4; }
     return fd;
@@ -104,26 +113,38 @@ advance:
     }
     return 0;
 }
-static inline int kodex_open_regular(const char *path) {
+static inline int kodex_open_regular_impl(const char *path, int before_read) {
     int status = kodex_process_path(path);
     if (status) return status;
     struct stat before, after;
     if (stat(path, &before)) return errno == ENOENT || errno == ENOTDIR ? -1 : -4;
-    if (!S_ISREG(before.st_mode)) return -3;
+    if (!S_ISREG(before.st_mode)) return before_read ? -6 : -3;
     char canonical[PATH_MAX];
-    if (!realpath(path, canonical)) return -4;
+    if (!realpath(path, canonical)) {
+        int err = errno;
+        return before_read && (err == ENOENT || err == ENOTDIR) ? -1 : -4;
+    }
     if (kodex_fd_prefix(canonical)) return -2;
+    int same_path = before_read && strcmp(path, canonical) == 0;
     int fd = open(canonical, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
-    if (fd < 0) return errno == ELOOP ? -3 : -4;
-    if (fstat(fd, &after) || !S_ISREG(after.st_mode) || before.st_dev != after.st_dev || before.st_ino != after.st_ino) {
+    if (fd < 0) {
+        int err = errno;
+        if (err == ELOOP) return -3;
+        if (same_path && (err == ENOENT || err == ENOTDIR)) return -1;
+        return -4;
+    }
+    int fstat_rc = fstat(fd, &after);
+    int non_regular = !fstat_rc && !S_ISREG(after.st_mode);
+    if (fstat_rc || non_regular || before.st_dev != after.st_dev || before.st_ino != after.st_ino) {
         close(fd);
-        return -3;
+        return same_path && non_regular ? -6 : -3;
     }
     return fd;
 }
 #define kodex_close_regular close
 #define kodex_os_read read
 #endif
+static inline int kodex_open_regular(const char *path) { return kodex_open_regular_impl(path, 0); }
 static inline int kodex_regular_read(int fd, void *buf, int size) {
     int n;
     do { n = (int)kodex_os_read(fd, buf, size); } while (n < 0 && errno == EINTR);

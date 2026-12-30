@@ -8,6 +8,7 @@ import io.github.stream29.kodex.env.protocol.EnvironmentOperationResult.FileStat
 import io.github.stream29.kodex.env.protocol.EnvironmentOperationResult.FileWriteOutcome
 import io.github.stream29.kodex.env.protocol.EnvironmentOperationResult.LocalFileOpened
 import io.github.stream29.kodex.env.protocol.FileKind
+import io.github.stream29.kodex.env.protocol.FileReadError
 import io.github.stream29.kodex.env.protocol.FileWriteCondition
 import io.github.stream29.kodex.env.protocol.FileWriteConflictReason
 import io.github.stream29.kodex.env.protocol.OsPlatform
@@ -105,22 +106,24 @@ internal class ClientAgentFileOperations(
         require(maxBytes == null || maxBytes >= 0) { "maxBytes must not be negative." }
         val requested = resolver.resolveEntry(operation.path, operation.workingDirectory)
         if (fs.isDescriptor(requested.physical)) descriptorRejected()
-        val before = stat(requested)
+        val before = observe(requested, ObservationPurpose.ReadPreflight).stat
         val size = before.requireReadableFile()
         if (maxBytes != null && size > maxBytes) return FileReadOutcome.TooLarge(before)
         val file = requested.physical
         val verified = if (operation.ifMatchSha256 != null) {
-            val hash = fs.fileSha256(file)
+            val hash = fs.fileSha256(file, beforeRead = true)
             val actual = before.copy(sha256 = hash)
             if (!hash.equals(operation.ifMatchSha256, ignoreCase = true)) return FileReadOutcome.RevisionMismatch(actual)
-            check(before == stat(requested)) { "File changed during read preflight: ${requested.logical}" }
+            check(before == observe(requested, ObservationPurpose.ReadPreflight).stat) {
+                "File changed during read preflight: ${requested.logical}"
+            }
             actual
         } else {
             before
         }
         val available = (size - operation.offset).coerceAtLeast(0)
         val length = minOf(requestedLength ?: available, available)
-        val result = fs.useRegular(file) { source ->
+        val result = fs.useRegular(file, beforeRead = true) { source ->
             transferClient().put(operation.transferId, source, operation.offset, length)
         }
         val after = stat(requested)
@@ -277,8 +280,8 @@ internal class ClientAgentFileOperations(
     private suspend fun isReadable(path: Path, directory: Boolean): Boolean =
         if (fs === SystemCoroutineFileSystem) isWorkspaceReadable(path, directory) else true
 
-    private suspend fun metadata(path: ResolvedEnvironmentPath): FileMetadata? =
-        resolver.contextMetadataOrNull(path.physical)
+    private suspend fun metadata(path: ResolvedEnvironmentPath, beforeRead: Boolean = false): FileMetadata? =
+        resolver.contextMetadataOrNull(path.physical, beforeRead)
 
     private suspend fun existsAsEntry(path: ResolvedEnvironmentPath): Boolean =
         isSymlink(path.physical) || metadata(path) != null
@@ -287,25 +290,40 @@ internal class ClientAgentFileOperations(
         val consistentSize: Boolean get() = fingerprint != null && fingerprint.size == stat.sizeBytes
     }
 
+    private enum class ObservationPurpose {
+        Plain,
+        WithSha256,
+        CanonicalWriteCheck,
+        ReadPreflight,
+    }
+
     private suspend fun stat(path: ResolvedEnvironmentPath, includeSha256: Boolean = false): FileStat =
-        observe(path, requireRegular = includeSha256, includeSha256 = includeSha256).stat
+        observe(path, if (includeSha256) ObservationPurpose.WithSha256 else ObservationPurpose.Plain).stat
 
     private suspend fun observe(
         path: ResolvedEnvironmentPath,
-        requireRegular: Boolean,
-        includeSha256: Boolean = false,
+        purpose: ObservationPurpose,
     ): FileObservation {
+        val beforeRead = purpose == ObservationPurpose.ReadPreflight
+        val requireRegular = purpose != ObservationPurpose.Plain
+        val includeSha256 = purpose == ObservationPurpose.WithSha256
         val isSymlink = isSymlink(path.physical)
         val descriptor = fs.isDescriptor(path.physical)
         if (descriptor && requireRegular) descriptorRejected()
-        val metadata = if (descriptor) FileMetadata(false, false, 0L) else metadata(path)
+        val metadata = if (descriptor) FileMetadata(false, false, 0L) else metadata(path, beforeRead)
         val kind = kindOf(metadata, directory = FileKind.Directory, file = FileKind.File, other = FileKind.Other)
-        if (requireRegular && metadata != null && kind != FileKind.File) specialFileRejected()
+        val exists = metadata != null || isSymlink
+        if (beforeRead) {
+            if (!exists) throw ClientAgentToolException(FileReadError.NotFound, "File not found: ${path.logical}")
+            if (kind != FileKind.File) specialFileRejected(beforeRead = true)
+        } else if (requireRegular && metadata != null && kind != FileKind.File) {
+            specialFileRejected()
+        }
         val canonical = if (kind != FileKind.Other) fs.resolve(path.physical) else path.physical
         val readable = kind != FileKind.Other && isReadable(canonical, kind == FileKind.Directory)
         val fingerprint = if (kind == FileKind.Other) null else fs.fingerprintOrNull(canonical)
         val stat = FileStat(
-            exists = metadata != null || isSymlink,
+            exists = exists,
             canonicalPath = if (metadata == null) path.logical else resolver.physicalAsLogical(canonical),
             kind = kind,
             sizeBytes = metadata?.size?.takeIf { kind == FileKind.File },
@@ -326,14 +344,14 @@ internal class ClientAgentFileOperations(
         destination: Path? = null,
         reject: (FileWriteOutcome.Conflict) -> Nothing,
     ): Path {
-        val before = observe(requested, requireRegular = true)
+        val before = observe(requested, ObservationPurpose.CanonicalWriteCheck)
         if (!before.stat.exists) reject(FileWriteOutcome.Conflict(FileWriteConflictReason.NotFound, null))
         if (before.stat.kind != FileKind.File) {
             reject(FileWriteOutcome.Conflict(FileWriteConflictReason.RevisionMismatch, before.stat))
         }
         // Re-observe through the request, not the resolved path used to read the bytes.
         val hash = if (before.consistentSize) fs.fileSha256(before.canonical) else null
-        val after = observe(requested, requireRegular = true)
+        val after = observe(requested, ObservationPurpose.CanonicalWriteCheck)
         if (!after.stat.exists) reject(FileWriteOutcome.Conflict(FileWriteConflictReason.NotFound, null))
         if (hash == null || !after.consistentSize || before.fingerprint != after.fingerprint ||
             before.canonical != after.canonical || before.stat != after.stat

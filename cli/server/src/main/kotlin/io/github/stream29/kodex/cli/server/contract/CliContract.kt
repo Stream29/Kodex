@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.cli.server.contract
 
 import io.github.stream29.kodex.cli.usage.contract.CliCommandId
+import io.github.stream29.kodex.cli.usage.contract.CliHookSection
 import io.github.stream29.kodex.cli.usage.contract.CliNamespace
 import io.github.stream29.kodex.cli.usage.contract.cliReservedTopLevelNames
 
@@ -81,6 +82,8 @@ internal sealed interface ParsedStaticArgs {
         val address: CliAskAddress,
     ) : ParsedStaticArgs
     data class EventAwait(val timeout: Duration?) : ParsedStaticArgs
+    data class HookList(val sections: List<CliHookSection>) : ParsedStaticArgs
+    data class HookWrite(val section: CliHookSection) : ParsedStaticArgs
     data class Image(
         val prompt: String,
         val frameCount: Int?,

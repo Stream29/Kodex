@@ -975,3 +975,31 @@ public sealed interface EnvironmentCallOutcome {
         public val reason: String? = null,
     ) : EnvironmentCallOutcome
 }
+
+/**
+ * Machine-readable [EnvironmentCallOutcome.ToolError.code] values (forwarded as
+ * [RemoteCallState.FailedToolError.code]) reserved exclusively for [EnvironmentOperation.ReadFile]
+ * when the daemon confirms file invalidation before sending the first body byte.
+ * No control frame, field, or [EnvironmentOperationResult.FileReadOutcome] branch is added.
+ *
+ * `GET /api/environments/files/content` maps these codes only before transfer `ready` completes
+ * and before the HTTP response is committed:
+ * - [NotFound] maps to `404 NOT_FOUND` (`BusinessEffect.NotApplied`).
+ * - [NotRegular] maps to `422 INVALID_ENVIRONMENT_OR_DIRECTORY` (`BusinessEffect.NotApplied`)
+ *   with `details.category = "environment_not_a_file"`.
+ *
+ * Legacy codes (including `NON_REGULAR_FILE_UNSUPPORTED` and `PROCESS_FD_PATH_UNSUPPORTED`),
+ * unknown codes, non-`FailedToolError` outcomes, and failures after `ready` or response commit
+ * fall back to the existing `requireValue()` / `EnvironmentRejected` chain (aborting the body
+ * without writing JSON once streaming has started). Non-read operations retain legacy codes.
+ * CLI media reads fold [NotRegular] into the existing `NON_REGULAR_FILE_UNSUPPORTED` `BadRequest`
+ * branch (exit 2), while [NotFound] stays on the general failure path and descriptor handling is
+ * unchanged.
+ */
+public object FileReadError {
+    /** The requested regular file was confirmed absent before the first body byte was sent. */
+    public const val NotFound: String = "FILE_READ_NOT_FOUND"
+
+    /** The requested path was confirmed not to be a regular file before the first body byte was sent. */
+    public const val NotRegular: String = "FILE_READ_NOT_REGULAR"
+}

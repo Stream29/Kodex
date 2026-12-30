@@ -5,6 +5,7 @@ import io.github.stream29.kodex.clientagent.ClientAgentConfigStore
 import io.github.stream29.kodex.clientagent.ClientAuthClearResult
 import io.github.stream29.kodex.clientagent.ClientAgentDaemonOptions
 import io.github.stream29.kodex.clientagent.ClientAgentEnrollOptions
+import io.github.stream29.kodex.clientagent.ClientAgentNativeLaunchInput
 import io.github.stream29.kodex.clientagent.CloudDeviceLoginRole
 import io.github.stream29.kodex.clientagent.CloudDeviceLoginTarget
 import io.github.stream29.kodex.clientagent.defaultKodexAuthFile
@@ -14,6 +15,7 @@ import io.github.stream29.kodex.clientagent.executeClientAgentRun
 import io.github.stream29.kodex.clientagent.executeClientAgentStatus
 import io.github.stream29.kodex.env.protocol.BackendInstanceId
 import io.github.stream29.kodex.env.protocol.DaemonAutoUpdateHandoffFlag
+import io.github.stream29.kodex.env.protocol.DaemonLaunchTarget
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.validateBackendEndpoint
 import io.github.stream29.kodex.identity.ResourceScope
@@ -216,11 +218,16 @@ internal suspend fun executeCliDaemonStatus(command: LocalCliCommand): Int = wit
     )
 }
 
+internal fun LocalCliCommand.daemonAutoUpdateHandoff(nativeLaunch: ClientAgentNativeLaunchInput?): Boolean =
+    id == LocalCliCommandId.DaemonRun &&
+        (nativeLaunch?.target is DaemonLaunchTarget.Run || arguments.flag(DaemonAutoUpdateHandoffFlag))
+
 internal suspend fun executeCliDaemonCommand(
     command: LocalCliCommand,
     output: (message: String, error: Boolean) -> Unit,
     env: ((String) -> String?)? = null,
     login: CliCloudLogin = CliCloudLogin(terminal = CliLoginTerminal(write = { output(it, true) })),
+    nativeLaunch: ClientAgentNativeLaunchInput? = null,
 ): Int {
     val args = command.arguments
     val options = ClientAgentDaemonOptions(
@@ -233,7 +240,8 @@ internal suspend fun executeCliDaemonCommand(
         configPath = args.option("--config")?.trim(),
         allowInsecureLocal = args.flag("--allow-insecure-local"),
         reconnectDelayMillis = args.option("--reconnect-delay-ms")?.toLong(),
-        autoUpdateHandoff = args.flag(DaemonAutoUpdateHandoffFlag),
+        autoUpdateHandoff = command.daemonAutoUpdateHandoff(nativeLaunch),
+        nativeLaunch = nativeLaunch,
     )
     return when (command.id) {
         LocalCliCommandId.DaemonRegister -> {
@@ -262,6 +270,7 @@ internal suspend fun executeCliDaemonEnrollCommand(
     command: LocalCliCommand,
     output: (message: String, error: Boolean) -> Unit,
     env: ((String) -> String?)? = null,
+    nativeLaunch: ClientAgentNativeLaunchInput? = null,
 ): Int = executeClientAgentEnroll(
     ClientAgentEnrollOptions(
         backendUrl = checkNotNull(command.arguments.option("--backend-url")).trim(),
@@ -273,6 +282,7 @@ internal suspend fun executeCliDaemonEnrollCommand(
         kodexBin = command.arguments.option("--kodex-bin")?.trim(),
         foreground = command.arguments.flag("--foreground"),
         allowInsecureLocal = command.arguments.flag("--allow-insecure-local"),
+        nativeLaunch = nativeLaunch,
     ),
     protocolVersion = GeneratedKodexApplicationVersion,
     output = output,

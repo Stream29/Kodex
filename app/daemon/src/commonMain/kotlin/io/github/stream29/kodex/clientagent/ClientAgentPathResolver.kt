@@ -12,8 +12,8 @@ import kotlinx.io.files.FileNotFoundException
 import kotlinx.io.files.FileMetadata
 import kotlinx.io.files.Path
 
-/** Follows links. Only a missing path or non-directory ancestor returns null. */
-internal expect fun hostContextMetadataOrNull(path: Path): FileMetadata?
+/** Follows links. Only a missing path or non-directory ancestor returns null; [beforeRead] enables ReadFile preflight classification. */
+internal expect fun hostContextMetadataOrNull(path: Path, beforeRead: Boolean = false): FileMetadata?
 
 internal class MissingWorkingDirectoryException(val logicalPath: String) :
     IllegalArgumentException("Working directory does not exist or is not a directory: $logicalPath")
@@ -51,9 +51,10 @@ internal class ClientAgentPathResolver(
         return ResolvedEnvironmentPath(physical, physicalAsLogical(physical))
     }
 
-    suspend fun contextMetadataOrNull(path: Path): FileMetadata? =
-        if (fileSystem === SystemCoroutineFileSystem) withContext(Dispatchers.IO) { hostContextMetadataOrNull(path) }
-        else fileSystem.metadataOrNull(path)
+    suspend fun contextMetadataOrNull(path: Path, beforeRead: Boolean = false): FileMetadata? =
+        if (fileSystem === SystemCoroutineFileSystem) {
+            withContext(Dispatchers.IO) { hostContextMetadataOrNull(path, beforeRead) }
+        } else fileSystem.metadataOrNull(path)
 
     suspend fun resolvePath(rawPath: String): ResolvedEnvironmentPath {
         val requested = resolveEntry(rawPath)

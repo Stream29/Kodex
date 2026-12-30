@@ -17,6 +17,7 @@ import io.github.stream29.kodex.backend.http.CliOperationErrorDetail
 import io.github.stream29.kodex.backend.http.CliOperationOutcome
 import io.github.stream29.kodex.backend.http.rejectBusiness
 import io.github.stream29.kodex.cli.usage.contract.CliCommandId
+import io.github.stream29.kodex.cli.usage.contract.CliHookSection
 import io.github.stream29.kodex.cli.usage.contract.CliScope
 import io.github.stream29.kodex.cli.server.contract.CliContract
 import io.github.stream29.kodex.cli.server.contract.ParsedStaticArgs
@@ -449,16 +450,7 @@ private fun CliHandlers.registerProviderCommands(backend: CliResourceBackend) {
         val strategy = parseCompactionStrategy(args.option("--compaction"), args.option("--summary-model"))
             ?: ProviderCompactionStrategy.LocalSummary()
         val extraModelIds = parseExtraModelIdsOption(args.values("--extra-model"))
-        val overrideValues = args.values("--model-override")
-        val overrideJson = args.option("--model-override-json")
-        if (overrideValues.isNotEmpty() && overrideJson != null) {
-            cliUsage("Cannot combine --model-override with --model-override-json.")
-        }
-        val modelOverrides = when {
-            overrideJson != null -> parseModelOverridesJson(overrideJson)
-            overrideValues.isNotEmpty() -> parseModelOverridesOption(overrideValues)
-            else -> emptyList()
-        }
+        val modelOverrides = parseModelOverridesArgs(args) ?: emptyList()
         val imageModel = args.option("--image-model")?.trim()?.takeIf { it.isNotEmpty() }
         try {
             protocol.validateConfiguration(capabilities, strategy, imageModel, extraModelIds, modelOverrides)
@@ -496,10 +488,17 @@ private fun CliHandlers.registerProviderCommands(backend: CliResourceBackend) {
         val label = args.option("--label")?.trim()?.takeIf { it.isNotEmpty() } ?: cliUsage("Missing or blank --label.")
         val store = args.option("--store")?.let { it.toBooleanStrictOrNull() ?: cliUsage("--store must be true or false.") }
         val extraModelIds = parseExtraModelIdsOption(args.values("--extra-model"))
+        val modelOverrides = parseModelOverridesArgs(args) ?: emptyList()
         try {
-            validateGeminiExtraModelIds(extraModelIds)
+            ProviderProtocol.GeminiInteractions.validateConfiguration(
+                capabilities = setOf(ProviderCapability.Llm),
+                strategy = ProviderCompactionStrategy.Disabled,
+                imageModel = null,
+                extraModelIds = extraModelIds,
+                modelOverrides = modelOverrides,
+            )
         } catch (invalid: IllegalArgumentException) {
-            cliUsage(invalid.message ?: "Invalid Gemini --extra-model list.")
+            cliUsage(invalid.message ?: "Invalid Gemini provider configuration.")
         }
         val secret = checkNotNull(args.readFile()).trim().takeIf { it.isNotEmpty() }
             ?: cliUsage("API key must not be blank.")
@@ -510,6 +509,7 @@ private fun CliHandlers.registerProviderCommands(backend: CliResourceBackend) {
                 protocol = ProviderProtocol.GeminiInteractions,
                 apiKey = secret,
                 extraModelIds = extraModelIds,
+                modelOverrides = modelOverrides,
                 geminiStore = store,
             )
         } catch (invalid: IllegalArgumentException) {
@@ -556,12 +556,7 @@ private fun CliHandlers.registerProviderCommands(backend: CliResourceBackend) {
             extraModelValues.isNotEmpty() -> parseExtraModelIdsOption(extraModelValues)
             else -> null
         }
-        val modelOverrides = when {
-            clearModelOverrides -> emptyList()
-            overrideJson != null -> parseModelOverridesJson(overrideJson)
-            overrideValues.isNotEmpty() -> parseModelOverridesOption(overrideValues)
-            else -> null
-        }
+        val modelOverrides = if (clearModelOverrides) emptyList() else parseModelOverridesArgs(args)
         val geminiStore = args.option("--store")?.let {
             it.toBooleanStrictOrNull() ?: cliUsage("--store must be true or false.")
         }
@@ -703,6 +698,19 @@ private fun parseExtraModelIdsOption(rawValues: List<String>): List<OpenAiModelI
     return ids
 }
 
+private fun parseModelOverridesArgs(args: CliArguments): List<ProviderModelOverrideRule>? {
+    val overrideValues = args.values("--model-override")
+    val overrideJson = args.option("--model-override-json")
+    if (overrideValues.isNotEmpty() && overrideJson != null) {
+        cliUsage("Cannot combine --model-override with --model-override-json.")
+    }
+    return when {
+        overrideJson != null -> parseModelOverridesJson(overrideJson)
+        overrideValues.isNotEmpty() -> parseModelOverridesOption(overrideValues)
+        else -> null
+    }
+}
+
 private fun parseModelOverridesOption(rawValues: List<String>): List<ProviderModelOverrideRule> {
     val rules = rawValues.map(::parseModelOverrideRuleSpec)
     try {
@@ -775,9 +783,9 @@ private fun parseModelOverrideRuleSpec(raw: String): ProviderModelOverrideRule {
 private fun parseModelOverridesJson(rawJson: String): List<ProviderModelOverrideRule> {
     val trimmed = rawJson.trim()
     val rules = if (trimmed.startsWith('{')) {
-        listOf(decodeStrictJson(ProviderModelOverrideRule.serializer(), trimmed, "Invalid --model-override-json object."))
+        listOf(decodeSettingsRequest(ProviderModelOverrideRule.serializer(), trimmed, "Invalid --model-override-json object."))
     } else {
-        decodeStrictJson(
+        decodeSettingsRequest(
             ListSerializer(ProviderModelOverrideRule.serializer()),
             trimmed,
             "Invalid --model-override-json array.",
@@ -893,14 +901,11 @@ private fun CliHandlers.registerSettingsCommands(backend: CliResourceBackend) {
 private fun CliHandlers.registerHookCommands(backend: CliResourceBackend) {
 
     command(CliCommandId.HookList) { args ->
-        val scope = args.option("--scope") ?: "all"
+        val sections = args.requireParsed<ParsedStaticArgs.HookList>().sections
         val envsById = backend.getEnvironments().associateBy { it.environmentId.value }
         val rows = buildList {
-            if (scope == "all" || scope == "backend") {
-                backend.listUserNotificationHooks(UserNotificationHookKind.Notification).forEach { add(it.toCliRow("backend", envsById)) }
-            }
-            if (scope == "all" || scope == "frontend") {
-                backend.listUserNotificationHooks(UserNotificationHookKind.TuiLocalError).forEach { add(it.toCliRow("frontend", envsById)) }
+            for (section in sections) {
+                backend.listUserNotificationHooks(section.kind).forEach { add(it.toCliRow(section.token, envsById)) }
             }
         }
         cliOperationItems(CliHookRow.serializer(), rows)
@@ -910,46 +915,45 @@ private fun CliHandlers.registerHookCommands(backend: CliResourceBackend) {
         val trimmedName = args.option("--name")!!.trim().takeIf { it.isNotEmpty() } ?: cliUsage("Hook name must not be blank.")
         val envName = args.option("--env")!!.takeIf { it.isNotBlank() } ?: cliUsage("--env must not be blank.")
         val command = args.option("--command")!!.takeIf { it.isNotBlank() } ?: cliUsage("Hook command must not be blank.")
-        val scope = args.option("--scope") ?: "backend"
-        val kind = hookKind(scope)
+        val section = args.requireParsed<ParsedStaticArgs.HookWrite>().section
         val target = try {
             resolveEnvironmentByName(backend.getEnvironments(), envName)
         } catch (rejected: CliOperationRejected) {
             return@command operationFailure(rejected.code, rejected.diagnostic, "resolve_environment", CliOperationOutcome.Rejected)
         }
         backend.saveUserNotificationHook(
-            SaveUserNotificationHookRequest(kind, trimmedName, target.environmentId.value, command, enabled = true),
+            SaveUserNotificationHookRequest(section.kind, trimmedName, target.environmentId.value, command, enabled = true),
         )
         cliOperationSuccess(
             CliHookMutationResult.serializer(),
-            CliHookMutationResult(scope = scope, name = trimmedName, envName = target.displayName),
+            CliHookMutationResult(scope = section.token, name = trimmedName, envName = target.displayName),
         )
     }
 
     command(CliCommandId.HookRemove) { args ->
         val trimmedName = args.option("--name")!!.trim().takeIf { it.isNotEmpty() } ?: cliUsage("Hook name must not be blank.")
-        val scope = args.option("--scope") ?: "backend"
-        val hook = backend.listUserNotificationHooks(hookKind(scope)).singleOrNull { it.name == trimmedName }
+        val section = args.requireParsed<ParsedStaticArgs.HookWrite>().section
+        val hook = backend.listUserNotificationHooks(section.kind).singleOrNull { it.name == trimmedName }
         if (hook == null || !backend.deleteUserNotificationHook(hook.hookId)) {
             return@command operationFailure(
                 code = "hook_not_found",
-                message = "No $scope hook named '$trimmedName' was found.",
+                message = "No ${section.token} hook named '$trimmedName' was found.",
                 phase = "remove",
                 outcome = CliOperationOutcome.Rejected,
             )
         }
         cliOperationSuccess(
             CliHookMutationResult.serializer(),
-            CliHookMutationResult(scope = scope, name = trimmedName, removed = true),
+            CliHookMutationResult(scope = section.token, name = trimmedName, removed = true),
         )
     }
 }
 
-private fun hookKind(scope: String): UserNotificationHookKind = when (scope) {
-    "backend" -> UserNotificationHookKind.Notification
-    "frontend" -> UserNotificationHookKind.TuiLocalError
-    else -> cliUsage("Choose backend or frontend for --scope.")
-}
+private val CliHookSection.kind: UserNotificationHookKind
+    get() = when (this) {
+        CliHookSection.Backend -> UserNotificationHookKind.Notification
+        CliHookSection.Frontend -> UserNotificationHookKind.TuiLocalError
+    }
 
 private fun UserNotificationHook.toCliRow(scope: String, environmentsById: Map<String, EnvironmentDescriptor>): CliHookRow {
     val env = environmentsById[environmentId]

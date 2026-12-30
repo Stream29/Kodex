@@ -8,6 +8,7 @@ import java.lang.foreign.MemorySegment
 import java.lang.foreign.ValueLayout
 import java.nio.file.Files
 import java.nio.file.NoSuchFileException
+import java.nio.file.NotDirectoryException
 import java.nio.file.Path as NioPath
 import java.nio.file.attribute.BasicFileAttributes
 import kotlinx.io.files.Path
@@ -40,16 +41,31 @@ internal actual fun hostProcessPath(path: Path): Boolean {
     throw IOException("Too many symbolic links: $path")
 }
 
-internal actual fun openHostRegular(path: Path): RegularSource? {
+internal actual fun openHostRegular(path: Path, beforeRead: Boolean): RegularSource? {
     if (hostProcessPath(path)) descriptorRejected()
+    val requested = NioPath.of(path.toString())
     val canonical = try {
-        NioPath.of(path.toString()).toRealPath()
+        requested.toRealPath()
     } catch (_: NoSuchFileException) {
         return null
+    } catch (failure: NotDirectoryException) {
+        if (beforeRead) return null
+        throw failure
     }
-    if (!Files.readAttributes(canonical, BasicFileAttributes::class.java).isRegularFile) specialFileRejected()
-    if (windows) return WindowsRegular.open(canonical)
-    return PosixRegular.open(canonical)
+    // Only attribute/open evidence on the exact same path string may emit read-invalidation codes.
+    val classifyRead = beforeRead && requested == canonical && requested.toString() == canonical.toString()
+    val attrs = try {
+        Files.readAttributes(canonical, BasicFileAttributes::class.java)
+    } catch (failure: NoSuchFileException) {
+        if (classifyRead) return null
+        throw failure
+    } catch (failure: NotDirectoryException) {
+        if (classifyRead) return null
+        throw failure
+    }
+    if (!attrs.isRegularFile) specialFileRejected(beforeRead = classifyRead)
+    if (windows) return WindowsRegular.open(canonical, classifyRead)
+    return PosixRegular.open(canonical, classifyRead)
 }
 
 // FileChannel.open cannot request O_NONBLOCK. Use the JDK 25 native linker so a swapped FIFO cannot hang the daemon.
@@ -71,8 +87,16 @@ private object PosixRegular {
         else -> 24L
     }
 
-    fun open(path: NioPath): RegularSource {
-        val identity = Files.readAttributes(path, "unix:dev,ino")
+    fun open(path: NioPath, classifyRead: Boolean): RegularSource? {
+        val identity = try {
+            Files.readAttributes(path, "unix:dev,ino")
+        } catch (failure: NoSuchFileException) {
+            if (classifyRead) return null
+            throw failure
+        } catch (failure: NotDirectoryException) {
+            if (classifyRead) return null
+            throw failure
+        }
         val flags = if (darwin) 0x01000104 else 0xA0800 // CLOEXEC | NOFOLLOW | NONBLOCK
         val arena = Arena.ofShared()
         var fd = -1
@@ -81,9 +105,10 @@ private object PosixRegular {
             if (fd < 0) throw IOException("Could not open $path")
             val stat = arena.allocate(256, 8)
             if (statFd.invoke(fd, stat) as Int != 0) throw IOException("Could not inspect $path")
-            val dev = if (darwin) stat.get(int, 0).toLong() else stat.get(long, 0)
             val mode = stat.get(ValueLayout.JAVA_SHORT, modeOffset).toInt()
-            if (mode and 0xf000 != 0x8000 || dev != (identity["dev"] as Number).toLong() ||
+            if (mode and 0xf000 != 0x8000) specialFileRejected(beforeRead = classifyRead)
+            val dev = if (darwin) stat.get(int, 0).toLong() else stat.get(long, 0)
+            if (dev != (identity["dev"] as Number).toLong() ||
                 stat.get(long, 8) != (identity["ino"] as Number).toLong()) specialFileRejected()
             val buffer = arena.allocate(65536)
             return object : RegularSource() {
@@ -119,7 +144,7 @@ private object WindowsRegular {
     private val readFile = call("ReadFile", int, ptr, ptr, int, ptr, ptr)
     private val closeHandle = call("CloseHandle", int, ptr)
 
-    fun open(path: NioPath): RegularSource {
+    fun open(path: NioPath, classifyRead: Boolean): RegularSource {
         val arena = Arena.ofShared()
         val nil = MemorySegment.NULL
         var handle = nil
@@ -128,8 +153,10 @@ private object WindowsRegular {
             handle = create.invoke(wide, Int.MIN_VALUE, 7, nil, 3, 0x02000000, nil) as MemorySegment
             if (handle.address() == -1L) throw IOException("Could not open $path")
             val metadata = arena.allocate(64, 8)
-            if (type.invoke(handle) as Int != 1 || info.invoke(handle, metadata) as Int == 0 ||
-                metadata.get(int, 0) and 16 != 0) specialFileRejected()
+            val fileType = type.invoke(handle) as Int
+            if (fileType != 1) specialFileRejected(beforeRead = classifyRead && (fileType == 2 || fileType == 3))
+            if (info.invoke(handle, metadata) as Int == 0) specialFileRejected()
+            if (metadata.get(int, 0) and 16 != 0) specialFileRejected(beforeRead = classifyRead)
             val buffer = arena.allocate(65536)
             return object : RegularSource() {
                 override fun read(bytes: ByteArray, count: Int): Int {

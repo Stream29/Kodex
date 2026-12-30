@@ -18,7 +18,7 @@ import platform.posix.errno
 import platform.posix.stat
 import platform.posix.strerror
 
-internal actual fun hostContextMetadataOrNull(path: Path): FileMetadata? = memScoped {
+internal actual fun hostContextMetadataOrNull(path: Path, beforeRead: Boolean): FileMetadata? = memScoped {
     val info = alloc<stat>()
     if (stat(path.toString(), info.ptr) == 0) {
         val type = info.st_mode.toInt() and S_IFMT

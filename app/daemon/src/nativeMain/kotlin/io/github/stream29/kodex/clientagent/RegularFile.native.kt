@@ -13,13 +13,14 @@ import kotlinx.io.files.Path
 
 internal actual fun hostProcessPath(path: Path): Boolean = agent_process_path(path.toString()) == -2
 
-internal actual fun openHostRegular(path: Path): RegularSource? {
+internal actual fun openHostRegular(path: Path, beforeRead: Boolean): RegularSource? {
     require('\u0000' !in path.toString())
-    val fd = agent_open(path.toString())
+    val fd = agent_open(path.toString(), if (beforeRead) 1 else 0)
     when (fd) {
         -1 -> return null
         -2 -> descriptorRejected()
         -3 -> specialFileRejected()
+        -6 -> specialFileRejected(beforeRead)
     }
     if (fd < 0) throw IOException("Could not open $path")
     return object : RegularSource() {

@@ -12,6 +12,8 @@ private const val sessionStart = "[--name NAME] [$messageInput] [--cwd ENV:DIR] 
 private const val configTarget =
     "$codex [--llm-kind codex] | $deepSeek [--llm-kind deepseek] | $gemini [--llm-kind gemini] | $acp"
 private const val triggerChoice = "--delay-seconds SECONDS | --at INSTANT | --cron EXPR"
+private const val providerModelOverrides =
+    "[--extra-model ID]... [--model-override PATTERN:SPEC... | --model-override-json JSON]"
 
 public enum class CliNamespace { Launcher, Local, RemoteStatic, DynamicMcp }
 
@@ -35,6 +37,19 @@ public enum class CliScope(public val owner: ResourceScope?) {
             "effective" -> Effective.takeIf { settingsRead }
             else -> null
         }
+    }
+}
+
+/** Ordered CLI hook section tokens shared by command synopses, syntax parsing, and execution. */
+public enum class CliHookSection(public val token: String) {
+    Backend("backend"),
+    Frontend("frontend"),
+    ;
+
+    public companion object {
+        public const val allToken: String = "all"
+        public val writeChoices: String = entries.joinToString("|", transform = CliHookSection::token)
+        public val listChoices: String = "$allToken|$writeChoices"
     }
 }
 
@@ -77,9 +92,9 @@ public enum class CliCommandId(
     EnvironmentRemove("environment remove", "NAME"),
     EnvironmentTransferScope("environment transfer-scope", "NAME --target-scope user|tenant"),
     EventAwait("event await", "(--event ID... [--timeout SEC] | --timeout SEC) [--message TEXT]"),
-    HookList("hook list", "[--scope all|backend|frontend]"),
-    HookAdd("hook add", "--name NAME --env ENV_NAME --command COMMAND [--scope backend|frontend]"),
-    HookRemove("hook remove", "--name NAME [--scope backend|frontend]"),
+    HookList("hook list", "[--scope ${CliHookSection.listChoices}]"),
+    HookAdd("hook add", "--name NAME --env ENV_NAME --command COMMAND [--scope ${CliHookSection.writeChoices}]"),
+    HookRemove("hook remove", "--name NAME [--scope ${CliHookSection.writeChoices}]"),
     Image("image", "--prompt PROMPT [--image PATH]... [--env ENV_NAME] [--agent ID] [--gif]"),
     McpList("mcp list"),
     McpStatus("mcp status", "SERVER"),
@@ -92,10 +107,10 @@ public enum class CliCommandId(
     McpLogin("mcp login", "SERVER"),
     McpTransferScope("mcp transfer-scope", "SERVER --target-scope user|tenant"),
     ProviderList("provider list"),
-    ProviderAddCodexApi("provider add-codex-api", "--label LABEL --base-url URL (--api-key KEY | --file PATH) [--capability CAP]..."),
-    ProviderAddDeepSeekResponses("provider add-deepseek-responses", "--label LABEL --file PATH [--base-url URL] [--capability CAP]..."),
-    ProviderAddGeminiInteractions("provider add-gemini-interactions", "--label LABEL --file PATH [--store true|false]"),
-    ProviderUpdate("provider update", "ID [--label LABEL] [--base-url URL] [--api-key KEY | --file PATH] [--capability CAP]..."),
+    ProviderAddCodexApi("provider add-codex-api", "--label LABEL --base-url URL (--api-key KEY | --file PATH) [--capability CAP]... $providerModelOverrides"),
+    ProviderAddDeepSeekResponses("provider add-deepseek-responses", "--label LABEL --file PATH [--base-url URL] [--capability CAP]... $providerModelOverrides"),
+    ProviderAddGeminiInteractions("provider add-gemini-interactions", "--label LABEL --file PATH [--store true|false] $providerModelOverrides"),
+    ProviderUpdate("provider update", "ID [--label LABEL] [--base-url URL] [--api-key KEY | --file PATH] [--capability CAP]... [--extra-model ID... | --clear-extra-models] [--model-override PATTERN:SPEC... | --model-override-json JSON | --clear-model-overrides]"),
     ProviderDelete("provider delete", "ID"),
     ProviderTest("provider test", "ID"),
     ProviderRouting("provider routing", "[--web-search ID|none|default] [--image ID|none|default]"),

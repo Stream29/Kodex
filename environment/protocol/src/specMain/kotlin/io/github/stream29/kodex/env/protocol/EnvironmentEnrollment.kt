@@ -20,6 +20,64 @@ public const val DaemonAutoUpdateRestartExitCode: Int = 85
 /** Set to `"1"` only by a Windows launcher armed with the auto-update restart loop; cleared otherwise. */
 public const val LauncherDaemonAutoUpdateHandoffEnvVar: String = "KODEX_LAUNCHER_DAEMON_AUTO_UPDATE_HANDOFF"
 
+/** Local launcher-to-core input only. Serialize as [DaemonLaunchTarget] so the versioned tag is present. */
+public const val LauncherDaemonTargetEnvVar: String = "KODEX_LAUNCHER_DAEMON_TARGET"
+
+/** One-shot core-to-launcher input. Never forward this value to the next core. */
+public const val LauncherDaemonReturnEnvVar: String = "KODEX_LAUNCHER_DAEMON_RETURN"
+
+/** The saved run identity; [previousCoreSha256] is null on first foreground enrollment handoff. */
+@Serializable
+public data class DaemonLaunchReturn(
+    public val target: DaemonLaunchTarget.Run,
+    public val previousCoreSha256: String?,
+)
+
+/** Non-secret launch identity. [httpBaseUrl] already includes the complete canonical base path. */
+@Serializable
+public sealed interface DaemonLaunchTarget {
+    public val httpBaseUrl: String
+
+    /** Raw connection URL for consumers that remove one connection suffix, including `launcher update`. */
+    public val connectionUrl: String get() = httpBaseUrl + AgentConnectWebSocketPath
+
+    @Serializable
+    @SerialName("run-v1")
+    public data class Run(
+        override val httpBaseUrl: String,
+        public val environmentId: EnvironmentId,
+        public val expectedBackendInstanceId: BackendInstanceId?,
+    ) : DaemonLaunchTarget
+
+    @Serializable
+    @SerialName("enroll-v1")
+    public data class Enroll(override val httpBaseUrl: String) : DaemonLaunchTarget
+}
+
+/**
+ * Resolve `daemon run` from explicit IDs, a transport-validated file target, then the agent environment.
+ * Changing the environment discards the entire saved target, including its scoped loopback consent.
+ * [allowInsecureLoopback] is the explicit opt-in only, never the saved one.
+ * @throws IllegalArgumentException if the selected endpoint or IDs are missing or invalid.
+ */
+public expect fun selectDaemonRunTarget(
+    saved: DaemonLaunchTarget.Run?,
+    explicitEnvironmentId: String?,
+    explicitBackendInstanceId: String?,
+    agentBackendUrl: String?,
+    agentEnvironmentId: String?,
+    allowInsecureLoopback: Boolean,
+): DaemonLaunchTarget.Run
+
+/**
+ * Resolve the explicit enrollment URL before redeeming its token.
+ * @throws IllegalArgumentException if the endpoint is invalid or saving and rereading it would change the base.
+ */
+public expect fun selectDaemonEnrollTarget(
+    backendUrl: String,
+    allowInsecureLoopback: Boolean,
+): DaemonLaunchTarget.Enroll
+
 @Serializable
 public data class EnvironmentCliManifest(
     @SerialName("schema_version") public val schemaVersion: Int,

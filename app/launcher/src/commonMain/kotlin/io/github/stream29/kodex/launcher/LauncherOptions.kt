@@ -1,8 +1,13 @@
 package io.github.stream29.kodex.launcher
 
 import io.github.stream29.kodex.env.protocol.AllowInsecureLoopbackEnvironmentVariable
+import io.github.stream29.kodex.env.protocol.BackendInstanceId
 import io.github.stream29.kodex.env.protocol.DaemonAutoUpdateHandoffFlag
+import io.github.stream29.kodex.env.protocol.DaemonLaunchTarget
+import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.parseNormalizedBackendEndpoint
+import io.github.stream29.kodex.env.protocol.selectDaemonEnrollTarget
+import io.github.stream29.kodex.env.protocol.selectDaemonRunTarget
 import io.github.stream29.kodex.env.protocol.validateBackendEndpoint
 import kotlinx.io.files.Path
 import kotlinx.serialization.json.Json
@@ -116,7 +121,9 @@ internal class LauncherOptions(
         }
     val usageError: String? get() = if (isDaemonStatus) null else leaf?.usageError
     val interactive: Boolean get() = leaf?.interactive == true
-    val force: Boolean get() = subcommand is LauncherSubcommand.Update || env("KODEX_LAUNCHER_FORCE_UPDATE") == "1"
+    val force: Boolean
+        get() = subcommand is LauncherSubcommand.Update ||
+            (leaf?.kind?.isDaemonStart != true && env("KODEX_LAUNCHER_FORCE_UPDATE") == "1")
     val autoUpdate: Boolean get() = env("KODEX_NO_AUTO_UPDATE") != "1"
     val daemonAutoUpdateHandoff: Boolean
         get() = leaf?.let { it.kind == LocalInvocation.Leaf.Kind.DaemonRun && it.autoUpdateHandoff } == true
@@ -129,8 +136,10 @@ internal class LauncherOptions(
     fun backendUrl(): String? {
         if (isDaemonStatus) return null
         val envLoopback = env(AllowInsecureLoopbackEnvironmentVariable) == "1"
-        retryBackendUrl()?.let { return normalizeLauncherBackend(it, envLoopback) }
         val targetLeaf = leaf
+        if (targetLeaf?.kind?.isDaemonStart != true) {
+            retryBackendUrl()?.let { return normalizeLauncherBackend(it, envLoopback) }
+        }
         if (targetLeaf == null) {
             val explicitUrl = (subcommand as? LauncherSubcommand.Update)?.backendUrl
                 ?.let { BootstrapValue.Valid(it) }
@@ -138,9 +147,9 @@ internal class LauncherOptions(
             return defaultBackendUrl(envLoopback, explicitUrl = explicitUrl, explicitConfig = BootstrapValue.Absent)
         }
         return when (targetLeaf.kind) {
-            LocalInvocation.Leaf.Kind.DaemonEnroll -> daemonEnrollBackendUrl(targetLeaf, envLoopback)
+            LocalInvocation.Leaf.Kind.DaemonEnroll,
+            LocalInvocation.Leaf.Kind.DaemonRun -> daemonLaunchTarget()?.httpBaseUrl
             LocalInvocation.Leaf.Kind.DaemonRegister -> daemonRegisterBackendUrl(targetLeaf, envLoopback)
-            LocalInvocation.Leaf.Kind.DaemonRun -> daemonRunBackendUrl(targetLeaf, envLoopback)
             LocalInvocation.Leaf.Kind.ConfigLogin ->
                 defaultBackendUrl(envLoopback, explicitUrl = targetLeaf.backendUrl, explicitConfig = targetLeaf.config)
             LocalInvocation.Leaf.Kind.ConfigStatus,
@@ -157,11 +166,22 @@ internal class LauncherOptions(
             env("KODEX_LAUNCHER_RETRY_BACKEND_URL").nonBlank()
         } else null
 
-    private fun daemonEnrollBackendUrl(leaf: LocalInvocation.Leaf, envLoopback: Boolean): String? {
-        if (leaf.help) return null
-        val raw = (leaf.backendUrl as? BootstrapValue.Valid)?.value ?: return null
-        val allowLoopback = envLoopback || leaf.allowInsecureLocal
-        return normalizeLauncherBackend(raw, allowLoopback)
+    /** Resolve fresh metadata for a real startup only. A missing run target must not select a global cache entry. */
+    fun daemonLaunchTarget(): DaemonLaunchTarget? {
+        val start = leaf?.takeIf { it.kind.isDaemonStart && !it.help && it.usageError == null } ?: return null
+        val allowLoopback = start.allowInsecureLocal || env(AllowInsecureLoopbackEnvironmentVariable) == "1"
+        if (start.kind == LocalInvocation.Leaf.Kind.DaemonEnroll) {
+            return selectDaemonEnrollTarget((start.backendUrl as BootstrapValue.Valid).value, allowLoopback)
+        }
+        val saved = readDaemonTarget((start.config as? BootstrapValue.Valid)?.value, allowLoopback)
+        return selectDaemonRunTarget(
+            saved = saved,
+            explicitEnvironmentId = (start.envId as? BootstrapValue.Valid)?.value,
+            explicitBackendInstanceId = start.backendId,
+            agentBackendUrl = env("KODEX_AGENT_BACKEND_URL"),
+            agentEnvironmentId = env("KODEX_AGENT_ENV_ID"),
+            allowInsecureLoopback = allowLoopback,
+        )
     }
 
     private fun daemonRegisterBackendUrl(leaf: LocalInvocation.Leaf, envLoopback: Boolean): String? {
@@ -199,18 +219,21 @@ internal class LauncherOptions(
         return normalizeLauncherBackend(raw, allowInsecureLoopback = savedConsent)
     }
 
-    private fun daemonRunBackendUrl(leaf: LocalInvocation.Leaf, envLoopback: Boolean): String? {
-        if (leaf.help) return null
-        val explicitLoopback = envLoopback || leaf.allowInsecureLocal
-        val explicitConfig = (leaf.config as? BootstrapValue.Valid)?.value
-        val configPath = resolveAuthConfigPath(explicitConfig)
+    private fun readDaemonTarget(explicitConfig: String?, explicitLoopback: Boolean): DaemonLaunchTarget.Run? {
+        val configPath = (explicitConfig ?: env("KODEX_AUTH_CONFIG").nonBlank())?.let(::Path) ?: run {
+            // defaultKodexAuthFile prefers HOME even on Windows. Cache and lock roots are independent.
+            val authHome = env("HOME").nonBlank()?.let(::Path) ?: env("USERPROFILE").nonBlank()?.let(::Path)
+                ?: try {
+                    home()
+                } catch (_: IllegalStateException) {
+                    Path(".")
+                }
+            Path(authHome, ".kodex", "auth.yml")
+        }
         val yaml = readText(configPath)
         if (yaml == null) {
-            if (explicitConfig != null) {
-                error("Daemon config file does not exist: $configPath")
-            }
-            val fallback = env("KODEX_AGENT_BACKEND_URL").nonBlank() ?: return null
-            return normalizeLauncherBackend(fallback, explicitLoopback)
+            check(explicitConfig == null) { "Daemon config file does not exist: $configPath" }
+            return null
         }
         val metadata = decodeLauncherAuthMetadata(yaml)
         check(metadata.hasDaemonSection) {
@@ -220,13 +243,12 @@ internal class LauncherOptions(
             "Missing 'backend_url' for daemon configuration in $configPath."
         }
         val normalizedSavedUrl = normalizeAuthMetadataBackendUrl(savedUrl)
-        val explicitEnvId = (leaf.envId as? BootstrapValue.Valid)?.value
-        if (explicitEnvId != null && explicitEnvId != metadata.daemonEnvironmentId) {
-            val fallback = env("KODEX_AGENT_BACKEND_URL").nonBlank() ?: return null
-            return normalizeLauncherBackend(fallback, explicitLoopback)
-        }
         val allowLoopback = explicitLoopback || metadata.hasLoopbackConsentFor(normalizedSavedUrl)
-        return normalizeLauncherBackend(savedUrl, allowLoopback)
+        return DaemonLaunchTarget.Run(
+            httpBaseUrl = validateBackendEndpoint(normalizedSavedUrl, allowLoopback).httpBaseUrl,
+            environmentId = EnvironmentId(checkNotNull(metadata.daemonEnvironmentId) { "Missing daemon.environment_id in auth.yml." }),
+            expectedBackendInstanceId = metadata.daemonExpectedBackendInstanceId?.let(::BackendInstanceId),
+        )
     }
 
     private fun defaultBackendUrl(
@@ -268,6 +290,7 @@ private sealed interface LocalInvocation {
         val backendUrl: BootstrapValue<String> = BootstrapValue.Absent,
         val config: BootstrapValue<String> = BootstrapValue.Absent,
         val envId: BootstrapValue<String> = BootstrapValue.Absent,
+        val backendId: String? = null,
         val allowInsecureLocal: Boolean = false,
         val autoUpdateHandoff: Boolean = false,
         val usageError: String? = null,
@@ -284,6 +307,9 @@ private sealed interface LocalInvocation {
         }
     }
 }
+
+private val LocalInvocation.Leaf.Kind.isDaemonStart: Boolean
+    get() = this == LocalInvocation.Leaf.Kind.DaemonRun || this == LocalInvocation.Leaf.Kind.DaemonEnroll
 
 private class LeafOptionSpec(
     val kind: LocalInvocation.Leaf.Kind,
@@ -343,7 +369,7 @@ private val DaemonSpecs: Map<String, LeafOptionSpec?> = mapOf(
         hasBackendUrl = true,
         hasConfig = true,
         hasAllowInsecureLocal = true,
-        otherValueOptions = setOf("--token", "--name", "--hostname", "--kodex-bin"),
+        otherValueOptions = setOf("--token", "--scope", "--name", "--hostname", "--kodex-bin"),
         otherFlagOptions = setOf("--foreground"),
     ),
 )
@@ -388,10 +414,14 @@ private fun parseLeaf(
     arguments: List<String>,
     startIndex: Int,
 ): LocalInvocation.Leaf {
+    val startup = spec.kind.isDaemonStart
+    val enroll = spec.kind == LocalInvocation.Leaf.Kind.DaemonEnroll
+    val seenStartOptions = mutableSetOf<String>()
     var help = false
     var backendUrl: BootstrapValue<String> = BootstrapValue.Absent
     var config: BootstrapValue<String> = BootstrapValue.Absent
     var envId: BootstrapValue<String> = BootstrapValue.Absent
+    var backendId: String? = null
     var allowInsecureLocal = false
     var allowInsecureLocalSeen = false
     var autoUpdateHandoff = false
@@ -434,9 +464,14 @@ private fun parseLeaf(
     while (index < arguments.size) {
         val arg = arguments[index++]
         when {
-            arg == "--" -> break
+            arg == "--" -> {
+                if (startup && index < arguments.size) recordError("Unexpected daemon positional argument.")
+                break
+            }
             arg == "--help" || isShortHelpGroup(arg) -> help = true
-            arg == "-" || !arg.startsWith('-') -> continue
+            arg == "-" || !arg.startsWith('-') -> {
+                if (startup) recordError("Unexpected daemon positional argument.")
+            }
             else -> {
                 val eq = arg.indexOf('=')
                 val name = if (eq >= 0) arg.substring(0, eq) else arg
@@ -477,6 +512,28 @@ private fun parseLeaf(
                         }
                         autoUpdateHandoffSeen = true
                     }
+                    startup && name in spec.otherValueOptions -> {
+                        if (!seenStartOptions.add(name)) recordError("$name cannot be repeated.")
+                        // Clikt consumes the next token for a required value, even `--` or `--help`.
+                        val value = if (hasAttached) attached else arguments.getOrNull(index++)
+                        when {
+                            value == null -> recordError("Missing value for $name.")
+                            name == "--backend-id" -> backendId = value
+                            name == "--reconnect-delay-ms" && value.toLongOrNull()?.let { it > 0 } != true ->
+                                recordError("Reconnect delay must be positive.")
+                            name == "--scope" && value != "user" && value != "tenant" ->
+                                recordError("Choose user or tenant for --scope.")
+                            name == "--token" && (value.isBlank() || value.any { it <= ' ' || it == '\u007f' }) ->
+                                recordError("--token must be non-blank and must not contain whitespace or control characters.")
+                            enroll && value.isBlank() -> recordError("$name must not be blank.")
+                        }
+                    }
+                    startup && name in spec.otherFlagOptions -> {
+                        if (hasAttached) recordError("$name does not take a value.")
+                        if (!seenStartOptions.add(name)) recordError("$name cannot be repeated.")
+                    }
+                    // Keep scanning for eager help, but never echo an unknown token or its value.
+                    startup -> recordError("Unknown daemon option.")
                     name in spec.otherValueOptions -> {
                         if (!hasAttached && index < arguments.size) index++
                     }
@@ -488,12 +545,16 @@ private fun parseLeaf(
         }
     }
 
+    if (enroll && (backendUrl !is BootstrapValue.Valid || "--token" !in seenStartOptions)) {
+        recordError("--backend-url and --token are required.")
+    }
     return LocalInvocation.Leaf(
         kind = spec.kind,
         help = help,
         backendUrl = backendUrl,
         config = config,
         envId = envId,
+        backendId = backendId,
         allowInsecureLocal = allowInsecureLocal && !help,
         autoUpdateHandoff = autoUpdateHandoff && !help,
         usageError = usageError?.takeUnless { help },
@@ -530,6 +591,7 @@ internal data class LauncherAuthMetadata(
     val daemonEnvironmentId: String? = null,
     val daemonInsecureLoopbackUrl: String? = null,
     val daemonAllowInsecureLoopback: Boolean = false,
+    val daemonExpectedBackendInstanceId: String? = null,
 ) {
     fun hasLoopbackConsentFor(canonicalHttpBaseUrl: String): Boolean =
         daemonInsecureLoopbackUrl?.let { it == canonicalHttpBaseUrl } ?: daemonAllowInsecureLoopback
@@ -543,6 +605,8 @@ internal fun decodeLauncherAuthMetadata(yaml: String): LauncherAuthMetadata {
     var hasDaemonSection = false
     var daemonEnvironmentId: String? = null
     var seenEnvId = false
+    var daemonExpectedBackendInstanceId: String? = null
+    var seenExpectedBackendId = false
     var daemonInsecureLoopbackUrl: String? = null
     var seenInsecureLoopbackUrl = false
     var daemonAllowInsecureLoopback = false
@@ -617,6 +681,12 @@ internal fun decodeLauncherAuthMetadata(yaml: String): LauncherAuthMetadata {
                                 daemonEnvironmentId = parseYamlStringScalar(rawValue, "daemon.environment_id")
                                 lastDaemonTrackedKey = if (rawValue.isEmpty()) "environment_id" else null
                             }
+                            "expected_backend_instance_id" -> {
+                                check(!seenExpectedBackendId) { "auth.yml has multiple daemon.expected_backend_instance_id fields." }
+                                seenExpectedBackendId = true
+                                daemonExpectedBackendInstanceId = parseYamlStringScalar(rawValue, "daemon.expected_backend_instance_id")
+                                lastDaemonTrackedKey = if (rawValue.isEmpty()) key else null
+                            }
                             "insecure_loopback_url" -> {
                                 check(!seenInsecureLoopbackUrl) { "auth.yml has multiple daemon.insecure_loopback_url fields." }
                                 seenInsecureLoopbackUrl = true
@@ -681,6 +751,7 @@ internal fun decodeLauncherAuthMetadata(yaml: String): LauncherAuthMetadata {
         backendUrl = backendUrl,
         hasDaemonSection = hasDaemonSection,
         daemonEnvironmentId = daemonEnvironmentId,
+        daemonExpectedBackendInstanceId = daemonExpectedBackendInstanceId,
         daemonInsecureLoopbackUrl = daemonInsecureLoopbackUrl,
         daemonAllowInsecureLoopback = daemonAllowInsecureLoopback,
     )

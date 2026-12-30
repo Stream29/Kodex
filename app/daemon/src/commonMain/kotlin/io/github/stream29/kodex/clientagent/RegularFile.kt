@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.clientagent
 
+import io.github.stream29.kodex.env.protocol.FileReadError
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.CoroutineFileSystem
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.CoroutineRawSource
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem
@@ -12,14 +13,15 @@ import kotlinx.io.IOException
 import kotlinx.io.files.Path
 
 internal expect fun hostProcessPath(path: Path): Boolean
-internal expect fun openHostRegular(path: Path): RegularSource?
+internal expect fun openHostRegular(path: Path, beforeRead: Boolean = false): RegularSource?
 
 internal fun descriptorRejected(): Nothing = throw ClientAgentToolException(
     "PROCESS_FD_PATH_UNSUPPORTED", "Process descriptor paths are unsupported. Use a regular file.",
 )
 
-internal fun specialFileRejected(): Nothing = throw ClientAgentToolException(
-    "NON_REGULAR_FILE_UNSUPPORTED", "Expected a regular file, not a pipe, directory or device.",
+internal fun specialFileRejected(beforeRead: Boolean = false): Nothing = throw ClientAgentToolException(
+    if (beforeRead) FileReadError.NotRegular else "NON_REGULAR_FILE_UNSUPPORTED",
+    "Expected a regular file, not a pipe, directory or device.",
 )
 
 internal abstract class RegularSource : CoroutineRawSource {
@@ -46,10 +48,18 @@ internal suspend fun CoroutineFileSystem.checkAuthEntry(path: Path) {
     if (metadata?.isRegularFile == false) specialFileRejected()
 }
 
-internal suspend fun <T> CoroutineFileSystem.useRegular(path: Path, block: suspend (CoroutineRawSource) -> T): T {
+internal suspend fun <T> CoroutineFileSystem.useRegular(
+    path: Path,
+    beforeRead: Boolean = false,
+    block: suspend (CoroutineRawSource) -> T,
+): T {
     if (this !== SystemCoroutineFileSystem) return useSource(path, block)
     return withContext(Dispatchers.IO) {
-        val source = openHostRegular(path) ?: throw IOException("File not found: $path")
+        val source = openHostRegular(path, beforeRead) ?: if (beforeRead) {
+            throw ClientAgentToolException(FileReadError.NotFound, "File not found: $path")
+        } else {
+            throw IOException("File not found: $path")
+        }
         try { block(source) } finally { source.close() }
     }
 }

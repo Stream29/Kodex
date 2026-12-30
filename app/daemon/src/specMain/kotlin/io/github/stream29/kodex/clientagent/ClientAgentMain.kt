@@ -1,6 +1,20 @@
 package io.github.stream29.kodex.clientagent
 
+import io.github.stream29.kodex.env.protocol.DaemonLaunchTarget
 import io.github.stream29.kodex.identity.ResourceScope
+
+/**
+ * Process-start snapshot from the Native CLI. A direct launch has a snapshot even without a launcher.
+ * [target] is absent with older launchers. These inputs are not proof of the running binary's identity.
+ */
+public class ClientAgentNativeLaunchInput(
+    public val target: DaemonLaunchTarget?,
+    public val launcherBin: String?,
+    public val coreSha256: String?,
+    public val originHash: String?,
+    public val windowsHandoffArmed: Boolean,
+    public val autoUpdateDisabled: Boolean,
+)
 
 /**
  * CLI option set shared by `kodex daemon register` and `kodex daemon run`.
@@ -16,6 +30,8 @@ public data class ClientAgentDaemonOptions(
     public val allowInsecureLocal: Boolean = false,
     public val reconnectDelayMillis: Long? = null,
     public val autoUpdateHandoff: Boolean = false,
+    /** Supplied only by Native `daemon run`; null for registration and library callers. */
+    public val nativeLaunch: ClientAgentNativeLaunchInput? = null,
 ) {
     override fun toString(): String =
         "ClientAgentDaemonOptions(" +
@@ -85,6 +101,8 @@ public data class ClientAgentEnrollOptions(
     public val allowInsecureLocal: Boolean = false,
     /** Optional assertion; the single-use token already binds the owner. */
     public val scope: ResourceScope? = null,
+    /** Supplied by Native `daemon enroll`; null for library callers. */
+    public val nativeLaunch: ClientAgentNativeLaunchInput? = null,
 ) {
     override fun toString(): String =
         "ClientAgentEnrollOptions(" +

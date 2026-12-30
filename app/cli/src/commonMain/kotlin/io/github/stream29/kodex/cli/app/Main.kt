@@ -1,6 +1,9 @@
 package io.github.stream29.kodex.cli.app
 
 import io.github.stream29.kodex.cli.usage.contract.LocalCliCommandId
+import io.github.stream29.kodex.cli.app.logininterop.kodex_cli_clear_launch_value
+import io.github.stream29.kodex.cli.app.logininterop.kodex_cli_free
+import io.github.stream29.kodex.cli.app.logininterop.kodex_cli_launch_value
 import io.github.oshai.kotlinlogging.DirectLoggerFactory
 import io.github.oshai.kotlinlogging.KotlinLoggingConfiguration
 import io.github.oshai.kotlinlogging.Level
@@ -8,24 +11,43 @@ import io.github.stream29.kodex.backend.http.BusinessCallException
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem
 import io.github.stream29.kodex.clientagent.ClientAgentConfigStore
+import io.github.stream29.kodex.clientagent.ClientAgentNativeLaunchInput
 import io.github.stream29.kodex.clientagent.ClientAuthClearResult
-import io.github.stream29.kodex.env.protocol.DaemonAutoUpdateHandoffFlag
 import io.github.stream29.kodex.env.protocol.DaemonAutoUpdateRestartExitCode
+import io.github.stream29.kodex.env.protocol.DaemonLaunchTarget
+import io.github.stream29.kodex.env.protocol.LauncherDaemonAutoUpdateHandoffEnvVar
+import io.github.stream29.kodex.env.protocol.LauncherDaemonReturnEnvVar
+import io.github.stream29.kodex.env.protocol.LauncherDaemonTargetEnvVar
 import io.github.stream29.kodex.utils.osenvironment.environmentVariable
 import io.github.stream29.kodex.utils.osenvironment.handoffProcess
 import io.github.stream29.kodex.utils.osenvironment.processId
+import kotlinx.cinterop.ExperimentalForeignApi
+import kotlinx.cinterop.IntVar
+import kotlinx.cinterop.alloc
+import kotlinx.cinterop.memScoped
+import kotlinx.cinterop.ptr
+import kotlinx.cinterop.toKString
+import kotlinx.cinterop.value
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.io.files.Path
+import kotlinx.serialization.json.Json
 import kotlin.native.OsFamily
 import kotlin.native.Platform
 import kotlin.system.exitProcess
 
 @OptIn(kotlin.experimental.ExperimentalNativeApi::class)
 public actual fun main(args: Array<String>) {
+    val launchValues = try {
+        captureLaunchEnvironment()
+    } catch (_: Exception) {
+        writeCliText("Unable to capture and clear the Kodex launcher environment.\n", true)
+        exitProcess(1)
+    }
     initializeCliLogging()
-    var daemonAutoUpdateHandoff = false
+    var restartInput: ClientAgentNativeLaunchInput? = null
     var outputFailed = false
     fun writeResult(text: String, error: Boolean): Boolean {
         val written = writeCliText(text, error)
@@ -51,25 +73,27 @@ public actual fun main(args: Array<String>) {
                     withInterrupt = ::withCliInterrupt,
                 ),
             ) { command ->
-                val exit = runLocalCommand(command, ::writeResult)
-                if (command.id == LocalCliCommandId.DaemonRun &&
-                    command.arguments.flag(DaemonAutoUpdateHandoffFlag) &&
-                    exit == DaemonAutoUpdateRestartExitCode
-                ) {
-                    daemonAutoUpdateHandoff = true
+                val nativeLaunch = when (command.id) {
+                    LocalCliCommandId.DaemonRun, LocalCliCommandId.DaemonEnroll -> launchValues.daemonInput()
+                    else -> null
+                }
+                val exit = runLocalCommand(command, ::writeResult, nativeLaunch)
+                if (exit == DaemonAutoUpdateRestartExitCode && command.daemonAutoUpdateHandoff(nativeLaunch)) {
+                    restartInput = nativeLaunch
                 }
                 exit
             }
         }
     }.let { if (it == 0 && outputFailed) 1 else it }
-    if (daemonAutoUpdateHandoff && result == DaemonAutoUpdateRestartExitCode) {
+    val restart = restartInput
+    if (restart != null && result == DaemonAutoUpdateRestartExitCode) {
         if (Platform.osFamily == OsFamily.WINDOWS) {
             exitProcess(DaemonAutoUpdateRestartExitCode)
         }
-        if (environmentVariable("KODEX_NO_AUTO_UPDATE") == "1") {
+        if (restart.autoUpdateDisabled) {
             return
         }
-        val launcher = environmentVariable("KODEX_LAUNCHER_BIN")?.trim()?.takeIf {
+        val launcher = restart.launcherBin?.trim()?.takeIf {
             it.isNotEmpty() && Path(it).isAbsolute
         }
         if (launcher == null) {
@@ -99,6 +123,45 @@ public actual fun main(args: Array<String>) {
     if (result != 0) exitProcess(result)
 }
 
+/** Capture before any command can spawn children. Only the launcher consumes the return value. */
+@OptIn(ExperimentalForeignApi::class)
+private fun captureLaunchEnvironment(): Map<String, String?> = memScoped {
+    val oneShot = listOf(
+        LauncherDaemonTargetEnvVar,
+        LauncherDaemonReturnEnvVar,
+        "KODEX_CORE_SHA256",
+        "KODEX_BACKEND_ORIGIN_HASH",
+        LauncherDaemonAutoUpdateHandoffEnvVar,
+    )
+    val ok = alloc<IntVar>()
+    val snapshot = (oneShot + listOf("KODEX_LAUNCHER_BIN", "KODEX_NO_AUTO_UPDATE")).associateWith { name ->
+        val raw = kodex_cli_launch_value(name, ok.ptr)
+        check(ok.value != 0)
+        try {
+            raw?.toKString()
+        } finally {
+            if (raw != null) kodex_cli_free(raw)
+        }
+    }
+    for (name in oneShot) check(kodex_cli_clear_launch_value(name) != 0)
+    snapshot
+}
+
+private fun Map<String, String?>.daemonInput(): ClientAgentNativeLaunchInput = ClientAgentNativeLaunchInput(
+    target = this[LauncherDaemonTargetEnvVar]?.let {
+        try {
+            Json.decodeFromString<DaemonLaunchTarget>(it)
+        } catch (_: IllegalArgumentException) {
+            throw IllegalArgumentException("Invalid Kodex daemon launch target.")
+        }
+    },
+    launcherBin = this["KODEX_LAUNCHER_BIN"],
+    coreSha256 = this["KODEX_CORE_SHA256"],
+    originHash = this["KODEX_BACKEND_ORIGIN_HASH"],
+    windowsHandoffArmed = this[LauncherDaemonAutoUpdateHandoffEnvVar] == "1",
+    autoUpdateDisabled = this["KODEX_NO_AUTO_UPDATE"] == "1",
+)
+
 private fun isDaemonStatusInvocation(args: Array<String>): Boolean {
     val path = LocalCliCommandId.DaemonStatus.path
     if (args.size < path.size || args[0] != path[0]) return false
@@ -116,6 +179,7 @@ internal fun initializeCliLogging() {
 private suspend fun runLocalCommand(
     command: LocalCliCommand,
     writeResult: (String, Boolean) -> Boolean,
+    nativeLaunch: ClientAgentNativeLaunchInput?,
 ): Int {
     val daemonOutput: (String, Boolean) -> Unit = { message, error ->
         if (error) {
@@ -130,8 +194,10 @@ private suspend fun runLocalCommand(
             executeCliConfigCommand(command, writeStdout = { writeResult("$it\n", false) })
         LocalCliCommandId.DaemonStatus -> executeCliDaemonStatus(command)
         LocalCliCommandId.DaemonRegister -> executeCliDaemonCommand(command, output = daemonOutput)
-        LocalCliCommandId.DaemonRun -> executeCliDaemonCommand(command, output = ::printCliMessage)
-        LocalCliCommandId.DaemonEnroll -> executeCliDaemonEnrollCommand(command, output = daemonOutput)
+        LocalCliCommandId.DaemonRun ->
+            executeCliDaemonCommand(command, output = ::printCliMessage, nativeLaunch = nativeLaunch)
+        LocalCliCommandId.DaemonEnroll ->
+            executeCliDaemonEnrollCommand(command, output = daemonOutput, nativeLaunch = nativeLaunch)
         else -> error("Not a local CLI command: ${command.id}")
     }
 }
@@ -203,7 +269,10 @@ private suspend fun runLocalTui(home: Path): Int {
             val source = config.credentialSource
             val result = retryTuiStartup { started ->
                 withCloudNativeBusinessClient(config.backendUrl, config.token) { http ->
-                    withFrontendApplication(httpFrontendServices(http), backendUrl = config.backendUrl) { application ->
+                    withFrontendApplication(
+                        httpFrontendServices(http, onlineWakeups = emptyFlow(), refreshProfileRole = true),
+                        backendUrl = config.backendUrl,
+                    ) { application ->
                         started()
                         releaseInterrupt()
                         runTuiApplication(

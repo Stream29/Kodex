@@ -8,6 +8,7 @@ import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentOperationResult.FileReadOutcome
 import io.github.stream29.kodex.env.protocol.EnvironmentOperationResult.FileWriteOutcome
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
+import io.github.stream29.kodex.env.protocol.FileReadError
 import io.github.stream29.kodex.env.protocol.FileWriteCondition
 import io.github.stream29.kodex.env.protocol.NotDispatchedReason
 import io.github.stream29.kodex.env.protocol.OsPlatform
@@ -216,7 +217,7 @@ public class DaemonCliMediaFiles(private val hub: EnvironmentChannel) : CliMedia
                     "Process file descriptors and process substitution are unsupported. Save the input to a regular file first.",
                     HttpStatusCode.BadRequest, exitCode = 2,
                 )
-                "NON_REGULAR_FILE_UNSUPPORTED" -> throw CliMediaFailure(
+                "NON_REGULAR_FILE_UNSUPPORTED", FileReadError.NotRegular -> throw CliMediaFailure(
                     "Input must be a regular file, not a pipe, device or directory.", HttpStatusCode.BadRequest, exitCode = 2,
                 )
             }

@@ -139,9 +139,11 @@ private suspend fun CoroutineRawSource.skipFileBytes(count: Long) {
     }
 }
 
-internal suspend fun CoroutineFileSystem.fileSha256(path: Path): String {
+internal suspend fun CoroutineFileSystem.fileSha256(path: Path, beforeRead: Boolean = false): String {
     val digest = SHA256()
-    useRegular(path) { source -> source.consumeFileBytes { bytes, count -> digest.update(bytes, 0, count) } }
+    useRegular(path, beforeRead = beforeRead) { source ->
+        source.consumeFileBytes { bytes, count -> digest.update(bytes, 0, count) }
+    }
     return digest.digest().toHexString()
 }
 
