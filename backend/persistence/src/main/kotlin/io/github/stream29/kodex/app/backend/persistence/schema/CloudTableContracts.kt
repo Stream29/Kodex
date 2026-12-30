@@ -238,11 +238,6 @@ private fun userNotificationHooksContract(): TableStructureContract = TableStruc
         ),
         nonCollatableColumn("created_at", "timestamptz", notNull = true),
         nonCollatableColumn("updated_at", "timestamptz", notNull = true),
-        textColumn(
-            "binding_generation",
-            notNull = true,
-            default = exactDefault("(gen_random_uuid())::text"),
-        ),
     ),
     constraints = listOf(
         unnamedPrimaryKey("hook_id" to CollationKind.Default),
@@ -395,11 +390,6 @@ private fun cloudEnvironmentShellsContract(): TableStructureContract = TableStru
         ),
         nonCollatableColumn("created_at", "timestamptz", notNull = true),
         nonCollatableColumn("updated_at", "timestamptz", notNull = true),
-        textColumn(
-            "binding_generation",
-            notNull = true,
-            default = exactDefault("(gen_random_uuid())::text"),
-        ),
     ),
     constraints = listOf(
         unnamedPrimaryKey(

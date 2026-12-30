@@ -57,6 +57,7 @@ internal class LocalCompactionFallback(
         val index = write() ?: return null
         handoffWrites++
         budget?.handoffWrites = handoffWrites
+        budget?.lastHandoffIndex = index
         return index
     }
     private var primaryCompactionAttempted: Boolean = budget?.primaryCompactionAttempted ?: false

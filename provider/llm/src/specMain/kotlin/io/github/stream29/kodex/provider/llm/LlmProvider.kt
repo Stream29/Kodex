@@ -67,6 +67,8 @@ public enum class AutoMaintenanceOutcome {
  */
 public class AutoMaintenanceBudget {
     public var handoffWrites: Int = 0
+    /** Commit index of the most recent local handoff written under this budget, if any. */
+    public var lastHandoffIndex: Long? = null
     public var primaryCompactionAttempted: Boolean = false
     public var usingHistoryHandoff: Boolean = false
     public var cipherRecoveryAttempted: Boolean = false

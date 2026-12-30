@@ -51,7 +51,10 @@ internal data class ConfirmedChange(
         val base = if (!compacted) target else target.copy(
             windowNumber = target.windowNumber + 1, previousWindowId = target.windowId, windowId = applied.windowId,
         )
-        return applied == base.copy(
+        // Canonical session names live on agents.name; persisted Snapshot.LlmSettings strips "name" on write.
+        // Normalize name on both sides so historical snapshots carrying a legacy non-empty name still confirm.
+        return applied.copy(name = "") == base.copy(
+            name = "",
             privateInvalidThrough = expectedPrivateInvalidThrough,
             pausedThrough = expectedPausedThrough,
         )

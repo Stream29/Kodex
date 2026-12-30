@@ -50,7 +50,7 @@ private val CloudColumns = mapOf(
     ),
     "user_notification_hooks" to arrayOf(
         "hook_id:text!", "user_id:text!", "kind:text!", "name:text!", "environment_id:text!", "command:text!", "enabled:bool!",
-        "created_at:timestamptz!", "updated_at:timestamptz!", "binding_generation:text!",
+        "created_at:timestamptz!", "updated_at:timestamptz!",
     ),
     "cloud_mcp_servers" to arrayOf(
         "server_id:text!", "owner_kind:text!", "tenant_id:text!", "user_id:text", "name:text!", "config_json:jsonb!",
@@ -66,7 +66,7 @@ private val CloudColumns = mapOf(
     ),
     "cloud_environment_shells" to arrayOf(
         "environment_id:text!", "name:text!", "base_shell:text!", "script:text!", "description:text!",
-        "created_at:timestamptz!", "updated_at:timestamptz!", "binding_generation:text!",
+        "created_at:timestamptz!", "updated_at:timestamptz!",
     ),
     "cloud_device_tokens" to arrayOf(
         "user_id:text",

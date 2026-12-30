@@ -510,8 +510,12 @@ internal class ResponsesLlmProvider(
             val hasRemoteWorkspace = prefix.hasRemoteWorkspace
             if (compactionFallback.handoffWrites > 0) {
                 val point = modelWindow.checkpoint
+                // BeforeConsumeSteer writes the handoff before handleSteerCommand appends Snapshot.LlmSettings,
+                // so the effective settings entry can legitimately sit at or after the handoff commit index.
+                val expectedHandoff = state.budget.lastHandoffIndex
                 val validCheckpoint = point != null &&
-                    point.commitIndex == state.settingsEntry.commitIndex &&
+                    point.commitIndex <= state.settingsEntry.commitIndex &&
+                    (expectedHandoff == null || point.commitIndex >= expectedHandoff) &&
                     when (val commit = point.commit) {
                         is CompactionPoint.Handoff -> true
                         is CompactionPoint.Pruned -> !commit.expandWindow().ambiguous
