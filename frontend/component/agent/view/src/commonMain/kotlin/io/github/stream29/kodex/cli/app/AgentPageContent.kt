@@ -8,6 +8,7 @@ import io.github.stream29.kodex.frontend.component.historyindex.viewmodel.contra
 import io.github.stream29.kodex.frontend.component.requestuserinput.viewmodel.contract.*
 import io.github.stream29.kodex.frontend.component.history.view.LocalHistoryCwd
 import io.github.stream29.kodex.frontend.component.agent.view.agent.canStopParkedAwait
+import io.github.stream29.kodex.frontend.component.agent.view.agent.compactControls
 import io.github.stream29.kodex.frontend.component.agent.view.agent.idleControls
 import io.github.stream29.kodex.frontend.component.agent.view.agent.AgentPageAskSession
 import io.github.stream29.kodex.frontend.component.agent.view.agent.LocalAgentPageAskSession
@@ -42,7 +43,9 @@ public actual fun AgentPageContent(
             pendingSnapshotIndex = pendingSnapshotIndex,
             hasPendingAsk = pendingRequest != null,
         )
-        val idleControls = if (turnState == TurnState.NotActive && !canStopParked) state.idleControls() else emptyList()
+        val stoppable = turnState is TurnState.Active || canStopParked
+        val idleControls = if (!stoppable) state.idleControls() else emptyList()
+        val activeCompactControls = if (stoppable) state.compactControls(turnState, canStopParked) else emptyList()
         val settings = viewModel.settings.collectAsState().value
         val pendingWorkspace = viewModel.pendingWorkspace.collectAsState().value
         val workspaceSnapshot = pendingWorkspace ?: settings.cwd
@@ -103,6 +106,7 @@ public actual fun AgentPageContent(
                     coreSync = coreSync,
                     canStopParked = canStopParked,
                     awaitingParentReply = inputs.awaitingParentReply,
+                    activeCompactControls = activeCompactControls,
                 )
             }
         }

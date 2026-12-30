@@ -7,11 +7,14 @@ import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.frontend.component.agent.contract.AgentCoreSyncState
 import io.github.stream29.kodex.frontend.component.agent.contract.AgentViewModel
 import io.github.stream29.kodex.frontend.component.requestuserinput.viewmodel.contract.RequestUserInputState
+import io.github.stream29.kodex.frontend.component.agent.view.agent.AgentCompactControl
 import io.github.stream29.kodex.frontend.component.agent.view.agent.AgentIdleControl
 import io.github.stream29.kodex.frontend.component.agent.view.agent.canStopParkedAwait
+import io.github.stream29.kodex.frontend.component.agent.view.agent.compactControls
 import io.github.stream29.kodex.frontend.component.agent.view.agent.idleControls
 import io.github.stream29.kodex.frontend.component.agent.view.agent.isCancelling
 import io.github.stream29.kodex.frontend.component.agent.view.agent.label
+import io.github.stream29.kodex.frontend.component.agent.view.agent.resumeIntent
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.UnknownEnvironmentLabel
 import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
@@ -41,13 +44,15 @@ public actual fun AgentRuntimeStatusContent(
         pendingSnapshotIndex = pendingSnapshotIndex,
         hasPendingAsk = hasPendingAsk,
     )
+    val stoppable = turnState is TurnState.Active || canStopParked
     renderAgentRuntimeStatus(
-        viewModel, turnState, if (turnState == TurnState.NotActive && !canStopParked) state.idleControls() else emptyList(),
+        viewModel, turnState, if (!stoppable) state.idleControls() else emptyList(),
         viewModel.timelineCommandInProgress.collectAsState().value,
         settings, metrics, renderer, onBrowseWorkingDirectory, onOpenSettings, environment,
         coreSync ?: viewModel.coreSync.collectAsState().value,
         canStopParked = canStopParked,
         awaitingParentReply = awaitingParentReply,
+        activeCompactControls = if (stoppable) state.compactControls(turnState, canStopParked) else emptyList(),
     )
 }
 
@@ -66,6 +71,7 @@ internal fun renderAgentRuntimeStatus(
     coreSync: AgentCoreSyncState,
     awaitingParentReply: Boolean,
     canStopParked: Boolean = false,
+    activeCompactControls: List<AgentCompactControl> = emptyList(),
 ) {
     val pending = viewModel.pendingWorkspace.collectAsState().value
     val resolvedEnvironmentId = (pending ?: settings.cwd).environmentId
@@ -88,6 +94,14 @@ internal fun renderAgentRuntimeStatus(
                     if (viewModel.coreSync.value == AgentCoreSyncState.Ready &&
                         (liveCanStopLive || liveCanStopParked)
                     ) viewModel.cancel()
+                }
+                activeCompactControls.forEach { control ->
+                    renderer.Action(control.label(), ready && !timelineCommandInProgress) {
+                        if (viewModel.coreSync.value != AgentCoreSyncState.Ready ||
+                            viewModel.timelineCommandInProgress.value
+                        ) return@Action
+                        viewModel.forceCompact(resume = control.resumeIntent())
+                    }
                 }
             } else {
                 idleControls.forEach { control ->

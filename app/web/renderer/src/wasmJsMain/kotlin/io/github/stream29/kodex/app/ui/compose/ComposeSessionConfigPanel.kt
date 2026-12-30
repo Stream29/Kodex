@@ -41,11 +41,14 @@ import io.github.stream29.kodex.app.settings.contract.SessionSettingsDataState
 import io.github.stream29.kodex.app.settings.contract.SessionSettingsViewModel
 import io.github.stream29.kodex.app.settings.contract.hasConfigurableSettings
 import io.github.stream29.kodex.app.ui.browser.browserMonospaceFontFamily
+import io.github.stream29.kodex.frontend.component.agent.view.agent.AgentCompactControl
 import io.github.stream29.kodex.frontend.component.agent.view.agent.AgentIdleControl
 import io.github.stream29.kodex.frontend.component.agent.view.agent.canStopParkedAwait
+import io.github.stream29.kodex.frontend.component.agent.view.agent.compactControls
 import io.github.stream29.kodex.frontend.component.agent.view.agent.idleControls
 import io.github.stream29.kodex.frontend.component.agent.view.agent.isCancelling
 import io.github.stream29.kodex.frontend.component.agent.view.agent.label
+import io.github.stream29.kodex.frontend.component.agent.view.agent.resumeIntent
 import io.github.stream29.kodex.cli.app.AgentPageMeasureInputs
 import io.github.stream29.kodex.cli.app.AgentStatusMetrics
 import io.github.stream29.kodex.cli.app.AwaitingParentReplyLabel
@@ -153,6 +156,13 @@ internal fun ComposeBuiltInSessionConfigBody(
                         }
                     }
                 },
+                onCompact = { resume ->
+                    if (isCurrent() && agent.coreSync.value == AgentCoreSyncState.Ready &&
+                        !agent.timelineCommandInProgress.value
+                    ) {
+                        agent.forceCompact(resume)
+                    }
+                },
             )
             val stagingShape = RoundedCornerShape(8.dp)
             val stagingModifier = if (revertLabel != null) {
@@ -242,6 +252,7 @@ private fun SessionExecutionRuntimeField(
     timelineCommandInProgress: Boolean,
     onStop: () -> Unit,
     onIdleControl: (AgentIdleControl) -> Unit,
+    onCompact: (Boolean?) -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
     val cancelling = turnState.isCancelling()
@@ -249,6 +260,7 @@ private fun SessionExecutionRuntimeField(
     val displayRunning = active || agentState.value.awaitingEvent
     val canStop = active || canStopParked
     val idleControls = if (canStop) emptyList() else agentState.idleControls()
+    val activeCompactControls = if (canStop) agentState.compactControls(turnState, canStopParked) else emptyList()
     ConfigField(label = "Status") {
         Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             FlowRow(
@@ -293,6 +305,24 @@ private fun SessionExecutionRuntimeField(
                                 containerColor = colors.errorContainer.copy(alpha = 0.45f),
                             ),
                         ) { Text("Stop", maxLines = 1) }
+                        for (control in activeCompactControls) {
+                            key(control) {
+                                val button: @Composable () -> Unit = {
+                                    CompactTextButton(
+                                        onClick = { onCompact(control.resumeIntent()) },
+                                        enabled = coreReady && !timelineCommandInProgress,
+                                        modifier = Modifier.semantics { testTag = "session-config-compact-${control.name}" },
+                                        colors = ButtonDefaults.textButtonColors(
+                                            contentColor = colors.primary,
+                                            containerColor = colors.surfaceContainer,
+                                        ),
+                                    ) { Text(control.label(), maxLines = 1) }
+                                }
+                                if (runner is AgentRunnerSettings.Acp) {
+                                    ToolWindowTooltip(AcpCompactHelp, content = button)
+                                } else button()
+                            }
+                        }
                     } else {
                         for (control in idleControls) {
                             key(control) {

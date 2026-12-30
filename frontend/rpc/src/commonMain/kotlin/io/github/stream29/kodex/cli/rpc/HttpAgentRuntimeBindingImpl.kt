@@ -61,18 +61,24 @@ internal class HttpBoundAgent(
     val pendingSteer = subscriptions.controls.projectState { snapshot ->
         snapshot.commands.filterIsInstance<TurnControl.Steer>().flatMap(TurnControl.Steer::events)
     }
-    val timelineControls = createAgentTimelineControls(owner, subscriptions, publishedCore) { command ->
-        when (command) {
-            is TurnControl.Revert -> runtime.revertTo(agentId, TurnControlRequests.RevertTo(
-                command.commandId, command.targetRevertClock, command.untilExclusive, command.resume,
-            ))
-            is TurnControl.Compact ->
-                runtime.compact(agentId, TurnControlRequests.Compact(
-                    command.commandId, command.targetRevertClock, command.resume,
+    val timelineControls = createAgentTimelineControls(
+        owner = owner,
+        observations = subscriptions,
+        publishedCore = publishedCore,
+        submit = { command ->
+            when (command) {
+                is TurnControl.Revert -> runtime.revertTo(agentId, TurnControlRequests.RevertTo(
+                    command.commandId, command.targetRevertClock, command.untilExclusive, command.resume,
                 ))
-            else -> error("Not a timeline command.")
-        }
-    }
+                is TurnControl.Compact ->
+                    runtime.compact(agentId, TurnControlRequests.Compact(
+                        command.commandId, command.targetRevertClock, command.resume,
+                    ))
+                else -> error("Not a timeline command.")
+            }
+        },
+        queryCompactResult = { query -> runtime.compactResult(agentId, query) },
+    )
 
     suspend fun resume() {
         var priorTurn = core.lastActiveTurnClock.value

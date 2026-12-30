@@ -18,11 +18,31 @@ public actual fun AgentIdleControl.label(): String = when (this) {
 
 public actual fun AgentStateSnapshot.idleControls(): List<AgentIdleControl> = buildList {
     if (canResume) add(AgentIdleControl.Resume)
-    if (canCompact) {
-        add(AgentIdleControl.Compact)
-        add(AgentIdleControl.CompactAndResume)
-    }
+    add(AgentIdleControl.Compact)
+    add(AgentIdleControl.CompactAndResume)
 }
+
+public actual fun AgentCompactControl.label(): String = when (this) {
+    AgentCompactControl.CompactPreserve -> "Compact"
+    AgentCompactControl.CompactPark -> "Compact"
+    AgentCompactControl.CompactAndResume -> "Compact and resume"
+}
+
+public actual fun AgentCompactControl.resumeIntent(): Boolean? = when (this) {
+    AgentCompactControl.CompactPreserve -> null
+    AgentCompactControl.CompactPark -> false
+    AgentCompactControl.CompactAndResume -> true
+}
+
+public actual fun AgentStateSnapshot.compactControls(
+    turnState: TurnState,
+    canStopParked: Boolean,
+): List<AgentCompactControl> =
+    if (turnState is TurnState.Active || canStopParked) {
+        listOf(AgentCompactControl.CompactPreserve)
+    } else {
+        listOf(AgentCompactControl.CompactPark, AgentCompactControl.CompactAndResume)
+    }
 
 public actual fun TurnState.isCancelling(): Boolean =
     (this as? TurnState.Active)?.phase is TurnPhase.Cancelling

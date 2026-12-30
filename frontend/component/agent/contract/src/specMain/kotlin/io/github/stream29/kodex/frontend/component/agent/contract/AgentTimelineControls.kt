@@ -7,6 +7,8 @@ import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.agentturn.contract.TurnError
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.rpc.models.AgentSnapshotResult
+import io.github.stream29.kodex.rpc.models.CompactResult
+import io.github.stream29.kodex.rpc.models.CompactResultQuery
 import io.github.stream29.kodex.rpc.models.TurnControlAccepted
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
@@ -98,19 +100,26 @@ public interface AgentTimelineControls {
     public suspend fun revert(untilExclusive: Long, expectedRevertClock: RevertClock, resume: Boolean): Unit
 
 
-    /** Duplicate input while another timeline command is in progress is ignored. */
-    public suspend fun compact(resume: Boolean): Unit
+    /**
+     * Duplicate input while another timeline command is in progress is ignored and returns `null`.
+     * Otherwise binds the original command ID and click-time `revertClock` and reconciles the exact
+     * outcome (`Compacted`, `Unchanged`, `Superseded`, or `Rejected`) via [queryCompactResult].
+     * Throws [AgentTimelineControlRejected] on live rejection or [AgentTimelineControlOutcomeUnknown]
+     * if observation ends without authoritative settlement.
+     */
+    public suspend fun compact(resume: Boolean?): CompactResult?
 }
 
 /**
  * Reconciles one action at a time. The caller may stop waiting without cancelling the
  * Agent-owned operation; closing [owner] cancels observation, never the admitted backend work.
- * [submit] must send the original command ID and revert clock. [publishedCore] supplies the
- * durable evidence for Compact independently of the live head stream.
+ * [submit] must send the original command ID and revert clock. [queryCompactResult] provides the
+ * authoritative receipt lookup for manual Compact independently of queue removal or head updates.
  */
 public expect fun createAgentTimelineControls(
     owner: CoroutineScope,
     observations: AgentTurnObservations,
     publishedCore: StateFlow<AgentSnapshotResult?>,
     submit: suspend (TurnControl) -> TurnControlAccepted,
+    queryCompactResult: suspend (CompactResultQuery) -> CompactResult,
 ): AgentTimelineControls

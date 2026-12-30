@@ -14,10 +14,30 @@ public enum class AgentIdleControl {
     CompactAndResume,
 }
 
+/** Manual compaction controls exposed in idle, active-turn, and parked-wait states. */
+public enum class AgentCompactControl {
+    /** Preserves execution intent at the execution head (`resume = null`). */
+    CompactPreserve,
+    /** Explicitly parks after settlement (`resume = false`). */
+    CompactPark,
+    /** Explicitly resumes after settlement when legally supported (`resume = true`). */
+    CompactAndResume,
+}
+
 /** Presentation only: the backend still checks command admission at execution. */
 public expect fun AgentStateSnapshot.idleControls(): List<AgentIdleControl>
 
 public expect fun AgentIdleControl.label(): String
+
+public expect fun AgentCompactControl.label(): String
+
+public expect fun AgentCompactControl.resumeIntent(): Boolean?
+
+/** Returns manual Compact controls for the current turn/parked-stop state; never empty. */
+public expect fun AgentStateSnapshot.compactControls(
+    turnState: TurnState,
+    canStopParked: Boolean = false,
+): List<AgentCompactControl>
 
 public expect fun TurnState.isCancelling(): Boolean
 

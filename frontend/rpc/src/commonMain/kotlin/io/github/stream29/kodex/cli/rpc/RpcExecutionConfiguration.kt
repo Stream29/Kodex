@@ -44,7 +44,7 @@ internal suspend fun BuiltInSessionCore.switchExecution(
     agentId: AgentId,
     intent: ExecutionConfigurationIntent,
     expectedRevertClock: RevertClock,
-    resume: Boolean,
+    resume: Boolean?,
 ): ReconfigureAgentExecutionResult = try {
     var issuedCommandId: String? = null
     var queriedAfterLeftQueue = false

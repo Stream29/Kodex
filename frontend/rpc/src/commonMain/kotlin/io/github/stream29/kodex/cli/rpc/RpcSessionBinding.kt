@@ -62,7 +62,7 @@ internal interface SessionBindingActions {
     suspend fun killEnvironmentTerminal(ref: ScriptRunRef)
     suspend fun forkHistory(untilExclusive: Long, expectedRevertClock: Long): AgentId
     suspend fun reconfigureExecution(request: ReconfigureAgentExecutionRequest): ReconfigureAgentExecutionResult
-    suspend fun applyExecutionIntent(intent: ExecutionConfigurationIntent, expectedRevertClock: RevertClock, resume: Boolean): ReconfigureAgentExecutionResult
+    suspend fun applyExecutionIntent(intent: ExecutionConfigurationIntent, expectedRevertClock: RevertClock, resume: Boolean?): ReconfigureAgentExecutionResult
 }
 
 internal data class TerminalSnapshot(
@@ -158,7 +158,7 @@ internal class RpcSessionBinding private constructor(
         command { actions.reconfigureExecution(request) }
     internal suspend fun applyExecutionIntent(
         intent: ExecutionConfigurationIntent,
-        resume: Boolean,
+        resume: Boolean?,
         expectedRevertClock: Long = head.value.revertClock.value,
         checkOwner: () -> Unit = {},
     ): ReconfigureAgentExecutionResult = command {
@@ -258,7 +258,7 @@ internal class RpcSessionBinding private constructor(
                         request.expectedRevertClock?.toLong()?.let(::RevertClock) ?: core.subscriptions.head.value.revertClock,
                         resume = request.resume,
                     )
-                override suspend fun applyExecutionIntent(intent: ExecutionConfigurationIntent, expectedRevertClock: RevertClock, resume: Boolean) =
+                override suspend fun applyExecutionIntent(intent: ExecutionConfigurationIntent, expectedRevertClock: RevertClock, resume: Boolean?) =
                     core.switchExecution(agentId, intent, expectedRevertClock, resume)
             }
             return RpcSessionBinding(

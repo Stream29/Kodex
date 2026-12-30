@@ -178,7 +178,7 @@ public interface AgentViewModel :
     public suspend fun reconfigureExecution(
         targetCwd: AgentCwd,
         targetProviderConfig: LlmConfig,
-        resume: Boolean,
+        resume: Boolean?,
     ): KodexAgentSettings = throw UnsupportedOperationException(
         "Execution reconfiguration is not supported by this Agent view.",
     )
@@ -201,10 +201,12 @@ public interface AgentViewModel :
 
     /**
      * Enqueues Compact via [AgentTimelineControls]; 202 does not establish an effect.
+     * `null` preserves execution intent at the execution head, `true` resumes when legally
+     * supported, and `false` parks after settlement without dropping unfinished work.
      * Closed owners ignore the intent.
      * @throws CancellationException when the captured binding is already closed at admission.
      */
-    public fun forceCompact(resume: Boolean): Unit
+    public fun forceCompact(resume: Boolean?): Unit
 
     /**
      * Opens an Agent-owned confirmation for an exclusive storage boundary.

@@ -22,6 +22,7 @@ import io.github.stream29.kodex.frontend.component.agent.contract.AgentLifecycle
 import io.github.stream29.kodex.frontend.component.agent.contract.AgentTerminal
 import io.github.stream29.kodex.frontend.component.agent.contract.AgentTerminalRegistry
 import io.github.stream29.kodex.frontend.component.agent.contract.AgentTerminalsLoadState
+import io.github.stream29.kodex.frontend.component.agent.contract.AgentTimelineControlOutcomeUnknown
 import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.TerminalSessionsRetry
 import io.github.stream29.kodex.frontend.component.agent.contract.AgentViewModel
 import io.github.stream29.kodex.frontend.component.composer.viewmodel.contract.ComposerFailureReporter
@@ -65,7 +66,7 @@ import io.github.stream29.kodex.tool.spawnterminal.ScriptRunRef
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalOutputFrame
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalSummary
 import io.github.stream29.kodex.rpc.models.TerminalLifecycle
-import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
+import io.github.stream29.kodex.rpc.models.CompactResultStatus
 import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionRejection
 import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionRequest
 import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionResult
@@ -341,9 +342,36 @@ internal class RpcAgentViewModel(
             }
         }
     }
-    override fun forceCompact(resume: Boolean) {
-        if (!state.value.canForceCompact() || timelineCommandInProgress.value) return
-        command(start = CoroutineStart.UNDISPATCHED) { binding.timelineControls.compact(resume) }
+    override fun forceCompact(resume: Boolean?) {
+        if (timelineCommandInProgress.value) return
+        command(start = CoroutineStart.UNDISPATCHED) {
+            val result = binding.timelineControls.compact(resume) ?: return@command
+            when (result.status) {
+                CompactResultStatus.Compacted -> Unit
+                CompactResultStatus.Unchanged -> {
+                    val reason = result.reason?.trim().takeUnless { it.isNullOrEmpty() } ?: "Nothing to compact."
+                    toastHost?.show(
+                        message = "Compaction unchanged: $reason",
+                        severity = FrontendToastSeverity.Info,
+                        key = "compact-unchanged:${result.commandId}",
+                    )
+                }
+                CompactResultStatus.Superseded -> {
+                    toastHost?.show(
+                        message = "Compaction was superseded by a newer history generation (command ${result.commandId}).",
+                        severity = FrontendToastSeverity.Warning,
+                        key = "compact-superseded:${result.commandId}",
+                    )
+                }
+                CompactResultStatus.Rejected -> {
+                    val detail = result.reason?.trim().takeUnless { it.isNullOrEmpty() } ?: "No reason provided."
+                    report(IllegalStateException("Compaction rejected: $detail (command ${result.commandId})"))
+                }
+                CompactResultStatus.Queued,
+                CompactResultStatus.Unknown,
+                -> report(AgentTimelineControlOutcomeUnknown(result.commandId))
+            }
+        }
     }
 
     override fun requestHistoryRevert(untilExclusive: Long, expectedGeneration: Long): Long {
@@ -522,13 +550,13 @@ internal class RpcAgentViewModel(
     override suspend fun reconfigureExecution(
         targetCwd: AgentCwd,
         targetProviderConfig: LlmConfig,
-        resume: Boolean,
+        resume: Boolean?,
     ): KodexAgentSettings {
         owner.ensureActive()
         binding.commandEpoch()
         val current = settings.value
         val previousGemini = (current.runner as? AgentRunnerSettings.Gemini)?.providerConfig?.value
-        if (!resume && targetProviderConfig is LlmConfig.Gemini && validPending() == null &&
+        if (resume == false && targetProviderConfig is LlmConfig.Gemini && validPending() == null &&
             current.cwd == targetCwd && previousGemini == targetProviderConfig
         ) return current
         return when (val result = reconfigureExecutionResult(targetCwd, targetProviderConfig, resume)) {
@@ -564,7 +592,7 @@ internal class RpcAgentViewModel(
     private suspend fun reconfigureExecutionResult(
         targetCwd: AgentCwd,
         targetProviderConfig: LlmConfig,
-        resume: Boolean,
+        resume: Boolean?,
     ): ReconfigureAgentExecutionResult {
         owner.ensureActive()
         binding.ensureActive()
@@ -703,8 +731,6 @@ internal class RpcAgentViewModel(
         }
     }
 }
-
-private fun AgentStateSnapshot.canForceCompact(): Boolean = canCompact
 
 private fun LlmAdmission<*>.selectionFailureMessage(): String = when (this) {
     is LlmAdmission.Ready -> error("Expected non-ready admission result.")

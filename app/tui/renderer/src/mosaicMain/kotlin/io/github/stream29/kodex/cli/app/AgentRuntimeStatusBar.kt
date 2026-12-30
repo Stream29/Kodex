@@ -13,6 +13,7 @@ import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeMenuControl
 import io.github.stream29.kodex.app.tui.renderer.runtimeconfiguration.RuntimeConfigurationDropdowns
 import io.github.stream29.kodex.app.tui.renderer.runtimeconfiguration.RuntimeConfigurationStatusItemsWithoutSpacing
 import io.github.stream29.kodex.app.tui.renderer.runtimeconfiguration.runtimeConfigurationButtonWidths
+import io.github.stream29.kodex.frontend.component.agent.view.agent.AgentCompactControl
 import io.github.stream29.kodex.frontend.component.agent.view.agent.AgentIdleControl
 import io.github.stream29.kodex.frontend.component.agent.view.agent.label
 import io.github.stream29.kodex.app.tui.components.SessionButtonBackground
@@ -126,8 +127,10 @@ internal fun statusMetricsFollowingWidths(
         val rendered = statusBarSingleLineText(AwaitingParentReplyLabel, statusBarWidth(columns))
         if (rendered.isNotEmpty()) add(rendered.terminalCellWidth())
     }
-    if (turnState is TurnState.Active || canStopParked) add(buttonWidth("Stop"))
-    else idleControls.forEach { add(buttonWidth(it.label())) }
+    if (turnState is TurnState.Active || canStopParked) {
+        add(buttonWidth("Stop"))
+        add(buttonWidth(AgentCompactControl.CompactPreserve.label()))
+    } else idleControls.forEach { add(buttonWidth(it.label())) }
 }
 
 /** Reserve the reply label, actions and Settings before choosing the metrics format. */
