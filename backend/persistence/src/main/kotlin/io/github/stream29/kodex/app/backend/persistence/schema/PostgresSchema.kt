@@ -50,7 +50,7 @@ private val CloudColumns = mapOf(
     ),
     "user_notification_hooks" to arrayOf(
         "hook_id:text!", "user_id:text!", "kind:text!", "name:text!", "environment_id:text!", "command:text!", "enabled:bool!",
-        "created_at:timestamptz!", "updated_at:timestamptz!",
+        "created_at:timestamptz!", "updated_at:timestamptz!", "binding_generation:text!",
     ),
     "cloud_mcp_servers" to arrayOf(
         "server_id:text!", "owner_kind:text!", "tenant_id:text!", "user_id:text", "name:text!", "config_json:jsonb!",
@@ -66,7 +66,7 @@ private val CloudColumns = mapOf(
     ),
     "cloud_environment_shells" to arrayOf(
         "environment_id:text!", "name:text!", "base_shell:text!", "script:text!", "description:text!",
-        "created_at:timestamptz!", "updated_at:timestamptz!",
+        "created_at:timestamptz!", "updated_at:timestamptz!", "binding_generation:text!",
     ),
     "cloud_device_tokens" to arrayOf(
         "user_id:text",
@@ -95,7 +95,7 @@ private val CloudColumns = mapOf(
         "gemini_store:bool",
         "account_id:text", "email:text", "subscription_plan:text", "access_token:text", "refresh_token:text",
         "id_token:text", "expires_at:timestamptz", "last_refresh_at:timestamptz", "health:text!", "last_error:text",
-        "created_at:timestamptz!", "updated_at:timestamptz!",
+        "created_at:timestamptz!", "updated_at:timestamptz!", "binding_generation:text!",
     ),
     "cloud_oauth_attempts" to arrayOf(
         "owner_kind:text!", "tenant_id:text!", "user_id:text",
@@ -291,20 +291,22 @@ private fun coreDdlForSchema(schema: String): List<String> {
         add(resource("cloud-v28-admin"))
         add(resource("cloud-v29-agent-access"))
         add("ALTER TABLE $s.users ADD COLUMN username TEXT COLLATE \"C\", ADD COLUMN email TEXT COLLATE \"C\"")
-        // Fresh schemas reuse cloud-v30 (UUID identity) and cloud-v32 (email verification), initializing directly to v32.
+        // Fresh schemas reuse cloud-v30 (UUID identity), cloud-v32 (email verification), and cloud-v33
+        // (provider binding_generation & manual compact receipts), initializing directly to v33.
         add(resource("cloud-v30"))
         add(resource("cloud-v32"))
+        add(resource("cloud-v33"))
         add("REVOKE ALL PRIVILEGES ON TABLE $privateTableList FROM PUBLIC")
         add("REVOKE ALL PRIVILEGES ON TABLE ${PublicReadOnlyRelations.joinToString { "$s.${quotePostgresIdentifier(it)}" }} FROM PUBLIC")
         add("REVOKE ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA $s FROM PUBLIC")
     }
 }
 
-/** Predecessor PostgreSQL schema version (v31 revert clock) requiring offline v31 -> v32 email verification migration before startup. */
-internal const val PredecessorSchemaVersion: Int = 31
+/** Predecessor PostgreSQL schema version (v32 email verification) requiring offline v32 -> v33 migration before startup. */
+internal const val PredecessorSchemaVersion: Int = 32
 
-/** Target PostgreSQL schema version for the Cloud JVM Backend store (v29 -> v30 UUID identity -> v31 revert clock -> v32 email verification). */
-public const val PostgresSchemaVersion: Int = 32
+/** Target PostgreSQL schema version for the Cloud JVM Backend store (v29 -> v30 -> v31 -> v32 -> v33 binding generation & manual compact receipts). */
+public const val PostgresSchemaVersion: Int = 33
 
 /** Lock wait timeout (< statement budget < socket timeout < Job 600s deadline) for migrate only. */
 public const val MigrateLockTimeoutSeconds: Int = 30
@@ -335,11 +337,12 @@ public fun requireCloudSettingsSchema(database: PostgresDatabase) {
 }
 
 /**
- * Initializes a fresh schema to v32 (reusing cloud-v30 identity and cloud-v32 email verification DDL)
- * or verifies an existing v32 schema idempotently (verify-only, no writes). Refuses automatic upgrade
- * of any non-empty older schema, including v29, v30, and v31: apply the offline v29 -> v30 (UUID identity),
- * v30 -> v31 (revert clock), and v31 -> v32 (email verification) migrations first. Role grants and
- * verification run on the same migration connection and transaction before commit.
+ * Initializes a fresh schema to v33 (reusing cloud-v30, cloud-v32, and cloud-v33 DDL)
+ * or verifies an existing v33 schema idempotently (verify-only, no writes). Refuses automatic upgrade
+ * of any non-empty older schema, including v29–v32: apply the offline v29 -> v30 (UUID identity),
+ * v30 -> v31 (revert clock), v31 -> v32 (email verification), and v32 -> v33 (binding generation &
+ * manual compact receipts) migrations first. Role grants and verification run on the same migration
+ * connection and transaction before commit.
  */
 public fun migrateKodexPostgresSchema(
     database: PostgresDatabase,
@@ -385,6 +388,7 @@ public fun migrateKodexPostgresSchema(
             verifyCatalogAppRolePrivileges(jdbc, catalog, resolvedAppRole)
             verifyAdminAppRolePrivileges(jdbc, catalog, resolvedAppRole)
             verifyEmailAppRolePrivileges(jdbc, catalog, resolvedAppRole)
+            verifyCompactReceiptAppRolePrivileges(jdbc, catalog, resolvedAppRole)
             verifyDefaultAndRequestedReaders(jdbc, catalog, resolvedRoRole)
             return@transaction
         }
@@ -411,25 +415,26 @@ public fun migrateKodexPostgresSchema(
                 verifyCatalogAppRolePrivileges(jdbc, catalog, resolvedAppRole)
                 verifyAdminAppRolePrivileges(jdbc, catalog, resolvedAppRole)
                 verifyEmailAppRolePrivileges(jdbc, catalog, resolvedAppRole)
+                verifyCompactReceiptAppRolePrivileges(jdbc, catalog, resolvedAppRole)
                 verifyDefaultAndRequestedReaders(jdbc, catalog, resolvedRoRole)
             }
             PredecessorSchemaVersion -> error(
                 "Automatic upgrade from PostgreSQL schema v$PredecessorSchemaVersion to v$PostgresSchemaVersion on " +
                     "'${catalog.schema}' is not supported. Run scripts/maintenance/v$PredecessorSchemaVersion-to-v$PostgresSchemaVersion.sql " +
-                    "(email verification) before verifying v$PostgresSchemaVersion.",
+                    "(provider binding_generation & manual compact receipts) before verifying v$PostgresSchemaVersion.",
             )
             else -> error(
                 "Unsupported PostgreSQL schema version v$version on '${catalog.schema}'. " +
                     "Automatic upgrade is disabled; expected v$PostgresSchemaVersion. For older schemas, apply the " +
-                    "offline migrations sequentially through v29 -> v30 (UUID identity) -> " +
-                    "v$PredecessorSchemaVersion (revert clock) -> v$PostgresSchemaVersion (email verification) " +
-                    "before verifying v$PostgresSchemaVersion.",
+                    "offline migrations sequentially through v29 -> v30 (UUID identity) -> v31 (revert clock) -> " +
+                    "v$PredecessorSchemaVersion (email verification) -> v$PostgresSchemaVersion " +
+                    "(binding generation & manual compact receipts) before verifying v$PostgresSchemaVersion.",
             )
         }
     }
 }
 
-/** Validates v32 (or initializes an empty schema reusing cloud-v30 and cloud-v32 DDL) and installs the optional owner-managed G106 index. Never upgrades older schemas. */
+/** Validates v33 (or initializes an empty schema reusing cloud-v30, cloud-v32, and cloud-v33 DDL) and installs the optional owner-managed G106 index. Never upgrades older schemas. */
 public fun ensureKodexPostgresSchema(database: PostgresDatabase) {
     database.transaction {
         ensureCoreSchema(connection.connection as Connection, database.config.schema, initializeOnly = false)
@@ -523,8 +528,9 @@ private fun requireCoreSchema(
         stmt.executeQuery("SELECT singleton, version FROM $s.schema_version").use { rs ->
             check(rs.next() && rs.getBoolean(1) && rs.getInt(2) == PostgresSchemaVersion && !rs.next()) {
                 "Expected PostgreSQL schema v$PostgresSchemaVersion. Apply the offline migrations sequentially " +
-                    "through v29 -> v30 (UUID identity) -> v$PredecessorSchemaVersion (revert clock) -> " +
-                    "v$PostgresSchemaVersion (email verification) before startup."
+                    "through v29 -> v30 (UUID identity) -> v31 (revert clock) -> " +
+                    "v$PredecessorSchemaVersion (email verification) -> v$PostgresSchemaVersion " +
+                    "(binding generation & manual compact receipts) before startup."
             }
         }
         // Pin deparsing and regclass resolution to this namespace, even for callers
@@ -553,6 +559,12 @@ private fun requireCoreSchema(
         "agent_commits",
         "id:int8!", "agent_id:int4!", "commit_index:int8!", "part_index:int4!",
         "commit_type:text!", "created_at:timestamptz!", "payload:jsonb!", "source_event_id:text",
+    )
+    requireTable(
+        "agent_compact_receipts",
+        "agent_id:int4!", "command_id:text!", "target_revert_clock:int8", "executed_revert_clock:int8!",
+        "resume_intent:text!", "outcome_kind:text!", "checkpoint_index:int8", "unchanged_reason:text",
+        "execution_followup:text!", "created_at:timestamptz!",
     )
     requireIdentityByDefault("agent_commits", "id")
     requireTable(
@@ -766,6 +778,7 @@ private fun requireCoreSchema(
     requireStrictV26TenantRoles(connection, catalog)
     requireStrictV30IdentitySchema(connection, catalog)
     requireStrictV32EmailVerificationSchema(connection, catalog)
+    requireStrictV33Schema(connection, catalog)
     connection.createStatement().use { stmt ->
         stmt.executeQuery("SELECT 1 FROM $s.cloud_backend_metadata WHERE singleton_key = 1").use { rs ->
             check(rs.next()) { "Missing backend identity in '$schema.cloud_backend_metadata'." }
@@ -1467,6 +1480,224 @@ private fun requireStrictV32EmailVerificationSchema(connection: Connection, cata
     }
 }
 
+private fun requireStrictV33Schema(connection: Connection, catalog: PostgresSchemaCatalog) {
+    val providersOid = checkNotNull(catalog.relationOid("cloud_providers"))
+    val agentsOid = checkNotNull(catalog.relationOid("agents"))
+    val receiptsOid = checkNotNull(catalog.relationOid("agent_compact_receipts"))
+    val allTablePrivs = readOnlyTablePrivileges(connection)
+    val prevSearchPath = connection.createStatement().use { stmt ->
+        stmt.executeQuery("SELECT pg_catalog.current_setting('search_path')").use { rs ->
+            check(rs.next()) { "Unable to read current search_path." }
+            rs.getString(1)
+        }
+    }
+    connection.createStatement().use { stmt ->
+        stmt.execute("SELECT pg_catalog.set_config('search_path', 'pg_catalog, pg_temp', true)")
+    }
+    try {
+        val providerBindingOk = connection.prepareStatement(
+            """
+            SELECT EXISTS (
+                SELECT FROM pg_catalog.pg_attribute a
+                JOIN pg_catalog.pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
+                LEFT JOIN pg_catalog.pg_collation coll ON coll.oid = a.attcollation
+                WHERE a.attrelid = ? AND a.attname = 'binding_generation'
+                  AND NOT a.attisdropped AND a.attnotnull
+                  AND a.attidentity = '' AND a.attgenerated = '' AND a.attinhcount = 0
+                  AND a.atttypid = 'pg_catalog.text'::pg_catalog.regtype
+                  AND coll.oid IS NOT NULL
+                  AND coll.collnamespace = 'pg_catalog'::regnamespace
+                  AND coll.collname = 'default'
+                  AND pg_catalog.pg_get_expr(d.adbin, d.adrelid) = '(gen_random_uuid())::text'
+            ) AND EXISTS (
+                SELECT FROM pg_catalog.pg_constraint k
+                WHERE k.conrelid = ? AND k.conname = 'chk_cloud_providers_binding_generation'
+                  AND k.contype = 'c' AND k.convalidated AND NOT k.condeferrable AND NOT k.condeferred
+                  AND pg_catalog.pg_get_constraintdef(k.oid) =
+                      'CHECK (((binding_generation <> ''''::text) AND (binding_generation !~ ''[[:space:]]''::text)))'
+            )
+            """.trimIndent(),
+        ).use { stmt ->
+            stmt.setLong(1, providersOid)
+            stmt.setLong(2, providersOid)
+            stmt.executeQuery().use { rs -> rs.next() && rs.getBoolean(1) }
+        }
+        check(providerBindingOk) {
+            "PostgreSQL schema '${catalog.schema}' is not current. Missing or invalid v33 cloud_providers.binding_generation default or CHECK constraint."
+        }
+
+        val receiptOrdinary = connection.prepareStatement(
+            """
+            SELECT EXISTS (
+                SELECT FROM pg_catalog.pg_class c
+                WHERE c.oid = ? AND c.relnamespace = ?
+                  AND c.relkind = 'r' AND c.relpersistence = 'p' AND NOT c.relrowsecurity
+                  AND NOT EXISTS (SELECT FROM pg_catalog.pg_inherits i WHERE i.inhrelid = c.oid OR i.inhparent = c.oid)
+            )
+            """.trimIndent(),
+        ).use { stmt ->
+            stmt.setLong(1, receiptsOid)
+            stmt.setLong(2, catalog.namespaceOid)
+            stmt.executeQuery().use { rs -> rs.next() && rs.getBoolean(1) }
+        }
+        check(receiptOrdinary) {
+            "PostgreSQL schema '${catalog.schema}' is not current. agent_compact_receipts must be an ordinary non-RLS table."
+        }
+
+        val badReceiptAttrs = connection.prepareStatement(
+            """
+            SELECT EXISTS (
+                SELECT FROM pg_catalog.pg_attribute a
+                WHERE a.attrelid = ? AND a.attnum > 0 AND NOT a.attisdropped
+                  AND (
+                      a.attidentity <> '' OR a.attgenerated <> '' OR a.attinhcount <> 0
+                      OR (a.attname <> 'created_at' AND a.atthasdef)
+                  )
+            ) OR NOT EXISTS (
+                SELECT FROM pg_catalog.pg_attribute a
+                JOIN pg_catalog.pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
+                WHERE a.attrelid = ? AND a.attname = 'created_at' AND NOT a.attisdropped
+                  AND pg_catalog.pg_get_expr(d.adbin, d.adrelid) = 'now()'
+            ) OR EXISTS (
+                SELECT FROM pg_catalog.pg_attribute a
+                LEFT JOIN pg_catalog.pg_collation coll ON coll.oid = a.attcollation
+                WHERE a.attrelid = ? AND a.attname IN ('command_id', 'resume_intent', 'outcome_kind', 'unchanged_reason', 'execution_followup')
+                  AND NOT a.attisdropped
+                  AND (
+                      a.atttypid <> 'pg_catalog.text'::pg_catalog.regtype
+                      OR coll.oid IS NULL
+                      OR coll.collnamespace IS DISTINCT FROM 'pg_catalog'::regnamespace
+                      OR coll.collname IS DISTINCT FROM 'default'
+                  )
+            )
+            """.trimIndent(),
+        ).use { stmt ->
+            stmt.setLong(1, receiptsOid)
+            stmt.setLong(2, receiptsOid)
+            stmt.setLong(3, receiptsOid)
+            stmt.executeQuery().use { rs -> rs.next() && rs.getBoolean(1) }
+        }
+        check(!badReceiptAttrs) {
+            "PostgreSQL schema '${catalog.schema}' is not current. Invalid default, generation, inheritance or collation on v33 agent_compact_receipts."
+        }
+
+        val receiptShapeOk = connection.prepareStatement(
+            """
+            SELECT
+                (SELECT count(*) FROM pg_catalog.pg_constraint k WHERE k.conrelid = ? AND k.contype = 'c') = 7
+                AND (SELECT count(*) FROM pg_catalog.pg_constraint k WHERE k.conrelid = ? AND k.contype = 'p') = 1
+                AND (SELECT count(*) FROM pg_catalog.pg_constraint k WHERE k.conrelid = ? AND k.contype = 'u') = 0
+                AND (SELECT count(*) FROM pg_catalog.pg_constraint k WHERE k.conrelid = ? AND k.contype = 'f') = 1
+                AND (
+                    SELECT count(*) FROM (VALUES
+                        ('agent_compact_receipts_command_id_check',
+                            'CHECK ((command_id ~ ''[^[:space:]]''::text))'),
+                        ('agent_compact_receipts_target_revert_clock_check',
+                            'CHECK (((target_revert_clock IS NULL) OR (target_revert_clock >= 0)))'),
+                        ('agent_compact_receipts_executed_revert_clock_check',
+                            'CHECK ((executed_revert_clock >= 0))'),
+                        ('agent_compact_receipts_resume_intent_check',
+                            'CHECK ((resume_intent = ANY (ARRAY[''preserve''::text, ''resume''::text, ''park''::text])))'),
+                        ('agent_compact_receipts_outcome_kind_check',
+                            'CHECK ((outcome_kind = ANY (ARRAY[''compacted''::text, ''unchanged''::text])))'),
+                        ('agent_compact_receipts_outcome_shape_check',
+                            'CHECK ((((outcome_kind = ''compacted''::text) AND (checkpoint_index IS NOT NULL) AND (checkpoint_index > 0) AND (unchanged_reason IS NULL)) OR ((outcome_kind = ''unchanged''::text) AND (checkpoint_index IS NULL) AND (unchanged_reason IS NOT NULL) AND (unchanged_reason ~ ''[^[:space:]]''::text))))'),
+                        ('agent_compact_receipts_followup_check',
+                            'CHECK ((execution_followup = ANY (ARRAY[''continued''::text, ''parked''::text, ''blocked''::text])))')
+                    ) AS spec(con, def)
+                    WHERE EXISTS (
+                        SELECT FROM pg_catalog.pg_constraint k
+                        WHERE k.conrelid = ? AND k.conname = spec.con
+                          AND k.contype = 'c' AND k.convalidated AND NOT k.condeferrable AND NOT k.condeferred
+                          AND pg_catalog.pg_get_constraintdef(k.oid) = spec.def
+                    )
+                ) = 7
+                AND EXISTS (
+                    SELECT FROM pg_catalog.pg_constraint k
+                    JOIN pg_catalog.pg_index x ON x.indexrelid = k.conindid AND x.indrelid = ?
+                    JOIN pg_catalog.pg_class i ON i.oid = x.indexrelid
+                    JOIN pg_catalog.pg_am am ON am.oid = i.relam
+                    WHERE k.conrelid = ? AND k.conname = 'agent_compact_receipts_pkey'
+                      AND k.contype = 'p' AND k.convalidated AND NOT k.condeferrable AND NOT k.condeferred
+                      AND i.relname = 'agent_compact_receipts_pkey'
+                      AND x.indisprimary AND x.indisunique AND x.indisvalid AND x.indisready AND x.indislive
+                      AND am.amname = 'btree' AND x.indexprs IS NULL AND x.indpred IS NULL
+                      AND x.indnkeyatts = 2 AND x.indnatts = 2
+                      AND (
+                          SELECT pg_catalog.array_agg(a.attname::text ORDER BY u.ord)
+                          FROM pg_catalog.unnest(x.indkey::int2[]) WITH ORDINALITY AS u(attnum, ord)
+                          JOIN pg_catalog.pg_attribute a ON a.attrelid = ? AND a.attnum = u.attnum AND NOT a.attisdropped
+                      ) = ARRAY['agent_id', 'command_id']::text[]
+                      AND (SELECT pg_catalog.array_agg(u.opt ORDER BY u.ord) FROM pg_catalog.unnest(x.indoption::int2[]) WITH ORDINALITY AS u(opt, ord)) = ARRAY[0::int2, 0::int2]
+                      AND NOT EXISTS (
+                          SELECT FROM pg_catalog.unnest(x.indkey::int2[]) WITH ORDINALITY AS u(attnum, ord)
+                          LEFT JOIN pg_catalog.unnest(x.indcollation::oid[]) WITH ORDINALITY AS c(coll, ord) ON c.ord = u.ord
+                          LEFT JOIN pg_catalog.unnest(x.indclass::oid[]) WITH ORDINALITY AS o(opc, ord) ON o.ord = u.ord
+                          LEFT JOIN pg_catalog.pg_attribute a ON a.attrelid = ? AND a.attnum = u.attnum AND NOT a.attisdropped
+                          LEFT JOIN pg_catalog.pg_opclass op ON op.oid = o.opc
+                          WHERE a.attnum IS NULL OR c.coll IS NULL OR a.attcollation IS DISTINCT FROM c.coll
+                             OR op.oid IS NULL OR op.opcnamespace IS DISTINCT FROM 'pg_catalog'::regnamespace
+                             OR op.opcmethod IS DISTINCT FROM am.oid OR op.opcintype IS DISTINCT FROM a.atttypid
+                             OR NOT op.opcdefault
+                      )
+                )
+                AND EXISTS (
+                    SELECT FROM pg_catalog.pg_constraint k
+                    JOIN pg_catalog.pg_attribute sa ON sa.attrelid = ? AND sa.attname = 'agent_id' AND NOT sa.attisdropped
+                    JOIN pg_catalog.pg_attribute ta ON ta.attrelid = ? AND ta.attname = 'agent_id' AND NOT ta.attisdropped
+                    WHERE k.conrelid = ? AND k.confrelid = ?
+                      AND k.conname = 'agent_compact_receipts_agent_id_fkey'
+                      AND k.contype = 'f' AND k.convalidated AND NOT k.condeferrable AND NOT k.condeferred
+                      AND k.confdeltype = 'c'
+                      AND k.conkey = ARRAY[sa.attnum] AND k.confkey = ARRAY[ta.attnum]
+                      AND sa.atttypid = ta.atttypid
+                )
+            """.trimIndent(),
+        ).use { stmt ->
+            var i = 1
+            repeat(9) { stmt.setLong(i++, receiptsOid) }
+            stmt.setLong(i++, receiptsOid)
+            stmt.setLong(i++, agentsOid)
+            stmt.setLong(i++, receiptsOid)
+            stmt.setLong(i, agentsOid)
+            stmt.executeQuery().use { rs -> rs.next() && rs.getBoolean(1) }
+        }
+        check(receiptShapeOk) {
+            "PostgreSQL schema '${catalog.schema}' is not current. Missing or invalid v33 agent_compact_receipts PK/FK/CHECK constraints."
+        }
+    } finally {
+        connection.prepareStatement("SELECT pg_catalog.set_config('search_path', ?, true)").use { stmt ->
+            stmt.setString(1, prevSearchPath)
+            stmt.execute()
+        }
+    }
+
+    val exposedPrivs = connection.prepareStatement(
+        """
+        SELECT pg_catalog.has_table_privilege('public', ?::oid, ?)
+            OR pg_catalog.has_any_column_privilege('public', ?::oid, 'SELECT,INSERT,UPDATE,REFERENCES')
+            OR (
+                pg_catalog.to_regrole('kodex_sql_ro') IS NOT NULL
+                AND (
+                    pg_catalog.has_table_privilege('kodex_sql_ro', ?::oid, ?)
+                    OR pg_catalog.has_any_column_privilege('kodex_sql_ro', ?::oid, 'SELECT,INSERT,UPDATE,REFERENCES')
+                )
+            )
+        """.trimIndent(),
+    ).use { stmt ->
+        stmt.setLong(1, receiptsOid)
+        stmt.setString(2, allTablePrivs)
+        stmt.setLong(3, receiptsOid)
+        stmt.setLong(4, receiptsOid)
+        stmt.setString(5, allTablePrivs)
+        stmt.setLong(6, receiptsOid)
+        stmt.executeQuery().use { rs -> rs.next() && rs.getBoolean(1) }
+    }
+    check(!exposedPrivs) {
+        "PostgreSQL schema '${catalog.schema}' failed v33 private isolation check on agent_compact_receipts."
+    }
+}
+
 private fun requireStrictSchemaVersionAndProviderLayout(connection: Connection, catalog: PostgresSchemaCatalog) {
     val schemaVersionOid = catalog.relationOid("schema_version")
     val providersOid = catalog.relationOid("cloud_providers")
@@ -1951,6 +2182,7 @@ private fun verifyDefaultAndRequestedReaders(jdbc: Connection, catalog: Postgres
 
 private val AdminPanelTables = setOf("cloud_admin_audit_logs", "cloud_system_policy")
 private val EmailVerificationTables = setOf("email_challenges", "email_send_limits")
+private val CompactReceiptTables = setOf("agent_compact_receipts")
 
 private fun grantFreshAppRoleIfSeparate(jdbc: Connection, catalog: PostgresSchemaCatalog, appRole: String) {
     check(roleExists(jdbc, appRole)) { "Configured app role '$appRole' does not exist." }
@@ -1959,7 +2191,7 @@ private fun grantFreshAppRoleIfSeparate(jdbc: Connection, catalog: PostgresSchem
         val s = quotePostgresIdentifier(catalog.schema)
         val appIdent = quotePostgresIdentifier(appRole)
         val writableTables = (
-            CoreRelations - AdminPanelTables - EmailVerificationTables - "agent_frozen_outcomes" -
+            CoreRelations - AdminPanelTables - EmailVerificationTables - CompactReceiptTables - "agent_frozen_outcomes" -
                 setOf("schema_version", "catalog_owner_revision", "session_catalog_view", "agent_timeline_preview_view", SubagentDirectory)
             ).filter { catalog.hasRelation(it) }
         val readOnlyForApp = setOf("schema_version", "catalog_owner_revision", "session_catalog_view", "agent_timeline_preview_view")
@@ -1984,6 +2216,50 @@ private fun grantFreshAppRoleIfSeparate(jdbc: Connection, catalog: PostgresSchem
     }
     grantAdminTablesToAppRoleIfSeparate(jdbc, catalog, appRole)
     grantEmailTablesToAppRoleIfSeparate(jdbc, catalog, appRole)
+    grantCompactReceiptTableToAppRoleIfSeparate(jdbc, catalog, appRole)
+}
+
+private fun grantCompactReceiptTableToAppRoleIfSeparate(jdbc: Connection, catalog: PostgresSchemaCatalog, appRole: String) {
+    check(roleExists(jdbc, appRole)) { "Configured app role '$appRole' does not exist." }
+    val s = quotePostgresIdentifier(catalog.schema)
+    val appIdent = quotePostgresIdentifier(appRole)
+    jdbc.createStatement().use { stmt ->
+        for (table in CompactReceiptTables) {
+            val oid = checkNotNull(catalog.relationOid(table)) { "Missing $table." }
+            if (!isRelationOwnerRole(jdbc, appRole, oid)) {
+                stmt.execute("REVOKE ALL PRIVILEGES ON TABLE $s.$table FROM $appIdent")
+                stmt.execute("GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE $s.$table TO $appIdent")
+            }
+        }
+    }
+}
+
+private fun verifyCompactReceiptAppRolePrivileges(jdbc: Connection, catalog: PostgresSchemaCatalog, appRole: String?) {
+    if (appRole == null) return
+    check(roleExists(jdbc, appRole)) { "Configured app role '$appRole' does not exist." }
+    fun hasTablePriv(oid: Long, priv: String): Boolean =
+        jdbc.prepareStatement("SELECT pg_catalog.has_table_privilege(?, ?::oid, ?)").use { stmt ->
+            stmt.setString(1, appRole)
+            stmt.setLong(2, oid)
+            stmt.setString(3, priv)
+            stmt.executeQuery().use { it.next() && it.getBoolean(1) }
+        }
+    val allTablePrivs = readOnlyTablePrivileges(jdbc).split(',')
+    for (table in CompactReceiptTables) {
+        val oid = checkNotNull(catalog.relationOid(table)) { "Missing $table." }
+        for (priv in listOf("SELECT", "INSERT", "UPDATE", "DELETE")) {
+            check(hasTablePriv(oid, priv)) {
+                "App role '$appRole' lacks $priv on '${catalog.schema}.$table'."
+            }
+        }
+        if (!isRelationOwnerRole(jdbc, appRole, oid)) {
+            for (priv in allTablePrivs - setOf("SELECT", "INSERT", "UPDATE", "DELETE")) {
+                check(!hasTablePriv(oid, priv)) {
+                    "Non-owner app role '$appRole' must not have $priv on '${catalog.schema}.$table'."
+                }
+            }
+        }
+    }
 }
 
 private fun grantEmailTablesToAppRoleIfSeparate(jdbc: Connection, catalog: PostgresSchemaCatalog, appRole: String) {

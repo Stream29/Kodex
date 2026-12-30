@@ -1322,9 +1322,9 @@ internal object SchemaCodeContract {
     )
 
     /**
-     * Table-level RLS/FORCE RLS, persistence, and inheritance expectations for all 33 managed tables
-     * (32 required + 1 optional `subagent_directory`). Combined with [REQUIRED_VIEWS] (2), partitions
-     * all 35 `CoreRelations`.
+     * Table-level RLS/FORCE RLS, persistence, and inheritance expectations for all 34 managed tables
+     * (33 required + 1 optional `subagent_directory`). Combined with [REQUIRED_VIEWS] (2), partitions
+     * all 36 `CoreRelations`.
      */
     internal val TABLE_SECURITY_CONTRACTS: List<TableSecurityContract> = listOf(
         // --- 4 ENABLE + FORCE RLS tables (cloud-v29-isolation.sql:22-28) ---
@@ -1352,11 +1352,16 @@ internal object SchemaCodeContract {
             sourceNote = "cloud-v29-isolation.sql:22-28",
         ),
 
-        // --- 3 individually checked non-RLS private tables (v29 & v32) ---
+        // --- 4 individually checked non-RLS private tables (v29, v32 & v33) ---
         nonRlsTable(
             "agent_frozen_outcomes",
             enforcedByLegacyBaseline = true,
             sourceNote = "cloud-v29-verify.sql:19-22 (retired from startup once absorbed)",
+        ),
+        nonRlsTable(
+            "agent_compact_receipts",
+            enforcedByLegacyBaseline = true,
+            sourceNote = "PostgresSchema.kt (v33)",
         ),
         nonRlsTable(
             "email_challenges",

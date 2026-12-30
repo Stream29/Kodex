@@ -127,6 +127,7 @@ public class ProviderExecutionResolver internal constructor(
             effectiveExtraModelIds = entry.effectiveExtraModelIds,
             extraModelMetadata = entry.extraModelMetadata,
             catalogIdentity = catalog,
+            privateBindingGeneration = record.bindingGeneration,
             awaitInitial = if (initialPending) {
                 suspend {
                     manager.catalogManager.awaitInitial(providerId, catalog)

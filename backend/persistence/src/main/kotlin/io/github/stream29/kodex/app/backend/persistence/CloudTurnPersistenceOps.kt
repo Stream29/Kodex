@@ -2,7 +2,10 @@ package io.github.stream29.kodex.app.backend.persistence
 
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.agentruntime.contract.TurnReportedFailures
+import io.github.stream29.kodex.agentruntime.contract.isResumePausedAt
 import io.github.stream29.kodex.agentruntime.contract.wakesWithoutControls
+import io.github.stream29.kodex.agentstate.contract.getStateAndPendingAt
+import io.github.stream29.kodex.agentstorage.contract.getSettingsAtOrNull
 import io.github.stream29.kodex.agentsession.contract.KodexSessionRepository
 import io.github.stream29.kodex.agentstate.contract.AgentState
 import io.github.stream29.kodex.agentstate.contract.hasImmediateOutcome
@@ -114,7 +117,17 @@ private suspend fun inspectSnapshot(
                        FROM agent_commits c
                        WHERE c.agent_id = a.agent_id
                          AND NOT (c.commit_type = ANY(?))
-                   ) AS main_track_index, a.turn_open, agent_state.*
+                   ) AS main_track_index,
+                   a.turn_open,
+                   (
+                       SELECT (s.payload ->> 'paused_through')::bigint
+                       FROM agent_commits s
+                       WHERE s.agent_id = a.agent_id
+                         AND s.commit_type = 'Snapshot.LlmSettings'
+                       ORDER BY s.commit_index DESC, s.part_index DESC
+                       LIMIT 1
+                   ) AS paused_through,
+                   agent_state.*
             FROM agents a
             JOIN users u ON u.user_id = a.owner_user_id AND u.tenant_id = a.tenant_id AND u.deleting_at IS NULL
             ${agentStateJoinSql("a.agent_id")}
@@ -129,14 +142,18 @@ private suspend fun inspectSnapshot(
                 val turnClock = TurnClock(rows.getLong(2))
                 val state = rows.agentState()
                 val mainTrackIndex = rows.getLong(3)
+                val stateCommitIndex = rows.getLong("state_index").takeUnless { rows.wasNull() }
+                val pausedThrough = rows.getLong("paused_through").takeUnless { rows.wasNull() }
+                val paused = isResumePausedAt(stateCommitIndex, pausedThrough)
                 val frontier = MainTrackFrontier(revertClock, turnClock, mainTrackIndex)
                 // Only suppress synthetic recovery. Watchdog still hands off every queued control.
                 val parkedDrain = drainFrontier == frontier && !rows.getBoolean("turn_open") &&
-                    state !is AgentState.ToolPending && !state.wakesWithoutControls()
+                    state !is AgentState.ToolPending && !state.wakesWithoutControls(stateCommitIndex, pausedThrough)
                 TurnAgentSnapshot(
                     frontier = frontier,
                     phase = if (parkedDrain) WatchdogAgentPhase.Parked else state.toWatchdogAgentPhase(),
                     isError = state is AgentState.Completed.Failure,
+                    paused = paused,
                 )
             }
         }
@@ -220,8 +237,13 @@ public suspend fun handleCloudTurnWakeup(
             return
         }
         if (recovery.retainedState?.phase !is TurnPhase.Cancelling && controlsEmpty) {
-            val state = sessionRepository.readAgentState(agentId) ?: return
-            if (!state.wakesWithoutControls()) return
+            val shouldWake = sessionRepository.withAgentReadSnapshot(agentId) {
+                val head = storage.currentHead()
+                val pos = storage.getStateAndPendingAt(head.revertClock, head.headIndex)
+                val settings = if (head.headIndex > 0L) storage.getSettingsAtOrNull(head.headIndex) else null
+                pos.state.wakesWithoutControls(pos.stateCommit?.commitIndex, settings?.pausedThrough)
+            } ?: return
+            if (!shouldWake) return
         }
         val runtime = sessionRepository.newRuntime(agentId) ?: return
         val handoff = CompletableDeferred<Unit>()

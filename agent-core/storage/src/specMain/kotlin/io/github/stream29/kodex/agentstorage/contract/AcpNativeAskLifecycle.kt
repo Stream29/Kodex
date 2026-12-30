@@ -7,6 +7,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSource
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CancelUnfencedInvalidationReason
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionDetachInvalidationReason
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionPoint
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionSummaryInvalidationReason
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Continuation
@@ -51,6 +52,16 @@ public sealed interface AcpNativeAskBatchEffect {
     public data object None : AcpNativeAskBatchEffect
     public data class Withdraw(public val externalSessionId: String) : AcpNativeAskBatchEffect
     public data class Unbind(public val externalSessionId: String) : AcpNativeAskBatchEffect
+
+    /**
+     * Safe detach for a superseded ACP session (e.g. local compaction or safe window replacement):
+     * unbinds handed-over [handedOverAskIds] (`H`) so they remain answerable (`source = null`),
+     * and withdraws every other pending native ask bound to [externalSessionId] (diff from `C`).
+     */
+    public data class Detach(
+        public val externalSessionId: String,
+        public val handedOverAskIds: Set<AskId>,
+    ) : AcpNativeAskBatchEffect
 }
 
 private val AcpWithdrawingInvalidationReasons: Set<String> = setOf(
@@ -103,6 +114,34 @@ public fun unbindAcpNativeAsks(
             entry.copy(source = null)
         } else {
             entry
+        }
+    }
+    return if (changed) updated else null
+}
+
+/**
+ * Safely detaches pending `SteerTurn` `AcpNative` entries for [externalSessionId]:
+ * entries in [handedOverAskIds] (`H`) are unbound (`source = null`) and kept answerable, while
+ * non-handed-over entries (created after dispatch cursor `C`) are withdrawn.
+ * Returns `null` when no entry changes.
+ */
+public fun detachAcpNativeAsks(
+    entries: List<AskUserEntry>,
+    externalSessionId: String,
+    handedOverAskIds: Set<AskId>,
+): List<AskUserEntry>? {
+    if (entries.isEmpty()) return null
+    var changed = false
+    val updated = buildList(entries.size) {
+        for (entry in entries) {
+            if (!entry.isPendingAcpNativeFor(externalSessionId)) {
+                add(entry)
+            } else if (entry.askId in handedOverAskIds) {
+                changed = true
+                add(entry.copy(source = null))
+            } else {
+                changed = true
+            }
         }
     }
     return if (changed) updated else null
@@ -163,6 +202,12 @@ public fun classifyAcpNativeAskBatchEffect(
     ) {
         return AcpNativeAskBatchEffect.Unbind(externalSessionId)
     }
+    if (invalid != null &&
+        invalid.reason == CompactionDetachInvalidationReason &&
+        !hasSameSessionCursor
+    ) {
+        return AcpNativeAskBatchEffect.Detach(externalSessionId, previousActive.waitingForAskIds.orEmpty())
+    }
     if (hasSummaryOrNativeCompaction && !hasSameSessionCursor) {
         return AcpNativeAskBatchEffect.Withdraw(externalSessionId)
     }
@@ -189,6 +234,7 @@ public fun applyAcpNativeAskBatchEffect(
         AcpNativeAskBatchEffect.None -> null
         is AcpNativeAskBatchEffect.Withdraw -> filterPendingAcpNativeAsks(baseEntries, effect.externalSessionId)
         is AcpNativeAskBatchEffect.Unbind -> unbindAcpNativeAsks(baseEntries, effect.externalSessionId)
+        is AcpNativeAskBatchEffect.Detach -> detachAcpNativeAsks(baseEntries, effect.externalSessionId, effect.handedOverAskIds)
     } ?: return commits
     return if (existingIndex >= 0) {
         commits.toMutableList().apply { set(existingIndex, AskUserSnapshot(updated)) }

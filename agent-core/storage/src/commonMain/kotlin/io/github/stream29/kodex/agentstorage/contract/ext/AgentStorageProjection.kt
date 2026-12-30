@@ -87,7 +87,7 @@ public actual suspend fun KodexAgentStorage.matchesSwitchGroup(
 ): Boolean = when (val effect = classifyAcpNativeAskBatchEffect(cursor as? Continuation.Acp, submitted)) {
     AcpNativeAskBatchEffect.None -> actual == submitted
     is AcpNativeAskBatchEffect.Withdraw -> false
-    is AcpNativeAskBatchEffect.Unbind -> {
+    is AcpNativeAskBatchEffect.Unbind, is AcpNativeAskBatchEffect.Detach -> {
         val snapshot = getLastCommitsIn(1L..before, setOf(CommitType.SnapshotAskUser), 1, expectedRevertClock).lastOrNull()
         val entries = snapshot?.let { (it.commit as AskUserSnapshot).entries }.orEmpty()
         actual == applyAcpNativeAskBatchEffect(submitted, effect, entries)

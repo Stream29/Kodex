@@ -109,6 +109,7 @@ private object OwnedProvidersTable : Table("cloud_providers") {
     val baseUrl = text("base_url").nullable()
     val apiKey = text("api_key").nullable()
     val geminiStore = bool("gemini_store").nullable()
+    val bindingGeneration = text("binding_generation")
     val imageModel = text("image_model").nullable()
     val extraModelsJson = text("extra_models_json").default("[]")
     val modelOverridesJson = text("model_overrides_json").default("[]")
@@ -338,6 +339,7 @@ public class PostgresProviderStore(
                     ProviderCompactionStrategy.RemoteV2,
                 )
                 it.setOAuthCredentials(payload)
+                it[bindingGeneration] = Uuid.random().toString()
                 it[createdAt] = now
                 it[updatedAt] = now
             }.singleOrNull()?.toStoredProvider() ?: return@mutate ProviderMutationResult.LabelConflict
@@ -366,6 +368,7 @@ public class PostgresProviderStore(
                     (OwnedProvidersTable.protocol eq ProviderProtocol.ChatGptOAuth.dbValue)
             }) {
                 it.setOAuthCredentials(payload)
+                it[bindingGeneration] = Uuid.random().toString()
                 it[updatedAt] = now
             }.singleOrNull()?.toStoredProvider()
             if (updated != null) {
@@ -508,11 +511,18 @@ public class PostgresProviderStore(
         ) {
             return@providerTransaction OAuthRefreshWriteResult.Superseded
         }
+        val previousAccountId = current.accountId?.takeIf(String::isNotBlank)
+            ?: current.tokens?.accountId?.takeIf(String::isNotBlank)
+        val nextAccountId = payload.accountId?.takeIf(String::isNotBlank)
+            ?: payload.tokens.accountId?.takeIf(String::isNotBlank)
         val updated = OwnedProvidersTable.updateReturning(where = {
             OwnedProvidersTable.owned(current.id, current.owner) and
                 (OwnedProvidersTable.protocol eq ProviderProtocol.ChatGptOAuth.dbValue)
         }) {
             it.setOAuthCredentials(payload)
+            if (nextAccountId != previousAccountId) {
+                it[OwnedProvidersTable.bindingGeneration] = Uuid.random().toString()
+            }
             it[updatedAt] = now
         }.single().toStoredProvider()
         if (current.owner != ResourceOwner.Platform) deleteProviderRefreshState(claim.providerId, current.owner)
@@ -654,6 +664,7 @@ public class PostgresProviderStore(
                 if (request.protocol == ProviderProtocol.GeminiInteractions) {
                     it[geminiStore] = request.geminiStore ?: true
                 }
+                it[bindingGeneration] = Uuid.random().toString()
                 it[createdAt] = now
                 it[updatedAt] = now
             }.singleOrNull()?.toStoredProvider() ?: return@mutate ProviderMutationResult.LabelConflict
@@ -701,15 +712,20 @@ public class PostgresProviderStore(
                 null -> existing.imageModel
                 else -> patch.value?.trim()?.takeIf(String::isNotBlank)
             }
+            val nextBaseUrl = request.baseUrl?.trim() ?: existing.baseUrl
+            val rotatesBinding = nextKey != existing.apiKey || nextBaseUrl != existing.baseUrl
             val updated = OwnedProvidersTable.updateReturning(where = {
                 OwnedProvidersTable.owned(existing.id, owner)
             }) {
                 it.setConfiguration(
-                    request.label?.trim() ?: existing.label, request.baseUrl?.trim() ?: existing.baseUrl,
+                    request.label?.trim() ?: existing.label, nextBaseUrl,
                     nextKey, nextCaps, request.compactionStrategy ?: existing.compactionStrategy,
                     nextImageModel, nextExtraModelIds, nextModelOverrides,
                 )
                 it[geminiStore] = request.geminiStore ?: existing.geminiStore
+                if (rotatesBinding) {
+                    it[bindingGeneration] = Uuid.random().toString()
+                }
                 it[updatedAt] = now
             }.single().toStoredProvider()
             notifyProvidersChanged()
@@ -763,11 +779,13 @@ public class PostgresProviderStore(
             val nextOwner = resolveResourceScopeTransfer(caller, current.owner, targetScope)
                 ?: return@providerTransaction ProviderMutationResult.Forbidden
             if (nextOwner == current.owner) return@providerTransaction ProviderMutationResult.Success(current)
+            val nextBindingGeneration = Uuid.random().toString()
             val persistedUpdatedAt = OwnedProvidersTable.updateReturning(
                 listOf(OwnedProvidersTable.updatedAt),
                 where = { OwnedProvidersTable.owned(current.id, current.owner) },
             ) {
                 it.setOwner(nextOwner)
+                it[bindingGeneration] = nextBindingGeneration
                 it[updatedAt] = now
             }.single()[OwnedProvidersTable.updatedAt]
             (connection.connection as Connection).prepareStatement(
@@ -780,7 +798,13 @@ public class PostgresProviderStore(
                 statement.executeUpdate()
             }
             notifyProvidersChanged()
-            ProviderMutationResult.Success(current.copy(owner = nextOwner, updatedAt = persistedUpdatedAt))
+            ProviderMutationResult.Success(
+                current.copy(
+                    owner = nextOwner,
+                    bindingGeneration = nextBindingGeneration,
+                    updatedAt = persistedUpdatedAt,
+                ),
+            )
         }
     } catch (failure: PostgresFailure) {
         if (failure.kind == PostgresErrorKind.UniqueViolation) ProviderMutationResult.LabelConflict else throw failure
@@ -988,6 +1012,7 @@ private fun ResultRow.toStoredProvider(): StoredProvider {
         lastError = if (owner == ResourceOwner.Platform) error.platformState()?.diagnostic else error,
         createdAt = this[OwnedProvidersTable.createdAt],
         updatedAt = this[OwnedProvidersTable.updatedAt],
+        bindingGeneration = this[OwnedProvidersTable.bindingGeneration],
     )
 }
 

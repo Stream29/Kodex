@@ -238,6 +238,11 @@ private fun userNotificationHooksContract(): TableStructureContract = TableStruc
         ),
         nonCollatableColumn("created_at", "timestamptz", notNull = true),
         nonCollatableColumn("updated_at", "timestamptz", notNull = true),
+        textColumn(
+            "binding_generation",
+            notNull = true,
+            default = exactDefault("(gen_random_uuid())::text"),
+        ),
     ),
     constraints = listOf(
         unnamedPrimaryKey("hook_id" to CollationKind.Default),
@@ -390,6 +395,11 @@ private fun cloudEnvironmentShellsContract(): TableStructureContract = TableStru
         ),
         nonCollatableColumn("created_at", "timestamptz", notNull = true),
         nonCollatableColumn("updated_at", "timestamptz", notNull = true),
+        textColumn(
+            "binding_generation",
+            notNull = true,
+            default = exactDefault("(gen_random_uuid())::text"),
+        ),
     ),
     constraints = listOf(
         unnamedPrimaryKey(
@@ -646,6 +656,11 @@ private fun cloudProvidersContract(): TableStructureContract = TableStructureCon
         textColumn("last_error", notNull = false),
         nonCollatableColumn("created_at", "timestamptz", notNull = true),
         nonCollatableColumn("updated_at", "timestamptz", notNull = true),
+        textColumn(
+            "binding_generation",
+            notNull = true,
+            default = exactDefault("(gen_random_uuid())::text"),
+        ),
     ),
     constraints = listOf(
         unnamedPrimaryKey("id" to CollationKind.Default),
@@ -681,6 +696,10 @@ private fun cloudProvidersContract(): TableStructureContract = TableStructureCon
                 "AND (refresh_token IS NULL) AND (id_token IS NULL) AND (expires_at IS NULL) " +
                 "AND (last_refresh_at IS NULL) AND (account_id IS NULL) AND (email IS NULL) " +
                 "AND (subscription_plan IS NULL))))",
+        ),
+        exactCheck(
+            name = "chk_cloud_providers_binding_generation",
+            definition = "CHECK (((binding_generation <> ''::text) AND (binding_generation !~ '[[:space:]]'::text)))",
         ),
     ),
     indexes = listOf(

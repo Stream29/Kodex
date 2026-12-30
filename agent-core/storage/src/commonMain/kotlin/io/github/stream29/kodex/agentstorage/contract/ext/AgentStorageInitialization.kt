@@ -17,6 +17,7 @@ public actual fun KodexAgentSettings.withFreshHistoryIdentity(): KodexAgentSetti
         firstWindowId = windowId,
         previousWindowId = null,
         windowId = windowId,
+        pausedThrough = null,
     )
 }
 

@@ -28,9 +28,15 @@ import io.github.stream29.kodex.agentstorage.contract.FailureBatchReceipt
 import io.github.stream29.kodex.agentstorage.contract.HistoryProjectionScope
 import io.github.stream29.kodex.agentstorage.contract.MainTrackCommitIndex
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
+import io.github.stream29.kodex.agentstorage.contract.ManualCompactionCommitResult
+import io.github.stream29.kodex.agentstorage.contract.ManualCompactionFollowup
+import io.github.stream29.kodex.agentstorage.contract.ManualCompactionPendingFence
+import io.github.stream29.kodex.agentstorage.contract.ManualCompactionReceipt
+import io.github.stream29.kodex.agentstorage.contract.ManualCompactionWriteOutcome
 import io.github.stream29.kodex.agentstorage.contract.MutableKodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.MutableObservableKodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.PositionSpan
+import io.github.stream29.kodex.agentstorage.contract.ResumeIntent
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.TimelineHead
 import io.github.stream29.kodex.agentstorage.contract.TurnStopSnapshot
@@ -58,6 +64,10 @@ public expect class InMemoryKodexAgentStorage(
         sourceEventIds: Set<String>,
         expectedRevertClock: RevertClock?,
     ): Set<String>
+    override suspend fun getManualCompactionReceipt(
+        agentId: AgentId,
+        commandId: String,
+    ): ManualCompactionReceipt?
     public suspend fun hasPendingAsk(): Boolean
     override suspend fun beginTurn(
         expectedTurnClock: TurnClock?,
@@ -133,6 +143,22 @@ public expect class InMemoryKodexAgentStorage(
         sourceEventIds: Map<Int, String>,
         expectedPending: List<PendingRecord>?,
     ): Long
+    override suspend fun commitManualCompactionIfAt(
+        commandId: String,
+        targetRevertClock: Long?,
+        resumeIntent: ResumeIntent,
+        outcome: ManualCompactionWriteOutcome,
+        executionFollowup: ManualCompactionFollowup,
+        revertClock: RevertClock,
+        turnClock: TurnClock,
+        mainTrackIndex: MainTrackCommitIndex?,
+        commits: List<AgentCommit>,
+        timestamp: Instant,
+        replayThrough: Long?,
+        expectedLeaseId: String?,
+        sourceEventIds: Map<Int, String>,
+        pendingFence: ManualCompactionPendingFence?,
+    ): ManualCompactionCommitResult
     override suspend fun commitFailureBatchIfAt(
         revertClock: RevertClock,
         turnClock: TurnClock,

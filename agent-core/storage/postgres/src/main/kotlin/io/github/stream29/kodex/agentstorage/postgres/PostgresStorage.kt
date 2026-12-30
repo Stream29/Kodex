@@ -56,6 +56,7 @@ import org.jetbrains.exposed.v1.core.wrapAsExpression
 import org.jetbrains.exposed.v1.jdbc.JdbcTransaction
 import org.jetbrains.exposed.v1.jdbc.batchInsert
 import org.jetbrains.exposed.v1.jdbc.deleteWhere
+import org.jetbrains.exposed.v1.jdbc.insert
 import org.jetbrains.exposed.v1.jdbc.select
 import org.jetbrains.exposed.v1.jdbc.selectAll
 import org.jetbrains.exposed.v1.jdbc.update
@@ -1191,22 +1192,7 @@ public class PostgresAgentStorage private constructor(
         sourceEventIds: Map<Int, String>,
         expectedPending: List<PendingRecord>?,
     ): Long {
-        if (replayThrough != null) {
-            val expectedMain = requireNotNull(mainTrackIndex) {
-                "replayThrough requires a non-null mainTrackIndex."
-            }
-            require(replayThrough >= expectedMain) {
-                "replayThrough ($replayThrough) must be >= mainTrackIndex ($expectedMain)."
-            }
-        }
-        if (expectedPending != null) {
-            requireNotNull(mainTrackIndex) {
-                "expectedPending requires a non-null mainTrackIndex."
-            }
-            requireNotNull(replayThrough) {
-                "expectedPending requires a non-null replayThrough."
-            }
-        }
+        validateReplayThroughAndPendingFence(mainTrackIndex, replayThrough, expectedPending)
         val containsCompletion = commits.hasEffectiveCompletion()
         val settlingSwitch = !expectedPending.isNullOrEmpty() && commits.any { it is KodexAgentSettings }
         return writeTimeline(
@@ -1218,53 +1204,7 @@ public class PostgresAgentStorage private constructor(
         ) { locked ->
             checkWriteFrontier(locked, revertClock, turnClock, expectedLeaseId, mainTrackIndex)
             val currentHead = tailUnsafe(sqlAgentId)
-            if (expectedPending != null) {
-                val expectedHead = requireNotNull(replayThrough) {
-                    "expectedPending requires a non-null replayThrough."
-                }
-                val actualPending = latestPending()
-                if (currentHead != expectedHead || actualPending != expectedPending.publicPending()) {
-                    throw MainTrackFrontierMismatchException(
-                        turnClock,
-                        mainTrackIndex,
-                        MainTrackFrontier(locked.revertClock, locked.turnClock, mainTrackIndex()),
-                        expectedReplayThrough = expectedHead.takeIf { currentHead != expectedHead },
-                        actualHeadIndex = currentHead.takeIf { currentHead != expectedHead },
-                    )
-                }
-                if (settlingSwitch) {
-                    // A provider may have suspended between preparing the replay window and committing it.
-                    // Never rewrite a stale window in place: retry with the newly reviewed settlements.
-                    val outcomes = reviewReconfiguration(actualPending)
-                    for (commit in commits) {
-                        val matches = when (commit) {
-                            is StableAwait -> {
-                                val output = (commit.result as? StableAwaitEventResult.Output)?.value
-                                when (val outcome = outcomes[commit.callId]) {
-                                    is EventOutcome.Occurred -> output != null && output.eventId == outcome.eventId &&
-                                        output.occurredAt == outcome.occurredAt && output.payload == outcome.publicPayloadElement()
-                                    is EventOutcome.Retired -> output?.retiredReason != null && output.payload == null
-                                    else -> output?.payload == null
-                                }
-                            }
-                            is StableSpawnTerminal -> outcomes[commit.callId] !is EventOutcome.Retired ||
-                                commit.result is StableSpawnTerminalResult.Failure
-                            else -> true
-                        }
-                        if (!matches) throw RecoverableTurnInterruptionException("Await access changed before switch commit.")
-                    }
-                }
-            }
-            if (replayThrough != null && currentHead > replayThrough && commits.selectsRetention) {
-                val drift = AgentCommitsTable.select(AgentCommitsTable.payload).where {
-                    (AgentCommitsTable.agentId eq sqlAgentId) and (AgentCommitsTable.commitIndex greater replayThrough) and
-                        (AgentCommitsTable.commitType eq CommitType.IndexEventNoSteer.wireName)
-                }.any { CommitType.IndexEventNoSteer.decodePayloadJson(it[AgentCommitsTable.payload]) is CompactionRetainedItem }
-                if (drift) throw MainTrackFrontierMismatchException(
-                    turnClock, mainTrackIndex, MainTrackFrontier(revertClock, turnClock, mainTrackIndex()),
-                    expectedReplayThrough = replayThrough, actualHeadIndex = currentHead, progressDrift = true,
-                )
-            }
+            verifyPendingAndReplayDrift(locked, currentHead, turnClock, mainTrackIndex, replayThrough, expectedPending, settlingSwitch, commits)
             val batch = if (pendingDrafts == null) commits else {
                 require(commits.none { it is Snapshot.PendingTools })
                 val now = pgClockTimestamp()
@@ -1292,6 +1232,208 @@ public class PostgresAgentStorage private constructor(
                 result = index,
                 explicitSourceEventIds = sourceEventIds,
                 publishCompletion = containsCompletion,
+            )
+        }
+    }
+
+    private fun JdbcTransaction.verifyPendingAndReplayDrift(
+        locked: LockedAgentMetadata,
+        currentHead: Long,
+        turnClock: TurnClock,
+        mainTrackIndex: MainTrackCommitIndex?,
+        replayThrough: Long?,
+        expectedPending: List<PendingRecord>?,
+        settlingSwitch: Boolean,
+        commits: List<AgentCommit>,
+    ) {
+        if (expectedPending != null) {
+            val expectedHead = requireNotNull(replayThrough) {
+                "expectedPending requires a non-null replayThrough."
+            }
+            val actualPending = latestPending()
+            if (currentHead != expectedHead || actualPending != expectedPending.publicPending()) {
+                throw MainTrackFrontierMismatchException(
+                    turnClock,
+                    mainTrackIndex,
+                    MainTrackFrontier(locked.revertClock, locked.turnClock, mainTrackIndex()),
+                    expectedReplayThrough = expectedHead.takeIf { currentHead != expectedHead },
+                    actualHeadIndex = currentHead.takeIf { currentHead != expectedHead },
+                )
+            }
+            if (settlingSwitch) {
+                // A provider may have suspended between preparing the replay window and committing it.
+                // Never rewrite a stale window in place: retry with the newly reviewed settlements.
+                val outcomes = reviewReconfiguration(actualPending)
+                for (commit in commits) {
+                    val matches = when (commit) {
+                        is StableAwait -> {
+                            val output = (commit.result as? StableAwaitEventResult.Output)?.value
+                            when (val outcome = outcomes[commit.callId]) {
+                                is EventOutcome.Occurred -> output != null && output.eventId == outcome.eventId &&
+                                    output.occurredAt == outcome.occurredAt && output.payload == outcome.publicPayloadElement()
+                                is EventOutcome.Retired -> output?.retiredReason != null && output.payload == null
+                                else -> output?.payload == null
+                            }
+                        }
+                        is StableSpawnTerminal -> outcomes[commit.callId] !is EventOutcome.Retired ||
+                            commit.result is StableSpawnTerminalResult.Failure
+                        else -> true
+                    }
+                    if (!matches) throw RecoverableTurnInterruptionException("Await access changed before switch commit.")
+                }
+            }
+        }
+        if (replayThrough != null && currentHead > replayThrough && commits.selectsRetention) {
+            val drift = AgentCommitsTable.select(AgentCommitsTable.payload).where {
+                (AgentCommitsTable.agentId eq sqlAgentId) and (AgentCommitsTable.commitIndex greater replayThrough) and
+                    (AgentCommitsTable.commitType eq CommitType.IndexEventNoSteer.wireName)
+            }.any { CommitType.IndexEventNoSteer.decodePayloadJson(it[AgentCommitsTable.payload]) is CompactionRetainedItem }
+            if (drift) throw MainTrackFrontierMismatchException(
+                turnClock, mainTrackIndex, MainTrackFrontier(locked.revertClock, locked.turnClock, mainTrackIndex()),
+                expectedReplayThrough = replayThrough, actualHeadIndex = currentHead, progressDrift = true,
+            )
+        }
+    }
+
+    public override suspend fun commitManualCompactionIfAt(
+        commandId: String,
+        targetRevertClock: Long?,
+        resumeIntent: ResumeIntent,
+        outcome: ManualCompactionWriteOutcome,
+        executionFollowup: ManualCompactionFollowup,
+        revertClock: RevertClock,
+        turnClock: TurnClock,
+        mainTrackIndex: MainTrackCommitIndex?,
+        commits: List<AgentCommit>,
+        timestamp: Instant,
+        replayThrough: Long?,
+        expectedLeaseId: String?,
+        sourceEventIds: Map<Int, String>,
+        pendingFence: ManualCompactionPendingFence?,
+    ): ManualCompactionCommitResult {
+        require(commandId.isNotBlank() && '\u0000' !in commandId) {
+            "commandId must be non-blank without NUL."
+        }
+        require(targetRevertClock == null || targetRevertClock >= 0L) {
+            "targetRevertClock must be null or non-negative: $targetRevertClock"
+        }
+        when (outcome) {
+            ManualCompactionWriteOutcome.Compacted -> {
+                require(commits.any { it is CompactionPoint }) {
+                    "Compacted manual compaction commit must include a CompactionPoint."
+                }
+            }
+            is ManualCompactionWriteOutcome.Unchanged -> {
+                require(commits.none { it is CompactionPoint }) {
+                    "Unchanged manual compaction commit must not include a CompactionPoint."
+                }
+                if (commits.isEmpty()) {
+                    require(sourceEventIds.isEmpty()) {
+                        "Receipt-only manual compaction commit must not carry sourceEventIds."
+                    }
+                }
+            }
+        }
+        when (pendingFence) {
+            is ManualCompactionPendingFence.CompareOnly -> require(commits.none { it is Snapshot.PendingTools }) {
+                "CompareOnly pending fence forbids writing Snapshot.PendingTools."
+            }
+            is ManualCompactionPendingFence.Settle -> require(commits.any { it is Snapshot.PendingTools }) {
+                "Settle pending fence requires Snapshot.PendingTools in commits."
+            }
+            null -> Unit
+        }
+        validateReplayThroughAndPendingFence(mainTrackIndex, replayThrough, pendingFence?.expected)
+        val containsCompletion = commits.hasEffectiveCompletion()
+        val settlingSwitch = pendingFence is ManualCompactionPendingFence.Settle &&
+            pendingFence.expected.isNotEmpty() &&
+            commits.any { it is KodexAgentSettings }
+        return writeTimeline(
+            lockParentAscending = containsCompletion,
+            lockRecipient = settlingSwitch || commits.any { it is Snapshot.PendingTools },
+        ) { locked ->
+            val existing = readManualCompactionReceiptInTx(sqlAgentId, commandId, forUpdate = true)
+            if (existing != null) {
+                if (existing.resumeIntent != resumeIntent) {
+                    throw ManualCompactionReceiptConflictException(agentId, commandId, existing.resumeIntent, resumeIntent)
+                }
+                return@writeTimeline WriteOutcome(
+                    head = null,
+                    result = ManualCompactionCommitResult(receipt = existing, commitIndex = null, replayed = true),
+                    publishHead = false,
+                )
+            }
+            checkWriteFrontier(locked, revertClock, turnClock, expectedLeaseId, mainTrackIndex)
+            val currentHead = tailUnsafe(sqlAgentId)
+            verifyPendingAndReplayDrift(
+                locked = locked,
+                currentHead = currentHead,
+                turnClock = turnClock,
+                mainTrackIndex = mainTrackIndex,
+                replayThrough = replayThrough,
+                expectedPending = pendingFence?.expected,
+                settlingSwitch = settlingSwitch,
+                commits = commits,
+            )
+            val normalizedTimestamp = timestamp.normalizeToPostgresMicros()
+            if (commits.isEmpty()) {
+                val unchanged = outcome as ManualCompactionWriteOutcome.Unchanged
+                val receipt = ManualCompactionReceipt(
+                    agentId = agentId,
+                    commandId = commandId,
+                    targetRevertClock = targetRevertClock,
+                    executedRevertClock = locked.revertClock.value,
+                    resumeIntent = resumeIntent,
+                    outcome = ManualCompactionOutcome.Unchanged(unchanged.reason),
+                    executionFollowup = executionFollowup,
+                    createdAt = normalizedTimestamp,
+                )
+                insertManualCompactionReceiptInTx(receipt)
+                return@writeTimeline WriteOutcome(
+                    head = null,
+                    result = ManualCompactionCommitResult(receipt = receipt, commitIndex = null, replayed = false),
+                    publishHead = false,
+                )
+            }
+            val effectiveBatch = if (commits.mayAffectAcpNativeAsks()) {
+                val effect = classifyAcpNativeAskBatchEffect(activeAcpContinuationInTx(sqlAgentId)?.cursor, commits)
+                if (effect == AcpNativeAskBatchEffect.None) commits
+                else applyAcpNativeAskBatchEffect(commits, effect, latestAskUserEntries(sqlAgentId))
+            } else {
+                commits
+            }
+            val index = nextIndex(currentHead)
+            val writeOutcome = appendBatch(
+                sqlAgentId = sqlAgentId,
+                locked = locked,
+                commitIndex = index,
+                commits = effectiveBatch,
+                timestamp = normalizedTimestamp,
+                result = index,
+                explicitSourceEventIds = sourceEventIds,
+                publishCompletion = containsCompletion,
+            )
+            val receiptOutcome = when (outcome) {
+                ManualCompactionWriteOutcome.Compacted -> ManualCompactionOutcome.Compacted(index)
+                is ManualCompactionWriteOutcome.Unchanged -> ManualCompactionOutcome.Unchanged(outcome.reason)
+            }
+            val receipt = ManualCompactionReceipt(
+                agentId = agentId,
+                commandId = commandId,
+                targetRevertClock = targetRevertClock,
+                executedRevertClock = locked.revertClock.value,
+                resumeIntent = resumeIntent,
+                outcome = receiptOutcome,
+                executionFollowup = executionFollowup,
+                createdAt = normalizedTimestamp,
+            )
+            insertManualCompactionReceiptInTx(receipt)
+            WriteOutcome(
+                head = writeOutcome.head,
+                result = ManualCompactionCommitResult(receipt = receipt, commitIndex = index, replayed = false),
+                catalogChanged = writeOutcome.catalogChanged,
+                changedTypes = writeOutcome.changedTypes,
+                publishHead = writeOutcome.publishHead,
             )
         }
     }
@@ -2174,23 +2316,64 @@ public class PostgresAgentStorage private constructor(
             val ledger = PostgresEventLedger(this, recipient = checkNotNull(activeAgentOwner(agentId)))
             val nextClock = RevertClock(locked.revertClock.value + 1L)
 
-            // Read retained-prefix AskUser snapshot and continuation cursor before DELETE.
+            // Read retained-prefix AskUser snapshot, settings, and continuation cursor before DELETE.
+            val retainedSettings = if (hasInitialSettings) {
+                AgentCommitsTable
+                    .select(AgentCommitsTable.payload)
+                    .where {
+                        (AgentCommitsTable.agentId eq sqlAgentId) and
+                            (AgentCommitsTable.commitIndex lessEq commitIndex) and
+                            (AgentCommitsTable.commitType eq CommitType.SnapshotLlmSettings.wireName)
+                    }
+                    .orderBy(AgentCommitsTable.commitIndex to SortOrder.DESC, AgentCommitsTable.partIndex to SortOrder.DESC)
+                    .limit(1)
+                    .singleOrNull()
+                    ?.let {
+                        CommitType.SnapshotLlmSettings.decodePayloadJson(
+                            it[AgentCommitsTable.payload],
+                            OpenAiJsonCodec,
+                        ) as? KodexAgentSettings
+                    }
+            } else {
+                null
+            }
+            val hasRetainedPrivateContent = hasRetained(RevertPrivateContentCommitTypes)
+            val minInvalidThrough = HistoryPosition(commitIndex, Int.MAX_VALUE)
+            val nextPrivateInvalidThrough = retainedSettings?.let {
+                if (hasRetainedPrivateContent && (it.privateInvalidThrough == null || it.privateInvalidThrough!! < minInvalidThrough)) {
+                    minInvalidThrough
+                } else {
+                    it.privateInvalidThrough
+                }
+            }
+            val nextPausedThrough = retainedSettings?.pausedThrough?.takeIf { it <= commitIndex }
+            val updatedSettings = retainedSettings?.takeIf {
+                nextPrivateInvalidThrough != it.privateInvalidThrough || nextPausedThrough != it.pausedThrough
+            }?.copy(
+                privateInvalidThrough = nextPrivateInvalidThrough,
+                pausedThrough = nextPausedThrough,
+            )
             val retainedAsks = latestAskUserEntriesAt(sqlAgentId, commitIndex)
             val kept = filterRetainedAsksOnRevert(retainedAsks) ?: retainedAsks
             val askSnapshot = if (kept !== retainedAsks) AskUserSnapshot(kept) else null
-            val cursor = AgentCommitsTable.select(AgentCommitsTable.payload, AgentCommitsTable.commitType)
+            val cursorRow = AgentCommitsTable.select(AgentCommitsTable.payload, AgentCommitsTable.commitType)
                 .where {
                     (AgentCommitsTable.agentId eq sqlAgentId) and
                         (AgentCommitsTable.commitIndex lessEq commitIndex) and
                         (AgentCommitsTable.commitType inList listOf(CommitType.Continuation.wireName, CommitType.CompactionPoint.wireName))
                 }
                 .orderBy(AgentCommitsTable.commitIndex to SortOrder.DESC, AgentCommitsTable.partIndex to SortOrder.DESC)
-                .limit(1).singleOrNull()?.takeIf { it[AgentCommitsTable.commitType] == CommitType.Continuation.wireName }
-                ?.let { CommitType.Continuation.decodePayloadJson(it[AgentCommitsTable.payload]) }
+                .limit(1).singleOrNull()
+            val cursor = cursorRow?.let { row ->
+                CommitType.fromWireName(row[AgentCommitsTable.commitType])
+                    .decodePayloadJson(row[AgentCommitsTable.payload], OpenAiJsonCodec)
+            }
 
             val commits = buildList<AgentCommit> {
                 if (cursor is Continuation && cursor !is Continuation.Invalid) {
                     add(Continuation.Invalid("revert", (cursor as? Continuation.Acp)?.lastDispatchedCommitIndex?.coerceAtMost(commitIndex)))
+                } else if (cursor is CompactionPoint && cursor.windowState?.acp != null) {
+                    add(Continuation.Invalid("revert"))
                 }
                 askSnapshot?.let(::add)
                 if (retainedPendingAtCut.isNotEmpty()) {
@@ -2205,6 +2388,7 @@ public class PostgresAgentStorage private constructor(
                         }
                     }
                 }
+                updatedSettings?.let(::add)
                 decision?.let(::add)
                 if (isEmpty() && commandId != null) add(IndexEvent.NoSteer.ProgressNote("History reverted.", systemNotice = true))
             }
@@ -2338,6 +2522,84 @@ public suspend fun readPostgresAgentCwd(
     database.transaction { queryAgentCwd(agentId) }
 }
 
+private fun JdbcTransaction.readManualCompactionReceiptInTx(
+    sqlAgentId: Int,
+    commandId: String,
+    forUpdate: Boolean = false,
+): ManualCompactionReceipt? {
+    val query = AgentCompactReceiptsTable.selectAll().where {
+        (AgentCompactReceiptsTable.agentId eq sqlAgentId) and
+            (AgentCompactReceiptsTable.commandId eq commandId)
+    }
+    val row = (if (forUpdate) query.forUpdate() else query).singleOrNull() ?: return null
+    val outcome = when (val kind = row[AgentCompactReceiptsTable.outcomeKind]) {
+        "compacted" -> ManualCompactionOutcome.Compacted(
+            checkNotNull(row[AgentCompactReceiptsTable.checkpointIndex]),
+        )
+        "unchanged" -> ManualCompactionOutcome.Unchanged(
+            checkNotNull(row[AgentCompactReceiptsTable.unchangedReason]),
+        )
+        else -> error("Unknown manual compaction outcome_kind: $kind")
+    }
+    return ManualCompactionReceipt(
+        agentId = AgentId(row[AgentCompactReceiptsTable.agentId]),
+        commandId = row[AgentCompactReceiptsTable.commandId],
+        targetRevertClock = row[AgentCompactReceiptsTable.targetRevertClock],
+        executedRevertClock = row[AgentCompactReceiptsTable.executedRevertClock],
+        resumeIntent = ResumeIntent.fromWireName(row[AgentCompactReceiptsTable.resumeIntent]),
+        outcome = outcome,
+        executionFollowup = ManualCompactionFollowup.fromWireName(row[AgentCompactReceiptsTable.executionFollowup]),
+        createdAt = row[AgentCompactReceiptsTable.createdAt].normalizeToPostgresMicros(),
+    )
+}
+
+private fun JdbcTransaction.insertManualCompactionReceiptInTx(receipt: ManualCompactionReceipt) {
+    AgentCompactReceiptsTable.insert {
+        it[agentId] = receipt.agentId.value
+        it[commandId] = receipt.commandId
+        it[targetRevertClock] = receipt.targetRevertClock
+        it[executedRevertClock] = receipt.executedRevertClock
+        it[resumeIntent] = receipt.resumeIntent.wireName
+        when (val outcome = receipt.outcome) {
+            is ManualCompactionOutcome.Compacted -> {
+                it[outcomeKind] = outcome.wireKind
+                it[checkpointIndex] = outcome.checkpointIndex
+                it[unchangedReason] = null
+            }
+            is ManualCompactionOutcome.Unchanged -> {
+                it[outcomeKind] = outcome.wireKind
+                it[checkpointIndex] = null
+                it[unchangedReason] = outcome.reason
+            }
+        }
+        it[executionFollowup] = receipt.executionFollowup.wireName
+        it[createdAt] = receipt.createdAt
+    }
+}
+
+private fun validateReplayThroughAndPendingFence(
+    mainTrackIndex: MainTrackCommitIndex?,
+    replayThrough: Long?,
+    expectedPending: List<PendingRecord>?,
+) {
+    if (replayThrough != null) {
+        val expectedMain = requireNotNull(mainTrackIndex) {
+            "replayThrough requires a non-null mainTrackIndex."
+        }
+        require(replayThrough >= expectedMain) {
+            "replayThrough ($replayThrough) must be >= mainTrackIndex ($expectedMain)."
+        }
+    }
+    if (expectedPending != null) {
+        requireNotNull(mainTrackIndex) {
+            "expectedPending requires a non-null mainTrackIndex."
+        }
+        requireNotNull(replayThrough) {
+            "expectedPending requires a non-null replayThrough."
+        }
+    }
+}
+
 /** The transaction strategy is the only difference between a standalone and a snapshot read. */
 private abstract class AgentReads(
     override val agentId: AgentId,
@@ -2409,6 +2671,19 @@ private abstract class AgentReads(
         expectedRevertClock: RevertClock?,
     ): Set<String> = read(expectedRevertClock) {
         queryCommittedSourceEventIds(sqlAgentId, sourceEventIds)
+    }
+
+    override suspend fun getManualCompactionReceipt(
+        agentId: AgentId,
+        commandId: String,
+    ): ManualCompactionReceipt? {
+        require(agentId == this.agentId) {
+            "Requested receipt agentId (${agentId.value}) does not match storage agentId (${this.agentId.value})."
+        }
+        require(commandId.isNotBlank() && '\u0000' !in commandId) {
+            "commandId must be non-blank without NUL."
+        }
+        return read { readManualCompactionReceiptInTx(sqlAgentId, commandId) }
     }
 
     override suspend fun findAbsorbedTerminalRefs(

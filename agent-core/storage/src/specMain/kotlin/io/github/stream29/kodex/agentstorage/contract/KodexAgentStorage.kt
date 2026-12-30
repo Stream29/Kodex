@@ -161,6 +161,15 @@ public interface KodexAgentStorage {
         expectedRevertClock: RevertClock? = null,
     ): Set<String> = emptySet()
 
+    /**
+     * Reads the narrow manual-compaction receipt for `(agentId, commandId)`. Receipts are not
+     * truncated by `revertTo`, are not inherited by fork, and cascade-delete with the agent.
+     */
+    public suspend fun getManualCompactionReceipt(
+        agentId: AgentId,
+        commandId: String,
+    ): ManualCompactionReceipt? = error("Manual compaction receipts are unavailable on this storage.")
+
     public suspend fun latestIndex(): Long = currentHead().headIndex
 
     public suspend fun revertClock(): Long = currentHead().revertClock.value
@@ -623,6 +632,36 @@ public interface MutableKodexAgentStorage : KodexAgentStorage {
         sourceEventIds: Map<Int, String> = emptyMap(),
         expectedPending: List<PendingRecord>? = null,
     ): Long
+
+    /**
+     * Atomically commits an optional history batch (settlement Δ + settings/`pausedThrough` +
+     * transparent checkpoint + continuation invalidation + actual `Resume`) together with the
+     * narrow `agent_compact_receipts` row in the same write transaction.
+     *
+     * Idempotency runs first under the write lock: an existing receipt for `(agentId, commandId)`
+     * with the same [resumeIntent] returns `replayed = true, commitIndex = null`; a different
+     * [resumeIntent] throws [ManualCompactionReceiptConflictException].
+     *
+     * For a receipt-only `Unchanged` write, pass an empty [commits] list. When [outcome] is
+     * [ManualCompactionWriteOutcome.Compacted], [commits] must contain a [CompactionPoint], and
+     * storage records the allocated commit group index as `checkpointIndex`.
+     */
+    public suspend fun commitManualCompactionIfAt(
+        commandId: String,
+        targetRevertClock: Long?,
+        resumeIntent: ResumeIntent,
+        outcome: ManualCompactionWriteOutcome,
+        executionFollowup: ManualCompactionFollowup,
+        revertClock: RevertClock,
+        turnClock: TurnClock,
+        mainTrackIndex: MainTrackCommitIndex?,
+        commits: List<AgentCommit> = emptyList(),
+        timestamp: Instant = Clock.System.now(),
+        replayThrough: Long? = null,
+        expectedLeaseId: String? = null,
+        sourceEventIds: Map<Int, String> = emptyMap(),
+        pendingFence: ManualCompactionPendingFence? = null,
+    ): ManualCompactionCommitResult = error("Manual compaction receipts are unavailable on this storage.")
 
     /**
      * Atomically commits a failure batch anchored by [FailureBatchInput.primarySourceEventId], or

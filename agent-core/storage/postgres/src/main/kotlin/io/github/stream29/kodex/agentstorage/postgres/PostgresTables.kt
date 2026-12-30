@@ -64,6 +64,23 @@ public object AgentCommitsTable : Table("agent_commits") {
     override val primaryKey: PrimaryKey = PrimaryKey(id)
 }
 
+/** Canonical Exposed table mapping for private narrow receipts `agent_compact_receipts`. */
+public object AgentCompactReceiptsTable : Table("agent_compact_receipts") {
+    public val agentId: Column<Int> =
+        integer("agent_id").references(AgentsTable.agentId, onDelete = ReferenceOption.CASCADE)
+    public val commandId: Column<String> = text("command_id")
+    public val targetRevertClock: Column<Long?> = long("target_revert_clock").nullable()
+    public val executedRevertClock: Column<Long> = long("executed_revert_clock")
+    public val resumeIntent: Column<String> = text("resume_intent")
+    public val outcomeKind: Column<String> = text("outcome_kind")
+    public val checkpointIndex: Column<Long?> = long("checkpoint_index").nullable()
+    public val unchangedReason: Column<String?> = text("unchanged_reason").nullable()
+    public val executionFollowup: Column<String> = text("execution_followup")
+    public val createdAt: Column<Instant> = instantWithTimeZone("created_at")
+
+    override val primaryKey: PrimaryKey = PrimaryKey(agentId, commandId)
+}
+
 /** Read-only catalog projection for all top-level sessions (Responses and ACP). */
 public object SessionCatalogViewTable : Table("session_catalog_view") {
     public val rootAgentId: Column<Int> = integer("root_agent_id")

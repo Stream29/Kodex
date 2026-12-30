@@ -56,7 +56,14 @@ public data class StoredProvider(
     public val createdAt: Instant,
     public val updatedAt: Instant,
     public val geminiStore: Boolean? = null,
+    public val bindingGeneration: String,
 ) {
+    init {
+        require(bindingGeneration.isNotEmpty() && '\u0000' !in bindingGeneration && bindingGeneration.none(Char::isWhitespace)) {
+            "bindingGeneration must be non-empty without NUL or whitespace."
+        }
+    }
+
     override fun toString(): String = "StoredProvider(id=$id, protocol=$protocol)"
 
     /** Admission compares current values, including credentials, not the history of intervening writes. */
@@ -137,6 +144,7 @@ public data class StoredProvider(
             target = target,
             compactionMode = mode,
             modelOverrides = modelOverrides,
+            privateBindingGeneration = bindingGeneration,
         )
     }
 

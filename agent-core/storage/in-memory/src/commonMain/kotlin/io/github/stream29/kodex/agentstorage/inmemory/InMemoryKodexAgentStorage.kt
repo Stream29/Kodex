@@ -79,6 +79,8 @@ private class InMemoryTimeline(
         .maxOfOrNull { it.askId.value } ?: 0L
     var mainIndex: MainTrackCommitIndex = lastMainIndex()
     var execution = latestSettings()?.let { it.cwd to it.runner.providerConfig } ?: initialExecution
+    // Narrow manual compaction receipts: survive revertTo, never copied on fork, deleted with timeline.
+    val manualCompactionReceipts = mutableMapOf<Pair<AgentId, String>, ManualCompactionReceipt>()
 
     val headIndex: Long get() = groups.lastOrNull()?.index ?: 0L
     fun head(): TimelineHead = TimelineHead(RevertClock(revertClock.value), headIndex)
@@ -383,6 +385,32 @@ private class InMemoryTimeline(
             hasPending = retainedPending.isNotEmpty(),
         )
         val nextRevertClock = RevertClock(revertClock.value + 1)
+        val retainedSettings = if (hasInitialSettings) {
+            retained.firstNotNullOfOrNull { group ->
+                group.records.lastOrNull { it.commit is KodexAgentSettings }?.commit as? KodexAgentSettings
+            }
+        } else {
+            null
+        }
+        val hasRetainedPrivateContent = retained.any { group ->
+            group.index in 1L..commitIndex &&
+                group.records.any { it.commit.commitType in RevertPrivateContentCommitTypes }
+        }
+        val minInvalidThrough = HistoryPosition(commitIndex, Int.MAX_VALUE)
+        val nextPrivateInvalidThrough = retainedSettings?.let {
+            if (hasRetainedPrivateContent && (it.privateInvalidThrough == null || it.privateInvalidThrough!! < minInvalidThrough)) {
+                minInvalidThrough
+            } else {
+                it.privateInvalidThrough
+            }
+        }
+        val nextPausedThrough = retainedSettings?.pausedThrough?.takeIf { it <= commitIndex }
+        val updatedSettings = retainedSettings?.takeIf {
+            nextPrivateInvalidThrough != it.privateInvalidThrough || nextPausedThrough != it.pausedThrough
+        }?.copy(
+            privateInvalidThrough = nextPrivateInvalidThrough,
+            pausedThrough = nextPausedThrough,
+        )
         val retainedAsks = retained.firstNotNullOfOrNull { group ->
             group.records.asReversed().firstNotNullOfOrNull { it.commit as? AskUserSnapshot }?.entries
         }.orEmpty()
@@ -394,6 +422,8 @@ private class InMemoryTimeline(
             if (keptAsks !== retainedAsks) add(AskUserSnapshot(keptAsks))
             if (cursor is Continuation && cursor !is Continuation.Invalid) {
                 add(Continuation.Invalid("revert", (cursor as? Continuation.Acp)?.lastDispatchedCommitIndex?.coerceAtMost(commitIndex)))
+            } else if (cursor is CompactionPoint && cursor.windowState?.acp != null) {
+                add(Continuation.Invalid("revert"))
             }
             if (retainedPending.isNotEmpty()) {
                 val evidence = RevertedPendingEvidence(groups.subList(end, groups.size).asSequence()
@@ -401,6 +431,7 @@ private class InMemoryTimeline(
                 add(Snapshot.PendingTools(emptyList()))
                 retainedPending.mapNotNullTo(this) { evidence.settle(it) }
             }
+            updatedSettings?.let(::add)
             decision?.let(::add)
             if (isEmpty() && commandId != null) add(IndexEvent.NoSteer.ProgressNote("History reverted.", systemNotice = true))
         }
@@ -484,6 +515,20 @@ public actual class InMemoryKodexAgentStorage private constructor(
     ): Set<String> = access {
         requireRevertClock(expectedRevertClock)
         committedSourceEventIds(sourceEventIds)
+    }
+    public actual override suspend fun getManualCompactionReceipt(
+        agentId: AgentId,
+        commandId: String,
+    ): ManualCompactionReceipt? {
+        if (this.agentId != null) {
+            require(agentId == this.agentId) {
+                "Requested receipt agentId (${agentId.value}) does not match storage agentId (${this.agentId.value})."
+            }
+        }
+        require(commandId.isNotBlank() && '\u0000' !in commandId) {
+            "commandId must be non-blank without NUL."
+        }
+        return access { manualCompactionReceipts[agentId to commandId] }
     }
     public actual suspend fun hasPendingAsk(): Boolean = access { askUsers().any { it.isPending } }
 
@@ -784,6 +829,110 @@ public actual class InMemoryKodexAgentStorage private constructor(
         }
         val finalCommits = applyAcpAskEffects(effectiveCommits)
         appendNotifying(finalCommits, timestamp, explicitSourceEventIds = sourceEventIds)
+    }
+
+    public actual override suspend fun commitManualCompactionIfAt(
+        commandId: String,
+        targetRevertClock: Long?,
+        resumeIntent: ResumeIntent,
+        outcome: ManualCompactionWriteOutcome,
+        executionFollowup: ManualCompactionFollowup,
+        revertClock: RevertClock,
+        turnClock: TurnClock,
+        mainTrackIndex: MainTrackCommitIndex?,
+        commits: List<AgentCommit>,
+        timestamp: Instant,
+        replayThrough: Long?,
+        expectedLeaseId: String?,
+        sourceEventIds: Map<Int, String>,
+        pendingFence: ManualCompactionPendingFence?,
+    ): ManualCompactionCommitResult {
+        val owner = requireNotNull(agentId) {
+            "Manual compaction receipt requires a non-null agentId."
+        }
+        require(commandId.isNotBlank() && '\u0000' !in commandId) {
+            "commandId must be non-blank without NUL."
+        }
+        require(targetRevertClock == null || targetRevertClock >= 0L) {
+            "targetRevertClock must be null or non-negative: $targetRevertClock"
+        }
+        when (outcome) {
+            ManualCompactionWriteOutcome.Compacted -> {
+                require(commits.any { it is CompactionPoint }) {
+                    "Compacted manual compaction commit must include a CompactionPoint."
+                }
+            }
+            is ManualCompactionWriteOutcome.Unchanged -> {
+                require(commits.none { it is CompactionPoint }) {
+                    "Unchanged manual compaction commit must not include a CompactionPoint."
+                }
+                if (commits.isEmpty()) {
+                    require(sourceEventIds.isEmpty()) {
+                        "Receipt-only manual compaction commit must not carry sourceEventIds."
+                    }
+                }
+            }
+        }
+        when (pendingFence) {
+            is ManualCompactionPendingFence.CompareOnly -> require(commits.none { it is Snapshot.PendingTools }) {
+                "CompareOnly pending fence forbids writing Snapshot.PendingTools."
+            }
+            is ManualCompactionPendingFence.Settle -> require(commits.any { it is Snapshot.PendingTools }) {
+                "Settle pending fence requires Snapshot.PendingTools in commits."
+            }
+            null -> Unit
+        }
+        return access {
+            val existing = manualCompactionReceipts[owner to commandId]
+            if (existing != null) {
+                if (existing.resumeIntent != resumeIntent) {
+                    throw ManualCompactionReceiptConflictException(owner, commandId, existing.resumeIntent, resumeIntent)
+                }
+                return@access ManualCompactionCommitResult(receipt = existing, commitIndex = null, replayed = true)
+            }
+            requireFrontier(
+                revertClock = revertClock,
+                turnClock = turnClock,
+                mainTrackIndex = mainTrackIndex,
+                replayThrough = replayThrough,
+                expectedLeaseId = expectedLeaseId,
+                selectsRetention = commits.selectsRetention,
+                expectedPending = pendingFence?.expected,
+            )
+            if (commits.isEmpty()) {
+                val unchanged = outcome as ManualCompactionWriteOutcome.Unchanged
+                val receipt = ManualCompactionReceipt(
+                    agentId = owner,
+                    commandId = commandId,
+                    targetRevertClock = targetRevertClock,
+                    executedRevertClock = this.revertClock.value,
+                    resumeIntent = resumeIntent,
+                    outcome = ManualCompactionOutcome.Unchanged(unchanged.reason),
+                    executionFollowup = executionFollowup,
+                    createdAt = timestamp,
+                )
+                manualCompactionReceipts[owner to commandId] = receipt
+                return@access ManualCompactionCommitResult(receipt = receipt, commitIndex = null, replayed = false)
+            }
+            val finalCommits = applyAcpAskEffects(commits)
+            val index = appendNotifying(finalCommits, timestamp, explicitSourceEventIds = sourceEventIds)
+            val receiptOutcome = when (outcome) {
+                ManualCompactionWriteOutcome.Compacted -> ManualCompactionOutcome.Compacted(index)
+                is ManualCompactionWriteOutcome.Unchanged -> ManualCompactionOutcome.Unchanged(outcome.reason)
+            }
+            val receipt = ManualCompactionReceipt(
+                agentId = owner,
+                commandId = commandId,
+                targetRevertClock = targetRevertClock,
+                executedRevertClock = this.revertClock.value,
+                resumeIntent = resumeIntent,
+                outcome = receiptOutcome,
+                executionFollowup = executionFollowup,
+                createdAt = timestamp,
+            )
+            manualCompactionReceipts[owner to commandId] = receipt
+            ManualCompactionCommitResult(receipt = receipt, commitIndex = index, replayed = false)
+        }
     }
 
     public actual override suspend fun commitFailureBatchIfAt(

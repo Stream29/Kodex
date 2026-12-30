@@ -2,11 +2,14 @@ package io.github.stream29.kodex.agentstorage.contract
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatch
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatchToolExecutionResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSpawnTerminal
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSpawnTerminalResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableScriptRunExitedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Snapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.toFailedCommitOrNull
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingPatch
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTerminal
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTerminalAwait
@@ -64,6 +67,15 @@ public class RevertedPendingEvidence(suffix: Sequence<AgentCommit>) {
     ): AgentCommit? = when (record) {
         is PendingSpawnTerminal -> terminalResult(record.callId, record.itemId, record.arguments, terminalRef(record), durableTerminalStatus)
         is PendingSpawnTerminalAwait -> terminalResult(record.callId, record.itemId, record.arguments, record.terminalId, durableTerminalStatus)
+        // Truncating history before a dispatch CAS does not prove a patch was never sent.
+        is PendingPatch -> StablePatch(
+            record.callId,
+            record.itemId,
+            record.diff,
+            StablePatchToolExecutionResult.Failure(
+                "UNKNOWN_OUTCOME: Patch may have been dispatched before history revert and will not be re-dispatched. Inspect the files before proceeding.",
+            ),
+        )
         else -> record.toFailedCommitOrNull("Interrupted by history revert; any external side effects were not undone.")
     }
 
@@ -92,3 +104,11 @@ public class RevertedPendingEvidence(suffix: Sequence<AgentCommit>) {
             setOf(CommitType.SnapshotPendingTools, CommitType.WorkCompletedTool, CommitType.WorkEvent)
     }
 }
+
+/** Commit types in a retained prefix that may carry private, encrypted, or provider-bound payloads. */
+public val RevertPrivateContentCommitTypes: Set<CommitType> = setOf(
+    CommitType.WorkReasoning,
+    CommitType.CompactionPoint,
+    CommitType.LogProviderRequest,
+    CommitType.LogOther,
+)

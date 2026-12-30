@@ -46,6 +46,7 @@ internal val agentTableContracts: List<TableStructureContract> = listOf(
     catalogOwnerRevisionContract(),
     agentCommitsContract(),
     agentFrozenOutcomesContract(),
+    agentCompactReceiptsContract(),
     acpClientConfigsContract(),
     scheduledJobsContract(),
     schedulesContract(),
@@ -549,6 +550,66 @@ private fun agentFrozenOutcomesContract(): TableStructureContract = TableStructu
             definition = CheckDefinitionExpectation.ExactOneOf(
                 setOf("CHECK ((jsonb_typeof(terminal_environments) = 'object'::text))"),
             ),
+        ),
+    ),
+    indexes = emptyList(),
+)
+
+private fun agentCompactReceiptsContract(): TableStructureContract = TableStructureContract(
+    // Added in v33 (cloud-v33.sql): narrow private receipt table for manual Compact commands.
+    name = "agent_compact_receipts",
+    columns = setOf(
+        nonTextCol("agent_id", "int4", notNull = true),
+        textCol("command_id", notNull = true),
+        nonTextCol("target_revert_clock", "int8", notNull = false),
+        nonTextCol("executed_revert_clock", "int8", notNull = true),
+        textCol("resume_intent", notNull = true),
+        textCol("outcome_kind", notNull = true),
+        nonTextCol("checkpoint_index", "int8", notNull = false),
+        textCol("unchanged_reason", notNull = false),
+        textCol("execution_followup", notNull = true),
+        nonTextCol("created_at", "timestamptz", notNull = true, default = exactDefault("now()")),
+    ),
+    constraints = listOf(
+        pkConstraint(
+            name = "agent_compact_receipts_pkey",
+            keySlots = listOf(keySlot(1, "agent_id"), keySlot(2, "command_id", CollationKind.Default)),
+        ),
+        fkCascade(
+            columns = listOf("agent_id"),
+            referencedTable = "agents",
+            referencedColumns = listOf("agent_id"),
+            name = "agent_compact_receipts_agent_id_fkey",
+        ),
+        builtinCheck(
+            name = "agent_compact_receipts_command_id_check",
+            definition = exactCheck("CHECK ((command_id ~ '[^[:space:]]'::text))"),
+        ),
+        builtinCheck(
+            name = "agent_compact_receipts_target_revert_clock_check",
+            definition = exactCheck("CHECK (((target_revert_clock IS NULL) OR (target_revert_clock >= 0)))"),
+        ),
+        builtinCheck(
+            name = "agent_compact_receipts_executed_revert_clock_check",
+            definition = exactCheck("CHECK ((executed_revert_clock >= 0))"),
+        ),
+        builtinCheck(
+            name = "agent_compact_receipts_resume_intent_check",
+            definition = exactCheck("CHECK ((resume_intent = ANY (ARRAY['preserve'::text, 'resume'::text, 'park'::text])))"),
+        ),
+        builtinCheck(
+            name = "agent_compact_receipts_outcome_kind_check",
+            definition = exactCheck("CHECK ((outcome_kind = ANY (ARRAY['compacted'::text, 'unchanged'::text])))"),
+        ),
+        builtinCheck(
+            name = "agent_compact_receipts_outcome_shape_check",
+            definition = exactCheck(
+                "CHECK ((((outcome_kind = 'compacted'::text) AND (checkpoint_index IS NOT NULL) AND (checkpoint_index > 0) AND (unchanged_reason IS NULL)) OR ((outcome_kind = 'unchanged'::text) AND (checkpoint_index IS NULL) AND (unchanged_reason IS NOT NULL) AND (unchanged_reason ~ '[^[:space:]]'::text))))",
+            ),
+        ),
+        builtinCheck(
+            name = "agent_compact_receipts_followup_check",
+            definition = exactCheck("CHECK ((execution_followup = ANY (ARRAY['continued'::text, 'parked'::text, 'blocked'::text])))"),
         ),
     ),
     indexes = emptyList(),
