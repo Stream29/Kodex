@@ -1,3 +1,5 @@
+@file:OptIn(kotlin.js.ExperimentalWasmJsInterop::class)
+
 package io.github.stream29.kodex.app.web
 
 import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.EnvironmentFileLocation
@@ -47,4 +49,14 @@ internal class BrowserEnvironmentFilesPort(
         path: String,
         workingDirectory: String?,
     ): EnvironmentFileOpenLocalResult = global.openEnvironmentFileLocally(environmentId, EnvironmentFileQuery(path, workingDirectory))
+
+    override fun htmlModuleAddress(htmlPath: String, reference: String): String =
+        resolveModuleAddress("/" + htmlPath.replace('\\', '/').replace("%", "%25"), reference)
 }
+
+@JsFun("""(basePath, reference) => {
+    const base = new URL('https://preview.invalid/');
+    base.pathname = basePath;
+    return new URL(reference, base).href;
+}""")
+private external fun resolveModuleAddress(basePath: String, reference: String): String

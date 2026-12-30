@@ -24,6 +24,9 @@ import io.github.stream29.kodex.app.settings.contract.UpsertApiKeyProviderReques
 import io.github.stream29.kodex.app.usagereset.contract.UsageResetViewModel
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.openai.ModelCatalogRefreshResult
+import io.github.stream29.kodex.openai.ModelOverrideClearableField
+import io.github.stream29.kodex.openai.ModelOverrideMemberAction
+import io.github.stream29.kodex.openai.OpenAiResponsesProtocol
 import io.github.stream29.kodex.openai.ProviderModelOverrideRule
 import io.github.stream29.kodex.openai.accountusage.CodexRateLimitResetOutcome
 import io.github.stream29.kodex.rpc.models.OpenAiOAuthTarget
@@ -160,12 +163,33 @@ public data class ConnectionDraft(
     override fun toString(): String = "ConnectionDraft(protocol=$protocol)"
 }
 
-/** Draft for creating or editing a single provider model override rule. */
+/**
+ * Draft for creating or editing a single provider model override rule.
+ *
+ * @property effortsText Comma-separated canonical efforts replacing the list (empty string means
+ *   explicit empty list `[]`), or `null` to leave efforts unchanged.
+ * @property tiersText Comma-separated canonical special service tiers replacing the list (empty
+ *   string means explicit empty list `[]`), or `null` to leave tiers unchanged.
+ * @property inputModalitiesText Comma-separated input modalities (`text`/`image`) replacing the
+ *   list (empty string means explicit empty list `[]`), or `null` to leave modalities unchanged.
+ * @property supportedInApi Explicit API support override (CodexApi only), or `null` to leave unchanged.
+ * @property memberAction Explicit member action (`disable`, or `allow` on Gemini only), or `null`
+ *   to leave unchanged.
+ */
 public data class RuleDraft(
     public val pattern: String = "",
     public val contextWindowText: String = "",
     public val usablePercentText: String = "",
     public val autoCompactionLimitText: String = "",
+    public val literal: Boolean = false,
+    public val maxOutputTokensText: String = "",
+    public val effortsText: String? = null,
+    public val defaultEffortText: String = "",
+    public val tiersText: String? = null,
+    public val inputModalitiesText: String? = null,
+    public val supportedInApi: Boolean? = null,
+    public val memberAction: ModelOverrideMemberAction? = null,
+    public val clearFields: List<ModelOverrideClearableField> = emptyList(),
 )
 
 /**
@@ -179,6 +203,19 @@ public data class RuleDraft(
  * @property autoCompactionLimitError Limit error, or null if blank or valid.
  * @property rule Rule for preview and submission, or null if the draft is invalid.
  * @property error First submission error, or null if the rule is valid.
+ * @property maxOutputTokens Parsed max output tokens, or null if blank or invalid.
+ * @property maxOutputTokensError Max output token error, or null if blank or valid.
+ * @property efforts Parsed ordered canonical effort list (empty means `[]`), or null if unchanged or invalid.
+ * @property effortsError Efforts list error, or null if unchanged or valid.
+ * @property defaultEffort Parsed canonical default effort, or null if blank or invalid.
+ * @property defaultEffortError Default effort error, or null if blank or valid.
+ * @property tiers Parsed ordered canonical special tier list (empty means `[]`), or null if unchanged or invalid.
+ * @property tiersError Tiers list error, or null if unchanged or valid.
+ * @property inputModalities Parsed ordered input modality list (empty means `[]`), or null if unchanged or invalid.
+ * @property inputModalitiesError Input modalities error, or null if unchanged or valid.
+ * @property literalError Selector literal-flag error, or null if valid.
+ * @property memberError Member action error, or null if unchanged or valid.
+ * @property clearError Clear-field validation error, or null if unchanged or valid.
  */
 public data class ParsedRuleDraft(
     public val trimmedPattern: String,
@@ -190,14 +227,78 @@ public data class ParsedRuleDraft(
     public val autoCompactionLimitError: String?,
     public val rule: ProviderModelOverrideRule?,
     public val error: String?,
+    public val maxOutputTokens: Long? = null,
+    public val maxOutputTokensError: String? = null,
+    public val efforts: List<String>? = null,
+    public val effortsError: String? = null,
+    public val defaultEffort: String? = null,
+    public val defaultEffortError: String? = null,
+    public val tiers: List<String>? = null,
+    public val tiersError: String? = null,
+    public val inputModalities: List<String>? = null,
+    public val inputModalitiesError: String? = null,
+    public val literalError: String? = null,
+    public val memberError: String? = null,
+    public val clearError: String? = null,
 ) {
     init {
         require((rule != null) xor (error != null))
     }
 }
 
-/** Parses one draft. Duplicate patterns are checked separately against the complete rule list. */
+/** Parses one draft without protocol-specific checks. Duplicate selectors are checked separately against the complete rule list. */
 public expect fun parseRuleDraft(draft: RuleDraft): ParsedRuleDraft
+
+/**
+ * Parses one draft against [protocol] (`null` denotes Gemini Interactions).
+ * Duplicate selectors are checked separately against the complete rule list.
+ *
+ * @param protocol Effective [OpenAiResponsesProtocol], or `null` for Gemini Interactions.
+ */
+public expect fun parseRuleDraft(draft: RuleDraft, protocol: OpenAiResponsesProtocol?): ParsedRuleDraft
+
+/** Independently edited whole-column configuration field on a cloud provider summary. */
+public enum class ProviderConfigColumn {
+    ExtraModelIds,
+    ModelOverrides,
+}
+
+/** Identifies one provider configuration column inside the current `(owner, scope)` context. */
+public data class ProviderColumnKey(
+    public val providerId: String,
+    public val column: ProviderConfigColumn,
+)
+
+/**
+ * Column-level reconciliation notice retained across dialog dismissal until G95 matches or the
+ * user explicitly accepts the currently visible column value.
+ */
+public sealed interface ProviderColumnStatus {
+    public val providerId: String
+    public val column: ProviderConfigColumn
+
+    /**
+     * Last acknowledged write receipt differs from the currently visible G95 column value.
+     *
+     * @property acknowledgedExtraModelIds Acknowledged `extraModelIds` receipt for
+     *   [ProviderConfigColumn.ExtraModelIds], or `null` for other columns.
+     * @property acknowledgedModelOverrides Acknowledged `modelOverrides` receipt for
+     *   [ProviderConfigColumn.ModelOverrides], or `null` for other columns.
+     */
+    public data class ReceiptMismatch(
+        override val providerId: String,
+        override val column: ProviderConfigColumn,
+        public val acknowledgedExtraModelIds: List<OpenAiModelId>? = null,
+        public val acknowledgedModelOverrides: List<ProviderModelOverrideRule>? = null,
+    ) : ProviderColumnStatus
+
+    /** Previous write ended without confirmation; that write was closed and not retried. */
+    public data class Unconfirmed(
+        override val providerId: String,
+        override val column: ProviderConfigColumn,
+        public val message: String,
+    ) : ProviderColumnStatus
+}
 
 /** Result of parsing an ACP client argument string in plain or JSON string-array mode. */
 public sealed interface AcpClientArgsParseResult {
@@ -345,12 +446,17 @@ public sealed interface ProvidersDialog {
         }
     }
 
+    /**
+     * @property baseExtraModelIds Saved `extraModelIds` snapshot captured when this dialog opened,
+     *   or `null` when constructed without a baseline snapshot.
+     */
     public data class AddExtraModel(
         public val token: Long,
         public val providerId: String,
         public val modelId: String = "",
         public val saving: Boolean = false,
         public val error: String? = null,
+        public val baseExtraModelIds: List<OpenAiModelId>? = null,
     ) : ProvidersDialog
 
     public data class DeleteProvider(
@@ -389,6 +495,7 @@ public data class ProvidersSettingsState(
     public val environments: List<EnvironmentDescriptor> = emptyList(),
     public val testStates: Map<String, ProviderConnectionTestState> = emptyMap(),
     public val catalogRefreshStates: Map<String, ProviderModelRefreshState> = emptyMap(),
+    public val columnStatuses: Map<ProviderColumnKey, ProviderColumnStatus> = emptyMap(),
     public val route: ProvidersRoute = ProvidersRoute.Overview,
     public val returnFocusProviderId: String? = null,
     public val returnFocusAcpClientId: String? = null,
@@ -543,6 +650,12 @@ public interface ProvidersSettingsViewModel : AutoCloseable {
 
     /** Removes the rule currently edited in [token] and saves the list. */
     public fun removeRuleInDialog(token: Long): Unit
+
+    /**
+     * Explicitly accepts the currently visible G95 value for ([providerId], [column]), clearing
+     * any retained receipt mismatch or unconfirmed-write block so a fresh edit may reopen.
+     */
+    public fun acceptVisibleProviderColumn(providerId: String, column: ProviderConfigColumn): Unit {}
 
     /** Opens delete confirmation for [providerId]. */
     public fun requestDeleteProvider(providerId: String): Unit

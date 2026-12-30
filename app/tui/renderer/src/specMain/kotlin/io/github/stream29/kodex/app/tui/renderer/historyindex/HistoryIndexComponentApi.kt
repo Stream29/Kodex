@@ -10,7 +10,12 @@ import com.jakewharton.mosaic.ui.unit.IntOffset
 import io.github.stream29.kodex.frontend.component.historyindex.viewmodel.contract.HistoryIndexViewModel
 import io.github.stream29.kodex.app.tui.components.TuiPopupAnchor
 
-/** Renderer-local anchor/pointer and captured child target; host owns popup arbitration/grace. */
+/**
+ * Renderer-local anchor/pointer and captured child target; host owns popup arbitration/grace.
+ *
+ * @param partIndex `null` targets the whole commit group; non-null targets a real part index (including 0).
+ * @property partIndex `null` targets the whole commit group; non-null targets a real part index (including 0).
+ */
 @Stable
 public expect class HistoryIndexInteractionRequest(
     side: HistoryIndexSide,
@@ -18,7 +23,7 @@ public expect class HistoryIndexInteractionRequest(
     generation: Long,
     index: Long,
     anchor: TuiPopupAnchor,
-    revision: Long = viewModel.window.value.revision,
+    revision: Long = viewModel.display.value.window.revision,
     partIndex: Int? = null,
 ) {
     public val side: HistoryIndexSide

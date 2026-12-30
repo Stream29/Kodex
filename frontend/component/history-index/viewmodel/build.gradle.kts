@@ -15,6 +15,7 @@ kotlin {
         }
         commonMain.dependencies {
             implementation(project(":utils-coroutines"))
+            implementation(libs.kotlinx.collections.immutable)
         }
     }
 }

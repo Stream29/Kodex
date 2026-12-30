@@ -17,7 +17,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlin.time.Clock
-import kotlin.time.Duration.Companion.seconds
+import kotlin.time.Duration.Companion.milliseconds
 
 public actual fun managedEnvironmentProjection(
     environments: List<EnvironmentDescriptor>,
@@ -33,7 +33,7 @@ public actual fun createAccessSettingsViewModel(
     dataSource: AccessSettingsDataSource,
     ownerScope: CoroutineScope,
     backendUrl: String?,
-    onAccountEmailStatus: (UserContext, AccountEmailStatus) -> Unit,
+    onAccountEmailStatus: (UserContext, AccountEmailStatus?) -> Unit,
 ): AccessSettingsViewModel =
     AccessSettingsPageOwner(dataSource, ownerScope, backendUrl, onAccountEmailStatus)
 
@@ -41,7 +41,7 @@ private class AccessSettingsPageOwner(
     private val source: AccessSettingsDataSource,
     private val ownerScope: CoroutineScope,
     override val backendUrl: String?,
-    private val onAccountEmailStatus: (UserContext, AccountEmailStatus) -> Unit,
+    private val onAccountEmailStatus: (UserContext, AccountEmailStatus?) -> Unit,
 ) : AccessSettingsViewModel {
     private val snapshot = MutableStateFlow(AccessSettingsState())
     private val reveal = MutableStateFlow<AccessTokenReveal?>(null)
@@ -102,8 +102,23 @@ private class AccessSettingsPageOwner(
         if (!changed) return
         val updated = snapshot.value
         if (deferRefresh || updated.busy || updated.refreshing || reveal.value != null) return
-        runOperation("Could not load device tokens.", refreshing = true, clearTokenError = false) {
-            refreshMetadata(tokensOnly = true)
+        launchPageOperation(
+            kind = PageOperationKind.MetadataRefresh,
+            prepare = { state -> if (state.observedEnvironments != null) Unit else null },
+            clear = { it.copy(error = null) },
+        ) { scope, mountKey, caller, _ ->
+            try {
+                refreshMetadata(scope, mountKey, caller, environmentMount = true, tokensOnly = true)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                if (!closed && pageScope === scope && isActive) {
+                    val diagnostic = failure.settingsDiagnostic("Could not load device tokens.")
+                    snapshot.update { state ->
+                        if (state.mountKey === mountKey && state.caller == caller) state.copy(error = diagnostic) else state
+                    }
+                }
+            }
         }
     }
 
@@ -113,107 +128,103 @@ private class AccessSettingsPageOwner(
             snapshot.update { it.copy(refreshPending = true) }
             return
         }
-        runOperation("Could not load access metadata.", refreshing = true) {
-            refreshMetadata(tokensOnly = false)
+        launchPageOperation(
+            kind = PageOperationKind.MetadataRefresh,
+            prepare = { state -> state.observedEnvironments != null },
+            clear = { it.copy(error = null, tokenError = null, emailError = null) },
+            claimEmailWithMetadata = { environmentMount -> !environmentMount },
+        ) { scope, mountKey, caller, environmentMount ->
+            try {
+                refreshMetadata(scope, mountKey, caller, environmentMount, tokensOnly = false)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                if (!closed && pageScope === scope && isActive) {
+                    val diagnostic = failure.settingsDiagnostic("Could not load access metadata.")
+                    snapshot.update { state ->
+                        if (state.mountKey === mountKey && state.caller == caller) state.copy(error = diagnostic) else state
+                    }
+                }
+            }
         }
     }
 
-    override fun refreshEmail() {
-        val current = snapshot.value
-        if (current.busy || current.refreshing || reveal.value != null) return
-        val scope = pageScope ?: return
-        val caller = current.caller ?: return
-        if (!scope.isActive) return
-        snapshot.update { it.copy(refreshing = true, emailError = null) }
-        scope.launch(start = CoroutineStart.UNDISPATCHED) {
-            try {
-                val failure = metadataFailureEmail("Could not load email verification status.") {
-                    refreshEmailStatus(scope, caller)
-                }
-                if (pageScope === scope && isActive && failure != null) {
-                    snapshot.update { if (it.caller == caller) it.copy(emailError = failure) else it }
-                }
-            } finally {
-                if (pageScope === scope) snapshot.update { it.copy(refreshing = false) }
-            }
-        }
+    override fun refreshEmail() = launchPageOperation(
+        kind = PageOperationKind.EmailRefresh,
+        prepare = { Unit },
+        clear = { it.copy(emailError = null) },
+    ) { scope, mountKey, caller, _ ->
+        readAndPublishEmail(scope, mountKey, caller)
     }
 
     override fun sendAccountEmailCode(
         email: String,
         currentPassword: String,
         onResult: (AccountEmailCodeOutcome) -> Unit,
-    ) {
-        val scope = pageScope ?: return
-        val current = snapshot.value
-        val caller = current.caller ?: return
-        if (!scope.isActive || current.busy || current.refreshing || reveal.value != null) return
-        if (current.emailStatus?.enabled != true) {
-            onResult(AccountEmailCodeOutcome.Failed("Email verification is currently disabled."))
-            return
-        }
-        val parsedEmail = parseLoginIdentity(email) as? LoginIdentity.Email
-        if (parsedEmail == null) {
-            onResult(AccountEmailCodeOutcome.Failed("Enter a valid email address."))
-            return
-        }
-        if (currentPassword.isEmpty()) {
-            onResult(AccountEmailCodeOutcome.Failed("Enter your current password."))
-            return
-        }
-        val cooldownUntil = current.emailCooldownUntil
-        val now = Clock.System.now()
-        if (cooldownUntil != null && cooldownUntil > now) {
-            val remaining = ((cooldownUntil - now).inWholeMilliseconds + 999L) / 1000L
-            onResult(AccountEmailCodeOutcome.Failed("Wait ${remaining.coerceAtLeast(1L)}s before requesting another code."))
-            return
-        }
-        val normalizedEmail = parsedEmail.value
-        val knownSecrets = emailKnownSecrets(email, normalizedEmail, currentPassword, null)
-        snapshot.update { it.copy(busy = true, error = null, tokenError = null, emailNotice = null) }
-        scope.launch(start = CoroutineStart.UNDISPATCHED) {
-            try {
-                val result = try {
-                    source.sendAccountEmailCode(AccountEmailCodeRequest(normalizedEmail, currentPassword))
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (failure: Exception) {
-                    currentCoroutineContext().ensureActive()
-                    if (pageScope !== scope || snapshot.value.caller != caller) return@launch
-                    val message = handleEmailCallFailure(scope, caller, failure, EmailOp.Send, knownSecrets)
-                    if (pageScope === scope && isActive && snapshot.value.caller == caller) {
-                        onResult(AccountEmailCodeOutcome.Failed(message))
-                    }
-                    return@launch
-                }
-                currentCoroutineContext().ensureActive()
-                if (pageScope !== scope || snapshot.value.caller != caller) return@launch
-                val delivery = result.delivery
-                if (delivery == null) {
-                    onResult(
-                        AccountEmailCodeOutcome.Failed(
-                            "Could not send a verification code. Check the email address and current password.",
-                        ),
-                    )
-                    return@launch
-                }
-                val cooldown = result.cooldownSeconds?.takeIf { it > 0 }
-                if (cooldown != null) {
-                    val nextCooldownUntil = Clock.System.now() + cooldown.seconds
-                    snapshot.update { state ->
-                        if (state.caller != caller) state
-                        else {
-                            val existing = state.emailCooldownUntil
-                            state.copy(
-                                emailCooldownUntil = if (existing == null || nextCooldownUntil > existing) nextCooldownUntil else existing,
-                            )
-                        }
-                    }
-                }
-                onResult(AccountEmailCodeOutcome.Issued(delivery, cooldown, result.expiresAt))
-            } finally {
-                if (pageScope === scope) snapshot.update { it.copy(busy = false) }
+    ) = launchPageOperation(
+        kind = PageOperationKind.EmailWrite,
+        prepare = prepare@{ current ->
+            val normalizedEmail = validateEmailWrite(current, email, currentPassword) {
+                onResult(AccountEmailCodeOutcome.Failed(it))
+            } ?: return@prepare null
+            val cooldownUntil = current.emailCooldownUntil
+            val now = Clock.System.now()
+            if (cooldownUntil != null && cooldownUntil > now) {
+                val remaining = ((cooldownUntil - now).inWholeMilliseconds + 999L) / 1000L
+                onResult(AccountEmailCodeOutcome.Failed("Wait ${remaining.coerceAtLeast(1L)}s before requesting another code."))
+                return@prepare null
             }
+            AccountEmailCodeRequest(normalizedEmail, currentPassword)
+        },
+        clear = { it.copy(emailNotice = null) },
+    ) { scope, mountKey, caller, request ->
+        val result = runEmailCall(
+            scope = scope,
+            mountKey = mountKey,
+            caller = caller,
+            op = EmailOp.Send,
+            knownSecrets = emailKnownSecrets(email, request.email, request.password, null),
+            onFailure = { onResult(AccountEmailCodeOutcome.Failed(it)) },
+        ) {
+            source.sendAccountEmailCode(request)
+        } ?: return@launchPageOperation
+        val delivery = result.delivery
+        if (delivery == null) {
+            if (isActiveEmailOperation(scope, mountKey, caller)) {
+                onResult(
+                    AccountEmailCodeOutcome.Failed(
+                        "Could not send a verification code. Check the email address and current password.",
+                    ),
+                )
+            }
+            return@launchPageOperation
+        }
+        val issued = AccountEmailCodeOutcome.Issued(
+            delivery = delivery,
+            cooldownSeconds = checkNotNull(result.cooldownSeconds) {
+                "Issued email code result must include cooldownSeconds."
+            },
+            expiresAt = checkNotNull(result.expiresAt) {
+                "Issued email code result must include expiresAt."
+            },
+        )
+        val cooldownRemainingMillis = checkNotNull(result.cooldownRemainingMillis) {
+            "Issued email code result must include cooldownRemainingMillis."
+        }
+        if (cooldownRemainingMillis > 0 && isActiveEmailOperation(scope, mountKey, caller)) {
+            val nextCooldownUntil = Clock.System.now() + cooldownRemainingMillis.milliseconds
+            snapshot.update { state ->
+                if (state.mountKey !== mountKey || state.caller != caller) state
+                else {
+                    val existing = state.emailCooldownUntil
+                    state.copy(
+                        emailCooldownUntil = if (existing == null || nextCooldownUntil > existing) nextCooldownUntil else existing,
+                    )
+                }
+            }
+        }
+        if (isActiveEmailOperation(scope, mountKey, caller)) {
+            onResult(issued)
         }
     }
 
@@ -222,86 +233,90 @@ private class AccessSettingsPageOwner(
         currentPassword: String,
         code: String,
         onResult: (AccountEmailConfirmOutcome) -> Unit,
-    ) {
-        val scope = pageScope ?: return
-        val current = snapshot.value
-        val caller = current.caller ?: return
-        if (!scope.isActive || current.busy || current.refreshing || reveal.value != null) return
-        if (current.emailStatus?.enabled != true) {
-            onResult(AccountEmailConfirmOutcome.Failed("Email verification is currently disabled."))
-            return
-        }
-        val parsedEmail = parseLoginIdentity(email) as? LoginIdentity.Email
-        if (parsedEmail == null) {
-            onResult(AccountEmailConfirmOutcome.Failed("Enter a valid email address."))
-            return
-        }
-        if (currentPassword.isEmpty()) {
-            onResult(AccountEmailConfirmOutcome.Failed("Enter your current password."))
-            return
-        }
-        val normalizedCode = code.trim(' ')
-        if (normalizedCode.length != 8 || !normalizedCode.all { it in '0'..'9' }) {
-            onResult(AccountEmailConfirmOutcome.Failed("Enter the 8-digit verification code."))
-            return
-        }
-        val normalizedEmail = parsedEmail.value
-        val knownSecrets = emailKnownSecrets(email, normalizedEmail, currentPassword, normalizedCode)
-        snapshot.update { it.copy(busy = true, error = null, tokenError = null, emailNotice = null) }
-        scope.launch(start = CoroutineStart.UNDISPATCHED) {
-            try {
-                val result = try {
-                    source.confirmAccountEmail(ConfirmEmailRequest(normalizedEmail, currentPassword, normalizedCode))
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (failure: Exception) {
-                    currentCoroutineContext().ensureActive()
-                    if (pageScope !== scope || snapshot.value.caller != caller) return@launch
-                    val message = handleEmailCallFailure(scope, caller, failure, EmailOp.Confirm, knownSecrets)
-                    if (pageScope === scope && isActive && snapshot.value.caller == caller) {
-                        onResult(AccountEmailConfirmOutcome.Failed(message))
-                    }
-                    return@launch
-                }
-                currentCoroutineContext().ensureActive()
-                if (pageScope !== scope || snapshot.value.caller != caller) return@launch
-                when (result) {
-                    EmailConfirmation.Verified -> {
-                        val refreshFailure = metadataFailureEmail("Could not refresh email verification status.") {
-                            refreshEmailStatus(scope, caller)
-                        }
-                        if (pageScope !== scope || !isActive || snapshot.value.caller != caller) return@launch
-                        if (refreshFailure == null) {
-                            snapshot.update { it.copy(emailNotice = "Email address verified.") }
-                            onResult(AccountEmailConfirmOutcome.Verified)
-                        } else {
-                            snapshot.update { it.copy(emailError = refreshFailure) }
-                            onResult(
-                                AccountEmailConfirmOutcome.VerifiedRefreshFailed(
-                                    listOf(
-                                        "Email address verified, but could not refresh the current email status. Refresh before closing.",
-                                        refreshFailure,
-                                    ).joinToString("\n"),
-                                ),
-                            )
-                        }
-                    }
-                    EmailConfirmation.Rejected -> {
-                        onResult(
-                            AccountEmailConfirmOutcome.Failed(
-                                "Could not verify the email address. Check the email address, current password, and code.",
-                            ),
+    ) = launchPageOperation(
+        kind = PageOperationKind.EmailWrite,
+        prepare = prepare@{ current ->
+            val normalizedEmail = validateEmailWrite(current, email, currentPassword) {
+                onResult(AccountEmailConfirmOutcome.Failed(it))
+            } ?: return@prepare null
+            val normalizedCode = code.trim(' ')
+            if (normalizedCode.length != 8 || !normalizedCode.all { it in '0'..'9' }) {
+                onResult(AccountEmailConfirmOutcome.Failed("Enter the 8-digit verification code."))
+                return@prepare null
+            }
+            ConfirmEmailRequest(normalizedEmail, currentPassword, normalizedCode)
+        },
+        clear = { it.copy(emailNotice = null) },
+    ) { scope, mountKey, caller, request ->
+        val result = runEmailCall(
+            scope = scope,
+            mountKey = mountKey,
+            caller = caller,
+            op = EmailOp.Confirm,
+            knownSecrets = emailKnownSecrets(email, request.email, request.password, request.code),
+            onFailure = { onResult(AccountEmailConfirmOutcome.Failed(it)) },
+        ) {
+            source.confirmAccountEmail(request)
+        } ?: return@launchPageOperation
+        when (result) {
+            EmailConfirmation.Verified -> {
+                if (!isActiveEmailOperation(scope, mountKey, caller)) return@launchPageOperation
+                var invalidated = false
+                snapshot.update { current ->
+                    if (current.mountKey === mountKey && current.caller == caller) {
+                        invalidated = true
+                        current.copy(
+                            emailStatus = null,
+                            emailError = null,
+                            emailNotice = "Email verification succeeded.",
                         )
+                    } else {
+                        invalidated = false
+                        current
                     }
                 }
-            } finally {
-                if (pageScope === scope) snapshot.update { it.copy(busy = false) }
+                if (!invalidated) return@launchPageOperation
+                onAccountEmailStatus(caller, null)
+                if (!isActiveEmailOperation(scope, mountKey, caller)) return@launchPageOperation
+                val refreshFailure = try {
+                    metadataFailureEmail("Could not refresh email verification status.") {
+                        refreshEmailStatus(scope, mountKey, caller)
+                    }
+                } catch (cancelled: CancellationException) {
+                    if (isActiveEmailOperation(scope, mountKey, caller)) {
+                        onResult(AccountEmailConfirmOutcome.VerifiedNeedsRefresh)
+                    }
+                    throw cancelled
+                }
+                if (!isActiveEmailOperation(scope, mountKey, caller)) return@launchPageOperation
+                if (refreshFailure == null) {
+                    onResult(AccountEmailConfirmOutcome.Verified)
+                } else {
+                    snapshot.update { current ->
+                        if (current.mountKey === mountKey && current.caller == caller) {
+                            current.copy(emailError = refreshFailure)
+                        } else current
+                    }
+                    if (isActiveEmailOperation(scope, mountKey, caller)) {
+                        onResult(AccountEmailConfirmOutcome.VerifiedNeedsRefresh)
+                    }
+                }
+            }
+            EmailConfirmation.Rejected -> {
+                if (isActiveEmailOperation(scope, mountKey, caller)) {
+                    onResult(
+                        AccountEmailConfirmOutcome.Failed(
+                            "Could not verify the email address. Check the email address, current password, and code.",
+                        ),
+                    )
+                }
             }
         }
     }
 
     private suspend fun handleEmailCallFailure(
         scope: CoroutineScope,
+        mountKey: Any,
         caller: UserContext,
         failure: Exception,
         op: EmailOp,
@@ -309,14 +324,16 @@ private class AccessSettingsPageOwner(
     ): String {
         val call = failure.findBusinessCall()
         val reported = (call?.failure as? BusinessCallFailure.Reported)?.error
-        val summary = failure.emailOperationDiagnostic(knownSecrets)
+        val summary = call?.emailOperationDiagnostic(knownSecrets)
         val message = when {
             reported?.code == BusinessErrorCode.EMAIL_VERIFICATION_DISABLED -> {
                 val refreshFailure = metadataFailureEmail("Could not refresh email verification status.") {
-                    refreshEmailStatus(scope, caller)
+                    refreshEmailStatus(scope, mountKey, caller)
                 }
-                if (pageScope === scope && currentCoroutineContext().isActive && refreshFailure != null) {
-                    snapshot.update { if (it.caller == caller) it.copy(emailError = refreshFailure) else it }
+                if (isActiveEmailOperation(scope, mountKey, caller) && refreshFailure != null) {
+                    snapshot.update {
+                        if (it.mountKey === mountKey && it.caller == caller) it.copy(emailError = refreshFailure) else it
+                    }
                 }
                 "Email verification is currently disabled."
             }
@@ -327,15 +344,6 @@ private class AccessSettingsPageOwner(
                     EmailOp.Send -> "The email verification service is busy. No code was issued. Try again shortly."
                     EmailOp.Confirm -> "The email verification service is busy. Your email was not changed. Try again shortly."
                 }
-            reported?.code == BusinessErrorCode.INVALID_REQUEST ->
-                when (op) {
-                    EmailOp.Send -> "Invalid request. Check the email address and try again."
-                    EmailOp.Confirm -> "Invalid request. Check the email address and code and try again."
-                }
-            reported?.code == BusinessErrorCode.UNAUTHENTICATED ->
-                "Your session has expired. Sign in again before retrying."
-            reported?.code == BusinessErrorCode.FORBIDDEN ->
-                "Email verification changes are not permitted from this session."
             reported?.code == BusinessErrorCode.UPGRADE_REQUIRED ->
                 "A client update is required before changing your email address."
             call?.failure is BusinessCallFailure.NotSent ->
@@ -350,10 +358,12 @@ private class AccessSettingsPageOwner(
                 }
             op == EmailOp.Confirm -> {
                 val refreshFailure = metadataFailureEmail("Could not refresh email verification status.") {
-                    refreshEmailStatus(scope, caller)
+                    refreshEmailStatus(scope, mountKey, caller)
                 }
-                if (pageScope === scope && currentCoroutineContext().isActive && refreshFailure != null) {
-                    snapshot.update { if (it.caller == caller) it.copy(emailError = refreshFailure) else it }
+                if (isActiveEmailOperation(scope, mountKey, caller) && refreshFailure != null) {
+                    snapshot.update {
+                        if (it.mountKey === mountKey && it.caller == caller) it.copy(emailError = refreshFailure) else it
+                    }
                 }
                 "Could not confirm the email verification result. Check the refreshed email status before retrying."
             }
@@ -363,12 +373,13 @@ private class AccessSettingsPageOwner(
         return if (summary == null) message else "$message\n$summary"
     }
 
-    private suspend fun refreshMetadata(tokensOnly: Boolean) {
-        val scope = pageScope ?: return
-        val initial = snapshot.value
-        val caller = initial.caller ?: return
-        val mountKey = initial.mountKey
-        val environmentMount = initial.observedEnvironments != null
+    private suspend fun refreshMetadata(
+        scope: CoroutineScope,
+        mountKey: Any,
+        caller: UserContext,
+        environmentMount: Boolean,
+        tokensOnly: Boolean,
+    ) {
         var pendingTokensOnly = tokensOnly
         var passkeyFailure: String? = null
         while (true) {
@@ -379,10 +390,7 @@ private class AccessSettingsPageOwner(
                     state
                 } else {
                     consumedPending = state.refreshPending
-                    state.copy(
-                        refreshPending = false,
-                        emailError = if (pendingTokensOnly) state.emailError else null,
-                    )
+                    state.copy(refreshPending = false)
                 }
             }
             var tokensPublished = false
@@ -394,6 +402,17 @@ private class AccessSettingsPageOwner(
                     }
                 } else {
                     val (tFailure, pFailure) = coroutineScope {
+                        val email = if (!environmentMount) {
+                            async(start = CoroutineStart.UNDISPATCHED) {
+                                try {
+                                    readAndPublishEmail(scope, mountKey, caller)
+                                } finally {
+                                    releaseEmailRefreshing(scope, mountKey, caller)
+                                }
+                            }
+                        } else {
+                            null
+                        }
                         val tokens = async(start = CoroutineStart.UNDISPATCHED) {
                             metadataFailure("Could not load device tokens.") {
                                 tokensPublished = refreshTokens(scope, mountKey, caller)
@@ -402,15 +421,20 @@ private class AccessSettingsPageOwner(
                         val passkeys = async(start = CoroutineStart.UNDISPATCHED) {
                             metadataFailure("Could not load passkeys.", ::refreshPasskeys)
                         }
-                        val email = async(start = CoroutineStart.UNDISPATCHED) {
-                            metadataFailureEmail("Could not load email verification status.") {
-                                refreshEmailStatus(scope, caller)
+                        val envEmail = if (environmentMount) {
+                            async(start = CoroutineStart.UNDISPATCHED) {
+                                metadataFailureEmail("Could not load email verification status.") {
+                                    refreshEmailStatus(scope, mountKey, caller)
+                                }
                             }
+                        } else {
+                            null
                         }
                         val t = tokens.await()
                         val p = passkeys.await()
-                        val e = email.await()
-                        if (pageScope === scope && currentCoroutineContext().isActive && e != null) {
+                        val e = envEmail?.await()
+                        email?.await()
+                        if (e != null && isActiveEmailOperation(scope, mountKey, caller)) {
                             snapshot.update {
                                 if (it.mountKey === mountKey && it.caller == caller) it.copy(emailError = e) else it
                             }
@@ -421,7 +445,7 @@ private class AccessSettingsPageOwner(
                     passkeyFailure = pFailure
                 }
             } finally {
-                if (consumedPending && !tokensPublished && pageScope === scope && scope.isActive) {
+                if (consumedPending && !tokensPublished && !closed && pageScope === scope && scope.isActive) {
                     snapshot.update { state ->
                         if (state.mountKey !== mountKey || state.caller != caller || state.refreshPending) state
                         else state.copy(refreshPending = true)
@@ -430,6 +454,7 @@ private class AccessSettingsPageOwner(
             }
             val current = snapshot.value
             val shouldFollowUp = environmentMount &&
+                !closed &&
                 pageScope === scope &&
                 scope.isActive &&
                 currentCoroutineContext().isActive &&
@@ -440,7 +465,7 @@ private class AccessSettingsPageOwner(
                 current.refreshPending
             if (!shouldFollowUp) {
                 val failures = listOfNotNull(tokenFailure, passkeyFailure)
-                if (failures.isNotEmpty() && pageScope === scope && currentCoroutineContext().isActive) {
+                if (failures.isNotEmpty() && !closed && pageScope === scope && currentCoroutineContext().isActive) {
                     snapshot.update { state ->
                         if (state.mountKey !== mountKey || state.caller != caller) state
                         else state.copy(error = failures.joinToString("\n"))
@@ -592,13 +617,97 @@ private class AccessSettingsPageOwner(
         snapshot.update { it.copy(passkeys = passkeys) }
     }
 
-    private suspend fun refreshEmailStatus(scope: CoroutineScope, caller: UserContext) {
+    private suspend fun refreshEmailStatus(scope: CoroutineScope, mountKey: Any, caller: UserContext) {
         currentCoroutineContext().ensureActive()
         val status = source.accountEmail()
         currentCoroutineContext().ensureActive()
-        if (pageScope !== scope || snapshot.value.caller != caller) return
-        snapshot.update { it.copy(emailStatus = status, emailError = null) }
-        onAccountEmailStatus(caller, status)
+        if (!isActiveEmailOperation(scope, mountKey, caller)) return
+        var published = false
+        snapshot.update { current ->
+            if (current.mountKey === mountKey && current.caller == caller) {
+                published = true
+                current.copy(emailStatus = status, emailError = null)
+            } else {
+                published = false
+                current
+            }
+        }
+        if (published && isActiveEmailOperation(scope, mountKey, caller)) onAccountEmailStatus(caller, status)
+    }
+
+    private suspend fun readAndPublishEmail(scope: CoroutineScope, mountKey: Any, caller: UserContext) {
+        val failure = metadataFailureEmail("Could not load email verification status.") {
+            refreshEmailStatus(scope, mountKey, caller)
+        }
+        if (isActiveEmailOperation(scope, mountKey, caller) && failure != null) {
+            snapshot.update {
+                if (it.mountKey === mountKey && it.caller == caller) it.copy(emailError = failure) else it
+            }
+        }
+    }
+
+    private fun releaseEmailRefreshing(scope: CoroutineScope, mountKey: Any, caller: UserContext) {
+        if (!closed && pageScope === scope) {
+            snapshot.update { current ->
+                if (current.mountKey === mountKey && current.caller == caller) {
+                    current.copy(emailRefreshing = false)
+                } else current
+            }
+        }
+    }
+
+    private suspend fun isActiveEmailOperation(scope: CoroutineScope, mountKey: Any, caller: UserContext): Boolean =
+        !closed &&
+            currentCoroutineContext().isActive &&
+            pageScope === scope &&
+            scope.isActive &&
+            snapshot.value.let { it.mountKey === mountKey && it.caller == caller }
+
+    private fun validateEmailWrite(
+        current: AccessSettingsState,
+        email: String,
+        currentPassword: String,
+        onFailed: (String) -> Unit,
+    ): String? {
+        if (current.emailStatus?.enabled != true) {
+            onFailed("Email verification is currently disabled.")
+            return null
+        }
+        val parsedEmail = parseLoginIdentity(email) as? LoginIdentity.Email
+        if (parsedEmail == null) {
+            onFailed("Enter a valid email address.")
+            return null
+        }
+        if (currentPassword.isEmpty()) {
+            onFailed("Enter your current password.")
+            return null
+        }
+        return parsedEmail.value
+    }
+
+    private suspend fun <R : Any> runEmailCall(
+        scope: CoroutineScope,
+        mountKey: Any,
+        caller: UserContext,
+        op: EmailOp,
+        knownSecrets: List<String>,
+        onFailure: (String) -> Unit,
+        call: suspend () -> R,
+    ): R? {
+        val failure = try {
+            val result = call()
+            currentCoroutineContext().ensureActive()
+            return result.takeIf { isActiveEmailOperation(scope, mountKey, caller) }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            error
+        }
+        currentCoroutineContext().ensureActive()
+        if (!isActiveEmailOperation(scope, mountKey, caller)) return null
+        val message = handleEmailCallFailure(scope, mountKey, caller, failure, op, knownSecrets)
+        if (isActiveEmailOperation(scope, mountKey, caller)) onFailure(message)
+        return null
     }
 
     private suspend fun metadataFailureEmail(message: String, read: suspend () -> Unit): String? = try {
@@ -608,7 +717,7 @@ private class AccessSettingsPageOwner(
         throw cancelled
     } catch (failure: Exception) {
         currentCoroutineContext().ensureActive()
-        val summary = failure.emailOperationDiagnostic(listOfNotNull(snapshot.value.emailStatus?.email))
+        val summary = failure.findBusinessCall()?.emailOperationDiagnostic(listOfNotNull(snapshot.value.emailStatus?.email))
         if (summary == null) message else "$message\n$summary"
     }
 
@@ -630,32 +739,68 @@ private class AccessSettingsPageOwner(
         clearTokenError: Boolean = true,
         onFailure: (String) -> Unit = ::fail,
         block: suspend () -> Unit,
+    ) = launchPageOperation(
+        kind = if (refreshing) PageOperationKind.MetadataRefresh else PageOperationKind.Write,
+        prepare = { Unit },
+        clear = { it.copy(error = null, tokenError = if (clearTokenError) null else it.tokenError) },
+    ) { scope, _, _, _ ->
+        try {
+            block()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            if (pageScope === scope && isActive) {
+                val diagnostic = if (credentialPayload) {
+                    listOfNotNull(error, failure.credentialOperationDiagnostic(knownSecrets)).joinToString("\n")
+                } else failure.settingsDiagnostic(error)
+                onFailure(diagnostic)
+            }
+        }
+    }
+
+    private fun <T : Any> launchPageOperation(
+        kind: PageOperationKind = PageOperationKind.Write,
+        prepare: (AccessSettingsState) -> T?,
+        clear: (AccessSettingsState) -> AccessSettingsState,
+        claimEmailWithMetadata: (T) -> Boolean = { false },
+        block: suspend CoroutineScope.(scope: CoroutineScope, mountKey: Any, caller: UserContext, prepared: T) -> Unit,
     ) {
         val scope = pageScope ?: return
         val state = snapshot.value
-        if (!scope.isActive || state.busy || state.refreshing || reveal.value != null) return
-        snapshot.update {
-            it.copy(
-                busy = !refreshing,
-                refreshing = refreshing,
-                error = null,
-                tokenError = if (clearTokenError) null else it.tokenError,
-            )
+        val caller = state.caller ?: return
+        val blocked = when (kind) {
+            PageOperationKind.EmailWrite, PageOperationKind.EmailRefresh -> state.emailBlocked
+            PageOperationKind.Write, PageOperationKind.MetadataRefresh -> state.busy || state.refreshing
+        }
+        if (closed || !scope.isActive || blocked || reveal.value != null) return
+        val prepared = prepare(state) ?: return
+        val mountKey = state.mountKey
+        val claimEmail = kind == PageOperationKind.MetadataRefresh && claimEmailWithMetadata(prepared)
+        snapshot.update { current ->
+            val cleared = clear(current)
+            when (kind) {
+                PageOperationKind.Write, PageOperationKind.EmailWrite -> cleared.copy(busy = true)
+                PageOperationKind.EmailRefresh -> cleared.copy(emailRefreshing = true)
+                PageOperationKind.MetadataRefresh -> cleared.copy(
+                    metadataRefreshing = true,
+                    emailRefreshing = if (claimEmail) true else current.emailRefreshing,
+                )
+            }
         }
         scope.launch(start = CoroutineStart.UNDISPATCHED) {
             try {
-                block()
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (failure: Exception) {
-                if (pageScope === scope && isActive) {
-                    val diagnostic = if (credentialPayload) {
-                        listOfNotNull(error, failure.credentialOperationDiagnostic(knownSecrets)).joinToString("\n")
-                    } else failure.settingsDiagnostic(error)
-                    onFailure(diagnostic)
-                }
+                block(scope, mountKey, caller, prepared)
             } finally {
-                if (pageScope === scope) snapshot.update { it.copy(busy = false, refreshing = false) }
+                if (!closed && pageScope === scope) {
+                    snapshot.update { current ->
+                        if (current.mountKey !== mountKey || current.caller != caller) current
+                        else when (kind) {
+                            PageOperationKind.Write, PageOperationKind.EmailWrite -> current.copy(busy = false)
+                            PageOperationKind.EmailRefresh -> current.copy(emailRefreshing = false)
+                            PageOperationKind.MetadataRefresh -> current.copy(metadataRefreshing = false)
+                        }
+                    }
+                }
             }
         }
     }
@@ -683,6 +828,13 @@ private fun Exception.credentialOperationDiagnostic(knownSecrets: List<String>):
         "$message; ${formatBusinessCallFailureMessage(BusinessCallFailure.Reported(reported))}"
     }
     return redactMcpDiagnostic(diagnostic, knownSecrets)
+}
+
+private enum class PageOperationKind {
+    Write,
+    EmailWrite,
+    EmailRefresh,
+    MetadataRefresh,
 }
 
 private enum class EmailOp { Send, Confirm }
@@ -718,21 +870,20 @@ private fun Throwable.findBusinessCall(): BusinessCallException? {
  * Email endpoints carry addresses, passwords, and one-time codes. Emit only validated
  * protocol metadata; never include raw messages, bodies, details, parser causes, or inputs.
  */
-private fun Exception.emailOperationDiagnostic(knownSecrets: List<String>): String? {
-    val call = findBusinessCall() ?: return null
+private fun BusinessCallException.emailOperationDiagnostic(knownSecrets: List<String>): String? {
     val parts = mutableListOf<String>()
-    call.routeId?.takeIf { SafeDiagnosticToken.matches(it) && knownSecrets.none { s -> s == it } }?.let {
+    routeId?.takeIf { SafeDiagnosticToken.matches(it) && knownSecrets.none { s -> s == it } }?.let {
         parts += "Route: $it"
     }
-    if (call.failure !is BusinessCallFailure.Reported) {
-        when (call.failure) {
+    if (failure !is BusinessCallFailure.Reported) {
+        when (failure) {
             BusinessCallFailure.NotSent -> parts += "Not sent"
             BusinessCallFailure.Unconfirmed -> parts += "Outcome unconfirmed"
             BusinessCallFailure.Transient -> parts += "Connection interrupted"
             is BusinessCallFailure.Reported -> Unit
         }
     }
-    val reported = call.reportedError
+    val reported = reportedError
     if (reported != null) {
         parts += "HTTP ${reported.code.status} ${reported.code.name}"
         reported.effect?.let { parts += "Effect: ${it.name}" }
@@ -740,7 +891,7 @@ private fun Exception.emailOperationDiagnostic(knownSecrets: List<String>): Stri
             parts += "Request ID: $it"
         }
     } else {
-        call.detail?.lineSequence()?.firstOrNull()?.let { first ->
+        detail?.lineSequence()?.firstOrNull()?.let { first ->
             SafeHttpStatusSummary.find(first)?.groupValues?.getOrNull(1)
         }?.let { status ->
             parts += "HTTP $status"

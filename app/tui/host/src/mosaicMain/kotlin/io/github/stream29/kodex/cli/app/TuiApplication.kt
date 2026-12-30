@@ -22,6 +22,7 @@ public actual suspend fun runTuiApplication(
     localSignInNotice: String?,
     signOut: (suspend () -> TuiSignOutResult)?,
 ): TuiSignOutResult? {
+    val initialIdentity = application.viewModel.identity.value
     var issued = false
     val onIssued: () -> Unit = { issued = true }
     return AutoCloseable { if (issued) resetTerminalTitle() }.use {
@@ -56,7 +57,18 @@ public actual suspend fun runTuiApplication(
             }
             val expiry = launch {
                 val reason = application.authenticationExpired.filterNotNull().first()
-                error("Authentication expired. Run `kodex config login`, then restart this TUI.\n$reason")
+                val current = application.viewModel.identity.value
+                val guidance = if (initialIdentity.userId == current.userId && initialIdentity.tenantId == current.tenantId &&
+                    initialIdentity.role != current.role
+                ) {
+                    "Your role changed. Try reopening the workspace with `kodex tui`."
+                } else {
+                    "The workspace session ended. If your role changed, try reopening it with `kodex tui`."
+                }
+                error(
+                    "$guidance\nIf authentication is still required, update the credentials you use. " +
+                        "For a saved login, run `kodex config login`. This won’t replace a token set in the environment.\n$reason",
+                )
             }
             try {
                 mosaic = launch(start = kotlinx.coroutines.CoroutineStart.LAZY) {

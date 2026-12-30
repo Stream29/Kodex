@@ -339,12 +339,17 @@ function validInvitationPreview(preview) {
 
 function validEmailCodeResult(result) {
     if (!result || typeof result !== "object" || Array.isArray(result)) return false;
+    const r = result.cooldownRemainingMillis;
     if (result.status === "Rejected") {
-        return result.delivery == null && result.cooldownSeconds == null && result.expiresAt == null;
+        return result.delivery == null &&
+            result.cooldownSeconds == null &&
+            result.expiresAt == null &&
+            r == null;
     }
     if (!allowedEmailDeliveries.has(result.status)) return false;
     if (result.delivery !== result.status) return false;
-    if (!Number.isInteger(result.cooldownSeconds) || result.cooldownSeconds < 0) return false;
+    if (!Number.isInteger(result.cooldownSeconds) || result.cooldownSeconds <= 0) return false;
+    if (!Number.isInteger(r) || r < 0 || r > 0x7fffffff || r > result.cooldownSeconds * 1000) return false;
     if (typeof result.expiresAt !== "string" || result.expiresAt.trim().length === 0) return false;
     return Number.isFinite(Date.parse(result.expiresAt));
 }
@@ -394,9 +399,37 @@ function sessionIdentity(result) {
     });
 }
 
-function sameIdentity(a, b) {
+function sameSubject(a, b) {
     return a != null && b != null && a.backendInstanceId === b.backendInstanceId && a.userId === b.userId &&
-        a.tenantId === b.tenantId && a.role === b.role;
+        a.tenantId === b.tenantId;
+}
+
+function sameIdentity(a, b) {
+    return sameSubject(a, b) && a.role === b.role;
+}
+
+function parseWorkspaceExit(value) {
+    if (!value || typeof value !== "object") return null;
+    const { backendInstanceId, userId, tenantId, role, kind } = value;
+    if (!parseBackendInstanceId(backendInstanceId) || !isCanonicalUuid(userId) || !isCanonicalUuid(tenantId) ||
+        !["owner", "admin", "member"].includes(role) ||
+        !["role-changed", "role-changed-cleared", "expired"].includes(kind)) return null;
+    return { backendInstanceId, userId, tenantId, role, kind };
+}
+
+function workspaceRoleNotice(identity) {
+    const exit = signInWaiter?.workspaceExit;
+    if (pageHidden || !sameSubject(exit, identity)) return null;
+    if (exit.kind === "expired" && exit.role === identity.role) return null;
+    const interruption = exit.kind === "expired"
+        ? "Your current role differs from the role checked when you opened this workspace."
+        : "A change to your role interrupted access to this workspace.";
+    const recovery = exit.kind === "role-changed"
+        ? "Kodex didn’t automatically clear your saved drafts or tabs this time. If they’re still in this browser, " +
+            "you may be able to restore them with your current permissions. Unsaved edits may be lost."
+        : "Kodex tried to clear your saved drafts and tabs from this browser when the workspace closed. " +
+            "Neither deletion nor recovery is guaranteed.";
+    return `${interruption}\n${recovery}`;
 }
 
 // Remember the first known owner only to reject a later change, never to grant admission.
@@ -2277,7 +2310,7 @@ function isAuthenticatedForPrewarm() {
 
 function updateAllowed() {
     return !hasDeviceParam && !recoveryBootPending() && !shellManifest.corrupted && !moduleFailure &&
-        !expiryCover && !rendererFailure && !pageHidden && !signingOut && !registering && !view?.busy && !view?.sendBusy &&
+        !expiryCover && !rendererFailure && !pageHidden && !signingOut && !registering && !view?.busy && !view?.sendController &&
         !invitationResultUnconfirmed && !gateHasUnsavedInput() &&
         document.visibilityState === "visible" && (!veil || veil.hidden);
 }
@@ -3289,7 +3322,7 @@ function revokeActiveWorkspace(message = null) {
     revokeSessionUi();
     hideUpdateBanner();
     projectRendererRecovery();
-    showBfCacheVeil(hasMessage ? message : "Session expired. Sign in again.");
+    showBfCacheVeil(hasMessage ? message : "Workspace closed. Checking session…");
 }
 
 function releaseExpiryCover() {
@@ -3519,6 +3552,7 @@ function reportModuleFailure(error) {
 
 function issueHandoffAndAdmit(gen, status) {
     if (gen !== authGeneration) return;
+    if (signInWaiter) signInWaiter.workspaceExit = null;
     removeGate();
     if (deviceCode) {
         cancelUpdateCheck();
@@ -3564,9 +3598,14 @@ function issueHandoffAndAdmit(gen, status) {
     tryCompleteAdmission();
 }
 
-function setGateMessage(gate, text, isError = false) {
+function setGateMessage(gate, text, isError = false, roleNotice = false) {
+    gate.showingRoleNotice = roleNotice;
     gate.message.setAttribute("role", isError ? "alert" : "status");
     gate.message.textContent = text;
+}
+
+function withdrawRoleNotice() {
+    if (view?.showingRoleNotice) setGateMessage(view, "");
 }
 
 function submitWith(gate, operation, pendingMessage = "") {
@@ -3745,10 +3784,10 @@ function acceptNotAppliedMessage(error) {
         return "Email verification is unavailable. Clear the email field to register without an email address.";
     }
     if (error.errorCode === "RESOURCE_NAME_CONFLICT") {
-        return "That username or email address is not available. Choose another and try again.";
+        return "The username or email address from your last registration attempt was not available. Choose another and try again.";
     }
     if (error.errorCode === "INVALID_REQUEST") {
-        return "Check your username, optional email, verification code, display name, and password (12–1024 characters).";
+        return "The details submitted in your last registration attempt were invalid. Check your username, optional email, verification code, display name, and password (12–1024 characters), then try again.";
     }
     if (error.errorCode === "RATE_LIMITED") {
         return "Too many attempts. Wait a moment and try again.";
@@ -4056,6 +4095,7 @@ function bindInvitationFormFeedback(form, { isEmailVerificationEnabled, onEmailT
     const displayNameInput = form.elements.namedItem("display_name");
     const passwordInput = form.elements.namedItem("password");
     let lastEmailTarget = null;
+    let codeEditRevision = 0;
     const setHint = (id, text) => {
         const el = form.querySelector(`#${id}`);
         if (el) el.textContent = text;
@@ -4215,7 +4255,10 @@ function bindInvitationFormFeedback(form, { isEmailVerificationEnabled, onEmailT
     };
     usernameInput.addEventListener("input", updateUsername);
     emailInput.addEventListener("input", updateEmail);
-    emailCodeInput.addEventListener("input", updateEmailCode);
+    emailCodeInput.addEventListener("input", () => {
+        codeEditRevision += 1;
+        updateEmailCode();
+    });
     displayNameInput.addEventListener("input", updateDisplayName);
     passwordInput.addEventListener("input", updatePassword);
     return {
@@ -4225,6 +4268,9 @@ function bindInvitationFormFeedback(form, { isEmailVerificationEnabled, onEmailT
         displayNameInput,
         passwordInput,
         clearEmailCode,
+        get codeEditRevision() {
+            return codeEditRevision;
+        },
         currentNormalizedEmail,
         updateUsername,
         updateEmail,
@@ -4251,6 +4297,7 @@ function renderInvitationForm(gen, preview, notice = "") {
     const previewMeta = form.querySelector("#invite-preview-meta");
     const emailLabelText = form.querySelector("#invite-email-label-text");
     const verificationBox = form.querySelector("#invite-email-verification");
+    const inlineActionRow = form.querySelector(".inline-action-row");
     const sendCodeButton = form.querySelector("#invite-send-code");
     const countdownEl = form.querySelector("#invite-code-countdown");
     const codeStatusEl = form.querySelector("#invite-code-status");
@@ -4259,33 +4306,94 @@ function renderInvitationForm(gen, preview, notice = "") {
     form.hidden = false;
 
     const activeToken = invitationToken;
+    gate.sendController = null;
     let emailVerificationEnabled = preview.emailVerificationEnabled === true;
-    let codeSendState = "idle";
-    let codeSendTarget = null;
-    let codeExpiresAt = null;
-    let sendEpoch = 0;
-    let sendController = null;
-    let sendBusy = false;
+    let lastSendFeedback = null;
     let cooldownTimer = null;
     let formDisposed = false;
-    const cooldownByEmail = new Map();
+    let invitationCooldownUntil = 0;
+
+    const ownsForm = () => !formDisposed && view === gate && gen === authGeneration &&
+        Boolean(invitationToken) && invitationToken === activeToken;
+
+    const cancelSend = () => {
+        const controller = gate.sendController;
+        if (!controller) return;
+        gate.sendController = null;
+        controller.abort();
+    };
 
     const setCodeStatus = (text, isError = false) => {
+        const nextRole = isError ? "alert" : "status";
         if (!text) {
-            codeStatusEl.textContent = "";
-            codeStatusEl.hidden = true;
-            codeStatusEl.setAttribute("role", "status");
+            if (!codeStatusEl.hidden || codeStatusEl.textContent !== "" || codeStatusEl.getAttribute("role") !== "status") {
+                codeStatusEl.textContent = "";
+                codeStatusEl.hidden = true;
+                codeStatusEl.setAttribute("role", "status");
+            }
             return;
         }
-        codeStatusEl.setAttribute("role", isError ? "alert" : "status");
-        codeStatusEl.textContent = text;
-        codeStatusEl.hidden = false;
+        if (codeStatusEl.getAttribute("role") !== nextRole) {
+            codeStatusEl.setAttribute("role", nextRole);
+        }
+        if (codeStatusEl.textContent !== text) {
+            codeStatusEl.textContent = text;
+        }
+        if (codeStatusEl.hidden) {
+            codeStatusEl.hidden = false;
+        }
+    };
+
+    const renderCodeStatus = (currentEmail) => {
+        if (gate.sendController) {
+            setCodeStatus("Processing the verification code request started when you clicked…", false);
+            return;
+        }
+        if (!lastSendFeedback) {
+            setCodeStatus("", false);
+            return;
+        }
+        if (currentEmail !== null && currentEmail === lastSendFeedback.target) {
+            setCodeStatus(lastSendFeedback.text, lastSendFeedback.kind !== "Submitted");
+            return;
+        }
+        if (allowedEmailDeliveries.has(lastSendFeedback.kind)) {
+            setCodeStatus(
+                "A verification code was issued for another email address. Switch back to that address to view its details.",
+                false,
+            );
+            return;
+        }
+        if (lastSendFeedback.kind === "Rejected") {
+            setCodeStatus(
+                "A verification code request for another email address was rejected. Switch back to that address to view its details.",
+                true,
+            );
+            return;
+        }
+        if (lastSendFeedback.kind === "notSent") {
+            setCodeStatus(
+                "A verification code request for another email address was not sent. Switch back to that address to view its details.",
+                true,
+            );
+            return;
+        }
+        if (lastSendFeedback.kind === "NotApplied") {
+            setCodeStatus(
+                "A verification code request for another email address was not applied. Switch back to that address to view its details.",
+                true,
+            );
+            return;
+        }
+        setCodeStatus(
+            "A verification code request for another email address could not be confirmed. Wait before requesting another code, and switch back to that address to view its details.",
+            true,
+        );
     };
 
     const remainingCooldownSeconds = (email) => {
         if (!email) return 0;
-        const until = cooldownByEmail.get(email) ?? 0;
-        return Math.max(0, Math.ceil((until - Date.now()) / 1000));
+        return Math.max(0, Math.ceil((invitationCooldownUntil - Date.now()) / 1000));
     };
 
     const updatePreviewMeta = () => {
@@ -4305,41 +4413,55 @@ function renderInvitationForm(gen, preview, notice = "") {
         }
     };
 
-    const syncInvitationControls = () => {
-        if (formDisposed) return;
-        const hasRawEmail = trimOuterAsciiSpaces(fields.emailInput.value).length > 0;
-        const currentEmail = fields.currentNormalizedEmail();
-        const remaining = emailVerificationEnabled ? remainingCooldownSeconds(currentEmail) : 0;
-        gate.sendBusy = sendBusy;
-        verificationBox.hidden = !emailVerificationEnabled || !hasRawEmail;
-        emailCodeLabel.hidden = !emailVerificationEnabled || !currentEmail;
-        fields.emailCodeInput.disabled = !emailVerificationEnabled || !currentEmail;
-        sendCodeButton.disabled = gate.busy || sendBusy || !emailVerificationEnabled || !currentEmail || remaining > 0;
-        const resentEligible = codeSendTarget === currentEmail &&
-            ["submitted", "delivery-rejected", "delivery-unknown", "unknown"].includes(codeSendState);
-        sendCodeButton.textContent = sendBusy
-            ? "Sending…"
+    const renderSendTiming = (currentEmail, remaining) => {
+        const sending = Boolean(gate.sendController);
+        const resendEligible = currentEmail !== null &&
+            lastSendFeedback !== null &&
+            lastSendFeedback.target === currentEmail &&
+            (allowedEmailDeliveries.has(lastSendFeedback.kind) || lastSendFeedback.kind === "Unconfirmed");
+        const verb = resendEligible ? "Resend" : "Send";
+        sendCodeButton.textContent = sending
+            ? "Request pending…"
             : remaining > 0
-                ? `Resend in ${remaining}s`
-                : resentEligible ? "Resend verification code" : "Send verification code";
+                ? `${verb} in ${remaining}s`
+                : `${verb} verification code`;
         countdownEl.hidden = !emailVerificationEnabled || remaining <= 0;
-        countdownEl.textContent = remaining > 0 ? `Resend available in ${remaining}s.` : "";
-        if (remaining <= 0) stopCooldownTimer();
-        submitButton.disabled = gate.busy || sendBusy;
+        countdownEl.textContent = remaining > 0 ? `Wait ${remaining}s before requesting a code.` : "";
     };
 
-    const startCooldownTimer = () => {
-        syncInvitationControls();
-        if (formDisposed || !emailVerificationEnabled) return;
-        const currentEmail = fields.currentNormalizedEmail();
-        if (remainingCooldownSeconds(currentEmail) <= 0) return;
+    const syncInvitationControls = () => {
+        if (formDisposed) return;
         stopCooldownTimer();
+        const rawEmail = fields.emailInput.value;
+        const hasRawEmail = trimOuterAsciiSpaces(rawEmail).length > 0;
+        const currentEmail = fields.currentNormalizedEmail();
+        const remaining = emailVerificationEnabled ? remainingCooldownSeconds(currentEmail) : 0;
+        const sending = Boolean(gate.sendController);
+        const showStatusOnly = emailVerificationEnabled && currentEmail === null && (sending || lastSendFeedback !== null);
+        verificationBox.hidden = !emailVerificationEnabled || (!hasRawEmail && !showStatusOnly);
+        inlineActionRow.hidden = showStatusOnly;
+        emailCodeLabel.hidden = !emailVerificationEnabled || !currentEmail;
+        fields.emailCodeInput.disabled = !emailVerificationEnabled || !currentEmail;
+        sendCodeButton.disabled = Boolean(gate.busy || sending || !emailVerificationEnabled || !currentEmail || remaining > 0);
+        renderSendTiming(currentEmail, remaining);
+        renderCodeStatus(currentEmail);
+        submitButton.disabled = Boolean(gate.busy || sending);
+        if (view !== gate || gen !== authGeneration || remaining <= 0) return;
         cooldownTimer = setInterval(() => {
             if (formDisposed || view !== gate || gen !== authGeneration) {
                 stopCooldownTimer();
                 return;
             }
-            syncInvitationControls();
+            if (fields.emailInput.value !== rawEmail) {
+                syncInvitationControls();
+                return;
+            }
+            const nextRemaining = emailVerificationEnabled ? remainingCooldownSeconds(currentEmail) : 0;
+            if (nextRemaining <= 0) {
+                syncInvitationControls();
+                return;
+            }
+            renderSendTiming(currentEmail, nextRemaining);
         }, 1000);
     };
 
@@ -4355,33 +4477,24 @@ function renderInvitationForm(gen, preview, notice = "") {
     const fields = bindInvitationFormFeedback(form, {
         isEmailVerificationEnabled: () => emailVerificationEnabled,
         onEmailTargetChange: () => {
-            sendEpoch++;
-            sendController?.abort();
-            sendController = null;
-            sendBusy = false;
-            codeSendState = emailVerificationEnabled ? "idle" : "disabled";
-            codeSendTarget = null;
-            codeExpiresAt = null;
-            setCodeStatus("", false);
-            startCooldownTimer();
             syncInvitationControls();
         },
     });
 
-    gate.syncControls = syncInvitationControls;
+    gate.syncControls = () => {
+        if (formDisposed) return;
+        syncInvitationControls();
+        form.querySelectorAll("input").forEach((input) => {
+            input.readOnly = gate.acceptInFlight === true;
+        });
+    };
     gate.cleanup = () => {
         if (formDisposed) return;
         formDisposed = true;
-        sendEpoch++;
-        sendController?.abort();
-        sendController = null;
-        sendBusy = false;
-        gate.sendBusy = false;
+        cancelSend();
         stopCooldownTimer();
-        cooldownByEmail.clear();
-        codeSendState = "idle";
-        codeSendTarget = null;
-        codeExpiresAt = null;
+        invitationCooldownUntil = 0;
+        lastSendFeedback = null;
         setCodeStatus("", false);
         clearFormValues();
     };
@@ -4389,8 +4502,7 @@ function renderInvitationForm(gen, preview, notice = "") {
         if (formDisposed || view !== gate) return;
         if (gate.acceptInFlight) {
             invitationResultUnconfirmed = true;
-            gate.cleanup?.();
-            form.remove();
+            removeGate();
             return;
         }
         gate.cleanup?.();
@@ -4418,8 +4530,7 @@ function renderInvitationForm(gen, preview, notice = "") {
     syncInvitationControls();
 
     sendCodeButton.addEventListener("click", () => {
-        if (formDisposed || view !== gate || gen !== authGeneration || !invitationToken ||
-            invitationToken !== activeToken || gate.busy || sendBusy || gate.acceptSubmitted) return;
+        if (!ownsForm() || gate.busy || gate.sendController) return;
         if (!emailVerificationEnabled) {
             syncInvitationControls();
             setGateMessage(
@@ -4448,25 +4559,23 @@ function renderInvitationForm(gen, preview, notice = "") {
         try {
             commandNonce = createCommandNonce();
         } catch (err) {
-            setCodeStatus(err instanceof DisplayError ? err.message : "Could not prepare verification code request.", true);
+            lastSendFeedback = {
+                target: targetEmail,
+                kind: "notSent",
+                text: err instanceof DisplayError ? err.message : "Could not prepare verification code request.",
+            };
             syncInvitationControls();
             return;
         }
 
-        const mySendEpoch = ++sendEpoch;
-        sendController?.abort();
-        const controller = sendController = new AbortController();
-        sendBusy = true;
-        codeSendState = "sending";
-        codeSendTarget = targetEmail;
-        codeExpiresAt = null;
-        setCodeStatus("Sending verification code…", false);
+        const sendCodeEditRevision = fields.codeEditRevision;
+        const controller = gate.sendController = new AbortController();
+        lastSendFeedback = null;
         setGateMessage(gate, "");
         syncInvitationControls();
 
         void (async () => {
-            const isCurrentSend = () => !formDisposed && view === gate && gen === authGeneration &&
-                invitationToken === activeToken && mySendEpoch === sendEpoch && !controller.signal.aborted;
+            const isCurrentSend = () => ownsForm() && gate.sendController === controller && !controller.signal.aborted;
             try {
                 const result = await post(
                     "invitations/email-code",
@@ -4479,38 +4588,32 @@ function renderInvitationForm(gen, preview, notice = "") {
                     },
                 );
                 if (!isCurrentSend()) return;
-                if (fields.currentNormalizedEmail() !== targetEmail) return;
                 if (result.status === "Rejected") {
-                    codeSendState = "rejected";
-                    codeExpiresAt = null;
-                    setCodeStatus(
-                        "Could not send a verification code for this invitation and email address. Wait before trying again, check that the address is valid, or confirm the invitation is still active.",
-                        true,
-                    );
+                    lastSendFeedback = {
+                        target: targetEmail,
+                        kind: "Rejected",
+                        text: "Could not send a verification code for this invitation and email address. Wait before trying again, check that the address is valid, or confirm the invitation is still active.",
+                    };
                     return;
                 }
-                codeExpiresAt = result.expiresAt;
-                if (result.cooldownSeconds > 0) {
-                    cooldownByEmail.set(targetEmail, Date.now() + result.cooldownSeconds * 1000);
+                if (result.cooldownRemainingMillis > 0) {
+                    invitationCooldownUntil = Date.now() + result.cooldownRemainingMillis;
                 }
+                let text;
                 if (result.status === "Submitted") {
-                    codeSendState = "submitted";
-                    setCodeStatus(
-                        `Verification code submitted to the mail server (delivery is not guaranteed). Enter the 8-digit code when it arrives. Expires at ${result.expiresAt}.`,
-                        false,
-                    );
+                    text = `Verification code submitted to the mail server (delivery is not guaranteed). Enter the 8-digit code when it arrives. Expires at ${result.expiresAt}.`;
                 } else if (result.status === "DeliveryRejected") {
-                    codeSendState = "delivery-rejected";
-                    setCodeStatus(
-                        `A verification code was issued, but the mail server rejected delivery. If a code still arrives, you can enter it below (expires at ${result.expiresAt}); otherwise wait for the cooldown to resend.`,
-                        true,
-                    );
+                    text = `A verification code was issued, but the email could not be sent. If this code arrives, you can enter it below (expires at ${result.expiresAt}). Wait for the cooldown to end before requesting a new code.`;
                 } else {
-                    codeSendState = "delivery-unknown";
-                    setCodeStatus(
-                        `A verification code was issued, but mail delivery could not be confirmed. Check your inbox and enter the code if it arrives (expires at ${result.expiresAt}), or wait for the cooldown to resend.`,
-                        true,
-                    );
+                    text = `A verification code was issued, but mail delivery could not be confirmed. Check your inbox and enter the code if it arrives (expires at ${result.expiresAt}), or wait for the cooldown to resend.`;
+                }
+                lastSendFeedback = {
+                    target: targetEmail,
+                    kind: result.status,
+                    text,
+                };
+                if (fields.currentNormalizedEmail() === targetEmail && fields.codeEditRevision === sendCodeEditRevision) {
+                    fields.clearEmailCode();
                 }
             } catch (error) {
                 if (!isCurrentSend()) return;
@@ -4521,18 +4624,17 @@ function renderInvitationForm(gen, preview, notice = "") {
                     return;
                 }
                 if (error?.notSent === true) {
-                    codeSendState = "idle";
-                    codeSendTarget = null;
-                    codeExpiresAt = null;
-                    setCodeStatus(error.message, true);
+                    lastSendFeedback = {
+                        target: targetEmail,
+                        kind: "notSent",
+                        text: error.message,
+                    };
                     return;
                 }
                 if (isConfirmedNotAppliedError(error)) {
                     if (error.errorCode === "EMAIL_VERIFICATION_DISABLED") {
                         emailVerificationEnabled = false;
-                        codeSendState = "disabled";
-                        codeSendTarget = null;
-                        codeExpiresAt = null;
+                        lastSendFeedback = null;
                         fields.clearEmailCode();
                         updatePreviewMeta();
                         fields.updateEmail();
@@ -4544,26 +4646,25 @@ function renderInvitationForm(gen, preview, notice = "") {
                         );
                         return;
                     }
-                    codeSendState = "idle";
-                    codeExpiresAt = null;
-                    setCodeStatus(emailCodeNotAppliedMessage(error), true);
+                    lastSendFeedback = {
+                        target: targetEmail,
+                        kind: "NotApplied",
+                        text: emailCodeNotAppliedMessage(error),
+                    };
                     return;
                 }
                 // Disconnect, timeout, 5xx, invalid 200, or unknown effect. Never auto-retry; keep code input usable.
-                codeSendState = "unknown";
-                codeExpiresAt = null;
                 const diagnostic = error instanceof DisplayError ? error.message
                     : withDiagnostic("Could not confirm whether a verification code was sent.", error).message;
-                setCodeStatus(
-                    `${diagnostic}\nDo not resend immediately. If a code arrives, you can enter it below. Wait before manually requesting another code.`,
-                    true,
-                );
+                lastSendFeedback = {
+                    target: targetEmail,
+                    kind: "Unconfirmed",
+                    text: `${diagnostic}\nDo not resend immediately. If a code arrives, you can enter it below. Wait before manually requesting another code.`,
+                };
             } finally {
-                if (sendController === controller) sendController = null;
-                if (!formDisposed && view === gate && mySendEpoch === sendEpoch) {
-                    sendBusy = false;
-                    startCooldownTimer();
-                    syncInvitationControls();
+                if (gate.sendController === controller) {
+                    gate.sendController = null;
+                    if (!formDisposed && view === gate) syncInvitationControls();
                 }
             }
         })();
@@ -4571,8 +4672,7 @@ function renderInvitationForm(gen, preview, notice = "") {
 
     form.addEventListener("submit", (event) => {
         event.preventDefault();
-        if (formDisposed || view !== gate || gen !== authGeneration || !invitationToken ||
-            invitationToken !== activeToken || gate.busy || sendBusy || gate.acceptSubmitted) return;
+        if (!ownsForm() || gate.busy || gate.sendController) return;
 
         const username = fields.updateUsername();
         if (!username) {
@@ -4637,12 +4737,12 @@ function renderInvitationForm(gen, preview, notice = "") {
             setGateMessage(gate, err instanceof DisplayError ? err.message : "Could not prepare request.", true);
             return;
         }
-        gate.acceptSubmitted = true;
         gate.acceptInFlight = true;
 
         void submitWith(gate, async () => {
             let accepted;
             try {
+                gate.syncControls();
                 accepted = await post(
                     "invitations/accept",
                     payload,
@@ -4653,27 +4753,20 @@ function renderInvitationForm(gen, preview, notice = "") {
                     },
                 );
             } catch (error) {
-                const sameViewToken = view === gate && invitationToken === activeToken;
-                const isCurrent = sameViewToken && gen === authGeneration && !formDisposed;
+                if (!ownsForm()) return;
                 if (error?.httpStatus === 426 || error?.protocolMismatch) {
                     gate.cleanup?.();
                     form.remove();
-                    if (isCurrent) handleVersionOrReleaseConflict(error.message);
+                    handleVersionOrReleaseConflict(error.message);
                     return;
                 }
                 if (error?.notSent === true) {
-                    gate.acceptSubmitted = false;
-                    if (isCurrent) throw error;
-                    return;
+                    throw error;
                 }
                 if (isConfirmedNotAppliedError(error)) {
                     if (error.errorCode === "EMAIL_VERIFICATION_DISABLED") {
-                        gate.acceptSubmitted = false;
-                        if (!isCurrent) return;
                         emailVerificationEnabled = false;
-                        codeSendState = "disabled";
-                        codeSendTarget = null;
-                        codeExpiresAt = null;
+                        lastSendFeedback = null;
                         fields.clearEmailCode();
                         updatePreviewMeta();
                         fields.updateEmail();
@@ -4687,36 +4780,30 @@ function renderInvitationForm(gen, preview, notice = "") {
                         });
                     }
                     if (error.errorCode === "INVALID_INVITATION") {
-                        gate.cleanup?.();
-                        form.remove();
-                        if (invitationToken === activeToken) invitationToken = null;
+                        invitationToken = null;
                         invitationResultUnconfirmed = false;
-                        if (isCurrent) {
-                            renderGate(null, "This invitation is invalid, expired, or already used.", {
-                                isError: true,
-                                retry: leave,
-                                retryLabel: "Open Kodex",
-                            });
-                        }
+                        renderGate(null, "This invitation is invalid, expired, or already used.", {
+                            isError: true,
+                            retry: leave,
+                            retryLabel: "Open Kodex",
+                        });
                         return;
                     }
                     if (error.errorCode === "FORBIDDEN") {
-                        if (!isCurrent) return;
                         let currentStatus;
                         try {
                             currentStatus = await session(true);
                         } catch (probeError) {
-                            if (view !== gate || gen !== authGeneration || formDisposed) return;
+                            if (!ownsForm()) return;
                             if (probeError?.httpStatus === 426 || probeError?.protocolMismatch) {
                                 gate.cleanup?.();
                                 form.remove();
                                 handleVersionOrReleaseConflict(probeError.message);
                                 return;
                             }
-                            gate.acceptSubmitted = false;
                             throw error;
                         }
-                        if (view !== gate || gen !== authGeneration || formDisposed) return;
+                        if (!ownsForm()) return;
                         if (currentStatus.releaseMismatch || currentStatus.releaseState === "proof-failed") {
                             gate.cleanup?.();
                             form.remove();
@@ -4736,7 +4823,6 @@ function renderInvitationForm(gen, preview, notice = "") {
                             renderSignedInInvitationGate(currentStatus.identity, preview);
                             return;
                         }
-                        gate.acceptSubmitted = false;
                         throw new DisplayError(acceptNotAppliedMessage(error), {
                             httpStatus: error.httpStatus,
                             requestId: error.requestId,
@@ -4744,23 +4830,16 @@ function renderInvitationForm(gen, preview, notice = "") {
                             effect: error.effect,
                         });
                     }
-                    gate.acceptSubmitted = false;
-                    if (isCurrent) {
-                        throw new DisplayError(acceptNotAppliedMessage(error), {
-                            httpStatus: error.httpStatus,
-                            requestId: error.requestId,
-                            errorCode: error.errorCode,
-                            effect: error.effect,
-                        });
-                    }
-                    return;
+                    throw new DisplayError(acceptNotAppliedMessage(error), {
+                        httpStatus: error.httpStatus,
+                        requestId: error.requestId,
+                        errorCode: error.errorCode,
+                        effect: error.effect,
+                    });
                 }
                 // Case 3: disconnect, timeout, 5xx, bad 200, or unknown effect.
                 // Immediately unmount form and wipe sensitive fields; retain token only in memory for explicit AU01+AU14 check.
-                gate.cleanup?.();
-                form.remove();
-                if (sameViewToken) invitationResultUnconfirmed = true;
-                if (!isCurrent) return;
+                invitationResultUnconfirmed = true;
                 advanceAuthGeneration();
                 const diagnostic = error instanceof DisplayError ? error.message
                     : withDiagnostic("Could not confirm invitation registration.", error).message;
@@ -4772,20 +4851,14 @@ function renderInvitationForm(gen, preview, notice = "") {
             } finally {
                 gate.acceptInFlight = false;
             }
+            if (!ownsForm()) return;
             if (accepted.status === "Rejected") {
-                gate.acceptSubmitted = false;
-                if (formDisposed || view !== gate || gen !== authGeneration || invitationToken !== activeToken) return;
                 throw new DisplayError(
-                    "Could not create the account with these details. Check your username, email, verification code, display name, password, and invitation status, then try again.",
+                    "The account could not be created from the details submitted in your last registration attempt. Check your username, email, verification code, display name, password, and invitation status, then try again.",
                     { httpStatus: 200, effect: "not_applied" },
                 );
             }
             // Case 2: valid 200 Accepted with authenticated session. Immediately unmount form and wipe sensitive fields and token.
-            gate.cleanup?.();
-            form.remove();
-            if (invitationToken === activeToken) invitationToken = null;
-            invitationResultUnconfirmed = false;
-            if (view !== gate || gen !== authGeneration) return;
             enterAcceptedConfirmation(accepted.session);
         }, "Creating account…");
     });
@@ -4928,6 +5001,7 @@ async function conditionalPasskey(loginView) {
 
 function renderGate(status, message = "", {
     isError = false,
+    roleNotice = false,
     retry = () => probe(true),
     retryLabel = "Check session again",
     secondaryRetry = null,
@@ -4944,7 +5018,7 @@ function renderGate(status, message = "", {
     const find = (id) => card.querySelector(`#${id}`);
     const gate = view = { card, message: find("auth-message"), busy: false };
     if (!status || status.authenticated) find("auth-title").textContent = "Kodex";
-    setGateMessage(gate, message, isError);
+    setGateMessage(gate, message, isError, roleNotice);
     find("device-note").hidden = !deviceCode || !status || status.authenticated;
     const retryButton = find("auth-retry");
     retryButton.hidden = !retry;
@@ -5056,6 +5130,10 @@ async function probe(useExistingSession, notice, isError = false, retryDelay = 1
         const status = await session(true);
         if (gen !== authGeneration) return;
         checkQuestionIdentity(status.authenticated ? status.identity : null);
+        // Re-read the waiter after every probe. A revocation during the await may have detached its exit.
+        if (signInWaiter?.workspaceExit && (!status.authenticated || !sameSubject(signInWaiter.workspaceExit, status.identity))) {
+            signInWaiter.workspaceExit = null;
+        }
         if (status.releaseMismatch || status.releaseState === "proof-failed") {
             handleVersionOrReleaseConflict(status.releaseDiagnostic, status.releaseMismatch || status.protocolMismatch);
             return;
@@ -5070,11 +5148,13 @@ async function probe(useExistingSession, notice, isError = false, retryDelay = 1
             issueHandoffAndAdmit(gen, status);
         } else if (status.authenticated) {
             cancelSpeculativeFonts();
+            const roleNotice = workspaceRoleNotice(status.identity);
             const authenticatedNotice = dropNoticeIfAuthenticated
                 ? "A browser session is available."
                 : (notice || "A browser session is available.");
-            renderGate(status, authenticatedNotice, {
-                isError: dropNoticeIfAuthenticated ? false : isError,
+            renderGate(status, roleNotice ?? authenticatedNotice, {
+                isError: roleNotice || dropNoticeIfAuthenticated ? false : isError,
+                roleNotice: roleNotice !== null,
                 retry: () => probe(true),
                 retryLabel: "Continue to Kodex",
                 continuePending: true,
@@ -5146,6 +5226,8 @@ async function logout() {
 }
 
 function invalidateWorkspaceIdentity(diagnostic) {
+    if (signInWaiter) signInWaiter.workspaceExit = null;
+    withdrawRoleNotice();
     pendingQuestion = null;
     if (signingOut || expiryCover) return;
     if (view?.onSessionChanged) {
@@ -5183,11 +5265,12 @@ function recheckActiveWorkspaceAfterBfCache(retryDelay = 1_000) {
             const conflict = status.releaseMismatch || status.releaseState === "proof-failed" || status.protocolMismatch;
             if (!status.authenticated || identityChanged) {
                 const notify = hooks.onBfCacheSession;
+                const roleChanged = identityChanged && !conflict && sameSubject(status.identity, activeIdentity);
                 try {
                     revokeActiveWorkspace();
                 } finally {
                     notify?.(identityChanged ? "Account, role or backend changed." : status.diagnostic || "Session expired.",
-                        identityChanged ? "identity-changed" : "unauthenticated");
+                        roleChanged ? "role-changed" : identityChanged ? "identity-changed" : "unauthenticated");
                 }
                 return;
             }
@@ -5261,6 +5344,7 @@ function recheckActiveWorkspaceAfterBfCache(retryDelay = 1_000) {
 
 function handlePageHide() {
     pageHidden = true;
+    withdrawRoleNotice();
     cancelUpdateCheck();
     pageActivationGeneration++;
     // Keep automatic reload suppressed for this target, but never reuse a pre-hide save check.
@@ -5484,14 +5568,14 @@ globalThis.kodexBrowserAuth = {
             return error instanceof DisplayError ? error.message : errorDiagnostic(error);
         }
     },
-    waitForSignIn: (reason, isError, clearNoticeIfAuthenticated = false, announceIfUnauthenticated = false) => {
+    waitForSignIn: (reason, isError, clearNoticeIfAuthenticated = false, announceIfUnauthenticated = false, workspaceExit = null) => {
         if (!signInWaiter) {
             cancelUpdateCheck();
             invalidateNavigationLock();
             hideUpdateBanner();
             let resolve;
             const promise = new Promise((continueApp) => { resolve = continueApp; });
-            signInWaiter = { resolve, promise };
+            signInWaiter = { resolve, promise, workspaceExit: parseWorkspaceExit(workspaceExit) };
             workspaceActive = false;
             workspaceHooks = null;
             workspaceUpgradeRequired = false;

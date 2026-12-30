@@ -328,7 +328,7 @@ internal class ApplicationViewModelImpl(
             isCurrentPage(source) && when (origin) {
                 is ChildNavigationOrigin.HistoryIndex -> {
                     val history = source.agent.historyIndex
-                    val window = history.window.value
+                    val window = history.display.value.window
                     val partIndex = origin.partIndex
                     window.revision == origin.revision && history.contains(origin.generation, origin.index) &&
                         if (partIndex == null) window.entriesAt(origin.index).any { it.createdChildAgentId == childAgentId }

@@ -4,6 +4,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.selection.DisableSelection
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -18,11 +19,23 @@ import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
+import io.github.stream29.kodex.frontend.component.historyindex.viewmodel.contract.HistoryIndexEntryKind
 import io.github.stream29.kodex.frontend.component.historyindex.viewmodel.contract.HistoryIndexLoadFailure
 import io.github.stream29.kodex.frontend.component.historyindex.viewmodel.contract.HistoryIndexViewModel
 import io.github.stream29.kodex.frontend.component.historyindex.viewmodel.contract.HistoryIndexWindow
 import io.github.stream29.kodex.frontend.component.historyindex.view.historyindex.*
 import kotlinx.coroutines.launch
+
+internal class HistoryIndexDrawerContext(
+    val railFocus: FocusRequester,
+    val onGoToAccepted: (target: HistoryIndexTarget, fromMenu: Boolean) -> Unit,
+)
+
+/**
+ * Drawer-only History Index context carrying the persistent right-rail button [FocusRequester]
+ * and Go to acceptance callback. Defaults to `null` when no History Index drawer is mounted.
+ */
+internal val LocalHistoryIndexDrawerContext = compositionLocalOf<HistoryIndexDrawerContext?> { null }
 
 @Composable
 internal fun rememberComposeHistoryIndexRenderer(
@@ -31,8 +44,11 @@ internal fun rememberComposeHistoryIndexRenderer(
 ): HistoryIndexRenderer {
     val hover = rememberUpdatedState(onHoverChanged)
     val menu = rememberUpdatedState(onOpenMenu)
+    val drawerContext = rememberUpdatedState(LocalHistoryIndexDrawerContext.current)
     val scope = rememberCoroutineScope()
-    return remember(scope) { ComposeHistoryIndexRenderer(hover, menu, RowMenuFocusRestoration(scope)) }
+    return remember(scope) {
+        ComposeHistoryIndexRenderer(hover, menu, drawerContext, RowMenuFocusRestoration(scope))
+    }
 }
 
 private class ComposeIndexRowOrigin(
@@ -41,10 +57,20 @@ private class ComposeIndexRowOrigin(
     fallback: FocusRequester?,
     private val hover: State<(HistoryIndexInteraction, Boolean) -> Unit>,
     private val menu: State<(HistoryIndexMenuOpening) -> Unit>,
+    private val drawerContext: State<HistoryIndexDrawerContext?>,
 ) : ComposeSidebarRowOrigin(side == HistoryIndexSide.Left, fallback), HistoryIndexRowInteraction {
     override fun emitHover(hovered: Boolean) { hover.value(this, hovered) }
     override fun emitMenu() {
-        if (isPlaced && target.isCurrent()) menu.value(HistoryIndexMenuOpening(ComposeIndexMenuOrigin(this, openingPoint)))
+        if (isPlaced) menu.value(HistoryIndexMenuOpening(ComposeIndexMenuOrigin(this, openingPoint)))
+    }
+    override fun onGoToAccepted() {
+        notifyGoToAccepted(fromMenu = false)
+    }
+    fun onMenuGoToAccepted() {
+        notifyGoToAccepted(fromMenu = true)
+    }
+    private fun notifyGoToAccepted(fromMenu: Boolean) {
+        if (isPlaced) drawerContext.value?.onGoToAccepted?.invoke(target, fromMenu)
     }
 }
 
@@ -57,6 +83,9 @@ private class ComposeIndexMenuOrigin(
     override val bounds: Rect? get() = row.bounds
     override val isPlaced: Boolean get() = row.isPlaced
     override val fallback: FocusRequester? get() = row.fallback
+    override fun onGoToAccepted() {
+        row.onMenuGoToAccepted()
+    }
 }
 
 private val LocalIndexRowFocused = staticCompositionLocalOf<(() -> Unit)?> { null }
@@ -64,6 +93,7 @@ private val LocalIndexRowFocused = staticCompositionLocalOf<(() -> Unit)?> { nul
 private class ComposeHistoryIndexRenderer(
     private val hover: State<(HistoryIndexInteraction, Boolean) -> Unit>,
     private val menu: State<(HistoryIndexMenuOpening) -> Unit>,
+    private val drawerContext: State<HistoryIndexDrawerContext?>,
     private val restoration: RowMenuFocusRestoration,
 ) : HistoryIndexRenderer {
     override val canShowHover: Boolean get() = true
@@ -75,87 +105,63 @@ private class ComposeHistoryIndexRenderer(
         val list = rememberLazyListState()
         val scope = rememberCoroutineScope()
         var follows by remember(viewModel) { mutableStateOf(true) }
-        val prependTracker = remember(viewModel) { IndexPrependTracker() }
         val followState = remember(viewModel) { IndexFollowState() }
         val olderFailureMessage = loadFailure?.takeIf { it.isOlderPage }?.message
-        val followKey = IndexFollowKey(
-            generation = window.generation,
-            revision = window.revision,
-            lastIndex = window.indexes.lastOrNull(),
-            indexCount = window.indexes.size,
-            parentRowCount = parentRowCount,
-            isOlderPageFailure = loadFailure?.isOlderPage,
-            failureMessage = loadFailure?.message,
-        )
+        val tailIsFailure = loadFailure != null && !loadFailure.isOlderPage && parentRowCount < 2
+        val followKey = if (follows || tailIsFailure) {
+            IndexFollowKey(
+                generation = window.generation,
+                revision = window.revision,
+                lastIndex = window.indexes.lastOrNull(),
+                indexCount = window.indexes.size,
+                parentRowCount = parentRowCount,
+                isOlderPageFailure = loadFailure?.isOlderPage,
+                failureMessage = loadFailure?.message,
+            )
+        } else {
+            null
+        }
         SideEffect {
-            val previousFirstIndex = prependTracker.firstIndex
-            val previousOlderFailure = prependTracker.olderFailureMessage
-            if (!follows &&
-                prependTracker.generation == window.generation &&
-                prependTracker.revision == window.revision &&
-                previousFirstIndex != null
-            ) {
-                val previousFirstPos = window.indexes.binarySearch(previousFirstIndex)
-                if (previousFirstPos >= 0) {
-                    val visible = list.layoutInfo.visibleItemsInfo
-                    val firstVisible = visible.firstOrNull()
-                    val currentFirstIndex = list.firstVisibleItemIndex
-                    val currentFirstOffset = list.firstVisibleItemScrollOffset
-                    if (firstVisible != null &&
-                        firstVisible.index == currentFirstIndex &&
-                        firstVisible.offset == -currentFirstOffset
-                    ) {
-                        val hasPrepend = previousFirstPos > 0
-                        val firstIsOlderFailure = firstVisible.key == OlderPageFailureKey
-                        val olderFailureRemovedOrMoved = previousOlderFailure != null && olderFailureMessage == null
-                        val olderFailureMessageChangedWithOffset =
-                            previousOlderFailure != null &&
-                                olderFailureMessage != null &&
-                                olderFailureMessage != previousOlderFailure &&
-                                currentFirstOffset > 0
-                        if (hasPrepend ||
-                            (firstIsOlderFailure && (olderFailureRemovedOrMoved || olderFailureMessageChangedWithOffset))
-                        ) {
-                            val prefix = (if (parentRowCount > 0) 1 else 0) + (if (olderFailureMessage != null) 1 else 0)
-                            val anchor = visible.firstNotNullOfOrNull { item ->
-                                val rowKey = item.key as? HistoryIndexRowKey ?: return@firstNotNullOfOrNull null
-                                if (rowKey.generation != window.generation || rowKey.revision != window.revision) {
-                                    return@firstNotNullOfOrNull null
-                                }
-                                val newPos = window.indexes.binarySearch(rowKey.index)
-                                if (newPos < 0) null else item to newPos
-                            }
-                            if (anchor != null) {
-                                val (anchorItem, newPos) = anchor
-                                val targetOffset = if (anchorItem.index == currentFirstIndex) currentFirstOffset else 0
-                                list.requestScrollToItem(prefix + newPos, targetOffset)
-                            } else if (firstIsOlderFailure) {
-                                when {
-                                    olderFailureRemovedOrMoved -> list.requestScrollToItem(prefix + previousFirstPos, 0)
-                                    olderFailureMessageChangedWithOffset ->
-                                        list.requestScrollToItem(if (parentRowCount > 0) 1 else 0, 0)
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            prependTracker.generation = window.generation
-            prependTracker.revision = window.revision
-            prependTracker.firstIndex = window.indexes.firstOrNull()
-            prependTracker.olderFailureMessage = olderFailureMessage
-        }
-        LaunchedEffect(viewModel, list) {
-            snapshotFlow { list.canScrollForward }.collect { if (!it) follows = true }
-        }
-        LaunchedEffect(viewModel, followKey, follows) {
             val contentChanged = followState.lastContentKey != followKey
             followState.lastContentKey = followKey
-            val tailIsFailure = loadFailure != null && !loadFailure.isOlderPage && parentRowCount < 2
-            val last = window.indexes.lastIndex + parentRowCount + if (loadFailure != null) 1 else 0
-            if (follows && last >= 0 && (contentChanged || !tailIsFailure)) {
-                list.requestScrollToItem(last)
+            if (follows) {
+                val last = window.indexes.lastIndex + parentRowCount + if (loadFailure != null) 1 else 0
+                if (followKey != null && contentChanged && last >= 0) {
+                    val scrollOffset = if (window.indexes.isNotEmpty() && parentRowCount < 2 && !tailIsFailure) {
+                        IndexGroupEndOffsetPx
+                    } else {
+                        0
+                    }
+                    list.requestScrollToItem(last, scrollOffset)
+                }
             }
+        }
+        HistoryIndexPrependEffect(
+            viewModel = viewModel,
+            window = window,
+            parentRowCount = parentRowCount,
+            olderFailureMessage = olderFailureMessage,
+            followsLatest = { follows },
+            readViewport = {
+                val visible = list.layoutInfo.visibleItemsInfo
+                val firstVisible = visible.firstOrNull()
+                if (firstVisible == null) {
+                    null
+                } else {
+                    HistoryIndexViewport(
+                        currentFirstIndex = list.firstVisibleItemIndex,
+                        currentFirstOffset = list.firstVisibleItemScrollOffset,
+                        layoutFirstIndex = firstVisible.index,
+                        layoutFirstOffset = firstVisible.offset,
+                        firstIsOlderFailure = firstVisible.key == OlderPageFailureKey,
+                        visibleRowKeys = visible.asSequence().map { it.key as? HistoryIndexRowKey },
+                    )
+                }
+            },
+            scrollToItem = { index, offset -> list.requestScrollToItem(index, offset) },
+        )
+        LaunchedEffect(viewModel, list) {
+            snapshotFlow { list.canScrollForward }.collect { if (!it) follows = true }
         }
         val gesture = remember(viewModel, list) {
             object : NestedScrollConnection {
@@ -199,8 +205,10 @@ private class ComposeHistoryIndexRenderer(
     }
 
     @Composable override fun rememberInteraction(target: HistoryIndexTarget, side: HistoryIndexSide): HistoryIndexRowInteraction {
-        val fallback = LocalRowMenuFallback.current
-        return remember(target, side, fallback) { ComposeIndexRowOrigin(target, side, fallback, hover, menu) }
+        val fallback = LocalHistoryIndexDrawerContext.current?.railFocus ?: LocalRowMenuFallback.current
+        return remember(target, side, fallback) {
+            ComposeIndexRowOrigin(target, side, fallback, hover, menu, drawerContext)
+        }
     }
 
     @Composable override fun Row(
@@ -208,6 +216,8 @@ private class ComposeHistoryIndexRenderer(
         onHoverChanged: (Boolean) -> Unit, onOpenMenu: () -> Unit, onEnterChild: (() -> Unit)?,
     ) {
         val origin = interaction as ComposeIndexRowOrigin
+        val target = origin.target
+        LaunchedEffect(target) { target.viewModel.onRowVisible(target.generation, target.index) }
         Row(
             Modifier.fillMaxWidth().onGloballyPositioned { origin.hoverBounds = it.boundsInWindow() },
             verticalAlignment = Alignment.CenterVertically,
@@ -223,7 +233,7 @@ private class ComposeHistoryIndexRenderer(
                     onFocused = LocalIndexRowFocused.current,
                     onHoverChanged = onHoverChanged,
                     onOpenMenu = onOpenMenu,
-                    onClick = { origin.target.checkOut() },
+                    onClick = { origin.goTo() },
                     onClickLabel = "Go to",
                 )
             }
@@ -239,12 +249,25 @@ private class ComposeHistoryIndexRenderer(
     @Composable override fun Hover(
         interaction: HistoryIndexInteraction, presentation: HistoryIndexDetailPresentation, timestamp: String?,
         onHoverChanged: (Boolean) -> Unit,
+        popupMount: @Composable () -> Unit,
     ) {
         val scroll = key(interaction) { rememberScrollState() }
-        SidebarHoverPopup(interaction as ComposeIndexRowOrigin, presentation.title, onHoverChanged) {
-            HistoryIndexMetadata(interaction.target.index, timestamp)
-            Column(Modifier.weight(1f, fill = false).verticalScroll(scroll)) {
-                HistoryIndexDetailBody(presentation)
+        val combinedAbort = presentation.questionRows == null && presentation.kind == HistoryIndexEntryKind.TurnAborted
+        SidebarHoverPopup(
+            interaction as ComposeIndexRowOrigin,
+            presentation.title,
+            onHoverChanged,
+            selectionScroll = scroll.takeIf { combinedAbort },
+        ) {
+            popupMount()
+            if (combinedAbort) {
+                DisableSelection { HistoryIndexMetadata(interaction.target.index, timestamp) }
+                if (presentation.content.isNotEmpty()) Text(presentation.content)
+            } else {
+                HistoryIndexMetadata(interaction.target.index, timestamp)
+                Column(Modifier.weight(1f, fill = false).verticalScroll(scroll)) {
+                    HistoryIndexDetailBody(presentation)
+                }
             }
         }
     }
@@ -261,7 +284,7 @@ private class ComposeHistoryIndexRenderer(
             restoration = restoration,
             rowFocus = origin.rowFocus,
             isOriginValid = {
-                origin.isPlaced && target.isCurrent() && target.viewModel.window.value.revision == target.revision
+                origin.isPlaced && target.isCurrent() && target.viewModel.display.value.window.revision == target.revision
             },
             actionLabel = goTo.label,
             onDismiss = onDismiss,
@@ -305,6 +328,9 @@ private fun HistoryIndexDetailBody(detail: HistoryIndexDetailPresentation) {
 
 private const val OlderPageFailureKey = "history-index-failure-older"
 private const val LatestFailureKey = "history-index-failure-latest"
+// Each Web index group renders inside one BrowserUiColumn (< 2^24 px, without Lookahead).
+// Foundation 1.11.1 clamps this finite positive offset to the trailing edge without Int.MAX_VALUE overflow.
+private const val IndexGroupEndOffsetPx = 1 shl 24
 
 private data class IndexFollowKey(
     val generation: Long,
@@ -318,13 +344,6 @@ private data class IndexFollowKey(
 
 private class IndexFollowState {
     var lastContentKey: IndexFollowKey? = null
-}
-
-private class IndexPrependTracker {
-    var generation: Long = Long.MIN_VALUE
-    var revision: Long = Long.MIN_VALUE
-    var firstIndex: Long? = null
-    var olderFailureMessage: String? = null
 }
 
 private class ComposeHistoryIndexListScope(

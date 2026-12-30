@@ -6,12 +6,14 @@ import io.github.stream29.kodex.frontend.component.historyindex.view.historyinde
 import io.github.stream29.kodex.frontend.component.historyindex.view.historyindex.HistoryIndexMenuAction
 import io.github.stream29.kodex.frontend.component.historyindex.view.historyindex.HistoryIndexMenuOpening
 import io.github.stream29.kodex.frontend.component.historyindex.view.historyindex.HistoryIndexParentAnchor
+import io.github.stream29.kodex.frontend.component.historyindex.view.historyindex.HistoryIndexPrependEffect
 import io.github.stream29.kodex.frontend.component.historyindex.view.historyindex.HistoryIndexRenderer
 import io.github.stream29.kodex.frontend.component.historyindex.view.historyindex.HistoryIndexRowInteraction
 import io.github.stream29.kodex.frontend.component.historyindex.view.historyindex.HistoryIndexRowKey
 import io.github.stream29.kodex.frontend.component.historyindex.view.historyindex.HistoryIndexRowPresentation
 import io.github.stream29.kodex.frontend.component.historyindex.view.historyindex.HistoryIndexSide
 import io.github.stream29.kodex.frontend.component.historyindex.view.historyindex.HistoryIndexTarget
+import io.github.stream29.kodex.frontend.component.historyindex.view.historyindex.HistoryIndexViewport
 import io.github.stream29.kodex.frontend.component.historyindex.view.historyindex.checkOut
 
 import androidx.compose.runtime.*
@@ -50,7 +52,6 @@ private class MosaicHistoryIndexRowInteraction(
 
 internal class MosaicHistoryIndexRenderer(
     private val columns: Int, private val rows: Int,
-    private val listState: LazyListState? = null,
     private val onHoverChanged: (HistoryIndexInteractionRequest, Boolean) -> Unit = { _, _ -> },
     private val onOpenMenu: (HistoryIndexMenuRequest) -> Unit = {},
     private val popupScope: BoxScope? = null,
@@ -61,68 +62,33 @@ internal class MosaicHistoryIndexRenderer(
         viewModel: HistoryIndexViewModel, window: HistoryIndexWindow, parentRowCount: Int,
         loadFailure: HistoryIndexLoadFailure?, content: (HistoryIndexListScope) -> Unit,
     ) {
-        val list = checkNotNull(listState)
+        val list = remember(viewModel) { LazyListState() }
         val followsLatest = remember(viewModel) { mutableStateOf(true) }
-        val prependTracker = remember(viewModel) { MosaicIndexPrependTracker() }
         val olderFailureMessage = loadFailure?.takeIf { it.isOlderPage }?.message
-        SideEffect {
-            val previousFirstIndex = prependTracker.firstIndex
-            val previousOlderFailure = prependTracker.olderFailureMessage
-            if (!followsLatest.value &&
-                prependTracker.generation == window.generation &&
-                prependTracker.revision == window.revision &&
-                previousFirstIndex != null
-            ) {
-                val previousFirstPos = window.indexes.binarySearch(previousFirstIndex)
-                if (previousFirstPos >= 0) {
-                    val visible = list.layoutInfo.visibleItemsInfo
-                    val firstVisible = visible.firstOrNull()
-                    val currentFirstIndex = list.firstVisibleItemIndex
-                    val currentFirstOffset = list.firstVisibleItemScrollOffset
-                    if (firstVisible != null &&
-                        firstVisible.index == currentFirstIndex &&
-                        firstVisible.offset == -currentFirstOffset
-                    ) {
-                        val hasPrepend = previousFirstPos > 0
-                        val firstIsOlderFailure = firstVisible.key == OlderPageFailureKey
-                        val olderFailureRemovedOrMoved = previousOlderFailure != null && olderFailureMessage == null
-                        val olderFailureMessageChangedWithOffset =
-                            previousOlderFailure != null &&
-                                olderFailureMessage != null &&
-                                olderFailureMessage != previousOlderFailure &&
-                                currentFirstOffset > 0
-                        if (hasPrepend ||
-                            (firstIsOlderFailure && (olderFailureRemovedOrMoved || olderFailureMessageChangedWithOffset))
-                        ) {
-                            val prefix = (if (parentRowCount > 0) 1 else 0) + (if (olderFailureMessage != null) 1 else 0)
-                            val anchor = visible.firstNotNullOfOrNull { item ->
-                                val rowKey = item.key as? HistoryIndexRowKey ?: return@firstNotNullOfOrNull null
-                                if (rowKey.generation != window.generation || rowKey.revision != window.revision) {
-                                    return@firstNotNullOfOrNull null
-                                }
-                                val newPos = window.indexes.binarySearch(rowKey.index)
-                                if (newPos < 0) null else item to newPos
-                            }
-                            if (anchor != null) {
-                                val (anchorItem, newPos) = anchor
-                                val targetOffset = if (anchorItem.index == currentFirstIndex) currentFirstOffset else 0
-                                list.scrollToItem(prefix + newPos, targetOffset)
-                            } else if (firstIsOlderFailure) {
-                                when {
-                                    olderFailureRemovedOrMoved -> list.scrollToItem(prefix + previousFirstPos, 0)
-                                    olderFailureMessageChangedWithOffset ->
-                                        list.scrollToItem(if (parentRowCount > 0) 1 else 0, 0)
-                                }
-                            }
-                        }
-                    }
+        HistoryIndexPrependEffect(
+            viewModel = viewModel,
+            window = window,
+            parentRowCount = parentRowCount,
+            olderFailureMessage = olderFailureMessage,
+            followsLatest = { followsLatest.value },
+            readViewport = {
+                val visible = list.layoutInfo.visibleItemsInfo
+                val firstVisible = visible.firstOrNull()
+                if (firstVisible == null) {
+                    null
+                } else {
+                    HistoryIndexViewport(
+                        currentFirstIndex = list.firstVisibleItemIndex,
+                        currentFirstOffset = list.firstVisibleItemScrollOffset,
+                        layoutFirstIndex = firstVisible.index,
+                        layoutFirstOffset = firstVisible.offset,
+                        firstIsOlderFailure = firstVisible.key == OlderPageFailureKey,
+                        visibleRowKeys = visible.asSequence().map { it.key as? HistoryIndexRowKey },
+                    )
                 }
-            }
-            prependTracker.generation = window.generation
-            prependTracker.revision = window.revision
-            prependTracker.firstIndex = window.indexes.firstOrNull()
-            prependTracker.olderFailureMessage = olderFailureMessage
-        }
+            },
+            scrollToItem = list::scrollToItem,
+        )
         val interaction = remember(viewModel, list) {
             MutableScrollInteractionSource { input ->
                 if (input.orientation == ScrollOrientation.Vertical &&
@@ -136,12 +102,35 @@ internal class MosaicHistoryIndexRenderer(
         LaunchedEffect(viewModel, list) {
             snapshotFlow { list.canScrollForward }.collect { forward -> if (!forward) followsLatest.value = true }
         }
-        LaunchedEffect(
+        if (columns > 0 && rows > 0) {
+            LaunchedEffect(viewModel, list, window.indexes.firstOrNull()) {
+                snapshotFlow {
+                    val layout = list.layoutInfo
+                    if (layout.viewportSize <= 0) return@snapshotFlow null
+                    val firstVisible = layout.visibleItemsInfo.firstOrNull() ?: return@snapshotFlow null
+                    if (firstVisible.index != list.firstVisibleItemIndex ||
+                        firstVisible.offset != -list.firstVisibleItemScrollOffset
+                    ) {
+                        return@snapshotFlow null
+                    }
+                    layout.visibleItemsInfo.firstNotNullOfOrNull { it.key as? HistoryIndexRowKey }
+                }.collect { key ->
+                    if (key != null && viewModel.isActive) {
+                        val liveWindow = viewModel.display.value.window
+                        if (key.generation == liveWindow.generation && key.revision == liveWindow.revision) {
+                            viewModel.onRowVisible(key.generation, key.index)
+                        }
+                    }
+                }
+            }
+        }
+        DisposableEffect(
             viewModel, window.generation, window.revision, window.indexes.lastOrNull(),
             window.indexes.size, parentRowCount, loadFailure?.isOlderPage, loadFailure?.message,
             followsLatest.value,
         ) {
             if (followsLatest.value) list.requestScrollToEnd()
+            onDispose {}
         }
         LazyColumn(
             Modifier.width(columns.coerceAtLeast(0)).height(rows.coerceAtLeast(0)), state = list, interactionSource = interaction,
@@ -166,14 +155,11 @@ internal class MosaicHistoryIndexRenderer(
 
     @Composable override fun rememberInteraction(target: HistoryIndexTarget, side: HistoryIndexSide): HistoryIndexRowInteraction {
         val anchor = rememberTuiPopupAnchor()
-        val request = remember(target, side, anchor) {
-            HistoryIndexInteractionRequest(
-                side, target.viewModel, target.generation, target.index, anchor, target.revision, target.partIndex,
-            )
-        }
         val hover = rememberUpdatedState(onHoverChanged)
         val menu = rememberUpdatedState(onOpenMenu)
-        return remember(request) { MosaicHistoryIndexRowInteraction(request, hover, menu) }
+        return remember(target, side, anchor) {
+            MosaicHistoryIndexRowInteraction(HistoryIndexInteractionRequest(side, target, anchor), hover, menu)
+        }
     }
     @Composable override fun Row(
         interaction: HistoryIndexRowInteraction, presentation: HistoryIndexRowPresentation,
@@ -197,6 +183,7 @@ internal class MosaicHistoryIndexRenderer(
     @Composable override fun Hover(
         interaction: HistoryIndexInteraction, presentation: HistoryIndexDetailPresentation, timestamp: String?,
         onHoverChanged: (Boolean) -> Unit,
+        popupMount: @Composable () -> Unit,
     ) {
         val request = (interaction as MosaicHistoryIndexOrigin).request
         val sidebarSide = if (request.side == HistoryIndexSide.Left) SessionSidebarSide.Left else SessionSidebarSide.Right
@@ -215,6 +202,7 @@ internal class MosaicHistoryIndexRenderer(
                 requestUserInputRows = presentation.questionRows,
                 titleColor = TuiTheme.colorScheme.onSurface,
                 onHoverChanged = onHoverChanged,
+                popupMount = popupMount,
             )
         }
     }
@@ -233,13 +221,6 @@ internal class MosaicHistoryIndexRenderer(
 
 private const val OlderPageFailureKey = "history-index-failure-older"
 private const val LatestFailureKey = "history-index-failure-latest"
-
-private class MosaicIndexPrependTracker {
-    var generation: Long = Long.MIN_VALUE
-    var revision: Long = Long.MIN_VALUE
-    var firstIndex: Long? = null
-    var olderFailureMessage: String? = null
-}
 
 private class MosaicHistoryIndexListScope(
     private val original: LazyListScope,

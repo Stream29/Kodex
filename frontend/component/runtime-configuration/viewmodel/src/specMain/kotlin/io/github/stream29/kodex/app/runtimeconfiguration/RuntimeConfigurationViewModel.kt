@@ -177,6 +177,10 @@ public data class RuntimeConfigurationModelOption(
     public val defaultEffort: ReasoningEffort? = null,
     public val label: String = model.value,
     public val source: ModelCatalogRowSource = ModelCatalogRowSource.Remote,
+    /** Unoverridden Gemini remote default hint; unaffected by user default rules or clears. */
+    public val serverDefaultHint: ReasoningEffort? = null,
+    /** Effective user-rule default effort for menu initial focus when no current selection exists. */
+    public val userDefaultEffort: ReasoningEffort.Known? = null,
 )
 
 /**

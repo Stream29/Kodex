@@ -2,6 +2,8 @@ package io.github.stream29.kodex.frontend.component.history.view
 
 import androidx.compose.runtime.Composable
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAskUserEvent
+import io.github.stream29.kodex.app.history.contract.item.HistoryAnswerKind
+import io.github.stream29.kodex.app.history.contract.item.historyAnswerKind
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputAnswer
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputQuestion
 import kotlin.time.Duration
@@ -48,14 +50,13 @@ public actual fun StableAskUserEvent.requestUserInputHistoryRows(
 private fun RequestUserInputAnswer.readOnlyRows(
     question: RequestUserInputQuestion,
 ): List<RequestUserInputHistoryRowModel> {
+    when (historyAnswerKind(question)) {
+        HistoryAnswerKind.Skipped -> return listOf(supportingPlainRow("Skipped"))
+        HistoryAnswerKind.Empty, HistoryAnswerKind.HiddenEmpty -> return emptyList()
+        HistoryAnswerKind.Hidden -> return freeFormRows("[hidden]")
+        HistoryAnswerKind.Visible -> Unit
+    }
     val note = userNote
-    if (skipped && answers.isEmpty() && note == null) {
-        return listOf(supportingPlainRow("Skipped"))
-    }
-    if (answers.isEmpty() && note == null) return emptyList()
-    if (question.isSecret) {
-        return freeFormRows("[hidden]")
-    }
 
     val options = question.options.orEmpty()
     if (note != null) {

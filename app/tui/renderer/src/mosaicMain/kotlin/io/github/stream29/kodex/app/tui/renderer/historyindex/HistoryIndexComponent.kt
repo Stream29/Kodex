@@ -13,7 +13,6 @@ import io.github.stream29.kodex.frontend.component.historyindex.view.historyinde
 
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Stable
-import androidx.compose.runtime.remember
 import com.jakewharton.mosaic.layout.background
 import com.jakewharton.mosaic.layout.fillMaxWidth
 import com.jakewharton.mosaic.modifier.Modifier
@@ -24,7 +23,6 @@ import com.jakewharton.mosaic.ui.TextStyle
 import com.jakewharton.mosaic.ui.unit.IntOffset
 import io.github.stream29.kodex.frontend.component.historyindex.viewmodel.contract.HistoryIndexViewModel
 import io.github.stream29.kodex.app.tui.components.EllipsizedText
-import io.github.stream29.kodex.app.tui.components.LazyListState
 import io.github.stream29.kodex.app.tui.components.TuiContextMenu
 import io.github.stream29.kodex.app.tui.components.TuiPopupAnchor
 import io.github.stream29.kodex.app.tui.components.TuiPopupMenuItem
@@ -33,17 +31,33 @@ import io.github.stream29.kodex.app.tui.components.TuiTheme
 import io.github.stream29.kodex.app.tui.components.rememberTuiPopupMenuState
 import io.github.stream29.kodex.app.tui.components.tuiInteractionTextStyle
 
+/**
+ * @property partIndex `null` targets the whole commit group; non-null targets a real part index (including 0).
+ */
 @Stable
-public actual class HistoryIndexInteractionRequest actual constructor(
+public actual class HistoryIndexInteractionRequest internal constructor(
     public actual val side: HistoryIndexSide,
-    public actual val viewModel: HistoryIndexViewModel,
-    public actual val generation: Long,
-    public actual val index: Long,
+    internal val sharedTarget: HistoryIndexTarget,
     public actual val anchor: TuiPopupAnchor,
-    public actual val revision: Long,
-    public actual val partIndex: Int?,
 ) {
-    internal val sharedTarget = HistoryIndexTarget(viewModel, generation, index, revision, partIndex)
+    /**
+     * @param partIndex `null` targets the whole commit group; non-null targets a real part index (including 0).
+     */
+    public actual constructor(
+        side: HistoryIndexSide,
+        viewModel: HistoryIndexViewModel,
+        generation: Long,
+        index: Long,
+        anchor: TuiPopupAnchor,
+        revision: Long,
+        partIndex: Int?,
+    ) : this(side, HistoryIndexTarget(viewModel, generation, index, revision, partIndex), anchor)
+
+    public actual val viewModel: HistoryIndexViewModel get() = sharedTarget.viewModel
+    public actual val generation: Long get() = sharedTarget.generation
+    public actual val index: Long get() = sharedTarget.index
+    public actual val revision: Long get() = sharedTarget.revision
+    public actual val partIndex: Int? get() = sharedTarget.partIndex
 
     public actual fun isCurrent(): Boolean = sharedTarget.isCurrent()
 }
@@ -56,12 +70,11 @@ internal fun HistoryIndexSidebarBody(
     side: HistoryIndexSide = HistoryIndexSide.Left,
     onHoverChanged: (HistoryIndexInteractionRequest, Boolean) -> Unit = { _, _ -> },
     onOpenMenu: (HistoryIndexMenuRequest) -> Unit = {},
-    listState: LazyListState = remember(viewModel) { LazyListState().apply { requestScrollToEnd() } },
     navigation: HistoryIndexNavigation? = null,
 ) {
     HistoryIndexContent(
         viewModel, side,
-        MosaicHistoryIndexRenderer(columns, rows, listState, onHoverChanged = onHoverChanged, onOpenMenu = onOpenMenu),
+        MosaicHistoryIndexRenderer(columns, rows, onHoverChanged = onHoverChanged, onOpenMenu = onOpenMenu),
         navigation,
     )
 }

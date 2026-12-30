@@ -312,10 +312,11 @@ public sealed interface HistoryScrollTarget {
  *
  * Equality is instance identity: repeated requests for the same destination publish distinct
  * instances. The renderer executes against [generation] and the exact child (if any), then
- * acknowledges this instance. Unmounting does not consume it. Superseding navigation, generation
- * invalidation of its generation, destination eviction and owner close withdraw it. A delayed
- * invalidation of an older generation cannot withdraw newer navigation.
- * No retry or journal is implied.
+ * acknowledges this instance. Consuming an instance due to target invalidation or user scroll
+ * takeover does not indicate visible navigation success. Unmounting does not consume it.
+ * Superseding navigation, generation invalidation of its generation, destination eviction and
+ * owner close withdraw it. A delayed invalidation of an older generation cannot withdraw newer
+ * navigation. No retry or journal is implied.
  */
 public class HistoryScrollEffect(
     public val generation: Long,
@@ -416,8 +417,10 @@ public interface AgentHistoryViewModel : AutoCloseable {
     public fun setFollowsLatest(window: HistoryItemWindow, followsLatest: Boolean)
 
     /**
-     * Consumes only the exact pending [effect] after renderer execution. A late/duplicate ack
-     * cannot clear a newer instance. Calls after withdrawal/close are harmless; no throws.
+     * Consumes only the exact pending [effect] instance via CAS after renderer execution, target
+     * invalidation, or user scroll takeover once dispatched. Clearing for invalidation or takeover
+     * does not indicate visible navigation success. A late/duplicate ack cannot clear a newer
+     * instance. Calls after withdrawal/close are harmless; no throws.
      */
     public fun acknowledgeScrollEffect(effect: HistoryScrollEffect)
 

@@ -3,17 +3,24 @@
 
 package io.github.stream29.kodex.app.ui.compose
 
+import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.gestures.scrollBy
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.focusGroup
@@ -22,8 +29,10 @@ import androidx.compose.foundation.lazy.LazyListItemInfo
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.geometry.Offset
@@ -275,7 +284,8 @@ private class ComposeHistoryListRenderer(
     @Composable override fun List(
         model: AgentHistoryViewModel, window: HistoryItemWindow, followsLatest: Boolean,
         effect: HistoryScrollEffect?, firstCommittedIndex: Int, latestKey: Any?,
-        content: (HistoryListScope) -> Unit,
+        failure: String?,
+        content: (scope: HistoryListScope, pinned: Boolean) -> Unit,
     ) {
         val list = state.list
         val scope = rememberCoroutineScope()
@@ -415,7 +425,7 @@ private class ComposeHistoryListRenderer(
                     committedItemFor(first, previousWindow, reading.firstCommittedIndex) == null
                 val preservedLiveTail = if (liveTailAnchor) {
                     val collector = PrefixKeyCollectorScope()
-                    content(collector)
+                    content(collector, false)
                     val newIdx = collector.keys.indexOf(first.key)
                     if (newIdx >= 0) {
                         if (kotlin.math.abs(newIdx - first.index) >= 90) {
@@ -558,6 +568,9 @@ private class ComposeHistoryListRenderer(
                     }
                 }
         }
+        val failureScroll = if (failure != null) {
+            key(model, window.generation, failure) { rememberScrollState() }
+        } else null
         CompositionLocalProvider(
             LocalHistoryEntryFocus provides entryFocus,
             LocalAssistantMarkdownCache provides state.markdownCache,
@@ -566,11 +579,15 @@ private class ComposeHistoryListRenderer(
             },
             state.streamingMarkdownScope(window.generation, streaming?.streamIdentity()),
         ) {
-            LazyColumn(
-                state = list,
-                reverseLayout = true,
-                verticalArrangement = Arrangement.Top,
-                modifier = Modifier.fillMaxSize().nestedScroll(gesture)
+            BoxWithConstraints(Modifier.fillMaxSize()) {
+                val pinnedFailure = if (maxHeight >= 64.dp && maxWidth >= 144.dp) failure else null
+                val pinnedScroll = if (pinnedFailure != null) failureScroll else null
+                Column(Modifier.fillMaxSize()) {
+                    LazyColumn(
+                        state = list,
+                        reverseLayout = true,
+                        verticalArrangement = Arrangement.Top,
+                        modifier = Modifier.fillMaxWidth().weight(1f).nestedScroll(gesture)
                 .pointerInput(focus) {
                     val capture: (Event) -> Unit = gesture::captureDown
                     try {
@@ -613,7 +630,15 @@ private class ComposeHistoryListRenderer(
                     }
                     true
                 }) {
-                content(ComposeHistoryListScope(this, focus, rowPositionedCallback))
+                        content(
+                            ComposeHistoryListScope(this, focus, rowPositionedCallback),
+                            pinnedFailure != null && pinnedScroll != null,
+                        )
+                    }
+                    if (pinnedFailure != null && pinnedScroll != null) {
+                        PinnedHistoryFailureBanner(pinnedFailure, pinnedScroll, model::retry)
+                    }
+                }
             }
         }
     }
@@ -762,6 +787,55 @@ private class ComposeHistoryListRenderer(
             (state.list.firstVisibleItemIndex != 0 || state.list.firstVisibleItemScrollOffset != 0)
         ) {
             state.list.requestScrollToItem(0)
+        }
+    }
+}
+
+@Composable
+private fun PinnedHistoryFailureBanner(
+    message: String,
+    scrollState: ScrollState,
+    onRetry: () -> Unit,
+) {
+    Surface(
+        modifier = Modifier.fillMaxWidth().height(32.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+    ) {
+        Row(
+            modifier = Modifier.fillMaxSize().padding(horizontal = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxHeight()
+                    .kodexFocusRing(MaterialTheme.shapes.extraSmall)
+                    .onPreviewKeyEvent { event ->
+                        if (event.type != KeyEventType.KeyDown || event.isShiftPressed ||
+                            event.isCtrlPressed || event.isAltPressed || event.isMetaPressed
+                        ) {
+                            return@onPreviewKeyEvent false
+                        }
+                        val direction = when (event.key) {
+                            Key.PageUp -> -1
+                            Key.PageDown -> 1
+                            else -> return@onPreviewKeyEvent false
+                        }
+                        val viewport = scrollState.viewportSize
+                        if (viewport <= 0) return@onPreviewKeyEvent false
+                        scrollState.dispatchRawDelta((direction * viewport).toFloat()) != 0f
+                    }
+                    .focusable(),
+            ) {
+                Text(
+                    text = message,
+                    modifier = Modifier.fillMaxSize().verticalScroll(scrollState),
+                    color = MaterialTheme.colorScheme.error,
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
+            CompactTextButton(onClick = onRetry) { Text("Retry") }
         }
     }
 }

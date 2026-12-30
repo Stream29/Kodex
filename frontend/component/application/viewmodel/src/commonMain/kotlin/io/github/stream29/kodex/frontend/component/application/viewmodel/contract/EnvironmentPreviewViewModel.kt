@@ -40,8 +40,7 @@ internal class EnvironmentPreviewViewModelImpl(
     private var textSnapshot: LoadedTextSnapshot? = null
     private var draftRevision = 0L
     private var generation = 0L
-    private var loadJob: Job? = null
-    private var bundleJob: Job? = null
+    private var contentJob: Job? = null
     private var localOpenJob: Job? = null
 
     private sealed interface Replacement {
@@ -235,7 +234,7 @@ internal class EnvironmentPreviewViewModelImpl(
                         val base = textSnapshot
                         if (base == null) mutableState.value = updated // The disk version is now read-only.
                         else publishSession(updated, EnvironmentEditSession(base.baseText, ++draftRevision, isDirty = false))
-                        bundleIfNeeded(updated, result.payload, generation)
+                        bundleIfNeeded()
                     }
                 }
             }
@@ -296,14 +295,14 @@ internal class EnvironmentPreviewViewModelImpl(
 
     private fun applyDocumentModeToLoadedFile(mode: DocumentPreviewMode) {
         val file = currentFile() ?: return
-        val payload = file.switchableDocumentPayload ?: return
+        if (file.switchableDocumentPayload == null) return
         if (file.documentMode == mode) return
         val changed = file.copy(
             documentMode = mode,
             expandedInApp = file.expandedInApp && mode == DocumentPreviewMode.Render,
         )
         mutableState.value = changed
-        bundleIfNeeded(changed, payload, generation)
+        bundleIfNeeded()
     }
 
     override fun toggleExpanded() {
@@ -484,8 +483,7 @@ internal class EnvironmentPreviewViewModelImpl(
 
     private fun readFile(location: EnvironmentFileLocation, htmlBundleRoot: String?) {
         val request = replaceContent()
-        mutableState.value = EnvironmentPreviewState.File(location, htmlBundleRoot)
-        loadJob = scope.launch(start = CoroutineStart.LAZY) {
+        startContent(EnvironmentPreviewState.File(location, htmlBundleRoot)) {
             val loaded = try {
                 EnvironmentFileLoadState.Loaded(port.readFile(location))
             } catch (cancelled: CancellationException) {
@@ -493,21 +491,20 @@ internal class EnvironmentPreviewViewModelImpl(
             } catch (failure: Exception) {
                 EnvironmentFileLoadState.Failed(describeFrontendFailure(failure))
             }
-            if (!isActive) return@launch
-            val current = currentFile(request) ?: return@launch
+            if (!isActive) return@startContent
+            val current = currentFile(request) ?: return@startContent
             val payload = (loaded as? EnvironmentFileLoadState.Loaded)?.payload
             if (payload == null) {
                 mutableState.value = current.copy(loadState = loaded)
-                return@launch
+                return@startContent
             }
             val file = if (payload.kind != EnvironmentFileKind.Html && current.htmlBundleRoot != htmlBundleRoot) {
                 current.copy(htmlBundleRoot = htmlBundleRoot)
             } else current
             val updated = installPayload(file, payload, payload.textAdmission())
             mutableState.value = updated
-            bundleIfNeeded(updated, payload, request)
+            bundleIfNeeded()
         }
-        loadJob?.start()
     }
 
     private fun installPayload(
@@ -526,7 +523,16 @@ internal class EnvironmentPreviewViewModelImpl(
         )
     }
 
-    private fun bundleIfNeeded(file: EnvironmentPreviewState.File, payload: EnvironmentFilePayload, request: Long) {
+    private fun startContent(loading: EnvironmentPreviewState.File, block: suspend CoroutineScope.() -> Unit) {
+        val job = scope.launch(start = CoroutineStart.LAZY, block = block)
+        contentJob = job
+        mutableState.value = loading
+        job.start()
+    }
+
+    private fun bundleIfNeeded() {
+        val file = currentFile() ?: return
+        val payload = file.loadedPayload ?: return
         if (payload.kind != EnvironmentFileKind.Html || file.documentMode != DocumentPreviewMode.Render ||
             file.htmlBundleState != EnvironmentHtmlBundleState.Idle
         ) return
@@ -535,10 +541,10 @@ internal class EnvironmentPreviewViewModelImpl(
             mutableState.value = file.copy(htmlBundleState = EnvironmentHtmlBundleState.Failed("HTML source is unavailable."))
             return
         }
+        val request = generation
         val location = file.location
         val htmlBundleRoot = file.htmlBundleRoot
-        mutableState.value = file.copy(htmlBundleState = EnvironmentHtmlBundleState.Loading)
-        bundleJob = scope.launch(start = CoroutineStart.LAZY) {
+        startContent(file.copy(htmlBundleState = EnvironmentHtmlBundleState.Loading)) {
             val bundled = try {
                 EnvironmentHtmlBundleState.Loaded(
                     HtmlPreviewBundler.bundle(location.environmentId, htmlBundleRoot, payload.canonicalPath, text, port),
@@ -550,17 +556,14 @@ internal class EnvironmentPreviewViewModelImpl(
             }
             if (isActive) currentFile(request)?.let { mutableState.value = it.copy(htmlBundleState = bundled) }
         }
-        bundleJob?.start()
     }
 
     private fun replaceContent(): Long {
         generation++
         textSnapshot = null
-        loadJob?.cancel()
-        bundleJob?.cancel()
+        contentJob?.cancel()
         localOpenJob?.cancel()
-        loadJob = null
-        bundleJob = null
+        contentJob = null
         localOpenJob = null
         return generation
     }

@@ -60,6 +60,7 @@ import io.github.stream29.kodex.frontend.component.application.viewmodel.contrac
 import io.github.stream29.kodex.backend.http.BusinessCallException
 import io.github.stream29.kodex.backend.http.BusinessCallFailure
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
+import io.github.stream29.kodex.rpc.browser.copyBrowserBytes
 import io.github.stream29.kodex.utils.imageinspection.detectImageInfo
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -70,6 +71,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import org.intellij.markdown.MarkdownElementTypes
@@ -205,14 +207,10 @@ internal fun MarkdownImageLoadState.onOffscreen(): MarkdownImageLoadState =
 internal fun MarkdownImageLoadState.canStartLoad(): Boolean =
     !(this is MarkdownImageLoadState.Failed && previous == null && retryPolicy == MarkdownImageRetryPolicy.None)
 
-internal data class MarkdownImageTiming(
-    val requestTimeoutMs: Long = 20_000L,
-    val pollIntervalMs: Long = 3_000L,
-    val transientBackoffMs: List<Long> = listOf(3_000L, 6_000L, 12_000L),
-    val initialNotFoundBackoffMs: List<Long> = listOf(3_000L, 6_000L),
-)
-
-internal val LocalMarkdownImageTiming = compositionLocalOf { MarkdownImageTiming() }
+private const val MarkdownImageRequestTimeoutMs = 20_000L
+private const val MarkdownImagePollIntervalMs = 3_000L
+private val MarkdownImageTransientBackoffMs = listOf(3_000L, 6_000L, 12_000L)
+private val MarkdownImageInitialNotFoundBackoffMs = listOf(3_000L, 6_000L)
 
 internal class MarkdownImageTimeoutException(
     message: String = "Image request timed out.",
@@ -285,25 +283,20 @@ internal fun decodeEnvironmentImagePayload(payload: EnvironmentFilePayload): Ima
 internal suspend fun runMarkdownImageObserver(
     isEnvironmentFile: Boolean,
     refreshVisibleImages: Boolean,
-    initialPrevious: MarkdownImageLoadState.Ready?,
+    initialState: MarkdownImageLoadState,
     forceFreshInitial: Boolean,
-    timing: MarkdownImageTiming,
     readEnvironment: suspend (FileReadCondition) -> EnvironmentFileRead,
     loadNonEnvironment: suspend () -> ImageBitmap,
-    decodeEnvironmentPayload: (EnvironmentFilePayload) -> ImageBitmap = ::decodeEnvironmentImagePayload,
     onState: (MarkdownImageLoadState) -> Unit,
-    onBitmapReady: (ImageBitmap) -> Unit = {},
-    sleep: suspend (Long) -> Unit = { delay(it) },
+    onBitmapReady: (ImageBitmap) -> Unit,
 ) {
-    var currentReady: MarkdownImageLoadState.Ready? = initialPrevious
+    var current = initialState
     var forceFresh = forceFreshInitial
-    var transientFailures = 0
-    var notFoundFailures = 0
+    var retryIndex = 0
     val observeEnvironment = isEnvironmentFile && refreshVisibleImages
 
     while (coroutineContext.isActive) {
-        val previous = currentReady
-        onState(MarkdownImageLoadState.Loading(previous))
+        val previous = current.retainedReady()
         val condition = when {
             !isEnvironmentFile -> FileReadCondition.Once
             !observeEnvironment -> FileReadCondition.Once
@@ -311,8 +304,16 @@ internal suspend fun runMarkdownImageObserver(
             else -> FileReadCondition.IfChanged(previous.version)
         }
         forceFresh = false
+        val steady = if (condition is FileReadCondition.IfChanged) {
+            current as? MarkdownImageLoadState.Ready
+        } else {
+            null
+        }
+        if (steady == null) {
+            onState(MarkdownImageLoadState.Loading(previous))
+        }
         val outcome: MarkdownImageLoadState = try {
-            withTimeoutOrNull(timing.requestTimeoutMs) {
+            withTimeoutOrNull(MarkdownImageRequestTimeoutMs) {
                 if (isEnvironmentFile) {
                     when (val read = readEnvironment(condition)) {
                         EnvironmentFileRead.Unchanged -> {
@@ -325,7 +326,7 @@ internal suspend fun runMarkdownImageObserver(
                             }
                         }
                         is EnvironmentFileRead.Content -> {
-                            val bitmap = decodeEnvironmentPayload(read.payload)
+                            val bitmap = decodeEnvironmentImagePayload(read.payload)
                             coroutineContext.ensureActive()
                             MarkdownImageLoadState.Ready(
                                 bitmap = bitmap,
@@ -346,46 +347,42 @@ internal suspend fun runMarkdownImageObserver(
             classifyMarkdownImageFailure(error, previous, isEnvironmentFile)
         }
 
+        current = outcome
+
         when (outcome) {
             is MarkdownImageLoadState.Ready -> {
-                currentReady = outcome
-                transientFailures = 0
-                notFoundFailures = 0
-                onBitmapReady(outcome.bitmap)
-                onState(outcome)
+                retryIndex = 0
+                if (outcome !== steady) {
+                    onBitmapReady(outcome.bitmap)
+                    onState(outcome)
+                }
                 if (!observeEnvironment || outcome.version == null) return
-                sleep(timing.pollIntervalMs)
+                delay(MarkdownImagePollIntervalMs)
             }
             is MarkdownImageLoadState.Failed -> {
-                currentReady = outcome.previous
-                when (outcome.retryPolicy) {
-                    MarkdownImageRetryPolicy.None -> {
-                        onState(outcome)
-                        return
-                    }
-                    MarkdownImageRetryPolicy.TransientBackoff -> {
-                        notFoundFailures = 0
-                        val delayMs = timing.transientBackoffMs.getOrNull(transientFailures)
-                        if (delayMs == null) {
-                            onState(outcome.copy(retryPolicy = MarkdownImageRetryPolicy.None))
-                            return
-                        }
-                        transientFailures++
-                        onState(outcome)
-                        sleep(delayMs)
-                    }
-                    MarkdownImageRetryPolicy.InitialNotFoundBackoff -> {
-                        transientFailures = 0
-                        val delayMs = timing.initialNotFoundBackoffMs.getOrNull(notFoundFailures)
-                        if (delayMs == null) {
-                            onState(outcome.copy(retryPolicy = MarkdownImageRetryPolicy.None))
-                            return
-                        }
-                        notFoundFailures++
-                        onState(outcome)
-                        sleep(delayMs)
-                    }
+                val backoffMs = when (outcome.retryPolicy) {
+                    MarkdownImageRetryPolicy.None -> null
+                    MarkdownImageRetryPolicy.TransientBackoff -> MarkdownImageTransientBackoffMs
+                    MarkdownImageRetryPolicy.InitialNotFoundBackoff -> MarkdownImageInitialNotFoundBackoffMs
                 }
+                if (backoffMs == null) {
+                    onState(outcome)
+                    return
+                }
+                val delayMs = backoffMs.getOrNull(retryIndex)
+                if (delayMs == null) {
+                    onState(
+                        if (outcome.retryPolicy == MarkdownImageRetryPolicy.InitialNotFoundBackoff) {
+                            outcome.copy(retryPolicy = MarkdownImageRetryPolicy.None)
+                        } else {
+                            outcome
+                        },
+                    )
+                    return
+                }
+                retryIndex++
+                onState(outcome)
+                delay(delayMs)
             }
             MarkdownImageLoadState.Idle, is MarkdownImageLoadState.Loading -> return
         }
@@ -394,9 +391,13 @@ internal suspend fun runMarkdownImageObserver(
 
 private data class EnvironmentImageKey(val readerOwner: Any, val location: EnvironmentFileLocation)
 private data class RecordedImageKey(val owner: Any, val generation: Long, val index: Long, val attachmentIndex: Int?)
-private data class EmbeddedImageKey(val dataUrl: String)
-private data class HttpsImageKey(val url: String)
 
+/**
+ * @param source `null` when the Markdown image node has no resolved source.
+ * @param imageEnvironment `null` when no file reader environment is provided in this scope.
+ * @param recorded `null` when no recorded image provider is available in this scope.
+ * @return `null` when [source] is `null`; otherwise a structural key for slot identity.
+ */
 internal fun markdownImageSourceKey(
     source: MarkdownImage.Source?,
     imageEnvironment: MarkdownImageEnvironment?,
@@ -406,8 +407,8 @@ internal fun markdownImageSourceKey(
         imageEnvironment?.readerOwner?.let { EnvironmentImageKey(it, source.location) } ?: source
     is MarkdownImage.Source.Recorded ->
         recorded?.let { RecordedImageKey(it.owner, it.generation, source.index, source.attachmentIndex) } ?: source
-    is MarkdownImage.Source.Embedded -> EmbeddedImageKey(source.dataUrl)
-    is MarkdownImage.Source.Https -> HttpsImageKey(source.url)
+    is MarkdownImage.Source.Embedded -> source
+    is MarkdownImage.Source.Https -> source
     null -> null
 }
 
@@ -426,15 +427,51 @@ internal fun markdownImageOccurrenceKey(
     return MarkdownImageOccurrenceKey(offset, sourceKey)
 }
 
+internal class MarkdownImageReferenceLabelGroup(
+    val labelStartOffset: Int,
+    val occurrenceKeys: List<MarkdownImageOccurrenceKey>,
+) {
+    // Written during annotation when the matching FULL_REFERENCE_LINK is handed to the default renderer,
+    // and read directly in the text composition that settles retired slots.
+    var skipped by mutableStateOf(false)
+}
+
+internal class MarkdownImageProjection(
+    val images: Map<ASTNode, MarkdownImage>,
+    val activeOccurrenceKeys: Set<MarkdownImageOccurrenceKey>,
+    val referenceLabelGroups: List<MarkdownImageReferenceLabelGroup>,
+) {
+    /**
+     * @return the conditional group whose direct `LINK_LABEL` starts at [labelStartOffset],
+     * or `null` when that label owns no keyed image candidates.
+     */
+    fun referenceLabelGroupAt(labelStartOffset: Int): MarkdownImageReferenceLabelGroup? =
+        referenceLabelGroups.binarySearchBy(labelStartOffset) { it.labelStartOffset }
+            .let { referenceLabelGroups.getOrNull(it) }
+}
+
+internal val EmptyMarkdownImageProjection = MarkdownImageProjection(
+    images = emptyMap(),
+    activeOccurrenceKeys = emptySet(),
+    referenceLabelGroups = emptyList(),
+)
+
 internal val LocalMarkdownImageStateStore = staticCompositionLocalOf<MarkdownImageStateStore?> { null }
 
 internal class MarkdownImageStateStore(private val scope: CoroutineScope) {
     private val slots = mutableMapOf<MarkdownImageOccurrenceKey, MarkdownImageSlot>()
 
+    /** `null` when the active projection has no conditional reference-label groups or after [disposeAll]. */
+    private var activeReferenceLabelGroups: List<MarkdownImageReferenceLabelGroup>? = null
+
     fun slotFor(key: MarkdownImageOccurrenceKey, initialAllowed: Boolean): MarkdownImageSlot =
         slots.getOrPut(key) { MarkdownImageSlot(scope, initialAllowed) }
 
-    fun retainActive(activeKeys: Set<MarkdownImageOccurrenceKey>) {
+    fun retainActive(
+        activeKeys: Set<MarkdownImageOccurrenceKey>,
+        referenceLabelGroups: List<MarkdownImageReferenceLabelGroup>,
+    ) {
+        activeReferenceLabelGroups = referenceLabelGroups.takeIf { it.isNotEmpty() }
         if (slots.isEmpty()) return
         val iterator = slots.entries.iterator()
         while (iterator.hasNext()) {
@@ -446,18 +483,29 @@ internal class MarkdownImageStateStore(private val scope: CoroutineScope) {
         }
     }
 
+    fun retireReferenceLabelGroup(
+        expectedGroups: List<MarkdownImageReferenceLabelGroup>,
+        group: MarkdownImageReferenceLabelGroup,
+    ) {
+        if (activeReferenceLabelGroups !== expectedGroups || slots.isEmpty()) return
+        for (key in group.occurrenceKeys) {
+            slots.remove(key)?.dispose()
+        }
+    }
+
     fun disposeAll() {
+        activeReferenceLabelGroups = null
         slots.values.forEach(MarkdownImageSlot::dispose)
         slots.clear()
     }
-
-    internal fun activeKeys(): Set<MarkdownImageOccurrenceKey> = slots.keys.toSet()
-    internal fun slotIfPresent(key: MarkdownImageOccurrenceKey): MarkdownImageSlot? = slots[key]
 }
 
+/**
+ * @property isVisible `null` only when this mount has not been positioned yet.
+ * @property onBeforeResize `null` when no viewport resize-compensation callback is attached.
+ */
 internal class MarkdownImageMountHandle {
-    var positioned: Boolean = false
-    var isVisible: Boolean = false
+    var isVisible by mutableStateOf<Boolean?>(null)
     var onBeforeResize: (() -> Unit)? = null
 }
 
@@ -469,24 +517,30 @@ internal class MarkdownImageSlot(
         private set
     var loadState by mutableStateOf<MarkdownImageLoadState>(MarkdownImageLoadState.Idle)
         private set
+
+    /** `null` until a decoded bitmap reports a positive width and height. */
     var aspectRatio by mutableStateOf<Float?>(null)
         private set
 
+    /** `null` when no mount is currently attached to this slot. */
     private var activeMount: MarkdownImageMountHandle? = null
+
+    /** `null` when no observer coroutine is currently tracked as the active attempt. */
     private var observerJob: Job? = null
-    private var observerRefresh: Boolean? = null
-    private var settledForRefresh: Boolean? = null
+    private var settled = false
     private var disposed = false
 
-    private var source: MarkdownImage.Source? = null
-    private var environment: MarkdownImageEnvironment? = null
-    private var recorded: MarkdownRecordedImages? = null
-    private var timing: MarkdownImageTiming = MarkdownImageTiming()
-    private var canLoadSource: Boolean = false
-    private var currentRefresh: Boolean = false
+    /**
+     * `null` when there is currently no source eligible to attempt loading (including when a required reader is missing).
+     * UI, keys, and navigation continue to use the original image source.
+     */
+    private var loadableSource: MarkdownImage.Source? = null
 
-    val isObserving: Boolean
-        get() = observerJob?.isActive == true
+    /** `null` when no file reader environment is currently available for this slot. */
+    private var environment: MarkdownImageEnvironment? = null
+
+    /** `null` when no recorded image provider is currently available for this slot. */
+    private var recorded: MarkdownRecordedImages? = null
 
     fun attach(mount: MarkdownImageMountHandle) {
         if (disposed) return
@@ -499,136 +553,124 @@ internal class MarkdownImageSlot(
         }
     }
 
+    /**
+     * @param loadableSource `null` when there is currently no source eligible to attempt loading.
+     * @param environment `null` when no file reader environment is available in this composition scope.
+     * @param recorded `null` when no recorded image provider is available in this composition scope.
+     * @param onBeforeResize `null` when no viewport resize callback is attached.
+     */
     fun updateInputs(
         mount: MarkdownImageMountHandle,
-        source: MarkdownImage.Source?,
+        loadableSource: MarkdownImage.Source?,
         environment: MarkdownImageEnvironment?,
         recorded: MarkdownRecordedImages?,
-        timing: MarkdownImageTiming,
-        canLoadSource: Boolean,
-        refresh: Boolean,
         onBeforeResize: (() -> Unit)?,
     ) {
         if (disposed || activeMount !== mount) return
-        this.source = source
+        this.loadableSource = loadableSource
         this.environment = environment
         this.recorded = recorded
-        this.timing = timing
-        this.canLoadSource = canLoadSource
-        this.currentRefresh = refresh
         mount.onBeforeResize = onBeforeResize
-        if (!canLoadSource || source == null) {
-            observerJob?.cancel()
-            observerJob = null
-            observerRefresh = null
+        if (loadableSource == null) {
+            cancelObserver(clearSettled = false)
         }
     }
 
-    fun onVisibilityUpdated(mount: MarkdownImageMountHandle, positioned: Boolean, visible: Boolean) {
+    fun onVisibilityUpdated(mount: MarkdownImageMountHandle) {
         if (disposed || activeMount !== mount) return
-        mount.positioned = positioned
-        mount.isVisible = visible
-        if (!positioned) return
-        if (visible) {
-            ensureObserving()
-        } else {
-            observerJob?.cancel()
-            observerJob = null
-            observerRefresh = null
-            settledForRefresh = null
-            val next = loadState.onOffscreen()
-            if (next != loadState) loadState = next
+        when (mount.isVisible) {
+            null -> return
+            true -> ensureObserving()
+            false -> {
+                cancelObserver(clearSettled = true)
+                val next = loadState.onOffscreen()
+                if (next != loadState) loadState = next
+            }
         }
     }
 
     fun allow() {
         if (disposed || allowed) return
         allowed = true
-        settledForRefresh = null
-        val mount = activeMount
-        if (mount != null && mount.positioned && mount.isVisible) {
+        settled = false
+        if (activeMount?.isVisible == true) {
             ensureObserving()
         }
     }
 
-    fun triggerRetry() {
-        if (disposed || source == null || !canLoadSource || !allowed) return
+    fun triggerRetry(mount: MarkdownImageMountHandle) {
+        if (disposed || activeMount !== mount || mount.isVisible != true) return
+        if (loadState !is MarkdownImageLoadState.Failed || loadableSource == null || !allowed) return
         loadState = MarkdownImageLoadState.Loading(loadState.retainedReady())
-        startObserver(refresh = currentRefresh, forceFresh = true)
+        startObserver(forceFresh = true)
     }
 
     fun dispose() {
         disposed = true
         activeMount = null
-        observerJob?.cancel()
-        observerJob = null
-        observerRefresh = null
-        settledForRefresh = null
+        cancelObserver(clearSettled = true)
         loadState = MarkdownImageLoadState.Idle
     }
 
-    private fun ensureObserving() {
-        val currentSource = source ?: return
-        if (!canLoadSource || !allowed) return
-        if (observerJob?.isActive == true) {
-            if (observerRefresh == currentRefresh) return
-            startObserver(refresh = currentRefresh, forceFresh = false)
-            return
+    private fun cancelObserver(clearSettled: Boolean) {
+        val previous = observerJob
+        observerJob = null
+        if (clearSettled) {
+            settled = false
         }
-        if (settledForRefresh == currentRefresh) return
-        if (!loadState.canStartLoad()) return
-        if (currentSource is MarkdownImage.Source.EnvironmentFile && environment == null) return
-        startObserver(refresh = currentRefresh, forceFresh = false)
+        previous?.cancel()
     }
 
-    private fun startObserver(refresh: Boolean, forceFresh: Boolean) {
-        val currentSource = source ?: return
+    private fun isCurrentObserver(job: Job): Boolean =
+        !disposed && observerJob === job && job.isActive
+
+    private fun ensureObserving() {
+        if (loadableSource == null || !allowed) return
+        if (observerJob?.isActive == true || settled) return
+        if (!loadState.canStartLoad()) return
+        startObserver(forceFresh = false)
+    }
+
+    private fun startObserver(forceFresh: Boolean) {
+        val currentSource = loadableSource ?: return
         val file = currentSource as? MarkdownImage.Source.EnvironmentFile
-        observerJob?.cancel()
-        observerRefresh = refresh
-        settledForRefresh = null
-        lateinit var launched: Job
-        launched = scope.launch(start = CoroutineStart.LAZY) {
-            var completedNormally = false
-            try {
-                runMarkdownImageObserver(
-                    isEnvironmentFile = file != null,
-                    refreshVisibleImages = refresh,
-                    initialPrevious = loadState.retainedReady(),
-                    forceFreshInitial = forceFresh,
-                    timing = timing,
-                    readEnvironment = { condition ->
-                        val env = checkNotNull(environment)
-                        env.read(checkNotNull(file).location, condition)
-                    },
-                    loadNonEnvironment = {
-                        loadMarkdownBitmap(currentSource, recorded)
-                    },
-                    onState = { next ->
-                        if (!disposed && observerJob === launched) {
-                            loadState = next
-                        }
-                    },
-                    onBitmapReady = { loaded ->
-                        if (!disposed && observerJob === launched) {
-                            val ratio = loaded.width.toFloat() / loaded.height
-                            if (aspectRatio != ratio) activeMount?.onBeforeResize?.invoke()
-                            aspectRatio = ratio
-                        }
-                    },
-                )
-                completedNormally = true
-            } finally {
-                if (observerJob === launched) {
-                    observerJob = null
-                    observerRefresh = null
-                    if (completedNormally && !disposed) {
-                        settledForRefresh = refresh
+        val refreshVisibleImages = file != null && environment?.refreshVisibleImages == true
+        cancelObserver(clearSettled = true)
+        val launched = scope.launch(start = CoroutineStart.LAZY) {
+            val self = coroutineContext.job
+            runMarkdownImageObserver(
+                isEnvironmentFile = file != null,
+                refreshVisibleImages = refreshVisibleImages,
+                initialState = loadState,
+                forceFreshInitial = forceFresh,
+                readEnvironment = { condition ->
+                    val env = checkNotNull(environment)
+                    env.read(checkNotNull(file).location, condition)
+                },
+                loadNonEnvironment = {
+                    loadMarkdownBitmap(currentSource, recorded)
+                },
+                onState = { next ->
+                    if (isCurrentObserver(self)) {
+                        loadState = next
                     }
-                }
-            }
+                },
+                onBitmapReady = { loaded ->
+                    if (isCurrentObserver(self)) {
+                        val ratio = loaded.width.toFloat() / loaded.height
+                        if (aspectRatio != ratio) activeMount?.onBeforeResize?.invoke()
+                        aspectRatio = ratio
+                    }
+                },
+            )
         }
         observerJob = launched
+        launched.invokeOnCompletion { cause ->
+            if (observerJob === launched) {
+                observerJob = null
+                settled = !disposed && cause == null
+            }
+        }
         launched.start()
     }
 }
@@ -701,13 +743,25 @@ internal fun ASTNode.assistantMarkdownImage(
     navigationTarget: MarkdownImage.NavigationTarget? = null,
 ): MarkdownImage {
     val target = resolveImageLink(content, links)?.removeSurrounding("<", ">")
+    val isHttpsTarget: Boolean
+    val passesHttpsPrefilter: Boolean
+    if (target != null && target.trimStart().startsWith("https://", ignoreCase = true)) {
+        isHttpsTarget = true
+        passesHttpsPrefilter = isSafeAssistantMarkdownUrl(target)
+    } else {
+        isHttpsTarget = false
+        passesHttpsPrefilter = false
+    }
     val source = when {
         target == null -> null
         target.startsWith("kodex-media:") -> recorded?.let { target.recordedImageReference() }
         target.startsWith("data:", ignoreCase = true) -> target.takeIf { it.recordedImageHeader() != null }
             ?.let { MarkdownImage.Source.Embedded(it) }
-        target.startsWith("https://", ignoreCase = true) && isSafeAssistantMarkdownUrl(target) ->
+        isHttpsTarget -> if (passesHttpsPrefilter && parseAnonymousHttpsImageUrl(target) != null) {
             MarkdownImage.Source.Https(target)
+        } else {
+            null
+        }
         else -> imageEnvironment?.resolve?.invoke(target)?.let { MarkdownImage.Source.EnvironmentFile(it) }
     }
     val label = resolveImageAlt(content)?.takeIf { it.isNotBlank() }
@@ -715,8 +769,12 @@ internal fun ASTNode.assistantMarkdownImage(
             is MarkdownImage.Source.EnvironmentFile -> environmentFileName(source.location.path)
             is MarkdownImage.Source.Https -> environmentFileName(source.url.substringBefore('#').substringBefore('?'))
             is MarkdownImage.Source.Recorded, is MarkdownImage.Source.Embedded -> "Image"
-            null -> target?.takeUnless { it.startsWith("data:", ignoreCase = true) }
-                ?.substringBefore('#')?.substringBefore('?')?.let(::environmentFileName)?.takeIf { it.isNotBlank() } ?: "Image"
+            null -> when {
+                target == null || target.startsWith("data:", ignoreCase = true) -> "Image"
+                isHttpsTarget -> if (passesHttpsPrefilter) rejectedHttpsFallbackLabel(target) else "Image"
+                else -> target.substringBefore('#').substringBefore('?')
+                    .let(::environmentFileName).takeIf { it.isNotBlank() } ?: "Image"
+            }
         }
     return MarkdownImage(
         id = "kodex-image-$startOffset",
@@ -726,6 +784,16 @@ internal fun ASTNode.assistantMarkdownImage(
         startOffset = startOffset,
     )
 }
+
+private fun rejectedHttpsFallbackLabel(target: String): String =
+    target.substringBefore('#')
+        .substringBefore('?')
+        .substringAfter("://", missingDelimiterValue = "")
+        .substringAfter('/', missingDelimiterValue = "")
+        .trimEnd('/')
+        .substringAfterLast('/')
+        .takeIf(String::isNotBlank)
+        ?: "Image"
 
 private fun String.recordedImageReference(): MarkdownImage.Source.Recorded? {
     val record = removePrefix("kodex-media:")
@@ -739,47 +807,67 @@ private fun String.recordedImageReference(): MarkdownImage.Source.Recorded? {
 private fun String.nonNegativeIndex(): Int? =
     takeIf { it.isNotEmpty() && it.all { ch -> ch in '0'..'9' } }?.toIntOrNull()
 
-internal fun markdownImages(
-    frame: AssistantMarkdownFrame,
+/**
+ * @param frame `null` when Raw mode is active or parsing failed.
+ * @param imageEnvironment `null` when no file reader environment is provided in this scope.
+ * @param recorded `null` when no recorded image provider is available in this scope.
+ */
+internal fun projectMarkdownImages(
+    frame: AssistantMarkdownFrame?,
     imageEnvironment: MarkdownImageEnvironment?,
     recorded: MarkdownRecordedImages?,
-): Map<ASTNode, MarkdownImage> = buildMap {
-    val pending = ArrayDeque<ASTNode>()
-    pending.add(frame.markdownState.node)
-    while (pending.isNotEmpty()) {
-        val node = pending.removeLast()
-        val wrapped = pureLinkedImage(node, frame.source)
-        if (wrapped != null) {
-            val navigationTarget = resolveOuterLinkNavigationTarget(
-                linkNode = node,
+): MarkdownImageProjection {
+    if (frame == null || frame.imageCandidates.isEmpty()) return EmptyMarkdownImageProjection
+    val images = LinkedHashMap<ASTNode, MarkdownImage>(frame.imageCandidates.size)
+    val activeKeys = LinkedHashSet<MarkdownImageOccurrenceKey>()
+    var groups: MutableList<MarkdownImageReferenceLabelGroup>? = null
+    var pendingLabelStart: Int? = null
+    var pendingKeys: MutableList<MarkdownImageOccurrenceKey>? = null
+
+    fun flushPendingGroup() {
+        val labelStart = pendingLabelStart ?: return
+        val keys = pendingKeys ?: return
+        val target = groups ?: mutableListOf<MarkdownImageReferenceLabelGroup>().also { groups = it }
+        target.add(MarkdownImageReferenceLabelGroup(labelStart, keys))
+        pendingLabelStart = null
+        pendingKeys = null
+    }
+
+    for (candidate in frame.imageCandidates) {
+        val wrapper = candidate.wrapper
+        val navigationTarget = wrapper?.let {
+            resolveOuterLinkNavigationTarget(
+                linkNode = it,
                 source = frame.source,
                 linkDefinitions = frame.linkDefinitions,
                 imageEnvironment = imageEnvironment,
             )
-            put(
-                node,
-                wrapped.assistantMarkdownImage(
-                    content = frame.source,
-                    links = frame.markdownState.referenceLinkHandler,
-                    imageEnvironment = imageEnvironment,
-                    recorded = recorded,
-                    navigationTarget = navigationTarget,
-                ),
-            )
-        } else if (node.type == MarkdownElementTypes.IMAGE) {
-            put(
-                node,
-                node.assistantMarkdownImage(
-                    content = frame.source,
-                    links = frame.markdownState.referenceLinkHandler,
-                    imageEnvironment = imageEnvironment,
-                    recorded = recorded,
-                ),
-            )
+        }
+        val image = candidate.image.assistantMarkdownImage(
+            content = frame.source,
+            links = frame.markdownState.referenceLinkHandler,
+            imageEnvironment = imageEnvironment,
+            recorded = recorded,
+            navigationTarget = navigationTarget,
+        )
+        images[wrapper ?: candidate.image] = image
+        val occurrenceKey = markdownImageOccurrenceKey(image, imageEnvironment, recorded) ?: continue
+        activeKeys.add(occurrenceKey)
+        val labelStart = candidate.referenceLabelStartOffset
+        if (labelStart == null) {
+            flushPendingGroup()
+            continue
+        }
+        if (pendingLabelStart != labelStart) {
+            flushPendingGroup()
+            pendingLabelStart = labelStart
+            pendingKeys = mutableListOf(occurrenceKey)
         } else {
-            node.children.asReversed().forEach(pending::addLast)
+            pendingKeys!!.add(occurrenceKey)
         }
     }
+    flushPendingGroup()
+    return MarkdownImageProjection(images, activeKeys, groups.orEmpty())
 }
 
 internal enum class MarkdownImagePrimaryKind {
@@ -844,7 +932,9 @@ private inline fun forEachMarkdownImageTarget(
     }
     when (val target = image.navigationTarget) {
         is MarkdownImage.NavigationTarget.ExternalUrl -> {
-            if (sourceUrl != target.url) onUrl("Open link", target.url)
+            if (sourceUrl == null || (sourceUrl != target.url && !sameBrowserUrl(sourceUrl, target.url))) {
+                onUrl("Open link", target.url)
+            }
         }
         is MarkdownImage.NavigationTarget.EnvironmentFile -> {
             if (hasImageEnvironment && sourceFile != target.location) {
@@ -855,10 +945,13 @@ private inline fun forEachMarkdownImageTarget(
     }
 }
 
+/**
+ * @property onClick `null` when this action stays listed in its slot but is currently disabled.
+ */
 private data class MarkdownImageAction(
     val label: String,
     val waitForMenuExit: Boolean = false,
-    val onClick: (FocusRequester) -> Unit,
+    val onClick: ((FocusRequester) -> Unit)?,
 )
 
 private fun secondaryActionsCollapseThreshold(actionCount: Int): Dp = when {
@@ -875,8 +968,10 @@ private fun ImageActionsMenuButton(
     modifier: Modifier = Modifier,
 ) {
     if (actions.isEmpty()) return
-    var expanded by remember { mutableStateOf(false) }
-    var restoreFocus by remember { mutableStateOf(false) }
+    val firstEnabledIndex = actions.indexOfFirst { it.onClick != null }
+    val menuEnabled = firstEnabledIndex >= 0
+    var expanded by remember(menuEnabled) { mutableStateOf(false) }
+    var restoreFocus by remember(menuEnabled) { mutableStateOf(false) }
     val triggerFocus = remember { FocusRequester() }
     val scene = LocalSceneFocusScope.current
     val scope = rememberCoroutineScope()
@@ -905,13 +1000,15 @@ private fun ImageActionsMenuButton(
                 .focusRequester(triggerFocus)
                 .defaultMinSize(minWidth = 24.dp, minHeight = 24.dp)
                 .clip(shape)
-                .kodexFocusRing(shape)
+                .kodexFocusRing(shape, menuEnabled)
                 .semantics { contentDescription = "Image actions" }
-                .clickable(role = Role.Button, onClickLabel = "Image actions") {
-                    pendingHandoff?.cancel()
-                    pendingHandoff = null
-                    restoreFocus = false
-                    expanded = true
+                .clickable(enabled = menuEnabled, role = Role.Button, onClickLabel = "Image actions") {
+                    if (menuEnabled) {
+                        pendingHandoff?.cancel()
+                        pendingHandoff = null
+                        restoreFocus = false
+                        expanded = true
+                    }
                 }
                 .padding(horizontal = 6.dp, vertical = 2.dp),
             contentAlignment = Alignment.Center,
@@ -919,7 +1016,7 @@ private fun ImageActionsMenuButton(
             Text(
                 "…",
                 style = MaterialTheme.typography.labelSmall,
-                color = colors.onSurfaceVariant,
+                color = if (menuEnabled) colors.onSurfaceVariant else colors.onSurface.copy(alpha = 0.38f),
                 maxLines = 1,
                 softWrap = false,
             )
@@ -927,8 +1024,10 @@ private fun ImageActionsMenuButton(
         EditorDropdownMenu(
             expanded = expanded,
             onDismissRequest = {
-                expanded = false
-                restoreFocus = true
+                if (expanded) {
+                    expanded = false
+                    restoreFocus = true
+                }
             },
             modifier = Modifier.onPreviewKeyEvent { event ->
                 if (expanded && event.type == KeyEventType.KeyDown && event.key == Key.Escape &&
@@ -942,20 +1041,29 @@ private fun ImageActionsMenuButton(
                 }
             },
         ) {
+            val menuScene = LocalSceneFocusScope.current
             actions.forEachIndexed { index, action ->
                 key(action.label) {
+                    val actionClick = action.onClick
+                    val first = expanded && index == firstEnabledIndex
+                    val auto = remember(first) { first && menuScene?.hasFocus != true }
                     CompactChoiceMenuItem(
                         label = action.label,
                         selected = false,
-                        enabled = expanded,
-                        autoFocus = index == 0,
+                        enabled = expanded && actionClick != null,
+                        modifier = if (first && !auto) Modifier.sceneFocusAnchor() else Modifier,
+                        autoFocus = auto,
                         onClick = {
-                            if (expanded) {
+                            if (expanded && actionClick != null) {
+                                val targetLabel = action.label
+                                val waitForMenuExit = action.waitForMenuExit
+                                val liveClick = latestActions.firstOrNull {
+                                    it.label == targetLabel && it.waitForMenuExit == waitForMenuExit
+                                }?.onClick ?: return@CompactChoiceMenuItem
                                 expanded = false
                                 restoreFocus = false
                                 pendingHandoff?.cancel()
-                                if (action.waitForMenuExit && scene != null) {
-                                    val targetLabel = action.label
+                                if (waitForMenuExit && scene != null) {
                                     pendingHandoff = scope.launch {
                                         snapshotFlow { scene.isTop }.first { it }
                                         val liveAction = latestActions.firstOrNull {
@@ -965,7 +1073,7 @@ private fun ImageActionsMenuButton(
                                     }
                                 } else {
                                     pendingHandoff = null
-                                    action.onClick(triggerFocus)
+                                    liveClick(triggerFocus)
                                 }
                             }
                         },
@@ -1030,7 +1138,11 @@ private fun MarkdownImageSecondaryRow(
             ImageActionsMenuButton(actions, menuModifier)
         } else {
             actions.forEach { action ->
-                CompactTextButton(onClick = { action.onClick(surfaceFocus) }) {
+                val actionClick = action.onClick
+                CompactTextButton(
+                    onClick = { actionClick?.invoke(surfaceFocus) },
+                    enabled = actionClick != null,
+                ) {
                     Text(action.label, style = MaterialTheme.typography.labelSmall)
                 }
             }
@@ -1046,7 +1158,6 @@ internal fun AssistantMarkdownImage(
 ) {
     val imageEnvironment = LocalMarkdownImageEnvironment.current
     val recorded = LocalMarkdownRecordedImages.current
-    val timing = LocalMarkdownImageTiming.current
     val uriHandler = LocalUriHandler.current
     val viewport = LocalMarkdownViewport.current
     val store = LocalMarkdownImageStateStore.current
@@ -1075,10 +1186,11 @@ internal fun AssistantMarkdownImage(
                 onDispose { slot.dispose() }
             }
         }
-        val mount = remember(slot) { MarkdownImageMountHandle() }
-        val position = remember(viewport) { MarkdownDiagramPosition() }
-        var positioned by remember(position) { mutableStateOf(false) }
-        DisposableEffect(viewport, position) { onDispose { viewport?.remove(position) } }
+        val mount = remember(slot, viewport) { MarkdownImageMountHandle() }
+        val position = if (viewport != null) remember(viewport) { MarkdownDiagramPosition() } else null
+        if (viewport != null && position != null) {
+            DisposableEffect(viewport, position) { onDispose { viewport.remove(position) } }
+        }
         if (slot != null) {
             DisposableEffect(slot, mount) {
                 slot.attach(mount)
@@ -1091,26 +1203,23 @@ internal fun AssistantMarkdownImage(
             is MarkdownImage.Source.Embedded, is MarkdownImage.Source.Https -> true
             null -> false
         }
-        val refresh = file != null && imageEnvironment?.refreshVisibleImages == true
-        val visible = position.visibility == MermaidVisibility.Visible
+        val loadableSource = source.takeIf { canLoadSource }
         if (slot != null) {
             SideEffect {
                 slot.updateInputs(
                     mount = mount,
-                    source = source,
+                    loadableSource = loadableSource,
                     environment = imageEnvironment,
                     recorded = recorded,
-                    timing = timing,
-                    canLoadSource = canLoadSource,
-                    refresh = refresh,
-                    onBeforeResize = viewport?.let { vp -> { vp.beforeResize(position) } },
+                    onBeforeResize = if (viewport != null && position != null) ({ viewport.beforeResize(position) }) else null,
                 )
-                slot.onVisibilityUpdated(mount, positioned, visible)
+                slot.onVisibilityUpdated(mount)
             }
         }
         val allowed = slot?.allowed ?: (remote == null)
         val loadState = slot?.loadState ?: MarkdownImageLoadState.Idle
         val aspectRatio = slot?.aspectRatio
+        val isSurfaceVisible = slot != null && mount.isVisible == true
         val picture = loadState.retainedReady()?.bitmap
         val failed = loadState as? MarkdownImageLoadState.Failed
         val retainedFailure = if (picture != null) failed?.reason else null
@@ -1182,7 +1291,10 @@ internal fun AssistantMarkdownImage(
 
         val retryAction = if (failed != null && source != null && canLoadSource && allowed) {
             slot?.let { retrySlot ->
-                MarkdownImageAction("Retry") { retrySlot.triggerRetry() }
+                MarkdownImageAction(
+                    label = "Retry",
+                    onClick = if (isSurfaceVisible) ({ retrySlot.triggerRetry(mount) }) else null,
+                )
             }
         } else {
             null
@@ -1218,11 +1330,13 @@ internal fun AssistantMarkdownImage(
             else -> "Loading image…"
         }
         val trackVisibility = Modifier.onGloballyPositioned { coordinates ->
-            if (viewport != null) viewport.position(position, coordinates)
-            else position.visibility = if (coordinates.boundsInWindow().isEmpty) MermaidVisibility.Outside
-                else MermaidVisibility.Visible
-            positioned = true
-            slot?.onVisibilityUpdated(mount, positioned = true, visible = position.visibility == MermaidVisibility.Visible)
+            if (viewport != null && position != null) {
+                viewport.position(position, coordinates)
+            }
+            if (slot != null) {
+                mount.isVisible = !coordinates.boundsInWindow().isEmpty
+                slot.onVisibilityUpdated(mount)
+            }
         }
         DisableSelection {
             if (inline) {
@@ -1366,7 +1480,7 @@ private suspend fun loadMarkdownBitmap(
             decodeRecordedImage(data)
         }
         is MarkdownImage.Source.Embedded -> decodeRecordedImage(source.dataUrl)
-        is MarkdownImage.Source.Https -> readExternalImage(source.url)
+        is MarkdownImage.Source.Https -> decodeBoundedImage(readExternalImage(source.url))
     }.requireDisplayable()
 
 internal fun ImageBitmap.requireDisplayable(): ImageBitmap = apply {
@@ -1400,17 +1514,22 @@ private fun decodeBoundedImage(bytes: ByteArray, expectedMime: String? = null): 
     return bytes.decodeToImageBitmap()
 }
 
-private suspend fun readExternalImage(url: String): ImageBitmap {
+private suspend fun readExternalImage(url: String): ByteArray {
     val abort = externalImageAbortController()
     try {
-        val view = fetchExternalImage(url, abort, InlineImageMaxBytes).await()
+        val parsedUrl = parseAnonymousHttpsImageUrl(url) ?: error("Invalid image URL")
+        val result = fetchExternalImage(parsedUrl, abort, InlineImageMaxBytes).await()
         coroutineContext.ensureActive()
-        val bytes = ByteArray(externalImageLength(view))
-        for (offset in bytes.indices step 4) {
-            val word = externalImageWord(view, offset)
-            repeat(minOf(4, bytes.size - offset)) { index -> bytes[offset + index] = (word ushr (index * 8)).toByte() }
+        val bytes = ByteArray(externalImageLength(result))
+        var start = bytes.size
+        while (true) {
+            val chunk = popExternalImageChunk(result) ?: break
+            val length = externalImageLength(chunk)
+            start -= length
+            copyBrowserBytes(chunk, 0, bytes, start, length)
         }
-        return decodeBoundedImage(bytes)
+        check(start == 0) { "External image length mismatch." }
+        return bytes
     } catch (cancelled: kotlinx.coroutines.CancellationException) {
         throw cancelled
     } catch (_: Exception) {
@@ -1429,12 +1548,25 @@ private external fun abortExternalImage(controller: JsAny)
 @JsFun("(view) => view.byteLength")
 private external fun externalImageLength(view: JsAny): Int
 
-@JsFun("(v, i) => i + 4 <= v.byteLength ? v.getUint32(i, true) | 0 : new Uint8Array(v.buffer, i).reduce((n,b,j) => n | (b << (j*8)), 0)")
-private external fun externalImageWord(view: JsAny, offset: Int): Int
+@JsFun("(result) => result.chunks.pop() ?? null")
+private external fun popExternalImageChunk(result: JsAny): JsAny?
 
-@JsFun("""(target, controller, limit) => (async () => {
-    const url = new URL(target);
-    if (url.protocol !== 'https:' || url.username || url.password) throw Error('Invalid image URL');
+/**
+ * @return parsed `URL` object eligible for anonymous HTTPS fetching, or `null` if [target] cannot be fetched anonymously.
+ */
+@JsFun(
+    """(target) => {
+        try {
+            const url = new URL(target);
+            return url.protocol === 'https:' && !url.username && !url.password ? url : null;
+        } catch (_) {
+            return null;
+        }
+    }""",
+)
+private external fun parseAnonymousHttpsImageUrl(target: String): JsAny?
+
+@JsFun("""(url, controller, limit) => (async () => {
     const response = await fetch(url, {
         mode: 'cors', credentials: 'omit', referrerPolicy: 'no-referrer',
         redirect: 'error', signal: controller.signal
@@ -1456,9 +1588,17 @@ private external fun externalImageWord(view: JsAny, offset: Int): Int
     } finally {
         reader.releaseLock();
     }
-    const bytes = new Uint8Array(size);
-    let offset = 0;
-    for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength; }
-    return new DataView(bytes.buffer);
+    return {byteLength: size, chunks};
 })()""")
-private external fun fetchExternalImage(url: String, abort: JsAny, limit: Int): Promise<JsAny>
+private external fun fetchExternalImage(url: JsAny, abort: JsAny, limit: Int): Promise<JsAny>
+
+@JsFun(
+    """(source, target) => {
+        try {
+            return new URL(source).href === new URL(target).href;
+        } catch (_) {
+            return false;
+        }
+    }""",
+)
+private external fun sameBrowserUrl(source: String, target: String): Boolean

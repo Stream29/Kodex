@@ -476,6 +476,17 @@ internal class AssistantMarkdownMath(
     val endOffset: Int get() = node.endOffset
 }
 
+/**
+ * @property wrapper `null` for a standalone `IMAGE`; otherwise the enclosing pure-linked-image node.
+ * @property referenceLabelStartOffset absolute start offset of the enclosing `FULL_REFERENCE_LINK`'s
+ * direct `LINK_LABEL` when this candidate is rendered only if that label is unresolved; `null` when unconditional.
+ */
+internal class AssistantMarkdownImageCandidate(
+    val image: ASTNode,
+    val wrapper: ASTNode?,
+    val referenceLabelStartOffset: Int? = null,
+)
+
 /** Only [append] mutates the parser after seeding. Consumers render immutable committed frames. */
 internal class AssistantMarkdownFrames private constructor(
     val revision: Int,
@@ -565,13 +576,14 @@ private class AssistantMarkdownFrameIndex(private val revision: Int) {
     private val stableMath = mutableListOf<AssistantMarkdownMath>()
     private val stableLinks = linkedMapOf<String, String?>()
     private val stableLinkDefinitions = linkedMapOf<String, String>()
+    private val stableImageCandidates = mutableListOf<AssistantMarkdownImageCandidate>()
     private var indexedStableBlocks = 0
 
     fun frame(source: String, snapshot: StreamingMarkdownState.Snapshot): AssistantMarkdownFrame {
         while (indexedStableBlocks < snapshot.stableAst.size) {
             val block = snapshot.stableAst[indexedStableBlocks++]
             collectMath(block, source, stableMath)
-            collectLinks(block, source, stableLinks, stableLinkDefinitions)
+            collectLinksAndImages(block, source, stableLinks, stableLinkDefinitions, stableImageCandidates)
         }
         val math = buildList {
             addAll(stableMath)
@@ -579,10 +591,23 @@ private class AssistantMarkdownFrameIndex(private val revision: Int) {
         }
         val links = stableLinks.toMutableMap()
         val definitions = stableLinkDefinitions.toMutableMap()
-        snapshot.unstableAstTail.forEach { collectLinks(it, source, links, definitions) }
+        val imageCandidates = buildList {
+            addAll(stableImageCandidates)
+            snapshot.unstableAstTail.forEach {
+                collectLinksAndImages(it, source, links, definitions, this)
+            }
+        }
         val handler = ReferenceLinkHandlerImpl()
         links.forEach { (label, destination) -> handler.store(label, destination) }
-        return AssistantMarkdownFrame(revision, source, snapshot, math, handler, definitions.toMap())
+        return AssistantMarkdownFrame(
+            revision,
+            source,
+            snapshot,
+            math,
+            handler,
+            definitions.toMap(),
+            imageCandidates,
+        )
     }
 }
 
@@ -605,22 +630,30 @@ internal fun normalizeReferenceLinkLabel(label: CharSequence): String {
     return collapsed.toString().lowercase()
 }
 
-private fun collectLinks(
+private fun collectLinksAndImages(
     root: ASTNode,
     source: String,
     links: MutableMap<String, String?>,
     definitions: MutableMap<String, String>,
+    imageCandidates: MutableList<AssistantMarkdownImageCandidate>,
 ) {
     // Match the renderer's private 0.45.0 lookup (including inline labels and autolinks) and
     // explicit LINK_DEFINITION targets in one document-order pass. CODE_FENCE has no sub-blocks
     // or inline links under markdown-wasm-js 0.7.9, so skip descending into its body while
     // keeping separate maps per frame so unstable tails can change or disappear safely.
+    // Run candidate collection only for blocks that contain an IMAGE node, avoiding both a second
+    // pass on image-free blocks and false triggers from "![" inside code fences.
+    var hasImage = false
     val pending = ArrayDeque<ASTNode>()
     pending.add(root)
     while (pending.isNotEmpty()) {
         val node = pending.removeLast()
         if (node.type == MarkdownElementTypes.CODE_FENCE) continue
         when (node.type) {
+            MarkdownElementTypes.IMAGE -> {
+                hasImage = true
+            }
+
             MarkdownElementTypes.AUTOLINK -> {
                 val label = (node.children.firstOrNull { it.type.name == MarkdownElementTypes.AUTOLINK.name } ?: node)
                     .getUnescapedTextInNode(source)
@@ -646,6 +679,78 @@ private fun collectLinks(
             }
         }
         node.children.asReversed().forEach(pending::addLast)
+    }
+    if (hasImage) {
+        collectImageCandidates(root, source, imageCandidates)
+    }
+}
+
+/**
+ * @property referenceLabelStartOffset absolute start offset of the enclosing `FULL_REFERENCE_LINK`'s
+ * direct `LINK_LABEL`, or `null` when unconditional.
+ */
+private data class ImageCandidateStackEntry(
+    val node: ASTNode,
+    val referenceLabelStartOffset: Int?,
+)
+
+private fun collectImageCandidates(
+    root: ASTNode,
+    source: String,
+    result: MutableList<AssistantMarkdownImageCandidate>,
+) {
+    // Preserve document-order image discovery while skipping CODE_FENCE bodies, which cannot
+    // contain IMAGE or link nodes under markdown-wasm-js 0.7.9.
+    // Only descend into link children that the renderer annotator actually visits.
+    val pending = ArrayDeque<ImageCandidateStackEntry>()
+    pending.addLast(ImageCandidateStackEntry(root, referenceLabelStartOffset = null))
+    while (pending.isNotEmpty()) {
+        val (node, labelStartOffset) = pending.removeLast()
+        if (node.type == MarkdownElementTypes.CODE_FENCE) continue
+        val wrapped = pureLinkedImage(node, source)
+        if (wrapped != null) {
+            result.add(
+                AssistantMarkdownImageCandidate(
+                    image = wrapped,
+                    wrapper = node,
+                    referenceLabelStartOffset = labelStartOffset,
+                ),
+            )
+        } else if (node.type == MarkdownElementTypes.IMAGE) {
+            result.add(
+                AssistantMarkdownImageCandidate(
+                    image = node,
+                    wrapper = null,
+                    referenceLabelStartOffset = labelStartOffset,
+                ),
+            )
+        } else {
+            when (node.type) {
+                MarkdownElementTypes.INLINE_LINK -> {
+                    node.findChildOfType(MarkdownElementTypes.LINK_TEXT)?.let {
+                        pending.addLast(ImageCandidateStackEntry(it, labelStartOffset))
+                    }
+                }
+                MarkdownElementTypes.SHORT_REFERENCE_LINK -> {
+                    node.findChildOfType(MarkdownElementTypes.LINK_LABEL)?.let {
+                        pending.addLast(ImageCandidateStackEntry(it, labelStartOffset))
+                    }
+                }
+                MarkdownElementTypes.FULL_REFERENCE_LINK -> {
+                    node.findChildOfType(MarkdownElementTypes.LINK_LABEL)?.let {
+                        pending.addLast(ImageCandidateStackEntry(it, labelStartOffset ?: it.startOffset))
+                    }
+                    node.findChildOfType(MarkdownElementTypes.LINK_TEXT)?.let {
+                        pending.addLast(ImageCandidateStackEntry(it, labelStartOffset))
+                    }
+                }
+                else -> {
+                    for (i in node.children.lastIndex downTo 0) {
+                        pending.addLast(ImageCandidateStackEntry(node.children[i], labelStartOffset))
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -687,6 +792,7 @@ internal class AssistantMarkdownFrame(
     val math: List<AssistantMarkdownMath>,
     referenceLinks: ReferenceLinkHandler,
     val linkDefinitions: Map<String, String> = emptyMap(),
+    val imageCandidates: List<AssistantMarkdownImageCandidate>,
 ) {
     val markdownState = State.Success(
         node = object : ASTNode {

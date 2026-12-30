@@ -21,6 +21,50 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
 @Composable
+private fun GovernancePage<Unit, String>.ProfileIdentityContent(
+    state: GovernanceState<Unit, String>,
+    identity: SettingsIdentity,
+    chrome: SettingsChrome,
+    window: SettingsViewModel,
+    caller: UserContext,
+) {
+    val checks = window.profileRoleCheck
+    val check = checks?.let { flow -> flow.collectAsState().value.takeIf { it === flow.value } }
+    val unavailable = when (check) {
+        is ProfileRoleCheck.Unavailable -> check.diagnostic
+        is ProfileRoleCheck.Verified -> {
+            val live = window.identity.value
+            if (check.caller != UserContext(live.userId, live.tenantId, live.role)) {
+                "The workspace identity changed. Reopen Profile to check your role again."
+            } else null
+        }
+        else -> null
+    }
+    val replacement = when {
+        checks == null -> null
+        unavailable != null -> "Role unavailable"
+        check !is ProfileRoleCheck.Verified || check.caller != caller -> "Checking role…"
+        else -> null
+    }
+    // Override only the badge. The existing identity content still owns the name and edit action.
+    val profileChrome = if (replacement == null) chrome else {
+        val roleBadge = "${identity.tenantName.ifBlank { UnavailableTenantLabel }} ($replacement)"
+        remember(chrome, roleBadge) {
+            object : SettingsChrome by chrome {
+                @Composable
+                override fun IdentityHero(
+                    scope: SettingsScope, name: String, details: List<String>, badge: String, actions: @Composable () -> Unit,
+                ) {
+                    chrome.IdentityHero(scope, name, details, roleBadge, actions)
+                }
+            }
+        }
+    }
+    ProfileIdentityContent(state, identity, profileChrome)
+    unavailable?.let { UiProse(it, UiTextRole.Error) }
+}
+
+@Composable
 public actual fun SettingsContent(
     viewModel: SettingsViewModel,
     renderer: SettingsRootRenderer,
@@ -28,8 +72,8 @@ public actual fun SettingsContent(
     onOpenLogin: (GlobalSettingsEffect.OpenLogin) -> Unit,
     capabilities: SettingsHostCapabilities,
 ) {
-    val nav by viewModel.navigation.collectAsState()
-    val identity by viewModel.identity.collectAsState()
+    val nav by key(viewModel) { viewModel.navigation.collectAsState() }
+    val identity by key(viewModel) { viewModel.identity.collectAsState() }
     val global = viewModel.global
     val login by rememberUpdatedState(onOpenLogin)
     val editable = nav.scope == SettingsScope.User || identity.role.canManageTenant
@@ -73,6 +117,7 @@ public actual fun SettingsContent(
         else -> null
     }
     val hooks = hookKind?.let { governance.hooks(it).mountedState(identity) }
+    val hookTargets = if (hooks?.data != null) rememberHookTargets(governance, caller) else null
     val signOut = if (profile) LocalClientSignOutAction.current else null
     val signOutState = signOut?.state?.collectAsState()?.value
     var confirmingSignOut by remember(viewModel, caller, signOut) { mutableStateOf(false) }
@@ -170,7 +215,7 @@ public actual fun SettingsContent(
             when (nav.section) {
                 SettingsSectionId.Profile -> {
                     chrome.PageHeader(nav.section.settingsLabel(), null, null)
-                    governance.profile.ProfileIdentityContent(checkNotNull(profileState), identity, chrome)
+                    governance.profile.ProfileIdentityContent(checkNotNull(profileState), identity, chrome, viewModel, caller)
                     if (presentation != null && accessState != null) ProfileSecurity(access, renderer.access, presentation, accessState)
                     LocalBrowserSession.current?.let { session ->
                         fields.SessionSection(
@@ -194,13 +239,13 @@ public actual fun SettingsContent(
                         fields.Section("Local preferences") { preference(fields) }
                     }
                     if (capabilities.sidebarWidths) ApplicationPreferencesContent(global.applicationPreferences, fields, true)
-                    if (hooks != null) NotificationHooksContent(governance, identity, fields, hookKind, hooks)
+                    if (hooks != null) NotificationHooksContent(governance, hookTargets, fields, hookKind, hooks)
                     clear?.Section(fields)
                 }
                 SettingsSectionId.Notifications -> {
                     chrome.PageHeader(nav.section.settingsLabel(), null, null)
                     BrowserPushContent(fields)
-                    NotificationHooksContent(governance, identity, fields, checkNotNull(hookKind), checkNotNull(hooks))
+                    NotificationHooksContent(governance, hookTargets, fields, checkNotNull(hookKind), checkNotNull(hooks))
                 }
                 SettingsSectionId.Members -> {
                     chrome.PageHeader(nav.section.settingsLabel(), null, null)
@@ -258,7 +303,7 @@ public actual fun SettingsContent(
     }
     if (profileState != null) governance.profile.ProfileDialog(renderer, profileState)
     if (membersState != null && editable) governance.members.MemberDialog(membersState, renderer, access.backendUrl)
-    if (hooks != null) HookDialog(renderer, governance, identity, hookKind, hooks)
+    if (hooks != null) HookDialog(renderer, governance, hookTargets, hookKind, hooks)
     if (confirmingSignOut && signOut != null) {
         val pending = signOutState?.pending == true
         val dismiss = { if (signOut.state?.value?.pending != true) confirmingSignOut = false }

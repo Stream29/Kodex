@@ -28,6 +28,7 @@ kotlin {
             implementation(project(":frontend-component-path-picker-view"))
             implementation(project(":frontend-component-schedules-view"))
             implementation(project(":frontend-component-session-catalog-view"))
+            implementation(project(":rpc-browser-client"))
             implementation(project(":utils-external-url"))
             implementation(project(":utils-image-inspection"))
             implementation(libs.multiplatform.markdown.core)

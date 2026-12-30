@@ -7,6 +7,7 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.InlineTextContent
 import androidx.compose.foundation.text.appendInlineContent
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
@@ -56,11 +57,13 @@ import com.mikepenz.markdown.m3.markdownColor
 import com.mikepenz.markdown.m3.markdownTypography
 import com.mikepenz.markdown.model.MarkdownTypography
 import com.mikepenz.markdown.model.NoOpImageTransformerImpl
+import com.mikepenz.markdown.model.ReferenceLinkHandler
 import com.mikepenz.markdown.model.markdownAnimations
 import com.mikepenz.markdown.model.markdownAnnotator
 import com.mikepenz.markdown.model.markdownDimens
 import com.mikepenz.markdown.model.markdownInlineContent
 import com.mikepenz.markdown.model.markdownPadding
+import com.mikepenz.markdown.utils.getUnescapedTextInNode
 import io.github.stream29.kodex.app.ui.browser.browserMonospaceFontFamily
 import org.intellij.markdown.ast.ASTNode
 import org.intellij.markdown.ast.findChildOfType
@@ -80,13 +83,16 @@ internal val LocalAssistantMarkdownRaw = staticCompositionLocalOf { false }
 internal val LocalAssistantStreamEligibility = staticCompositionLocalOf<(Boolean?) -> Unit> { {} }
 internal val LocalAssistantMarkdownCache = staticCompositionLocalOf<AssistantMarkdownCache?> { null }
 
-internal fun assistantMarkdownAnnotator(images: Map<ASTNode, MarkdownImage>) = markdownAnnotator { source, node ->
+internal fun assistantMarkdownAnnotator(
+    projection: MarkdownImageProjection,
+    referenceLinkHandler: ReferenceLinkHandler,
+) = markdownAnnotator { source, node ->
     when (node.type) {
         MarkdownElementTypes.IMAGE,
         MarkdownElementTypes.INLINE_LINK,
         MarkdownElementTypes.FULL_REFERENCE_LINK,
         MarkdownElementTypes.SHORT_REFERENCE_LINK -> {
-            val image = images[node]
+            val image = projection.images[node]
             if (image != null) {
                 if (image.hasInlineSlot) {
                     appendInlineContent(image.id, image.label)
@@ -97,6 +103,17 @@ internal fun assistantMarkdownAnnotator(images: Map<ASTNode, MarkdownImage>) = m
             } else if (node.type == MarkdownElementTypes.IMAGE) {
                 append("Image")
                 true
+            } else if (node.type == MarkdownElementTypes.FULL_REFERENCE_LINK) {
+                if (projection.referenceLabelGroups.isNotEmpty()) {
+                    val labelNode = node.findChildOfType(MarkdownElementTypes.LINK_LABEL)
+                    if (labelNode != null) {
+                        val group = projection.referenceLabelGroupAt(labelNode.startOffset)
+                        if (group != null) {
+                            group.skipped = referenceLinkHandler.find(labelNode.getUnescapedTextInNode(source)).isNotEmpty()
+                        }
+                    }
+                }
+                false
             } else {
                 false
             }
@@ -195,21 +212,13 @@ internal fun AssistantMarkdownText(value: String, streamingHost: AssistantStream
     DisposableEffect(imageStateStore) {
         onDispose { imageStateStore.disposeAll() }
     }
-    val images = remember(frame, imageEnvironment, recordedImages) {
-        if (frame != null && "![" in frame.source) {
-            markdownImages(frame, imageEnvironment, recordedImages)
-        } else {
-            emptyMap()
-        }
+    val projection = remember(frame, imageEnvironment, recordedImages) {
+        projectMarkdownImages(frame, imageEnvironment, recordedImages)
     }
-    val activeOccurrenceKeys = remember(images, imageEnvironment, recordedImages) {
-        buildSet {
-            images.values.forEach { image ->
-                markdownImageOccurrenceKey(image, imageEnvironment, recordedImages)?.let(::add)
-            }
-        }
+    val images = projection.images
+    SideEffect {
+        imageStateStore.retainActive(projection.activeOccurrenceKeys, projection.referenceLabelGroups)
     }
-    SideEffect { imageStateStore.retainActive(activeOccurrenceKeys) }
     val guarded = remember(delegate, linkOpener) { AssistantMarkdownUriHandler(delegate, linkOpener) }
     val colors = MaterialTheme.colorScheme
     CompositionLocalProvider(
@@ -228,7 +237,9 @@ internal fun AssistantMarkdownText(value: String, streamingHost: AssistantStream
             } else {
                 val typography = assistantMarkdownTypography()
                 val math = rememberAssistantMarkdownMath(frame, typography)
-                val annotator = remember(images) { assistantMarkdownAnnotator(images) }
+                val annotator = remember(projection, frame.markdownState.referenceLinkHandler) {
+                    assistantMarkdownAnnotator(projection, frame.markdownState.referenceLinkHandler)
+                }
                 val imageContent = remember(images) {
                     images.values.filter { it.hasInlineSlot }.associate { it.id to it.inlineContent() }
                 }
@@ -258,7 +269,7 @@ internal fun AssistantMarkdownText(value: String, streamingHost: AssistantStream
                         tableCellPadding = 8.dp,
                         tableCornerSize = 8.dp,
                     ),
-                    components = rememberAssistantMarkdownComponents(math, images),
+                    components = rememberAssistantMarkdownComponents(math, images, projection.referenceLabelGroups),
                     annotator = annotator,
                     inlineContent = inlineContent,
                     animations = animations,
@@ -503,35 +514,93 @@ internal fun splitParagraphSegments(
     return segments
 }
 
+private fun firstReferenceLabelGroupIndex(
+    groups: List<MarkdownImageReferenceLabelGroup>,
+    startOffset: Int,
+): Int {
+    val index = groups.binarySearchBy(startOffset) { it.labelStartOffset }
+    return if (index >= 0) index else -index - 1
+}
+
 @Composable
-private fun RenderTextWithInlineMath(
-    items: List<AssistantMarkdownMathItem>,
-    layouts: Map<AssistantMarkdownMathSpec, AssistantMarkdownMathLayout>,
-    content: @Composable () -> Unit,
+private fun SettleReferenceLabelGroups(
+    groups: List<MarkdownImageReferenceLabelGroup>,
+    startOffset: Int,
+    endOffset: Int,
 ) {
-    if (items.none { it.spec in layouts }) {
-        content()
-    } else {
-        BoxWithConstraints {
-            WithAssistantInlineMath(items, layouts, constraints.maxWidth, content)
+    if (groups.isEmpty() || startOffset >= endOffset) return
+    val store = LocalMarkdownImageStateStore.current ?: return
+    val firstIndex = remember(groups, startOffset) { firstReferenceLabelGroupIndex(groups, startOffset) }
+    var index = firstIndex
+    while (index < groups.size) {
+        val group = groups[index]
+        if (group.labelStartOffset >= endOffset) break
+        key(group.labelStartOffset) {
+            SettleReferenceLabelGroup(store, groups, group)
+        }
+        index++
+    }
+}
+
+@Composable
+private fun SettleReferenceLabelGroup(
+    store: MarkdownImageStateStore,
+    expectedGroups: List<MarkdownImageReferenceLabelGroup>,
+    group: MarkdownImageReferenceLabelGroup,
+) {
+    if (group.skipped) {
+        SideEffect {
+            store.retireReferenceLabelGroup(expectedGroups, group)
         }
     }
 }
 
-private fun AssistantMarkdownMathContent.textComponent(fallback: MarkdownComponent): MarkdownComponent = { model ->
+@Composable
+private fun RenderTextWithInlineMath(
+    items: List<AssistantMarkdownMathItem>,
+    layouts: Map<AssistantMarkdownMathSpec, AssistantMarkdownMathLayout>,
+    referenceLabelGroups: List<MarkdownImageReferenceLabelGroup>,
+    nodeStartOffset: Int,
+    nodeEndOffset: Int,
+    content: @Composable () -> Unit,
+) {
+    if (items.none { it.spec in layouts }) {
+        content()
+        SettleReferenceLabelGroups(referenceLabelGroups, nodeStartOffset, nodeEndOffset)
+    } else {
+        BoxWithConstraints {
+            WithAssistantInlineMath(items, layouts, constraints.maxWidth) {
+                content()
+                SettleReferenceLabelGroups(referenceLabelGroups, nodeStartOffset, nodeEndOffset)
+            }
+        }
+    }
+}
+
+private fun AssistantMarkdownMathContent.textComponent(
+    fallback: MarkdownComponent,
+    referenceLabelGroups: List<MarkdownImageReferenceLabelGroup>,
+): MarkdownComponent = { model ->
     val textHost = model.node.findChildOfType(MarkdownTokenTypes.ATX_CONTENT)
         ?: model.node.findChildOfType(MarkdownTokenTypes.SETEXT_CONTENT)
         ?: model.node
     val items = inlineByHost[textHost].orEmpty()
-    RenderTextWithInlineMath(items, layouts) { fallback(model) }
+    RenderTextWithInlineMath(
+        items,
+        layouts,
+        referenceLabelGroups,
+        textHost.startOffset,
+        textHost.endOffset,
+    ) { fallback(model) }
 }
 
 @Composable
 private fun rememberAssistantMarkdownComponents(
     math: AssistantMarkdownMathContent,
     images: Map<ASTNode, MarkdownImage>,
+    referenceLabelGroups: List<MarkdownImageReferenceLabelGroup>,
 ): MarkdownComponents {
-    return remember(math, images) {
+    return remember(math, images, referenceLabelGroups) {
         markdownComponents(
             paragraph = { model ->
                 val segments = remember(model.node, model.content, images) {
@@ -539,7 +608,13 @@ private fun rememberAssistantMarkdownComponents(
                 }
                 val paragraphMath = math.inlineByHost[model.node].orEmpty()
                 when {
-                    segments == null -> RenderTextWithInlineMath(paragraphMath, math.layouts) {
+                    segments == null -> RenderTextWithInlineMath(
+                        paragraphMath,
+                        math.layouts,
+                        referenceLabelGroups,
+                        model.node.startOffset,
+                        model.node.endOffset,
+                    ) {
                         CurrentComponentsBridge.paragraph(model)
                     }
                     segments.size == 1 && segments[0] is ParagraphSegment.BlockImage -> {
@@ -562,7 +637,13 @@ private fun rememberAssistantMarkdownComponents(
                                                     it.math.endOffset <= segment.node.endOffset
                                             }
                                         }
-                                        RenderTextWithInlineMath(fragmentMath, math.layouts) {
+                                        RenderTextWithInlineMath(
+                                            fragmentMath,
+                                            math.layouts,
+                                            referenceLabelGroups,
+                                            segment.node.startOffset,
+                                            segment.node.endOffset,
+                                        ) {
                                             CurrentComponentsBridge.paragraph(model.copy(node = segment.node))
                                         }
                                     }
@@ -580,14 +661,14 @@ private fun rememberAssistantMarkdownComponents(
                     AssistantMarkdownImageNode(model.content, model.node)
                 }
             },
-            heading1 = math.textComponent(CurrentComponentsBridge.heading1),
-            heading2 = math.textComponent(CurrentComponentsBridge.heading2),
-            heading3 = math.textComponent(CurrentComponentsBridge.heading3),
-            heading4 = math.textComponent(CurrentComponentsBridge.heading4),
-            heading5 = math.textComponent(CurrentComponentsBridge.heading5),
-            heading6 = math.textComponent(CurrentComponentsBridge.heading6),
-            setextHeading1 = math.textComponent(CurrentComponentsBridge.setextHeading1),
-            setextHeading2 = math.textComponent(CurrentComponentsBridge.setextHeading2),
+            heading1 = math.textComponent(CurrentComponentsBridge.heading1, referenceLabelGroups),
+            heading2 = math.textComponent(CurrentComponentsBridge.heading2, referenceLabelGroups),
+            heading3 = math.textComponent(CurrentComponentsBridge.heading3, referenceLabelGroups),
+            heading4 = math.textComponent(CurrentComponentsBridge.heading4, referenceLabelGroups),
+            heading5 = math.textComponent(CurrentComponentsBridge.heading5, referenceLabelGroups),
+            heading6 = math.textComponent(CurrentComponentsBridge.heading6, referenceLabelGroups),
+            setextHeading1 = math.textComponent(CurrentComponentsBridge.setextHeading1, referenceLabelGroups),
+            setextHeading2 = math.textComponent(CurrentComponentsBridge.setextHeading2, referenceLabelGroups),
             codeFence = { model ->
                 val cache = LocalMermaidCache.current
                 val fence = remember(model.node) { extractCodeFenceContent(model.content, model.node) }
@@ -611,13 +692,16 @@ private fun rememberAssistantMarkdownComponents(
                 }
             },
             table = { model ->
-                IdeaWrappingMarkdownTable(
-                    content = model.content,
-                    node = model.node,
-                    style = model.typography.table,
-                    math = math,
-                    images = images,
-                )
+                CompositionLocalProvider(LocalMarkdownInlineContent provides markdownInlineContent()) {
+                    IdeaWrappingMarkdownTable(
+                        content = model.content,
+                        node = model.node,
+                        style = model.typography.table,
+                        math = math,
+                        images = images,
+                        referenceLabelGroups = referenceLabelGroups,
+                    )
+                }
             },
             custom = render@{ type, model ->
                 if (type == BLOCK_MATH || type == UNCLOSED_BLOCK_MATH || type == EMPTY_BLOCK_MATH) {
@@ -745,6 +829,7 @@ internal fun IdeaWrappingMarkdownTable(
     style: TextStyle,
     math: AssistantMarkdownMathContent,
     images: Map<ASTNode, MarkdownImage>,
+    referenceLabelGroups: List<MarkdownImageReferenceLabelGroup>,
 ) {
     val colors = MaterialTheme.colorScheme
     val headerNode = remember(node) { node.findChildOfType(HEADER) }
@@ -828,6 +913,7 @@ internal fun IdeaWrappingMarkdownTable(
                                 style = tabularStyle.copy(fontWeight = FontWeight.SemiBold),
                                 math = math,
                                 images = images,
+                                referenceLabelGroups = referenceLabelGroups,
                             )
                         }
                     }
@@ -874,6 +960,7 @@ internal fun IdeaWrappingMarkdownTable(
                                     style = tabularStyle,
                                     math = math,
                                     images = images,
+                                    referenceLabelGroups = referenceLabelGroups,
                                 )
                             }
                         }
@@ -930,6 +1017,7 @@ private fun AssistantMarkdownTableCell(
     style: TextStyle,
     math: AssistantMarkdownMathContent,
     images: Map<ASTNode, MarkdownImage>,
+    referenceLabelGroups: List<MarkdownImageReferenceLabelGroup>,
 ) {
     val items = math.inlineByHost[cell].orEmpty()
     val pureImage = remember(cell, content, images) { pureTableCellImage(cell, content, images) }
@@ -946,6 +1034,7 @@ private fun AssistantMarkdownTableCell(
             overflow = TextOverflow.Clip,
             annotatorSettings = annotatorSettings(),
         )
+        SettleReferenceLabelGroups(referenceLabelGroups, cell.startOffset, cell.endOffset)
     }
     if (pureImage == null && mixedImages.isEmpty() && !hasFittingMath) {
         renderText()
@@ -959,20 +1048,22 @@ private fun AssistantMarkdownTableCell(
                     AssistantMarkdownImage(pureImage, inline = false, tableCellWidthPx = widthPx)
                 }
                 mixedImages.isNotEmpty() -> {
-                    val baseInline = LocalMarkdownInlineContent.current
                     val density = LocalDensity.current
-                    val cellInlineEntries = remember(baseInline, mixedImages, widthPx, style.fontSize, density) {
-                        val placeholder = tableInlineImagePlaceholder(widthPx, style.fontSize, density)
-                        val cellIds = mixedImages.filter { it.hasInlineSlot }.map { it.id }.toSet()
-                        if (placeholder == null) {
-                            baseInline.inlineContent - cellIds
-                        } else {
-                            val overrides = mixedImages
-                                .filter { it.hasInlineSlot }
-                                .associate { image -> image.id to image.inlineContent(placeholder) }
-                            baseInline.inlineContent + overrides
+                    val cellInlineEntries: Map<String, InlineTextContent> =
+                        remember(mixedImages, widthPx, style.fontSize, density) {
+                            val placeholder = tableInlineImagePlaceholder(widthPx, style.fontSize, density)
+                            if (placeholder == null) {
+                                emptyMap()
+                            } else {
+                                buildMap {
+                                    for (image in mixedImages) {
+                                        if (image.hasInlineSlot) {
+                                            put(image.id, image.inlineContent(placeholder))
+                                        }
+                                    }
+                                }
+                            }
                         }
-                    }
                     CompositionLocalProvider(LocalMarkdownInlineContent provides markdownInlineContent(cellInlineEntries)) {
                         if (hasFittingMath) {
                             WithAssistantInlineMath(items, math.layouts, widthPx, renderText)

@@ -95,6 +95,18 @@ public interface EnvironmentFilesPort : EnvironmentFileReader {
         path: String,
         workingDirectory: String? = null,
     ): EnvironmentFileOpenLocalResult
+
+    /**
+     * Resolves an admitted, attribute-decoded relative module script `src` [reference] against the
+     * canonical HTML path [htmlPath] to produce a browser-serialized address key for identity
+     * comparison within a single HTML preview bundle.
+     *
+     * Pure synchronous computation with no I/O or DOM access; never use the returned key for file
+     * reads or authorization. Inputs outside the admitted relative path domain (protocols,
+     * scheme-relative URLs, or absolute paths) are unsupported; admitted inputs have no defined
+     * exception contract.
+     */
+    public fun htmlModuleAddress(htmlPath: String, reference: String): String
 }
 
 public sealed interface EnvironmentFileWriteResult {
@@ -149,6 +161,35 @@ public data class EnvironmentFilePayload(
     public val reason: String? = null,
     /** SHA-256 of the original full-file bytes in lowercase hex, when available. */
     public val contentSha256: String? = null,
-)
+    /**
+     * Effective byte threshold when the reader proved the file exceeded it before transferring
+     * file content; null means no such proof and must not be treated as zero transfer cost.
+     */
+    public val preflightLimitBytes: Long? = null,
+) {
+    init {
+        if (preflightLimitBytes != null) {
+            require(
+                kind == EnvironmentFileKind.TooLarge &&
+                    preflightLimitBytes > 0L &&
+                    preflightLimitBytes < sizeBytes &&
+                    textContent == null &&
+                    binaryContent == null,
+            ) {
+                "preflightLimitBytes requires TooLarge with no content and 0 < preflightLimitBytes < sizeBytes."
+            }
+        }
+    }
+}
 
-public data class HtmlPreviewBundle(val srcdoc: String, val warnings: List<String>)
+/**
+ * Bundled HTML preview document and its bounded warning snapshot.
+ *
+ * @property warnings Up to the first 120 distinct warning details in encounter order (no omission notice).
+ * @property warningsTruncated True only when at least one additional distinct warning detail was omitted.
+ */
+public data class HtmlPreviewBundle(
+    public val srcdoc: String,
+    public val warnings: List<String>,
+    public val warningsTruncated: Boolean,
+)

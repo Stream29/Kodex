@@ -232,8 +232,13 @@ internal fun EnvironmentPreviewPane(
                 )
             }
             if (html && bundle != null && file.documentMode == DocumentPreviewMode.Render && bundle.warnings.isNotEmpty()) {
+                val count = bundle.warnings.size
                 EnvironmentPaneMessage(
-                    "${bundle.warnings.size} HTML resource or reference warnings. See Preview details.",
+                    if (bundle.warningsTruncated) {
+                        "Showing the first $count HTML resource or reference warnings. See Preview details."
+                    } else {
+                        "$count HTML resource or reference warnings. See Preview details."
+                    },
                 )
             }
         }
@@ -308,6 +313,9 @@ internal fun EnvironmentPreviewPane(
                             if (bundle != null && bundle.warnings.isNotEmpty()) {
                                 Text("HTML warnings", style = MaterialTheme.typography.titleSmall)
                                 bundle.warnings.forEach { Text(it, style = MaterialTheme.typography.bodySmall) }
+                                if (bundle.warningsTruncated) {
+                                    Text("Additional HTML warnings omitted.", style = MaterialTheme.typography.bodySmall)
+                                }
                             }
                         }
                     }

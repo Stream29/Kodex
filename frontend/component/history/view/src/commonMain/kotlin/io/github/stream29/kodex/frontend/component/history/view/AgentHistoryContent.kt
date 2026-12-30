@@ -2,8 +2,8 @@ package io.github.stream29.kodex.frontend.component.history.view
 
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
@@ -53,6 +53,8 @@ public actual fun AgentHistoryContent(
     val prefix = visibleStreamingRows.size +
         (if (pendingFailureKey == null) 0 else 1) +
         pending.size
+    val loadFailureMessage = (load as? AgentHistoryLoadState.Failed)?.let { "History error: ${it.message}" }
+    val pinnedFailure = loadFailureMessage?.takeIf { prefix > 0 || window.size > 0 }
     val marker = when (load) {
         AgentHistoryLoadState.Initializing -> HistoryMarker.Loading
         is AgentHistoryLoadState.Failed -> HistoryMarker.Failure
@@ -70,7 +72,7 @@ public actual fun AgentHistoryContent(
         presentation = frame ?: HistoryPresentation(window, streaming, pendingTools),
     )
     CompositionLocalProvider(LocalHistoryPresentation provides boundPresentation) {
-        renderer.List(model, window, follows, effect, prefix, latestKey) { list ->
+        renderer.List(model, window, follows, effect, prefix, latestKey, pinnedFailure) { list, pinned ->
             visibleStreamingRows.forEach { row ->
                 list.Row(row.key, row.contentType) {
                     when (row) {
@@ -116,8 +118,10 @@ public actual fun AgentHistoryContent(
                 AgentHistoryLoadState.Initializing -> list.Row(checkNotNull(markerKey), HistoryContentType.Marker) {
                     renderer.Marker("Loading history…", false)
                 }
-                is AgentHistoryLoadState.Failed -> list.Row(checkNotNull(markerKey), HistoryContentType.Marker) {
-                    renderer.Marker("History error: ${load.message}", true, model::retry)
+                is AgentHistoryLoadState.Failed -> if (!pinned) {
+                    list.Row(checkNotNull(markerKey), HistoryContentType.Marker) {
+                        renderer.Marker(checkNotNull(loadFailureMessage), true, model::retry)
+                    }
                 }
                 AgentHistoryLoadState.Ready -> if (visibleStreamingRows.isEmpty() && pending.isEmpty() && visiblePendingFailure == null &&
                     marker == HistoryMarker.Empty
@@ -173,8 +177,11 @@ public actual fun rememberHistoryLatestReturn(
 ): (towardLatest: Boolean) -> Unit {
     var pendingLatestReturn by remember(model, window.generation) { mutableStateOf(false) }
     val currentMeasuredAtLatest = rememberUpdatedState(measuredAtLatest)
-    SideEffect {
-        if (effect != null) pendingLatestReturn = false
+    if (effect != null) {
+        DisposableEffect(effect) {
+            pendingLatestReturn = false
+            onDispose {}
+        }
     }
     val onInput: (towardLatest: Boolean) -> Unit = { towardLatest ->
         pendingLatestReturn = towardLatest && window.hasNewer &&

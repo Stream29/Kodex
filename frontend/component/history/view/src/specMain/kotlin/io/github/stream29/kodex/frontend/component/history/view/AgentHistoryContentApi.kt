@@ -18,11 +18,17 @@ public interface HistoryListScope {
 }
 
 public interface HistoryListRenderer : HistoryContentRenderer {
-    /** Owns widget state, input classification, real viewport reporting and exact scroll acknowledgment. */
+    /**
+     * Owns widget state, input classification, real viewport reporting and exact scroll acknowledgment.
+     *
+     * @param failure Formatted structural history failure eligible to be pinned outside the lazy list;
+     *   `null` when there is no failure or when the list has no prefix/committed rows to keep inline.
+     */
     @Composable public fun List(
         model: AgentHistoryViewModel, window: HistoryItemWindow, followsLatest: Boolean,
         effect: HistoryScrollEffect?, firstCommittedIndex: Int, latestKey: Any?,
-        content: (HistoryListScope) -> Unit,
+        failure: String?,
+        content: (scope: HistoryListScope, pinned: Boolean) -> Unit,
     )
     @Composable public fun StoredItem(
         item: HistoryItemViewModel, generation: Long,

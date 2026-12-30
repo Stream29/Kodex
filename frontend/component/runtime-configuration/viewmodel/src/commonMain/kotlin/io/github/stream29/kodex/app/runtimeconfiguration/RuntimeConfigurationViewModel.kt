@@ -15,6 +15,8 @@ import io.github.stream29.kodex.app.settings.contract.recommend
 import io.github.stream29.kodex.app.settings.contract.remoteModels
 import io.github.stream29.kodex.identity.ResourceOwner
 import io.github.stream29.kodex.openai.ModelCatalogSource
+import io.github.stream29.kodex.openai.ModelFieldSource
+import io.github.stream29.kodex.openai.ModelOverrideClearableField
 import io.github.stream29.kodex.openai.ModelInfo
 import io.github.stream29.kodex.openai.OpenAiModelId
 import kotlinx.coroutines.CoroutineScope
@@ -170,6 +172,11 @@ public actual fun ProviderCatalogEntry.toRuntimeProviderOption(
     val models = rows.mapNotNull { candidate ->
         if (!candidate.selectable) return@mapNotNull null
         val slug = candidate.row.model.slug
+        val proj = candidate.row.projection
+        val userDefaultEffort = proj?.takeIf {
+            it.defaultEffortSource is ModelFieldSource.Rule &&
+                ModelOverrideClearableField.DefaultEffort !in it.clearedFields
+        }?.defaultEffort
         RuntimeConfigurationModelOption(
             model = slug,
             efforts = candidate.efforts,
@@ -177,6 +184,8 @@ public actual fun ProviderCatalogEntry.toRuntimeProviderOption(
             defaultEffort = candidate.defaultEffort,
             label = labels.getValue(slug),
             source = candidate.row.source,
+            serverDefaultHint = candidate.serverDefaultHint,
+            userDefaultEffort = userDefaultEffort,
         )
     }
     return RuntimeConfigurationProviderOption(

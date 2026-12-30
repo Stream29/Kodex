@@ -29,11 +29,21 @@ public interface AccessSettingsDataSource {
 
 /** Result of requesting an account email verification code. */
 public sealed interface AccountEmailCodeOutcome {
+    /**
+     * Receipt for a single issuance (does not prove delivery, current validity, or resend eligibility).
+     * Public construction and `copy` require [cooldownSeconds] to be positive (`> 0`).
+     */
     public data class Issued(
         public val delivery: EmailDelivery,
-        public val cooldownSeconds: Int?,
-        public val expiresAt: Instant?,
-    ) : AccountEmailCodeOutcome
+        public val cooldownSeconds: Int,
+        public val expiresAt: Instant,
+    ) : AccountEmailCodeOutcome {
+        init {
+            require(cooldownSeconds > 0) {
+                "Issued account email code results must include positive cooldownSeconds."
+            }
+        }
+    }
 
     public data class Failed(public val message: String) : AccountEmailCodeOutcome
 }
@@ -41,7 +51,7 @@ public sealed interface AccountEmailCodeOutcome {
 /** Result of confirming an account email address with a verification code. */
 public sealed interface AccountEmailConfirmOutcome {
     public data object Verified : AccountEmailConfirmOutcome
-    public data class VerifiedRefreshFailed(public val message: String) : AccountEmailConfirmOutcome
+    public data object VerifiedNeedsRefresh : AccountEmailConfirmOutcome
     public data class Failed(public val message: String) : AccountEmailConfirmOutcome
 }
 
@@ -60,10 +70,17 @@ public data class AccessSettingsState(
     public val emailError: String? = null,
     public val emailNotice: String? = null,
     public val busy: Boolean = false,
-    public val refreshing: Boolean = false,
+    public val metadataRefreshing: Boolean = false,
+    public val emailRefreshing: Boolean = false,
     public val error: String? = null,
     public val tokenError: AccessTokenError? = null,
 ) {
+    /** True while either the metadata refresh round or the email status read is active. */
+    public val refreshing: Boolean get() = metadataRefreshing || emailRefreshing
+
+    /** True while email reads or writes are blocked by an active operation or non-Profile metadata refresh. */
+    public val emailBlocked: Boolean get() = busy || emailRefreshing || (observedEnvironments != null && metadataRefreshing)
+
     override fun toString(): String {
         val emailSummary = emailStatus?.let {
             "configured=${it.email != null},verified=${it.verifiedAt != null},enabled=${it.enabled}"
@@ -72,7 +89,8 @@ public data class AccessSettingsState(
             "refreshPending=$refreshPending, " +
             "tokens=${tokens?.size}, passkeys=${passkeys?.size}, email=$emailSummary, " +
             "hasEmailCooldown=${emailCooldownUntil != null}, hasEmailError=${emailError != null}, " +
-            "hasEmailNotice=${emailNotice != null}, busy=$busy, refreshing=$refreshing, " +
+            "hasEmailNotice=${emailNotice != null}, busy=$busy, metadataRefreshing=$metadataRefreshing, " +
+            "emailRefreshing=$emailRefreshing, refreshing=$refreshing, emailBlocked=$emailBlocked, " +
             "hasError=${error != null}, hasTokenError=${tokenError != null})"
     }
 }
@@ -141,12 +159,16 @@ public interface AccessSettingsViewModel : AutoCloseable {
 }
 
 /**
- * Creates an inactive page. Only one operation is admitted at a time while active. Failures
- * preserve diagnostics without exposing credential payloads. Cancellation does not imply rollback.
+ * Creates an inactive page. Only one write is admitted at a time while active, and same-slot reads
+ * do not overlap; on Profile, email reads and writes may overlap with the tail of an active metadata
+ * list refresh once the email sub-read has settled. Failures preserve diagnostics without exposing
+ * credential payloads. Cancellation does not imply rollback.
+ *
+ * An outer null status in [onAccountEmailStatus] only notifies that the prior observation is invalidated.
  */
 public expect fun createAccessSettingsViewModel(
     dataSource: AccessSettingsDataSource,
     ownerScope: CoroutineScope,
     backendUrl: String?,
-    onAccountEmailStatus: (UserContext, AccountEmailStatus) -> Unit = { _, _ -> },
+    onAccountEmailStatus: (UserContext, AccountEmailStatus?) -> Unit = { _, _ -> },
 ): AccessSettingsViewModel

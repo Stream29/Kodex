@@ -3,6 +3,8 @@ package io.github.stream29.kodex.app.web
 import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.EnvironmentFileKind
 import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.EnvironmentFilePayload
 import io.github.stream29.kodex.backend.http.EnvironmentTextMaxBytes
+import io.github.stream29.kodex.backend.http.environmentExtension
+import io.github.stream29.kodex.backend.http.environmentTextMime
 import io.github.stream29.kodex.env.protocol.isStrictUtf8
 import io.github.stream29.kodex.utils.imageinspection.ImageDimensions
 import io.github.stream29.kodex.utils.imageinspection.InvalidImageException
@@ -21,11 +23,12 @@ private class EnvironmentFileType(path: String, bytes: ByteArray) {
     val textMime = environmentTextMime(extension)
     val imageMime = environmentImageMime(extension)
     val fontMime = environmentFontMime(extension)
+    private val hasBinaryExtension: Boolean get() = imageMime != null || fontMime != null
     private val rawMedia = bytes.detectRawMediaMimeType()
-    private val probeBmp = rawMedia == "image/bmp" && imageMime == null && fontMime == null
+    private val probeBmp = rawMedia == "image/bmp" && !hasBinaryExtension
     val bmp = if (probeBmp) bytes.bmpDimensions() else null
     val detectedMedia = if (probeBmp && bmp == null) null else rawMedia
-    val detectedFont = bytes.detectEnvironmentFontMime()
+    val detectedFont = bytes.detectEnvironmentFontMime(hasBinaryExtension)
     val isImage = imageMime != null || detectedMedia?.startsWith("image/") == true
     val isFont = fontMime != null || detectedFont != null
     val textKind: EnvironmentFileKind? = when {
@@ -53,7 +56,7 @@ internal fun environmentFilePreview(path: String, bytes: ByteArray, maxBytes: Lo
     val limit = if (textMime != null || (detectedMedia == null && detectedFont == null)) textLimit else maxBytes
     val mime = detectedMedia ?: detectedFont ?: textMime ?: imageMime ?: fontMime ?: BinaryMime
     val size = bytes.size.toLong()
-    if (size > limit) return tooLarge(path, mime, size, limit)
+    if (size > limit) return tooLarge(path, mime, size, limit, beforeRead = false)
 
     fun unsupported(reason: String, mime: String = BinaryMime) =
         EnvironmentFilePayload(path, mime, EnvironmentFileKind.UnsupportedBinary, size, reason = reason)
@@ -112,25 +115,21 @@ private fun ByteArray.decodeEnvironmentText(): String {
 
 internal fun environmentFileTooLarge(path: String, size: Long, limit: Long): EnvironmentFilePayload {
     val extension = path.environmentExtension()
-    return tooLarge(path, environmentTextMime(extension) ?: environmentImageMime(extension) ?: environmentFontMime(extension) ?: BinaryMime, size, limit)
+    return tooLarge(
+        path,
+        environmentTextMime(extension) ?: environmentImageMime(extension) ?: environmentFontMime(extension) ?: BinaryMime,
+        size,
+        limit,
+        beforeRead = true,
+    )
 }
 
-private fun String.environmentExtension(): String = substringAfterLast('/').substringAfterLast('\\').substringAfterLast('.', "").lowercase()
-
-private fun tooLarge(path: String, mime: String, size: Long, limit: Long) =
-    EnvironmentFilePayload(path, mime, EnvironmentFileKind.TooLarge, size, reason = "File exceeds the $limit-byte preview limit.")
-
-private fun environmentTextMime(extension: String): String? = when (extension) {
-    "md", "markdown" -> "text/markdown"
-    "html", "htm" -> "text/html"
-    "svg" -> "image/svg+xml"
-    "css" -> "text/css"
-    "js", "mjs", "cjs" -> "text/javascript"
-    "json" -> "application/json"
-    "xml" -> "application/xml"
-    "txt" -> "text/plain"
-    else -> null
-}
+private fun tooLarge(path: String, mime: String, size: Long, limit: Long, beforeRead: Boolean) =
+    EnvironmentFilePayload(
+        path, mime, EnvironmentFileKind.TooLarge, size,
+        reason = "File exceeds the $limit-byte preview limit.",
+        preflightLimitBytes = if (beforeRead) limit else null,
+    )
 
 private fun environmentImageMime(extension: String): String? = when (extension) {
     "png" -> "image/png"
@@ -149,11 +148,12 @@ private fun environmentFontMime(extension: String): String? = when (extension) {
     else -> null
 }
 
-private fun ByteArray.detectEnvironmentFontMime(): String? = when {
+private fun ByteArray.detectEnvironmentFontMime(hasBinaryExtension: Boolean): String? = when {
+    size >= 4 && littleEndian(0, 4) == 0x00000100 -> "font/ttf"
+    !hasBinaryExtension -> null
     hasAscii(0, "wOFF") -> "font/woff"
     hasAscii(0, "wOF2") -> "font/woff2"
     hasAscii(0, "OTTO") -> "font/otf"
-    size >= 4 && littleEndian(0, 4) == 0x00000100 -> "font/ttf"
     else -> null
 }
 

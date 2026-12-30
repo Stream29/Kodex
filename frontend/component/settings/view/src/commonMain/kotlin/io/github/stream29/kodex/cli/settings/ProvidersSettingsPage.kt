@@ -14,6 +14,9 @@ import io.github.stream29.kodex.acp.contract.isAgyCommand
 import io.github.stream29.kodex.app.accountusage.AccountUsageState
 import io.github.stream29.kodex.app.providerssettings.CompactionStrategyKind
 import io.github.stream29.kodex.app.providerssettings.ProviderConnectionTestState
+import io.github.stream29.kodex.app.providerssettings.ProviderColumnKey
+import io.github.stream29.kodex.app.providerssettings.ProviderColumnStatus
+import io.github.stream29.kodex.app.providerssettings.ProviderConfigColumn
 import io.github.stream29.kodex.app.providerssettings.ProvidersDialog
 import io.github.stream29.kodex.app.providerssettings.ProvidersRoute
 import io.github.stream29.kodex.app.providerssettings.ProvidersSettingsState
@@ -66,10 +69,13 @@ import io.github.stream29.kodex.openai.MinEffectiveContextWindowPercent
 import io.github.stream29.kodex.openai.ModelCatalogRowSource
 import io.github.stream29.kodex.openai.ModelInfo
 import io.github.stream29.kodex.openai.ModelFieldSource
+import io.github.stream29.kodex.openai.ModelOverrideClearableField
+import io.github.stream29.kodex.openai.ModelOverrideMemberAction
 import io.github.stream29.kodex.openai.ModelOverrideWarning
+import io.github.stream29.kodex.openai.OpenAiResponsesProtocol
+import io.github.stream29.kodex.openai.projectCatalogModelRow
 import io.github.stream29.kodex.openai.ProviderModelOverrideRule
 import io.github.stream29.kodex.openai.matchesModelPattern
-import io.github.stream29.kodex.openai.projectEffectiveModel
 
 @Composable
 public actual fun ProvidersSettingsPage(
@@ -520,7 +526,45 @@ private fun ProviderDetailContent(
         if (llmEnabled || searchEnabled) {
             renderer.Section("Models") {
                 val baseRows = entry.baseCatalogRows
-                val activeExtraCount = baseRows.count { it.source == ModelCatalogRowSource.Configured }
+                val responseProtocol = provider.protocol.responsesProtocol
+                val (projections, changedProjections, ruleMatchCounts) = remember(
+                    baseRows,
+                    provider.modelOverrides,
+                    responseProtocol,
+                    entry.extraModelMetadata,
+                ) {
+                    val ruleMatchCounts = IntArray(provider.modelOverrides.size)
+                    val projections = ArrayList<EffectiveModelEntry>(baseRows.size)
+                    val changedProjections = mutableListOf<EffectiveModelEntry>()
+                    for (row in baseRows) {
+                        val effortBlocked = row.source == ModelCatalogRowSource.Configured &&
+                            entry.extraModelMetadata[row.model.slug]?.effortBlocked == true
+                        val projection = projectCatalogModelRow(
+                            baseModel = row.model,
+                            source = row.source,
+                            protocol = responseProtocol,
+                            rules = provider.modelOverrides,
+                            effortBlocked = effortBlocked,
+                        )
+                        val item = EffectiveModelEntry(row.source, projection)
+                        projections += item
+                        for (ruleIndex in projection.matchedRuleIndices) {
+                            ruleMatchCounts[ruleIndex]++
+                        }
+                        if (projection.hasOverrideChange) {
+                            changedProjections += item
+                        }
+                    }
+                    Triple(projections, changedProjections, ruleMatchCounts)
+                }
+                val activeExtraCount = projections.count {
+                    it.source == ModelCatalogRowSource.Configured && !it.projection.disabled
+                }
+                val extraStatus = state.columnStatuses[ProviderColumnKey(provider.id, ProviderConfigColumn.ExtraModelIds)]
+                val overridesStatus = state.columnStatuses[ProviderColumnKey(provider.id, ProviderConfigColumn.ModelOverrides)]
+                val extraEditable = !state.detailUpdating && extraStatus == null
+                val overridesEditable = !state.detailUpdating && overridesStatus == null
+                val disabledIds = projections.filter { it.projection.disabled }.mapTo(hashSetOf()) { it.projection.base.slug }
                 ModelCatalogStatusContent(
                     status = entry.catalogStatus,
                     refreshState = refreshState,
@@ -533,13 +577,28 @@ private fun ProviderDetailContent(
                     UiText("Web search: ${entry.searchDescription()}", UiTextRole.Supporting)
                 }
                 if (!llmEnabled) return@Section
+                UiProse(
+                    "Shared setting: each save replaces the full column (extraModelIds or modelOverrides). " +
+                        "Overrides and user-configured IDs are unverified and may fail upstream or incur charges.",
+                    UiTextRole.Supporting,
+                )
                 renderer.SectionHeader("Extra model IDs") {
                     renderer.Action(
                         label = "+ Add model ID",
                         onClick = { viewModel.openAddExtraModel(provider.id) },
-                        enabled = !state.detailUpdating,
+                        enabled = extraEditable,
                         autoFocus = false,
                         role = UiActionRole.Normal,
+                    )
+                }
+                extraStatus?.let { status ->
+                    ProviderColumnStatusBanner(
+                        status = status,
+                        visibleExtraModelIds = provider.extraModelIds,
+                        visibleModelOverrides = provider.modelOverrides,
+                        onAcceptVisible = {
+                            viewModel.acceptVisibleProviderColumn(provider.id, ProviderConfigColumn.ExtraModelIds)
+                        },
                     )
                 }
                 if (provider.extraModelIds.isEmpty()) {
@@ -561,6 +620,8 @@ private fun ProviderDetailContent(
                                     "Inactive: provider catalog is not connected."
                                 modelId in remoteSlugs ->
                                     "Suppressed by remote catalog row (remote metadata takes precedence)."
+                                effectiveExtras != null && modelId in effectiveExtras && modelId in disabledIds ->
+                                    "Disabled by override rule (member=disable)."
                                 effectiveExtras != null && modelId in effectiveExtras -> when (provider.protocol) {
                                     ProviderProtocol.GeminiInteractions ->
                                         "Active user-configured model (unverified): server default or a listed thinking level. Requests may fail or incur charges."
@@ -577,12 +638,12 @@ private fun ProviderDetailContent(
                             renderer.Item(
                                 label = modelId.value,
                                 supportingText = supporting,
-                                enabled = !state.detailUpdating,
+                                enabled = extraEditable,
                             ) {
                                 renderer.Action(
                                     label = "Remove",
                                     onClick = { viewModel.removeExtraModelId(provider.id, modelId) },
-                                    enabled = !state.detailUpdating,
+                                    enabled = extraEditable,
                                     autoFocus = false,
                                     role = UiActionRole.Destructive,
                                 )
@@ -590,43 +651,29 @@ private fun ProviderDetailContent(
                         }
                     }
                 }
-                val (projections, changedProjections, ruleMatchCounts) = remember(
-                    baseRows,
-                    provider.modelOverrides,
-                    provider.protocol,
-                ) {
-                    val ruleMatchCounts = IntArray(provider.modelOverrides.size)
-                    val projections = ArrayList<EffectiveModelEntry>(baseRows.size)
-                    val changedProjections = mutableListOf<EffectiveModelEntry>()
-                    for (row in baseRows) {
-                        val projection = projectEffectiveModel(
-                            baseModel = row.model,
-                            rules = provider.modelOverrides,
-                        )
-                        val item = EffectiveModelEntry(row.source, projection)
-                        projections += item
-                        for (ruleIndex in projection.matchedRuleIndices) {
-                            ruleMatchCounts[ruleIndex]++
-                        }
-                        if (projection.hasOverrideChange) {
-                            changedProjections += item
-                        }
-                    }
-                    Triple(projections, changedProjections, ruleMatchCounts)
-                }
                 // Override rules
                 renderer.SectionHeader("Override rules") {
                     renderer.Action(
                         label = "+ Add rule",
                         onClick = { viewModel.openAddRule(provider.id) },
-                        enabled = !state.detailUpdating,
+                        enabled = overridesEditable,
                         autoFocus = false,
                         role = UiActionRole.Normal,
                     )
                 }
+                overridesStatus?.let { status ->
+                    ProviderColumnStatusBanner(
+                        status = status,
+                        visibleExtraModelIds = provider.extraModelIds,
+                        visibleModelOverrides = provider.modelOverrides,
+                        onAcceptVisible = {
+                            viewModel.acceptVisibleProviderColumn(provider.id, ProviderConfigColumn.ModelOverrides)
+                        },
+                    )
+                }
                 if (provider.modelOverrides.isEmpty()) {
                     UiText(
-                        "No override rules configured. Rules match exact slugs or * wildcards in order; later rules win.",
+                        "No override rules configured. Rules match exact slugs or * wildcards (or literal) in order; later rules win.",
                         UiTextRole.Supporting,
                     )
                 } else {
@@ -635,14 +682,15 @@ private fun ProviderDetailContent(
                         UiTextRole.Supporting,
                     )
                     provider.modelOverrides.forEachIndexed { index, rule ->
-                        key("${index}:${rule.pattern}") {
+                        key("${index}:${rule.literal}:${rule.pattern}") {
                             val matchedCount = ruleMatchCounts[index]
+                            val label = if (rule.literal) "${rule.pattern} [literal]" else rule.pattern
                             renderer.Entry(
-                                label = rule.pattern,
+                                label = label,
                                 supportingText = rule.naturalSummary(),
                                 trailingText = "#${index + 1} ($matchedCount/${baseRows.size})",
                                 trailingTone = UiBadgeTone.Neutral,
-                                enabled = !state.detailUpdating,
+                                enabled = overridesEditable,
                                 autoFocus = false,
                                 trailingActions = null,
                             ) {
@@ -720,11 +768,103 @@ private data class EffectiveModelEntry(
 )
 
 @Composable
+private fun ProviderColumnStatusBanner(
+    status: ProviderColumnStatus,
+    visibleExtraModelIds: List<io.github.stream29.kodex.openai.OpenAiModelId>,
+    visibleModelOverrides: List<ProviderModelOverrideRule>,
+    onAcceptVisible: () -> Unit,
+) {
+    UiColumn {
+        when (status) {
+            is ProviderColumnStatus.ReceiptMismatch -> {
+                UiProse(
+                    "The last saved receipt differs from the currently visible G95 value " +
+                        "(the feed may lag or another writer updated this column).",
+                    UiTextRole.Error,
+                )
+                when (status.column) {
+                    ProviderConfigColumn.ExtraModelIds -> {
+                        val ack = status.acknowledgedExtraModelIds?.let { ids ->
+                            ids.joinToString { it.value }.ifEmpty { "(empty)" }
+                        } ?: "(unavailable)"
+                        val vis = visibleExtraModelIds.joinToString { it.value }.ifEmpty { "(empty)" }
+                        UiProse("Acknowledged: $ack\nVisible: $vis", UiTextRole.Supporting)
+                    }
+                    ProviderConfigColumn.ModelOverrides -> {
+                        UiProse(
+                            formatModelOverridesMismatch(
+                                acknowledged = status.acknowledgedModelOverrides,
+                                visible = visibleModelOverrides,
+                            ),
+                            UiTextRole.Supporting,
+                        )
+                    }
+                }
+            }
+            is ProviderColumnStatus.Unconfirmed -> {
+                UiProse(status.message, UiTextRole.Error)
+            }
+        }
+        UiActions {
+            UiAction(
+                label = "Use current visible column",
+                onClick = onAcceptVisible,
+                enabled = true,
+            )
+        }
+    }
+}
+
+private fun formatModelOverridesMismatch(
+    acknowledged: List<ProviderModelOverrideRule>?,
+    visible: List<ProviderModelOverrideRule>,
+): String {
+    val ackText = acknowledged?.formatOverridesBlock() ?: " (unavailable)"
+    val visText = visible.formatOverridesBlock()
+    return "Acknowledged:$ackText\nVisible:$visText"
+}
+
+private fun List<ProviderModelOverrideRule>.formatOverridesBlock(): String =
+    if (isEmpty()) {
+        " (empty)"
+    } else {
+        buildString {
+            this@formatOverridesBlock.forEachIndexed { index, rule ->
+                append("\n  #")
+                append(index + 1)
+                append(' ')
+                append(rule.mismatchSummary())
+            }
+        }
+    }
+
+private fun ProviderModelOverrideRule.mismatchSummary(): String {
+    val mode = if (literal) "literal" else "glob"
+    val escapedPattern = buildString(pattern.length + 2) {
+        append('"')
+        for (ch in pattern) {
+            when (ch) {
+                '\\' -> append("\\\\")
+                '"' -> append("\\\"")
+                '\n' -> append("\\n")
+                '\r' -> append("\\r")
+                '\t' -> append("\\t")
+                else -> append(ch)
+            }
+        }
+        append('"')
+    }
+    val summary = naturalSummary()
+    return if (summary.isEmpty()) "[$mode] $escapedPattern" else "[$mode] $escapedPattern -> $summary"
+}
+
+@Composable
 private fun EffectiveModelRow(item: EffectiveModelEntry, provider: ProviderSummary) {
     val projection = item.projection
     val sourceTag = when (item.source) {
-        ModelCatalogRowSource.Remote -> "remote"
-        ModelCatalogRowSource.Configured -> "user-configured, unverified"
+        ModelCatalogRowSource.Remote -> if (projection.disabled) "remote, disabled" else "remote"
+        ModelCatalogRowSource.Configured ->
+            if (projection.disabled) "user-configured, unverified, disabled" else "user-configured, unverified"
     }
     UiColumn {
         UiText("${projection.effective.settingsModelLabel()} [$sourceTag]")
@@ -775,10 +915,10 @@ public actual fun ProvidersSettingsDialogHost(
             )
         }
         is ProvidersDialog.AddExtraModel -> key(viewModel, dialog.token) {
-            val protocol = state.providerCatalogs.firstOrNull { it.provider.id == dialog.providerId }?.provider?.protocol
+            val entry = state.providerCatalogs.firstOrNull { it.provider.id == dialog.providerId }
             AddExtraModelModal(
                 dialog = dialog,
-                protocol = protocol,
+                entry = entry,
                 renderer = renderer,
                 viewModel = viewModel,
                 frame = frame,
@@ -1101,12 +1241,16 @@ private fun EditImageModelModal(
 @Composable
 private fun AddExtraModelModal(
     dialog: ProvidersDialog.AddExtraModel,
-    protocol: ProviderProtocol?,
+    entry: ProviderCatalogEntry?,
     renderer: SettingsRenderer,
     viewModel: ProvidersSettingsViewModel,
     frame: ProvidersDialogFrameSlot,
 ) {
+    val protocol = entry?.provider?.protocol
     val dismiss = { if (!dialog.saving) viewModel.dismissDialog(dialog.token) }
+    val staleBaseline = entry != null &&
+        dialog.baseExtraModelIds != null &&
+        entry.provider.extraModelIds != dialog.baseExtraModelIds
     val guidance = if (protocol == ProviderProtocol.GeminiInteractions) {
         "Exact single-segment Gemini model slug (no 'models/', '/', whitespace, or '*'). " +
             "Use server default or a listed thinking level. User-configured IDs are unverified and may fail or incur charges."
@@ -1125,6 +1269,12 @@ private fun AddExtraModelModal(
                 onChange = { value -> viewModel.updateAddExtraModelDraft(dialog.token, value) },
             )
             UiText(guidance, UiTextRole.Supporting)
+            if (staleBaseline) {
+                UiProse(
+                    "Saved extra model IDs changed since this dialog opened. Close and reopen before saving.",
+                    UiTextRole.Error,
+                )
+            }
             dialog.error?.let { UiProse(it, UiTextRole.Error) }
             UiActions {
                 ProviderDialogActions(
@@ -1158,47 +1308,82 @@ private fun EditRuleModal(
     frame: ProvidersFooterDialogFrameSlot,
 ) {
     val draft = dialog.draft
-    val parsedDraft = parseRuleDraft(draft)
+    val protocol = entry?.provider?.protocol?.responsesProtocol
+    val isCodex = protocol == OpenAiResponsesProtocol.ChatGptOAuth || protocol == OpenAiResponsesProtocol.CodexApi
+    val isCodexApi = protocol == OpenAiResponsesProtocol.CodexApi
+    val isGemini = entry?.provider?.protocol == ProviderProtocol.GeminiInteractions
+    val parsedDraft = if (entry != null) parseRuleDraft(draft, protocol) else parseRuleDraft(draft)
     val editable = !dialog.saving
     val dismiss = { if (!dialog.saving) viewModel.dismissDialog(dialog.token) }
     val ruleIndex = dialog.ruleIndex
     val title = if (ruleIndex == null) "Add override rule" else "Edit override rule #${ruleIndex + 1}"
     val existingRules = dialog.baseRules
-    val ruleFields = listOf(
-        RuleFieldRow(
-            key = "rule-pattern",
-            label = "Pattern (exact slug or * wildcard)",
-            value = draft.pattern,
-            autoFocus = true,
-            update = { current, value -> current.copy(pattern = value) },
-        ),
-        RuleFieldRow(
-            key = "rule-ctx",
-            label = "Context window (e.g. 256k, 1m)",
-            value = draft.contextWindowText,
-            autoFocus = false,
-            update = { current, value -> current.copy(contextWindowText = value) },
-            supporting = parsedDraft.contextWindow?.let { "Parsed context window: ${it.groupedDecimal()} tokens" },
-            error = parsedDraft.contextWindowError,
-        ),
-        RuleFieldRow(
-            key = "rule-pct",
-            label = "Usable % ($MinEffectiveContextWindowPercent-$MaxEffectiveContextWindowPercent)",
-            value = draft.usablePercentText,
-            autoFocus = false,
-            update = { current, value -> current.copy(usablePercentText = value) },
-            error = parsedDraft.usablePercentError,
-        ),
-        RuleFieldRow(
-            key = "rule-auto",
-            label = "Auto-compaction limit (e.g. 200k)",
-            value = draft.autoCompactionLimitText,
-            autoFocus = false,
-            update = { current, value -> current.copy(autoCompactionLimitText = value) },
-            supporting = parsedDraft.autoCompactionLimit?.let { "Parsed auto-compaction limit: ${it.groupedDecimal()} tokens" },
-            error = parsedDraft.autoCompactionLimitError,
-        ),
-    )
+    val staleBaseline = entry != null && entry.provider.modelOverrides != existingRules
+    val ruleFields = buildList {
+        add(
+            RuleFieldRow(
+                key = "rule-pattern",
+                label = "Pattern (exact slug or * wildcard)",
+                value = draft.pattern,
+                autoFocus = true,
+                update = { current, value -> current.copy(pattern = value) },
+                error = parsedDraft.literalError,
+            ),
+        )
+        add(
+            RuleFieldRow(
+                key = "rule-ctx",
+                label = "Context window (e.g. 256k, 1m)",
+                value = draft.contextWindowText,
+                autoFocus = false,
+                update = { current, value -> current.copy(contextWindowText = value) },
+                supporting = parsedDraft.contextWindow?.let { "Parsed context window: ${it.groupedDecimal()} tokens" },
+                error = parsedDraft.contextWindowError,
+            ),
+        )
+        add(
+            RuleFieldRow(
+                key = "rule-pct",
+                label = "Usable % ($MinEffectiveContextWindowPercent-$MaxEffectiveContextWindowPercent)",
+                value = draft.usablePercentText,
+                autoFocus = false,
+                update = { current, value -> current.copy(usablePercentText = value) },
+                error = parsedDraft.usablePercentError,
+            ),
+        )
+        add(
+            RuleFieldRow(
+                key = "rule-auto",
+                label = "Auto-compaction limit (e.g. 200k)",
+                value = draft.autoCompactionLimitText,
+                autoFocus = false,
+                update = { current, value -> current.copy(autoCompactionLimitText = value) },
+                supporting = parsedDraft.autoCompactionLimit?.let { "Parsed auto-compaction limit: ${it.groupedDecimal()} tokens" },
+                error = parsedDraft.autoCompactionLimitError,
+            ),
+        )
+        add(
+            RuleFieldRow(
+                key = "rule-max-out",
+                label = "Max output tokens (metadata only, e.g. 64k)",
+                value = draft.maxOutputTokensText,
+                autoFocus = false,
+                update = { current, value -> current.copy(maxOutputTokensText = value) },
+                supporting = parsedDraft.maxOutputTokens?.let { "Parsed max output tokens: ${it.groupedDecimal()} tokens" },
+                error = parsedDraft.maxOutputTokensError,
+            ),
+        )
+        add(
+            RuleFieldRow(
+                key = "rule-default-effort",
+                label = "Default reasoning effort (blank = unchanged)",
+                value = draft.defaultEffortText,
+                autoFocus = false,
+                update = { current, value -> current.copy(defaultEffortText = value) },
+                error = parsedDraft.defaultEffortError,
+            ),
+        )
+    }
 
     frame(
         title,
@@ -1252,12 +1437,155 @@ private fun EditRuleModal(
                 field.error?.let { UiText(it, UiTextRole.Error) }
             }
 
+            renderer.Toggle(
+                label = "Literal selector (match '*' verbatim)",
+                checked = draft.literal,
+                onChange = { checked ->
+                    viewModel.updateRuleDraft(dialog.token) { it.copy(literal = checked) }
+                },
+                enabled = editable && (draft.literal || '*' in draft.pattern),
+                supportingText = "Available only when pattern contains '*'.",
+            )
+
+            // Replaceable list fields (null = leave unchanged; "" = explicit empty list [])
+            RuleListOverrideControl(
+                tokenPrefix = "rule-efforts-${dialog.token}",
+                label = "Reasoning efforts (comma-separated canonical order)",
+                value = draft.effortsText,
+                error = parsedDraft.effortsError,
+                enabled = editable,
+                renderer = renderer,
+                onChange = { next -> viewModel.updateRuleDraft(dialog.token) { it.copy(effortsText = next) } },
+            )
+            if (isCodex || draft.tiersText != null) {
+                RuleListOverrideControl(
+                    tokenPrefix = "rule-tiers-${dialog.token}",
+                    label = "Special service tiers (priority, flex, ultrafast)",
+                    value = draft.tiersText,
+                    error = parsedDraft.tiersError,
+                    enabled = editable,
+                    renderer = renderer,
+                    onChange = { next -> viewModel.updateRuleDraft(dialog.token) { it.copy(tiersText = next) } },
+                )
+            }
+            if (isCodex || draft.inputModalitiesText != null) {
+                RuleListOverrideControl(
+                    tokenPrefix = "rule-modalities-${dialog.token}",
+                    label = "Input modalities (text, image)",
+                    value = draft.inputModalitiesText,
+                    error = parsedDraft.inputModalitiesError,
+                    enabled = editable,
+                    renderer = renderer,
+                    onChange = { next -> viewModel.updateRuleDraft(dialog.token) { it.copy(inputModalitiesText = next) } },
+                )
+            }
+            if (isCodexApi || draft.supportedInApi != null) {
+                renderer.Choice(
+                    fieldKey = "rule-api-${dialog.token}",
+                    label = "Supported in API",
+                    options = listOf(
+                        UiChoiceOption("unchanged", "Leave unchanged", enabled = true),
+                        UiChoiceOption("true", "Supported (true)", enabled = true),
+                        UiChoiceOption("false", "Unsupported (false)", enabled = true),
+                    ),
+                    selectedKey = when (draft.supportedInApi) {
+                        null -> "unchanged"
+                        true -> "true"
+                        false -> "false"
+                    },
+                    onSelect = { key ->
+                        val next = when (key) {
+                            "true" -> true
+                            "false" -> false
+                            else -> null
+                        }
+                        viewModel.updateRuleDraft(dialog.token) { it.copy(supportedInApi = next) }
+                    },
+                    enabled = editable,
+                    supportingText = "Codex API only.",
+                )
+            }
+            renderer.Choice(
+                fieldKey = "rule-member-${dialog.token}",
+                label = "Member action",
+                options = buildList {
+                    add(UiChoiceOption("unchanged", "Leave unchanged", enabled = true))
+                    add(UiChoiceOption("disable", "Disable model", enabled = true))
+                    if (isGemini || draft.memberAction == ModelOverrideMemberAction.Allow) {
+                        add(UiChoiceOption("allow", "Allow filtered Google model", enabled = true))
+                    }
+                },
+                selectedKey = when (draft.memberAction) {
+                    null -> "unchanged"
+                    ModelOverrideMemberAction.Disable -> "disable"
+                    ModelOverrideMemberAction.Allow -> "allow"
+                },
+                onSelect = { key ->
+                    val next = when (key) {
+                        "disable" -> ModelOverrideMemberAction.Disable
+                        "allow" -> ModelOverrideMemberAction.Allow
+                        else -> null
+                    }
+                    viewModel.updateRuleDraft(dialog.token) { it.copy(memberAction = next) }
+                },
+                enabled = editable,
+                supportingText = "Requires an exact selector (no '*' or literal=true).",
+            )
+            parsedDraft.memberError?.let { UiText(it, UiTextRole.Error) }
+
+            UiText("Clear fields (cannot be assigned in the same rule)", UiTextRole.Title)
+            for (field in ModelOverrideClearableField.entries) {
+                val supportedForProtocol = when (field) {
+                    ModelOverrideClearableField.ContextWindow,
+                    ModelOverrideClearableField.EffectiveContextWindowPercent,
+                    ModelOverrideClearableField.AutoCompactionTokenLimit,
+                    ModelOverrideClearableField.MaxOutputTokens,
+                    ModelOverrideClearableField.DefaultEffort,
+                    -> true
+                    ModelOverrideClearableField.InputModalities -> isCodex
+                    ModelOverrideClearableField.SupportedInApi -> isCodexApi
+                }
+                val checked = field in draft.clearFields
+                if (supportedForProtocol || checked) {
+                    renderer.Toggle(
+                        label = "Clear ${field.wireName}",
+                        checked = checked,
+                        onChange = { nextChecked ->
+                            viewModel.updateRuleDraft(dialog.token) { current ->
+                                val next = if (nextChecked) {
+                                    (current.clearFields + field).distinct()
+                                } else {
+                                    current.clearFields.filterNot { it == field }
+                                }
+                                current.copy(clearFields = next)
+                            }
+                        },
+                        enabled = editable,
+                        supportingText = null,
+                    )
+                }
+            }
+            parsedDraft.clearError?.let { UiText(it, UiTextRole.Error) }
+
+            UiProse(
+                "Shared setting: saving replaces the entire modelOverrides list. " +
+                    "Overrides are unverified and may fail upstream or incur charges.",
+                UiTextRole.Supporting,
+            )
+            if (staleBaseline) {
+                UiProse(
+                    "Saved override rules changed since this dialog opened. Close and reopen before saving.",
+                    UiTextRole.Error,
+                )
+            }
+
             // Live match & before -> after preview against shared baseCatalogRows
             if (entry != null) {
                 RuleLivePreviewSection(
                     entry = entry,
                     baseRules = dialog.baseRules,
                     ruleIndex = ruleIndex,
+                    draft = draft,
                     parsedDraft = parsedDraft,
                 )
             }
@@ -1268,18 +1596,51 @@ private fun EditRuleModal(
 }
 
 @Composable
+private fun RuleListOverrideControl(
+    tokenPrefix: String,
+    label: String,
+    value: String?,
+    error: String?,
+    enabled: Boolean,
+    renderer: SettingsRenderer,
+    onChange: (String?) -> Unit,
+) {
+    renderer.Toggle(
+        label = "Replace $label",
+        checked = value != null,
+        onChange = { replace -> onChange(if (replace) "" else null) },
+        enabled = enabled,
+        supportingText = if (value == null) "Unchanged." else "Leave text blank for explicit empty list [].",
+    )
+    if (value != null) {
+        renderer.TextField(
+            token = tokenPrefix,
+            label = label,
+            value = value,
+            autoFocus = false,
+            onChange = { onChange(it) },
+        )
+        error?.let { UiText(it, UiTextRole.Error) }
+    }
+}
+
+@Composable
 private fun RuleLivePreviewSection(
     entry: ProviderCatalogEntry,
     baseRules: List<ProviderModelOverrideRule>,
     ruleIndex: Int?,
+    draft: RuleDraft,
     parsedDraft: ParsedRuleDraft,
 ) {
     val trimmedPattern = parsedDraft.trimmedPattern
+    val literal = draft.literal
+    val protocol = entry.provider.protocol.responsesProtocol
+    val gemini = entry.provider.protocol == ProviderProtocol.GeminiInteractions
     val baseRows = entry.baseCatalogRows
     val matchedBase = if (trimmedPattern.isEmpty()) {
         emptyList()
     } else {
-        baseRows.filter { matchesModelPattern(trimmedPattern, it.model.slug.value) }
+        baseRows.filter { matchesModelPattern(trimmedPattern, it.model.slug.value, literal) }
     }
     UiText("Live preview (${matchedBase.size}/${baseRows.size} matched)", UiTextRole.Title)
     if (trimmedPattern.isEmpty()) {
@@ -1287,11 +1648,52 @@ private fun RuleLivePreviewSection(
         return
     }
     val draftRule = parsedDraft.rule
-    val previousPattern = ruleIndex?.let { baseRules.getOrNull(it)?.pattern }
-    val affected = if (draftRule != null && previousPattern != null && previousPattern != trimmedPattern) {
+    val previousRule = ruleIndex?.let { baseRules.getOrNull(it) }
+
+    // Gemini allow preview notes (local snapshot cannot prove Google filter membership for additions/overlaps).
+    if (gemini) {
+        val remoteSlugs = entry.remoteModels.mapTo(hashSetOf()) { it.slug.value }
+        val effectiveExtraSlugs = entry.effectiveExtraModelIds?.mapTo(hashSetOf()) { it.value }.orEmpty()
+        val configuredExtraSlugs = entry.provider.extraModelIds.mapTo(hashSetOf()) { it.value }
+        if (previousRule?.member == ModelOverrideMemberAction.Allow &&
+            (draftRule == null || draftRule.member != ModelOverrideMemberAction.Allow ||
+                draftRule.pattern != previousRule.pattern || draftRule.literal != previousRule.literal)
+        ) {
+            val prevSlug = previousRule.pattern
+            if (prevSlug in effectiveExtraSlugs && prevSlug !in remoteSlugs) {
+                if (prevSlug in configuredExtraSlugs) {
+                    UiProse(
+                        "Pending server confirmation: '$prevSlug' overlaps with extraModelIds; " +
+                            "whether Google filters this slug is only known server-side.",
+                        UiTextRole.Supporting,
+                    )
+                } else {
+                    UiProse(
+                        "Preview removal: removing allow for '$prevSlug' drops it from the catalog " +
+                            "(it is only admitted by this allow rule).",
+                        UiTextRole.Error,
+                    )
+                }
+            }
+        }
+        if (draftRule?.member == ModelOverrideMemberAction.Allow &&
+            draftRule.pattern !in remoteSlugs &&
+            draftRule.pattern !in effectiveExtraSlugs
+        ) {
+            UiProse(
+                "Pending server confirmation: Google filter evidence is not available locally; " +
+                    "allow only admits slugs filtered by Google.",
+                UiTextRole.Supporting,
+            )
+        }
+    }
+
+    val affected = if (draftRule != null && previousRule != null &&
+        (previousRule.pattern != trimmedPattern || previousRule.literal != literal)
+    ) {
         baseRows.filter {
-            matchesModelPattern(trimmedPattern, it.model.slug.value) ||
-                matchesModelPattern(previousPattern, it.model.slug.value)
+            matchesModelPattern(trimmedPattern, it.model.slug.value, literal) ||
+                matchesModelPattern(previousRule.pattern, it.model.slug.value, previousRule.literal)
         }
     } else matchedBase
     if (affected.isEmpty()) {
@@ -1309,18 +1711,29 @@ private fun RuleLivePreviewSection(
 
     for (row in affected) {
         val base = row.model
+        val effortBlocked = row.source == ModelCatalogRowSource.Configured &&
+            entry.extraModelMetadata[base.slug]?.effortBlocked == true
         val sourceSuffix = if (row.source == ModelCatalogRowSource.Configured) " [user-configured]" else ""
         key(base.slug.value) {
-            val before = projectEffectiveModel(baseModel = base, rules = baseRules).metricsSummary(entry.provider)
+            val before = projectCatalogModelRow(
+                baseModel = base,
+                source = row.source,
+                protocol = protocol,
+                rules = baseRules,
+                effortBlocked = effortBlocked,
+            ).metricsSummary(entry.provider)
             if (previewRules == null) {
                 UiText("${base.settingsModelLabel()}$sourceSuffix")
                 UiProse("Current: $before", UiTextRole.Supporting)
             } else {
-                val after = projectEffectiveModel(
+                val after = projectCatalogModelRow(
                     baseModel = base,
+                    source = row.source,
+                    protocol = protocol,
                     rules = previewRules,
+                    effortBlocked = effortBlocked,
                 )
-                val removed = if (matchesModelPattern(trimmedPattern, base.slug.value)) "" else " (no longer matched)"
+                val removed = if (matchesModelPattern(trimmedPattern, base.slug.value, literal)) "" else " (no longer matched)"
                 UiText("${base.settingsModelLabel()}$sourceSuffix$removed")
                 val proposed = after.metricsSummary(entry.provider)
                 UiProse(
@@ -1628,6 +2041,16 @@ private fun ProviderModelOverrideRule.naturalSummary(): String = buildList {
     contextWindow?.let { add("Context ${it.groupedDecimal()}") }
     effectiveContextWindowPercent?.let { add("usable $it%") }
     autoCompactionTokenLimit?.let { add("auto-compaction limit ${it.groupedDecimal()}") }
+    maxOutputTokens?.let { add("max output ${it.groupedDecimal()}") }
+    efforts?.let { add("efforts=[${it.joinToString(", ")}]") }
+    defaultEffort?.let { add("default=$it") }
+    tiers?.let { add("tiers=[${it.joinToString(", ")}]") }
+    inputModalities?.let { add("modalities=[${it.joinToString(", ")}]") }
+    supportedInApi?.let { add("api=$it") }
+    member?.let { add("member=${it.wireName}") }
+    clear?.takeIf { it.isNotEmpty() }?.let { fields ->
+        add("clear=[${fields.joinToString(", ") { it.wireName }}]")
+    }
 }.joinToString("; ")
 
 private fun ModelInfo.settingsModelLabel(): String =
@@ -1642,8 +2065,35 @@ private fun EffectiveModelProjection.metricsSummary(provider: ProviderSummary): 
             "unknown ($effectiveContextWindowPercent% configured by ${percentSource.displayLabel()})"
         else -> "unknown"
     }
+    val extras = buildList {
+        maxOutputTokens?.let { add("output ${it.groupedDecimal()} (${maxOutputTokensSource.displayLabel()})") }
+        if (effortsSource is ModelFieldSource.Rule || efforts.isEmpty() || effortBlocked) {
+            val effortText = efforts.joinToString(", ") { it.wireName }
+            val blockedTag = if (effortBlocked) ", blocked" else ""
+            add("efforts=[$effortText] (${effortsSource.displayLabel()}$blockedTag)")
+        }
+        if (defaultEffortSource is ModelFieldSource.Rule || declaredDefaultEffort != defaultEffort) {
+            val defText = declaredDefaultEffort?.wireName ?: "none"
+            add("default=$defText (${defaultEffortSource.displayLabel()})")
+        }
+        if (tiersSource is ModelFieldSource.Rule) {
+            add("tiers=[${tiers.joinToString(", ") { it.requestValue }}] (${tiersSource.displayLabel()})")
+        }
+        if (inputModalitiesSource is ModelFieldSource.Rule) {
+            val modText = inputModalities?.joinToString(", ") ?: "unknown"
+            add("modalities=[$modText] (${inputModalitiesSource.displayLabel()})")
+        }
+        if (supportedInApiSource is ModelFieldSource.Rule) {
+            add("api=${supportedInApi ?: "unknown"} (${supportedInApiSource.displayLabel()})")
+        }
+        memberAction?.let { add("member=${it.wireName} (${memberSource.displayLabel()})") }
+        if (clearedFields.isNotEmpty()) {
+            add("cleared=[${clearedFields.joinToString(", ") { it.wireName }}]")
+        }
+    }
+    val extraLine = if (extras.isEmpty()) "" else "\n${extras.joinToString("; ")}"
     return "${compaction.summary(provider)}\n" +
-        "Context ${contextWindow.formatTokens()} (${contextWindowSource.displayLabel()}); usable $usable"
+        "Context ${contextWindow.formatTokens()} (${contextWindowSource.displayLabel()}); usable $usable$extraLine"
 }
 
 private fun CompactionBudget.summary(provider: ProviderSummary): String {
@@ -1683,6 +2133,7 @@ private fun ModelOverrideWarning.displayText(): String = when (this) {
     ModelOverrideWarning.RaisedAboveCatalog -> "Warning: Raises above catalog context window."
     ModelOverrideWarning.AutoLimitCappedAtNinetyPercent -> "The requested limit exceeds 90% of the context window."
     ModelOverrideWarning.UsableWindowBelowAutoLimit -> "The usable window lowers the auto-compaction threshold."
+    ModelOverrideWarning.DefaultEffortOutOfRange -> "Warning: Declared default reasoning effort is not in the final candidate list."
 }
 
 private fun Long?.formatTokens(): String = this?.groupedDecimal() ?: "unknown"

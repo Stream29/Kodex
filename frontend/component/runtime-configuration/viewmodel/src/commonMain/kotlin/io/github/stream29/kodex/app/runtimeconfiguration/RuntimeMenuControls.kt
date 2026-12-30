@@ -377,7 +377,7 @@ private fun buildLlmConfigMenuOptions(
 }
 
 private fun RuntimeConfigurationModelOption.defaultLabel(): String =
-    defaultEffort?.let { "Server default (${it.wireName})" } ?: "Server default"
+    serverDefaultHint?.let { "Server default (${it.wireName})" } ?: "Server default"
 
 private fun buildGeminiRoot(
     provider: RuntimeConfigurationProviderOption,
@@ -415,7 +415,10 @@ private fun buildGeminiRoot(
                         key = row.model,
                         label = labels.getValue(row.model.value),
                         selected = current != null,
-                        initialChildKey = current?.thinkingLevel?.takeIf { it in row.efforts } ?: DefaultThinkingKey,
+                        initialChildKey = when {
+                            current != null -> current.thinkingLevel?.takeIf { it in row.efforts } ?: DefaultThinkingKey
+                            else -> row.userDefaultEffort?.takeIf { it in row.efforts } ?: DefaultThinkingKey
+                        },
                         description = configuredNote,
                         children = {
                             (listOf<ReasoningEffort.Known?>(null) + row.efforts).map { effort ->

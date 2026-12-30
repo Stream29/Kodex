@@ -6,6 +6,9 @@ import io.github.stream29.kodex.frontend.component.widgets.ui.*
 import io.github.stream29.kodex.identity.TenantRole
 import io.github.stream29.kodex.identity.UserId
 import io.github.stream29.kodex.rpc.models.TenantMemberInfo
+import io.github.stream29.kodex.rpc.models.TenantTransitionOutcome
+import io.github.stream29.kodex.rpc.models.canTransferTenantOwnership
+import io.github.stream29.kodex.rpc.models.evaluateTenantMemberTransition
 import io.github.stream29.kodex.rpc.models.normalizeDisplayName
 import kotlin.time.Clock
 
@@ -30,10 +33,6 @@ private fun formatMemberLabel(
 private fun Map<UserId, TenantMemberInfo>.inviteAccountLabel(userId: UserId?): String =
     userId?.let { this[it] }?.let { formatMemberLabel(it, UnavailableAccountInlineLabel) }
         ?: UnavailableAccountInlineLabel
-
-private fun TenantRoster?.memberLabel(userId: UserId): String =
-    this?.members?.firstOrNull { it.userId == userId }?.let(::formatMemberLabel)
-        ?: UnavailableAccountLabel
 
 @Composable
 internal fun <T, D> GovernancePage<T, D>.mountedState(identity: SettingsIdentity): GovernanceState<T, D> =
@@ -124,9 +123,12 @@ internal fun TenantMembersContent(
     val renderer = root.fields.preferences
     GovernanceBody(state) {
         val manager = identity.role.canManageTenant
-        val owner = identity.role == TenantRole.Owner
         val roster = state.data
+        val invitations = roster?.invitations
+        val invitationsLoading = invitations == TenantInvitations.Loading
         val writable = manager && roster != null && !state.busy && state.draft == null
+        val invitationsWritable = writable && invitations is TenantInvitations.Settled
+        val shownToken = state.token
         root.chrome.IdentityHero(
             SettingsScope.Tenant,
             identity.tenantName.ifBlank { UnavailableTenantLabel },
@@ -138,57 +140,119 @@ internal fun TenantMembersContent(
         if (!manager) root.chrome.InfoStrip("Only tenant owners or admins can manage members.", true, null)
         renderer.SectionHeader(roster?.let { "Members (${it.members.size})" } ?: "Members") {
             UiActions {
-                UiAction("Refresh", page::refresh, !state.busy)
-                if (manager) UiAction("Invite member", { page.begin(state.token, MemberEdit.Invite()) }, writable, role = UiActionRole.Primary)
+                UiAction(
+                    if (invitationsLoading) "Refresh members" else "Refresh",
+                    {
+                        val live = page.state.value
+                        if (live.token === shownToken &&
+                            (live.data?.invitations == TenantInvitations.Loading) == invitationsLoading
+                        ) {
+                            page.refresh()
+                        }
+                    },
+                    !state.busy,
+                )
+                if (manager) UiAction(
+                    "Invite member",
+                    { page.begin(state.token, MemberEdit.Invite()) },
+                    invitationsWritable,
+                    role = UiActionRole.Primary,
+                )
             }
         }
         if (roster == null) return@GovernanceBody
+        if (manager) {
+            (invitations as? TenantInvitations.Settled)?.unconfirmedIssue?.let {
+                UiProse(it, UiTextRole.Error)
+            }
+        }
+        roster.memberRefreshError?.let {
+            UiProse("$it Displayed roles may be outdated; refresh to try again.", UiTextRole.Error)
+        }
+        roster.lastRemovalNotice?.let { UiProse(it, UiTextRole.Supporting) }
         val membersById = remember(roster.members) { roster.members.associateBy { it.userId } }
-        val manageableRoles = listOf(TenantRole.Admin, TenantRole.Member)
         roster.members.forEach { member ->
             key(member.userId) {
                 val self = member.userId == identity.userId
+                fun allowed(nextRole: TenantRole?): Boolean =
+                    evaluateTenantMemberTransition(identity.role, member.role, nextRole, self) ==
+                        TenantTransitionOutcome.Allowed
+                val roleOptions = remember(identity.role, member.role, self) {
+                    TenantRole.entries.mapNotNull { role ->
+                        if (allowed(role)) UiChoiceOption(role.name, role.name, role != member.role) else null
+                    }
+                }
                 val display = member.displayName.trim()
                 val username = member.username.trim()
                 val title = display.ifEmpty { username.ifEmpty { UnavailableAccountLabel } }
                 val supporting = username.takeIf { it.isNotEmpty() && display.isNotEmpty() }
+                val unconfirmedRemoval = roster.unconfirmedRemovals[member.userId]
+                val unconfirmedRoleChange = roster.unconfirmedRoleChanges[member.userId]
                 renderer.Item(if (self) "$title (you)" else title, supporting, true) {
-                    if (manager && !self && member.role != TenantRole.Owner) {
+                    if (roleOptions.any { it.enabled }) {
                         renderer.ActionMenu(
                             menuKey = "member:${member.userId}", label = member.role.name,
-                            options = manageableRoles.map { role ->
-                                UiChoiceOption(role.name, role.name, role != member.role)
-                            },
+                            options = roleOptions,
                             onSelect = { page.begin(state.token, MemberEdit.Change(member, TenantRole.valueOf(it))) },
-                            enabled = writable, role = UiActionRole.Secondary,
+                            enabled = writable && unconfirmedRoleChange == null && roster.memberRefreshError == null,
+                            role = UiActionRole.Secondary,
                         )
-                        if (owner) {
-                            UiAction("Transfer ownership", { page.begin(state.token, MemberEdit.TransferOwnership(member)) },
-                                writable, role = UiActionRole.Secondary)
-                        }
-                        UiAction("Remove", { page.begin(state.token, MemberEdit.Change(member, null)) },
-                            writable, role = UiActionRole.Destructive)
                     } else UiText(member.role.name, UiTextRole.Supporting)
+                    if (canTransferTenantOwnership(identity.role, member.role, self)) {
+                        UiAction(
+                            "Transfer ownership",
+                            { page.begin(state.token, MemberEdit.TransferOwnership(member)) },
+                            writable,
+                            role = UiActionRole.Secondary,
+                        )
+                    }
+                    if (allowed(null)) {
+                        UiAction(
+                            "Remove",
+                            { page.begin(state.token, MemberEdit.Change(member, null)) },
+                            writable && unconfirmedRemoval == null,
+                            role = UiActionRole.Destructive,
+                        )
+                    }
                 }
+                unconfirmedRemoval?.let { UiProse(it, UiTextRole.Error) }
+                unconfirmedRoleChange?.let { UiProse(it, UiTextRole.Error) }
             }
         }
-        if (manager) renderer.Section("Invitations") {
-            roster.invitationError?.let { UiProse(it, UiTextRole.Error) }
-            if (roster.invitationError == null && roster.invitations.isEmpty()) UiText("No invitations.", UiTextRole.Supporting)
-            roster.invitations.forEach { invite ->
-                key(invite.inviteId) {
-                    val expired = invite.expiresAt <= Clock.System.now()
-                    val status = when {
-                        invite.acceptedAt != null -> "Accepted by ${membersById.inviteAccountLabel(invite.acceptedUserId)}"
-                        expired -> "Expired"
-                        else -> "Pending"
+        if (manager && invitations != null && invitations != TenantInvitations.Hidden) renderer.Section("Invitations") {
+            when (invitations) {
+                TenantInvitations.Hidden -> Unit
+                TenantInvitations.Loading -> UiText("Loading…", UiTextRole.Supporting)
+                is TenantInvitations.Settled -> {
+                    invitations.error?.let { UiProse(it, UiTextRole.Error) }
+                    if (invitations.error == null && invitations.items.isEmpty()) {
+                        if (invitations.unconfirmedIssue != null) {
+                            UiText("The invitation list may be outdated; refresh to verify.", UiTextRole.Supporting)
+                        } else {
+                            UiText("No invitations.", UiTextRole.Supporting)
+                        }
                     }
-                    renderer.Item(
-                        "${invite.role} invitation ($status)",
-                        "Created ${invite.createdAt} by ${membersById.inviteAccountLabel(invite.invitedBy)}\nExpires ${invite.expiresAt}", true,
-                    ) {
-                        if (invite.acceptedAt == null && !expired) {
-                            UiAction("Revoke", { page.begin(state.token, MemberEdit.Revoke(invite)) }, writable, role = UiActionRole.Destructive)
+                    invitations.items.forEach { invite ->
+                        key(invite.inviteId) {
+                            val expired = invite.expiresAt <= Clock.System.now()
+                            val status = when {
+                                invite.acceptedAt != null -> "Accepted by ${membersById.inviteAccountLabel(invite.acceptedUserId)}"
+                                expired -> "Expired"
+                                else -> "Pending"
+                            }
+                            renderer.Item(
+                                "${invite.role} invitation ($status)",
+                                "Created ${invite.createdAt} by ${membersById.inviteAccountLabel(invite.invitedBy)}\nExpires ${invite.expiresAt}", true,
+                            ) {
+                                if (invite.acceptedAt == null && !expired) {
+                                    UiAction(
+                                        "Revoke",
+                                        { page.begin(state.token, MemberEdit.Revoke(invite)) },
+                                        invitationsWritable,
+                                        role = UiActionRole.Destructive,
+                                    )
+                                }
+                            }
                         }
                     }
                 }
@@ -211,7 +275,13 @@ internal fun GovernancePage<TenantRoster, MemberEdit>.MemberDialog(
         is MemberEdit.Change -> if (draft.role == null) "Remove member" else "Change role"
         is MemberEdit.TransferOwnership -> "Transfer ownership"
     }
-    EditorModal(root, state, title) { MemberEditor(state, draft, root.fields.preferences, root.access, backendUrl) }
+    // Keep the modal shell mounted across token changes; rekey only body content so stale controls dispose.
+    root.Modal(SettingsModalFrame.Access, title, { dismiss(state.token) }) {
+        key(state.token) {
+            state.error?.let { UiProse(it, UiTextRole.Error) }
+            MemberEditor(state, draft, root.fields.preferences, root.access, backendUrl)
+        }
+    }
 }
 
 @Composable
@@ -230,6 +300,12 @@ private fun GovernancePage<TenantRoster, MemberEdit>.MemberEditor(
             EditorActions(state, valid = valid)
         }
         is MemberEdit.Invite -> {
+            if ((state.data?.invitations as? TenantInvitations.Settled)?.unconfirmedIssue != null) {
+                UiProse(
+                    "A previous invitation result was not confirmed. Refresh and check the list first; submitting here creates a new invitation.",
+                    UiTextRole.Supporting,
+                )
+            }
             renderer.Choice(
                 "invitation-role", "Role",
                 listOf(TenantRole.Member, TenantRole.Admin).map { UiChoiceOption(it.name, it.name) },
@@ -257,9 +333,9 @@ private fun GovernancePage<TenantRoster, MemberEdit>.MemberEditor(
             EditorActions(state, "Revoke", destructive = true)
         }
         is MemberEdit.Change -> {
-            val target = state.data.memberLabel(draft.member.userId)
+            val target = formatMemberLabel(draft.member)
             if (draft.role == null) {
-                UiProse("Remove $target? This stops their active turns and permanently deletes their account and personal data.")
+                UiProse("Remove $target? This signals their active turns to stop and permanently deletes their account and personal data. If deletion cannot finish immediately, it may continue in the background after this request returns.")
                 EditorActions(state, "Remove member", destructive = true)
             } else {
                 UiText("Change $target from ${draft.member.role} to ${draft.role}?")
@@ -267,7 +343,7 @@ private fun GovernancePage<TenantRoster, MemberEdit>.MemberEditor(
             }
         }
         is MemberEdit.TransferOwnership -> {
-            val target = state.data.memberLabel(draft.member.userId)
+            val target = formatMemberLabel(draft.member)
             UiProse("Transfer tenant ownership to $target? They will become the sole Owner and your role will change to Admin.")
             EditorActions(state, "Transfer ownership", destructive = true)
         }

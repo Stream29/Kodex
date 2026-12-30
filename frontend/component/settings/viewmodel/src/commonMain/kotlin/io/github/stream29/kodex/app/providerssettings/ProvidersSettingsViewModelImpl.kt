@@ -49,7 +49,11 @@ import io.github.stream29.kodex.openai.ModelCatalogRefreshOutcome
 import io.github.stream29.kodex.openai.ModelCatalogSource
 import io.github.stream29.kodex.openai.ModelCatalogStatus
 import io.github.stream29.kodex.openai.OpenAiModelId
+import io.github.stream29.kodex.openai.ModelOverrideClearableField
+import io.github.stream29.kodex.openai.ModelOverrideMemberAction
+import io.github.stream29.kodex.openai.OpenAiResponsesProtocol
 import io.github.stream29.kodex.openai.ProviderModelOverrideRule
+import io.github.stream29.kodex.openai.validateModelOverrideRulesForProtocol
 import io.github.stream29.kodex.openai.accountusage.CodexRateLimitResetOutcome
 import io.github.stream29.kodex.openai.parseEffectiveContextWindowPercent
 import io.github.stream29.kodex.openai.parseHumanTokenCount
@@ -94,6 +98,8 @@ private class DefaultProvidersSettingsViewModel(
     private val connectionTestTrackers = mutableMapOf<String, ConnectionTestTracker>()
     private var nextCatalogRefreshEpoch = 0L
     private val catalogRefreshTrackers = mutableMapOf<String, CatalogRefreshTracker>()
+    private val columnReceipts = mutableMapOf<ProviderColumnKey, ProviderColumnStatus>()
+    private val inFlightColumns = mutableMapOf<ProviderColumnKey, Long>()
     private var usageObservationJob: Job? = null
     private var observedOAuthUsage: OAuthUsageObservation? = null
     private var usageObservationToken: Long? = null
@@ -122,6 +128,8 @@ private class DefaultProvidersSettingsViewModel(
         scope.coroutineContext.cancelChildren()
         connectionTestTrackers.clear()
         catalogRefreshTrackers.clear()
+        columnReceipts.clear()
+        inFlightColumns.clear()
         context = next
         mutableState.value = ProvidersSettingsState(
             tab = nav.resourcesTab,
@@ -172,6 +180,7 @@ private class DefaultProvidersSettingsViewModel(
         val validIds = catalogs.mapTo(HashSet(catalogs.size)) { it.provider.id }
         val nextTestStates = reconcileConnectionTests(current, catalogs)
         val nextRefreshStates = reconcileCatalogRefreshes(current, catalogs)
+        val nextColumnStatuses = reconcileColumnStatuses(catalogs)
         val route = current.route
         val detailProvider = (route as? ProvidersRoute.ProviderDetail)?.let { detail ->
             catalogs.firstOrNull { it.provider.id == detail.providerId }?.provider
@@ -189,6 +198,7 @@ private class DefaultProvidersSettingsViewModel(
             platformLabels = platformLabels,
             testStates = nextTestStates,
             catalogRefreshStates = nextRefreshStates,
+            columnStatuses = nextColumnStatuses,
             route = nextRoute,
             returnFocusProviderId = if (detailDeleted) null else nextReturnFocus,
             detailUsage = if (detailDeleted) SettingsAccountUsageState.Unavailable else current.detailUsage,
@@ -736,6 +746,11 @@ private class DefaultProvidersSettingsViewModel(
     override fun openAddExtraModel(providerId: String) {
         if (!active) return
         val provider = findProvider(providerId) ?: return
+        val key = ProviderColumnKey(provider.id, ProviderConfigColumn.ExtraModelIds)
+        if (key in columnReceipts) {
+            setDetailError(provider.id, ColumnBlockedNotice)
+            return
+        }
         val token = nextToken++
         mutableState.value = mutableState.value.copy(
             detailError = null,
@@ -743,6 +758,7 @@ private class DefaultProvidersSettingsViewModel(
                 token = token,
                 providerId = provider.id,
                 modelId = "",
+                baseExtraModelIds = provider.extraModelIds,
             ),
         )
     }
@@ -760,6 +776,20 @@ private class DefaultProvidersSettingsViewModel(
             navigateToOverview()
             return
         }
+        val columnKey = ProviderColumnKey(provider.id, ProviderConfigColumn.ExtraModelIds)
+        if (columnKey in columnReceipts) {
+            showProviderUpdateError(token, ColumnBlockedNotice)
+            return
+        }
+        if (columnKey in inFlightColumns) {
+            showProviderUpdateError(token, ColumnWriteInFlightNotice)
+            return
+        }
+        val baseIds = current.baseExtraModelIds
+        if (baseIds != null && provider.extraModelIds != baseIds) {
+            showProviderUpdateError(token, StaleColumnBaselineNotice)
+            return
+        }
         val trimmed = current.modelId.trim()
         if (trimmed.isEmpty()) {
             showProviderUpdateError(token, "Model ID is required.")
@@ -768,8 +798,9 @@ private class DefaultProvidersSettingsViewModel(
         submitProviderUpdate(
             token = token,
             fallbackError = "Could not add extra model ID.",
+            columnKey = columnKey,
             buildRequest = {
-                val nextIds = provider.extraModelIds + OpenAiModelId(trimmed)
+                val nextIds = (baseIds ?: provider.extraModelIds) + OpenAiModelId(trimmed)
                 if (provider.protocol == ProviderProtocol.GeminiInteractions) {
                     validateGeminiExtraModelIds(nextIds)
                 } else {
@@ -787,6 +818,15 @@ private class DefaultProvidersSettingsViewModel(
     override fun removeExtraModelId(providerId: String, modelId: OpenAiModelId) {
         if (!active) return
         val provider = findProvider(providerId) ?: return
+        val columnKey = ProviderColumnKey(provider.id, ProviderConfigColumn.ExtraModelIds)
+        if (columnKey in columnReceipts) {
+            setDetailError(provider.id, ColumnBlockedNotice)
+            return
+        }
+        if (columnKey in inFlightColumns) {
+            setDetailError(provider.id, ColumnWriteInFlightNotice)
+            return
+        }
         val nextIds = provider.extraModelIds.filterNot { it == modelId }
         if (nextIds.size == provider.extraModelIds.size) return
         submitInlineProviderUpdate(
@@ -796,12 +836,18 @@ private class DefaultProvidersSettingsViewModel(
                 extraModelIds = nextIds,
             ),
             fallbackError = "Could not remove extra model ID.",
+            columnKey = columnKey,
         )
     }
 
     override fun openAddRule(providerId: String) {
         if (!active) return
         val provider = findProvider(providerId) ?: return
+        val columnKey = ProviderColumnKey(provider.id, ProviderConfigColumn.ModelOverrides)
+        if (columnKey in columnReceipts) {
+            setDetailError(provider.id, ColumnBlockedNotice)
+            return
+        }
         val token = nextToken++
         mutableState.value = mutableState.value.copy(
             detailError = null,
@@ -818,6 +864,11 @@ private class DefaultProvidersSettingsViewModel(
     override fun openEditRule(providerId: String, ruleIndex: Int) {
         if (!active) return
         val provider = findProvider(providerId) ?: return
+        val columnKey = ProviderColumnKey(provider.id, ProviderConfigColumn.ModelOverrides)
+        if (columnKey in columnReceipts) {
+            setDetailError(provider.id, ColumnBlockedNotice)
+            return
+        }
         val rules = provider.modelOverrides
         val rule = rules.getOrNull(ruleIndex) ?: return
         val token = nextToken++
@@ -842,11 +893,26 @@ private class DefaultProvidersSettingsViewModel(
 
     override fun saveRuleDraft(token: Long) {
         val current = admissibleDialog<ProvidersDialog.EditRule>(token) ?: return
-        if (findProvider(current.providerId) == null) {
+        val provider = findProvider(current.providerId) ?: run {
             navigateToOverview()
             return
         }
+        val columnKey = ProviderColumnKey(provider.id, ProviderConfigColumn.ModelOverrides)
+        if (columnKey in columnReceipts) {
+            showProviderUpdateError(token, ColumnBlockedNotice)
+            return
+        }
+        if (columnKey in inFlightColumns) {
+            showProviderUpdateError(token, ColumnWriteInFlightNotice)
+            return
+        }
+        if (provider.modelOverrides != current.baseRules) {
+            showProviderUpdateError(token, StaleColumnBaselineNotice)
+            return
+        }
+        val protocol = provider.protocol.responsesProtocol
         val nextRules = current.editedRules(
+            protocol = protocol,
             onInvalid = { message -> showProviderUpdateError(token, message) },
         ) { rules, rule ->
             val index = current.ruleIndex
@@ -855,7 +921,9 @@ private class DefaultProvidersSettingsViewModel(
         submitProviderUpdate(
             token = token,
             fallbackError = "Could not save override rule.",
+            columnKey = columnKey,
             buildRequest = {
+                validateModelOverrideRulesForProtocol(nextRules, protocol)
                 UpdateProviderRequest(
                     id = current.providerId,
                     modelOverrides = nextRules,
@@ -869,13 +937,28 @@ private class DefaultProvidersSettingsViewModel(
         if (delta == 0) return
         val current = admissibleDialog<ProvidersDialog.EditRule>(token) ?: return
         val index = current.ruleIndex ?: return
-        if (findProvider(current.providerId) == null) {
+        val provider = findProvider(current.providerId) ?: run {
             navigateToOverview()
+            return
+        }
+        val columnKey = ProviderColumnKey(provider.id, ProviderConfigColumn.ModelOverrides)
+        if (columnKey in columnReceipts) {
+            showProviderUpdateError(token, ColumnBlockedNotice)
+            return
+        }
+        if (columnKey in inFlightColumns) {
+            showProviderUpdateError(token, ColumnWriteInFlightNotice)
+            return
+        }
+        if (provider.modelOverrides != current.baseRules) {
+            showProviderUpdateError(token, StaleColumnBaselineNotice)
             return
         }
         val targetIndex = index + delta
         if (targetIndex !in current.baseRules.indices) return
+        val protocol = provider.protocol.responsesProtocol
         val nextRules = current.editedRules(
+            protocol = protocol,
             onInvalid = { message -> showProviderUpdateError(token, message) },
         ) { rules, rule ->
             rules[index] = rule
@@ -885,7 +968,9 @@ private class DefaultProvidersSettingsViewModel(
         submitProviderUpdate(
             token = token,
             fallbackError = "Could not reorder override rule.",
+            columnKey = columnKey,
             buildRequest = {
+                validateModelOverrideRulesForProtocol(nextRules, protocol)
                 UpdateProviderRequest(
                     id = current.providerId,
                     modelOverrides = nextRules,
@@ -894,7 +979,7 @@ private class DefaultProvidersSettingsViewModel(
             onSuccess = { updated ->
                 val after = mutableState.value.dialog as? ProvidersDialog.EditRule
                 if (after != null && after.token == token) {
-                    val nextDialog = if (targetIndex in updated.modelOverrides.indices) {
+                    val nextDialog = if (columnKey !in columnReceipts && targetIndex in updated.modelOverrides.indices) {
                         after.copy(
                             baseRules = updated.modelOverrides,
                             ruleIndex = targetIndex,
@@ -913,15 +998,31 @@ private class DefaultProvidersSettingsViewModel(
     override fun removeRuleInDialog(token: Long) {
         val current = admissibleDialog<ProvidersDialog.EditRule>(token) ?: return
         val index = current.ruleIndex ?: return
-        if (findProvider(current.providerId) == null) {
+        val provider = findProvider(current.providerId) ?: run {
             navigateToOverview()
             return
         }
+        val columnKey = ProviderColumnKey(provider.id, ProviderConfigColumn.ModelOverrides)
+        if (columnKey in columnReceipts) {
+            showProviderUpdateError(token, ColumnBlockedNotice)
+            return
+        }
+        if (columnKey in inFlightColumns) {
+            showProviderUpdateError(token, ColumnWriteInFlightNotice)
+            return
+        }
+        if (provider.modelOverrides != current.baseRules) {
+            showProviderUpdateError(token, StaleColumnBaselineNotice)
+            return
+        }
+        val protocol = provider.protocol.responsesProtocol
         val nextRules = current.baseRules.toMutableList().apply { removeAt(index) }
         submitProviderUpdate(
             token = token,
             fallbackError = "Could not remove override rule.",
+            columnKey = columnKey,
             buildRequest = {
+                validateModelOverrideRulesForProtocol(nextRules, protocol)
                 UpdateProviderRequest(
                     id = current.providerId,
                     modelOverrides = nextRules,
@@ -929,6 +1030,21 @@ private class DefaultProvidersSettingsViewModel(
             },
             onSuccess = { _ -> closeDialogIfCurrent(token) },
         )
+    }
+
+    override fun acceptVisibleProviderColumn(providerId: String, column: ProviderConfigColumn) {
+        if (!active) return
+        val key = ProviderColumnKey(providerId, column)
+        if (columnReceipts.remove(key) != null) {
+            val current = mutableState.value
+            val clearDetail = (current.detailError == UnconfirmedProviderUpdate &&
+                columnReceipts.values.none { it is ProviderColumnStatus.Unconfirmed }) ||
+                (current.detailError == ColumnBlockedNotice && columnReceipts.isEmpty())
+            mutableState.value = current.copy(
+                columnStatuses = columnReceipts.toMap(),
+                detailError = if (clearDetail) null else current.detailError,
+            )
+        }
     }
 
     // --- Cloud Providers: Diagnostics, Usage & Delete ---
@@ -1675,10 +1791,13 @@ private class DefaultProvidersSettingsViewModel(
         connectionTestTrackers.clear()
         catalogRefreshTrackers.values.forEach { it.cooldownJob?.cancel() }
         catalogRefreshTrackers.clear()
+        columnReceipts.clear()
+        inFlightColumns.clear()
         mutableState.value = mutableState.value.copy(
             dialog = ProvidersDialog.Hidden,
             testStates = emptyMap(),
             catalogRefreshStates = emptyMap(),
+            columnStatuses = emptyMap(),
             detailUpdating = false,
             detailUsage = SettingsAccountUsageState.Unavailable,
             acpClientUsage = null,
@@ -1737,10 +1856,93 @@ private class DefaultProvidersSettingsViewModel(
         loadAcpUsage(client.id, token, refresh = false)
     }
 
+    private fun reconcileColumnStatuses(catalogs: List<ProviderCatalogEntry>): Map<ProviderColumnKey, ProviderColumnStatus> {
+        val byId = catalogs.associateBy { it.provider.id }
+        val iterator = columnReceipts.entries.iterator()
+        while (iterator.hasNext()) {
+            val (key, status) = iterator.next()
+            val provider = byId[key.providerId]?.provider
+            if (provider == null || provider.readOnly || providerScope == null || !context.owns(provider.owner)) {
+                iterator.remove()
+                continue
+            }
+            if (status is ProviderColumnStatus.ReceiptMismatch) {
+                val matches = when (key.column) {
+                    ProviderConfigColumn.ExtraModelIds -> provider.extraModelIds == status.acknowledgedExtraModelIds
+                    ProviderConfigColumn.ModelOverrides -> provider.modelOverrides == status.acknowledgedModelOverrides
+                }
+                if (matches) {
+                    iterator.remove()
+                }
+            }
+        }
+        inFlightColumns.entries.removeAll { (key, _) ->
+            val provider = byId[key.providerId]?.provider
+            provider == null || provider.readOnly || providerScope == null || !context.owns(provider.owner)
+        }
+        return columnReceipts.toMap()
+    }
+
+    private fun recordColumnReceipt(
+        origin: ResourcePageContext,
+        targetScope: ResourceScope,
+        columnKey: ProviderColumnKey,
+        updated: ProviderSummary,
+    ) {
+        if (!active || context !== origin || providerScope != targetScope) return
+        val visible = findProvider(columnKey.providerId) ?: return
+        val status = when (columnKey.column) {
+            ProviderConfigColumn.ExtraModelIds -> {
+                if (visible.extraModelIds == updated.extraModelIds) {
+                    columnReceipts.remove(columnKey)
+                    null
+                } else {
+                    ProviderColumnStatus.ReceiptMismatch(
+                        providerId = columnKey.providerId,
+                        column = columnKey.column,
+                        acknowledgedExtraModelIds = updated.extraModelIds,
+                    )
+                }
+            }
+            ProviderConfigColumn.ModelOverrides -> {
+                if (visible.modelOverrides == updated.modelOverrides) {
+                    columnReceipts.remove(columnKey)
+                    null
+                } else {
+                    ProviderColumnStatus.ReceiptMismatch(
+                        providerId = columnKey.providerId,
+                        column = columnKey.column,
+                        acknowledgedModelOverrides = updated.modelOverrides,
+                    )
+                }
+            }
+        }
+        if (status != null) {
+            columnReceipts[columnKey] = status
+        }
+        mutableState.value = mutableState.value.copy(columnStatuses = columnReceipts.toMap())
+    }
+
+    private fun recordColumnUnconfirmed(
+        origin: ResourcePageContext,
+        targetScope: ResourceScope,
+        columnKey: ProviderColumnKey,
+    ) {
+        if (!active || context !== origin || providerScope != targetScope) return
+        if (findProvider(columnKey.providerId) == null) return
+        columnReceipts[columnKey] = ProviderColumnStatus.Unconfirmed(
+            providerId = columnKey.providerId,
+            column = columnKey.column,
+            message = UnconfirmedProviderUpdate,
+        )
+        mutableState.value = mutableState.value.copy(columnStatuses = columnReceipts.toMap())
+    }
+
     private fun submitInlineProviderUpdate(
         providerId: String,
         request: UpdateProviderRequest,
         fallbackError: String,
+        columnKey: ProviderColumnKey? = null,
     ) {
         val targetScope = providerScope ?: return
         val origin = context
@@ -1749,22 +1951,36 @@ private class DefaultProvidersSettingsViewModel(
         val scoped = request.copy(scope = targetScope)
         val token = nextToken++
         inlineUpdateToken = token
+        if (columnKey != null) inFlightColumns[columnKey] = token
         mutableState.value = mutableState.value.copy(detailUpdating = true, detailError = null)
         fun current(): Boolean = active && context === origin && inlineUpdateToken == token &&
             mutableState.value.detailUpdating && mutableState.value.route == detail
+        fun releaseColumn() {
+            if (columnKey != null && inFlightColumns[columnKey] == token) inFlightColumns.remove(columnKey)
+        }
         fun settle(error: String?) {
             if (current()) mutableState.value = mutableState.value.copy(detailUpdating = false, detailError = error)
         }
         scope.launch {
-            if (!current()) return@launch
-            try {
+            if (!current()) {
+                releaseColumn()
+                return@launch
+            }
+            val updated = try {
                 dataSource.updateProvider(scoped)
             } catch (failure: Throwable) {
-                settle(if (failure.updateNotApplied()) failure.diagnosticMessage(fallbackError) else UnconfirmedProviderUpdate)
+                releaseColumn()
+                val notApplied = failure.updateNotApplied()
+                if (!notApplied && columnKey != null) {
+                    recordColumnUnconfirmed(origin, targetScope, columnKey)
+                }
+                settle(if (notApplied) failure.diagnosticMessage(fallbackError) else UnconfirmedProviderUpdate)
                 if (failure is CancellationException) throw failure
                 dataSource.reportFailure(failure)
                 return@launch
             }
+            releaseColumn()
+            if (columnKey != null) recordColumnReceipt(origin, targetScope, columnKey, updated)
             settle(null)
         }
     }
@@ -1772,6 +1988,7 @@ private class DefaultProvidersSettingsViewModel(
     private fun submitProviderUpdate(
         token: Long,
         fallbackError: String,
+        columnKey: ProviderColumnKey? = null,
         buildRequest: () -> UpdateProviderRequest,
         onSuccess: (ProviderSummary) -> Unit,
     ) {
@@ -1793,6 +2010,9 @@ private class DefaultProvidersSettingsViewModel(
         val connectionEdit = mutableState.value.dialog is ProvidersDialog.EditConnection
         fun current(): Boolean = active && context === origin && currentDialogToken() == token &&
             mutableState.value.route == ProvidersRoute.ProviderDetail(request.id)
+        fun releaseColumn() {
+            if (columnKey != null && inFlightColumns[columnKey] == token) inFlightColumns.remove(columnKey)
+        }
         fun clearConnectionFeedback() {
             // The write can outlive the dialog, but feedback belongs to this resource context only.
             if (!connectionEdit || !active || context !== origin) return
@@ -1803,16 +2023,22 @@ private class DefaultProvidersSettingsViewModel(
             )
         }
         if (!current()) return
+        if (columnKey != null) inFlightColumns[columnKey] = token
         updateProviderEditDialog(token, saving = true, error = null)
         scope.launch {
-            if (!current()) return@launch
+            if (!current()) {
+                releaseColumn()
+                return@launch
+            }
             val updated = try {
                 dataSource.updateProvider(request)
             } catch (failure: Throwable) {
+                releaseColumn()
                 if (failure.updateNotApplied()) {
                     if (current()) showProviderUpdateError(token, failure.diagnosticMessage(fallbackError))
                 } else {
                     clearConnectionFeedback()
+                    if (columnKey != null) recordColumnUnconfirmed(origin, targetScope, columnKey)
                     if (current()) mutableState.value = mutableState.value.copy(
                         dialog = ProvidersDialog.Hidden, detailError = UnconfirmedProviderUpdate,
                     )
@@ -1821,7 +2047,9 @@ private class DefaultProvidersSettingsViewModel(
                 dataSource.reportFailure(failure)
                 return@launch
             }
+            releaseColumn()
             clearConnectionFeedback()
+            if (columnKey != null) recordColumnReceipt(origin, targetScope, columnKey, updated)
             if (current()) onSuccess(updated)
         }
     }
@@ -1960,7 +2188,13 @@ private class DefaultProvidersSettingsViewModel(
 }
 
 private const val UnconfirmedProviderUpdate =
-    "The update may have been applied. Check the current settings before editing again."
+    "The update may have been applied (write stopped without retrying). Review the currently visible column values and acknowledge them before editing again."
+private const val ColumnBlockedNotice =
+    "This column has a pending receipt mismatch or unconfirmed update. Review the visible values and accept them before editing again."
+private const val ColumnWriteInFlightNotice =
+    "An update for this column is already in flight. Wait for it to settle before submitting another change."
+private const val StaleColumnBaselineNotice =
+    "This column changed since this dialog opened. Close and reopen to edit against the current visible values."
 
 private fun ProvidersDialog.targetProviderId(): String? = when (this) {
     is ProvidersDialog.EditConnection -> providerId
@@ -1988,13 +2222,23 @@ private fun ProviderModelOverrideRule.toRuleDraft(): RuleDraft = RuleDraft(
     contextWindowText = contextWindow?.toString().orEmpty(),
     usablePercentText = effectiveContextWindowPercent?.toString().orEmpty(),
     autoCompactionLimitText = autoCompactionTokenLimit?.toString().orEmpty(),
+    literal = literal,
+    maxOutputTokensText = maxOutputTokens?.toString().orEmpty(),
+    effortsText = efforts?.joinToString(", "),
+    defaultEffortText = defaultEffort.orEmpty(),
+    tiersText = tiers?.joinToString(", "),
+    inputModalitiesText = inputModalities?.joinToString(", "),
+    supportedInApi = supportedInApi,
+    memberAction = member,
+    clearFields = clear.orEmpty(),
 )
 
 private fun ProvidersDialog.EditRule.editedRules(
+    protocol: OpenAiResponsesProtocol?,
     onInvalid: (String) -> Unit,
     edit: (MutableList<ProviderModelOverrideRule>, ProviderModelOverrideRule) -> Unit,
 ): List<ProviderModelOverrideRule>? {
-    val parsed = parseRuleDraft(draft)
+    val parsed = parseRuleDraft(draft, protocol)
     val parsedRule = parsed.rule
     if (parsedRule == null) {
         onInvalid(checkNotNull(parsed.error))
@@ -2003,8 +2247,43 @@ private fun ProvidersDialog.EditRule.editedRules(
     return baseRules.toMutableList().also { edit(it, parsedRule) }
 }
 
-public actual fun parseRuleDraft(draft: RuleDraft): ParsedRuleDraft {
+private fun parseOrderedWireList(
+    raw: String?,
+    fieldLabel: String,
+): Pair<List<String>?, String?> {
+    if (raw == null) return null to null
+    if (raw.isBlank()) return emptyList<String>() to null
+    val parts = raw.split(',')
+    val result = ArrayList<String>(parts.size)
+    val seen = hashSetOf<String>()
+    for (part in parts) {
+        val item = part.trim()
+        if (item.isEmpty()) {
+            return null to "$fieldLabel contains an empty entry."
+        }
+        if (!seen.add(item)) {
+            return null to "$fieldLabel contains duplicate value '$item'."
+        }
+        result += item
+    }
+    return result to null
+}
+
+public actual fun parseRuleDraft(draft: RuleDraft): ParsedRuleDraft =
+    parseRuleDraftInternal(draft = draft, validateProtocol = false, protocol = null)
+
+public actual fun parseRuleDraft(draft: RuleDraft, protocol: OpenAiResponsesProtocol?): ParsedRuleDraft =
+    parseRuleDraftInternal(draft = draft, validateProtocol = true, protocol = protocol)
+
+private fun parseRuleDraftInternal(
+    draft: RuleDraft,
+    validateProtocol: Boolean,
+    protocol: OpenAiResponsesProtocol?,
+): ParsedRuleDraft {
     val pattern = draft.pattern.trim()
+    val literalError = if (draft.literal && '*' !in pattern) {
+        "Literal matching is only allowed when pattern contains '*'."
+    } else null
     val contextWindow = parseHumanTokenCount(draft.contextWindowText)
     val contextWindowError = if (contextWindow == null && draft.contextWindowText.isNotBlank()) {
         "Context window must be a positive integer or decimal k/m value (e.g. 256k, 1m)."
@@ -2017,23 +2296,71 @@ public actual fun parseRuleDraft(draft: RuleDraft): ParsedRuleDraft {
     val autoCompactionLimitError = if (autoCompactionLimit == null && draft.autoCompactionLimitText.isNotBlank()) {
         "Auto-compaction limit must be a positive integer or decimal k/m value (e.g. 200k)."
     } else null
+    val maxOutputTokens = parseHumanTokenCount(draft.maxOutputTokensText)
+    val maxOutputTokensError = if (maxOutputTokens == null && draft.maxOutputTokensText.isNotBlank()) {
+        "Max output tokens must be a positive integer or decimal k/m value (e.g. 64k, 128k)."
+    } else null
+    val (efforts, effortsError) = parseOrderedWireList(draft.effortsText, "Efforts")
+    val defaultEffort = draft.defaultEffortText.trim().takeIf { it.isNotEmpty() }
+    val defaultEffortError: String? = null
+    val (tiers, tiersError) = parseOrderedWireList(draft.tiersText, "Tiers")
+    val (inputModalities, inputModalitiesError) = parseOrderedWireList(draft.inputModalitiesText, "Input modalities")
+    val isExactSelector = draft.literal || '*' !in pattern
+    val memberError = if (draft.memberAction != null && pattern.isNotEmpty() && !isExactSelector) {
+        "Member actions require an exact selector (no '*' or literal=true)."
+    } else null
+    val clearList = draft.clearFields.takeIf { it.isNotEmpty() }
+    val clearError = if (clearList != null && clearList.toSet().size != clearList.size) {
+        "Clear fields contain duplicates."
+    } else null
+
+    val hasAnyAction = contextWindow != null ||
+        usablePercent != null ||
+        autoCompactionLimit != null ||
+        maxOutputTokens != null ||
+        efforts != null ||
+        defaultEffort != null ||
+        tiers != null ||
+        inputModalities != null ||
+        draft.supportedInApi != null ||
+        draft.memberAction != null ||
+        clearList != null
 
     val error = when {
         pattern.isEmpty() -> "Pattern is required."
+        literalError != null -> literalError
         contextWindowError != null -> contextWindowError
         usablePercentError != null -> usablePercentError
         autoCompactionLimitError != null -> autoCompactionLimitError
-        contextWindow == null && usablePercent == null && autoCompactionLimit == null ->
-            "Specify at least one override field."
+        maxOutputTokensError != null -> maxOutputTokensError
+        effortsError != null -> effortsError
+        tiersError != null -> tiersError
+        inputModalitiesError != null -> inputModalitiesError
+        memberError != null -> memberError
+        clearError != null -> clearError
+        !hasAnyAction -> "Specify at least one override action."
         else -> null
     }
     val result = if (error != null) null else runCatching {
-        ProviderModelOverrideRule(
+        val rule = ProviderModelOverrideRule(
             pattern = pattern,
             contextWindow = contextWindow,
             effectiveContextWindowPercent = usablePercent,
             autoCompactionTokenLimit = autoCompactionLimit,
+            literal = draft.literal,
+            maxOutputTokens = maxOutputTokens,
+            efforts = efforts,
+            defaultEffort = defaultEffort,
+            tiers = tiers,
+            inputModalities = inputModalities,
+            supportedInApi = draft.supportedInApi,
+            member = draft.memberAction,
+            clear = clearList,
         )
+        if (validateProtocol) {
+            validateModelOverrideRulesForProtocol(listOf(rule), protocol)
+        }
+        rule
     }
     return ParsedRuleDraft(
         trimmedPattern = pattern,
@@ -2045,6 +2372,19 @@ public actual fun parseRuleDraft(draft: RuleDraft): ParsedRuleDraft {
         autoCompactionLimitError = autoCompactionLimitError,
         rule = result?.getOrNull(),
         error = error ?: result?.exceptionOrNull()?.let { it.message ?: "Invalid override rule." },
+        maxOutputTokens = maxOutputTokens,
+        maxOutputTokensError = maxOutputTokensError,
+        efforts = efforts,
+        effortsError = effortsError,
+        defaultEffort = defaultEffort,
+        defaultEffortError = defaultEffortError,
+        tiers = tiers,
+        tiersError = tiersError,
+        inputModalities = inputModalities,
+        inputModalitiesError = inputModalitiesError,
+        literalError = literalError,
+        memberError = memberError,
+        clearError = clearError,
     )
 }
 

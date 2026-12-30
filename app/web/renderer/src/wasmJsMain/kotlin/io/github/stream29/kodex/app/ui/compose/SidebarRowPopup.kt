@@ -6,6 +6,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -201,12 +202,20 @@ internal fun SidebarPopupRow(
     }
 }
 
+/**
+ * Displays a non-focusable hover popup anchored to [origin].
+ *
+ * @param selectionScroll Scroll state shared across the header and body inside one selection
+ *   container so title and detail text can be selected and scrolled together; `null` keeps the
+ *   default layout with a fixed header and caller-managed body containers.
+ */
 @Composable
 internal fun SidebarHoverPopup(
     origin: ComposeSidebarRowOrigin,
     title: String,
     onHoverChanged: (Boolean) -> Unit,
     singleLineTitle: Boolean = false,
+    selectionScroll: ScrollState? = null,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val bounds = origin.hoverBounds ?: origin.bounds ?: return
@@ -228,13 +237,22 @@ internal fun SidebarHoverPopup(
                 .onPointerEvent(PointerEventType.Enter) { onHoverChanged(true) }
                 .onPointerEvent(PointerEventType.Exit) { onHoverChanged(false) },
         ) {
-            Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(
-                    title, style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.onSurface,
-                    maxLines = if (singleLineTitle) 1 else Int.MAX_VALUE,
-                    overflow = if (singleLineTitle) TextOverflow.Ellipsis else TextOverflow.Clip,
-                )
-                content()
+            val columnContent: @Composable () -> Unit = {
+                Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        title, style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = if (singleLineTitle) 1 else Int.MAX_VALUE,
+                        overflow = if (singleLineTitle) TextOverflow.Ellipsis else TextOverflow.Clip,
+                    )
+                    content()
+                }
+            }
+            if (selectionScroll != null) {
+                KodexSelectionContainer(Modifier.verticalScroll(selectionScroll)) {
+                    columnContent()
+                }
+            } else {
+                columnContent()
             }
         }
     }

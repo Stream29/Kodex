@@ -48,8 +48,10 @@ public sealed interface ApplicationOverlayHover {
 /**
  * Renderer-only menu/hover arbitration. Opening any menu clears hover and blocks new row hover.
  * An open application popup clears and blocks both surfaces.
- * Row exit waits 180ms; entering the matching popup cancels that wait. Old exits, timers and
- * dismissals cannot clear a replacement opening. No operation closes a borrowed child.
+ * Shell row exit waits 180ms; entering the matching popup cancels that wait. Index row exit
+ * clears immediately before its popup content mounts, and waits 180ms only once mounted.
+ * Old exits, timers, popup events and dismissals cannot affect a replacement opening.
+ * No operation closes a borrowed child.
  */
 public interface ApplicationOverlayState {
     public val menu: ApplicationOverlayMenu?
@@ -64,6 +66,8 @@ public interface ApplicationOverlayState {
     public fun backFromShellOutput(expected: ApplicationOverlayMenu.ShellOutput): Boolean
     public fun hoverChanged(candidate: ApplicationOverlayHover, entered: Boolean): Unit
     public fun popupHoverChanged(expected: ApplicationOverlayHover, entered: Boolean): Unit
+    /** Reports composition mount/unmount for the current Index hover popup instance only. */
+    public fun indexPopupMountChanged(expected: ApplicationOverlayHover.Index, mounted: Boolean): Unit
     public fun dismissMenu(expected: ApplicationOverlayMenu): Boolean
     public fun dismissHover(expected: ApplicationOverlayHover): Boolean
     public fun clearSide(side: SessionSidebarSide): Unit

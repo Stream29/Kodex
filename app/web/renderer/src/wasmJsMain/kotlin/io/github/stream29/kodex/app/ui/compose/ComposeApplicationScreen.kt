@@ -293,6 +293,9 @@ private fun GraphicalApplication(
                     val drawerMinimum = with(density) { MinimumGraphicalSidebarWidth.roundToPx() }
                     val canShowPanel = panelSpace >= drawerMinimum
                     var preferredNarrowSide by remember(dockBoth) { mutableStateOf<ToolWindowSide?>(null) }
+                    var drawerHiddenAfterGoTo by remember(dockSingle, configuration.activeLeft, rightTool) {
+                        mutableStateOf(false)
+                    }
                     val showPreviewOnNarrowScreen by rememberUpdatedState<() -> Unit> {
                         if (!dockBoth) preferredNarrowSide = ToolWindowSide.Right
                     }
@@ -307,7 +310,7 @@ private fun GraphicalApplication(
                             }
                         }
                     }
-                    val narrowSide = when (preferredNarrowSide) {
+                    val narrowSide = if (drawerHiddenAfterGoTo) null else when (preferredNarrowSide) {
                         ToolWindowSide.Left -> ToolWindowSide.Left.takeIf { leftExpanded }
                         ToolWindowSide.Right -> ToolWindowSide.Right.takeIf { rightExpanded }
                         null -> when {
@@ -411,7 +414,10 @@ private fun GraphicalApplication(
                             if (id.side == ToolWindowSide.Left && !shown) clearToolWindowOverlay(ToolWindowSide.Right)
                         }
                         // Selecting the suppressed side reveals it without changing either saved selection.
-                        if (canShowPanel && !shown && id == configured) return
+                        if (canShowPanel && !shown && id == configured) {
+                            drawerHiddenAfterGoTo = false
+                            return
+                        }
                         clearToolWindowOverlay(id.side)
                         command {
                             sidebarSettings.toggle(id)
@@ -920,7 +926,39 @@ private fun GraphicalApplication(
                                         color = MaterialTheme.colorScheme.surfaceContainer,
                                     ) {
                                         val panel = if (isLeft) leftPanel else rightPanel
-                                        panel(Modifier.fillMaxSize())
+                                        if (!isLeft && rightTool == ToolWindowId.HistoryIndex) {
+                                            val drawerTab = frame.navigation.selectedTab
+                                            val drawerAgent = frame.selectedAgent
+                                            val drawerContext = HistoryIndexDrawerContext(
+                                                railFocus = toolRailRequesters.getValue(ToolWindowId.HistoryIndex),
+                                                onGoToAccepted = { target, fromMenu ->
+                                                    if (!drawerHiddenAfterGoTo &&
+                                                        drawerSide == ToolWindowSide.Right &&
+                                                        rightTool == ToolWindowId.HistoryIndex &&
+                                                        sidebarSettings.state.value.activeRight == ToolWindowId.HistoryIndex &&
+                                                        drawerTab != null &&
+                                                        drawerAgent != null &&
+                                                        viewModel.navigation.value.selectedTab === drawerTab &&
+                                                        drawerTab.agent.value === drawerAgent &&
+                                                        drawerAgent.historyIndex === target.viewModel
+                                                    ) {
+                                                        drawerHiddenAfterGoTo = true
+                                                        clearToolWindowOverlay(ToolWindowSide.Right)
+                                                        if (!fromMenu) {
+                                                            val live = liveEnlargedSnapshot()
+                                                            if (live.overlayInteractive && enlargedController.activePreview(live) == null) {
+                                                                focusRail(ToolWindowSide.Right, ToolWindowId.HistoryIndex)
+                                                            }
+                                                        }
+                                                    }
+                                                },
+                                            )
+                                            CompositionLocalProvider(LocalHistoryIndexDrawerContext provides drawerContext) {
+                                                panel(Modifier.fillMaxSize())
+                                            }
+                                        } else {
+                                            panel(Modifier.fillMaxSize())
+                                        }
                                     }
                                 }
                             }

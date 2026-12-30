@@ -33,6 +33,7 @@ internal class ApplicationOverlayStateImpl(private val scope: CoroutineScope) : 
     override var hover by mutableStateOf<ApplicationOverlayHover?>(null)
         private set
     private var popupHovered = false
+    private var indexPopupMounted = false
     private var popupOpen = false
     private var closeJob: Job? = null
 
@@ -81,17 +82,43 @@ internal class ApplicationOverlayStateImpl(private val scope: CoroutineScope) : 
         if (entered) {
             if (popupOpen || menu != null) return
             closeJob?.cancel()
+            closeJob = null
             popupHovered = false
-            if (!sameRow(hover, candidate)) hover = candidate
+            if (!sameRow(hover, candidate)) {
+                indexPopupMounted = false
+                hover = candidate
+            }
         } else if (sameRow(hover, candidate)) {
-            hover?.let(::closeAfterGrace)
+            val current = hover ?: return
+            if (current is ApplicationOverlayHover.Index) {
+                if (!indexPopupMounted) clearHover()
+                else if (!popupHovered) closeAfterGrace(current)
+            } else {
+                closeAfterGrace(current)
+            }
         }
     }
     override fun popupHoverChanged(expected: ApplicationOverlayHover, entered: Boolean) {
         if (hover !== expected) return
+        if (expected is ApplicationOverlayHover.Index && (!indexPopupMounted || popupHovered == entered)) return
         popupHovered = entered
         closeJob?.cancel()
+        closeJob = null
         if (!entered) closeAfterGrace(expected)
+    }
+    override fun indexPopupMountChanged(expected: ApplicationOverlayHover.Index, mounted: Boolean) {
+        if (hover !== expected) return
+        if (mounted) {
+            if (indexPopupMounted) return
+            indexPopupMounted = true
+        } else {
+            if (!indexPopupMounted) return
+            if (popupHovered || closeJob?.isActive == true) {
+                clearHover()
+            } else {
+                indexPopupMounted = false
+            }
+        }
     }
     override fun dismissMenu(expected: ApplicationOverlayMenu): Boolean {
         if (menu !== expected) return false
@@ -120,6 +147,7 @@ internal class ApplicationOverlayStateImpl(private val scope: CoroutineScope) : 
         closeJob = null
         hover = null
         popupHovered = false
+        indexPopupMounted = false
     }
     private fun closeAfterGrace(expected: ApplicationOverlayHover) {
         closeJob?.cancel()
@@ -175,10 +203,20 @@ public actual fun ApplicationSidebarOverlaysContent(
         is ApplicationOverlayHover.Index -> {
             val valid = hover.interaction.target.viewModel === selectedAgent?.historyIndex && hover.interaction.isPlaced
             LaunchedEffect(hover, valid) { if (!valid) state.dismissHover(hover) }
-            if (valid) HistoryIndexHoverContent(
-                hover.interaction, indexRenderer,
-                { state.popupHoverChanged(hover, it) }, { state.dismissHover(hover) },
-            )
+            if (valid) key(hover) {
+                HistoryIndexHoverContent(
+                    hover.interaction,
+                    indexRenderer,
+                    { state.popupHoverChanged(hover, it) },
+                    { state.dismissHover(hover) },
+                    popupMount = {
+                        DisposableEffect(hover) {
+                            state.indexPopupMountChanged(hover, true)
+                            onDispose { state.indexPopupMountChanged(hover, false) }
+                        }
+                    },
+                )
+            }
         }
         null -> Unit
     }
@@ -231,7 +269,6 @@ public actual fun ApplicationSidebarOverlaysContent(
             if (valid) {
                 val canEdit = tab != null && agent.collectCanEditBoundHistory()
                 fun isCurrent(): Boolean = currentAgent === agent && currentVisibility(menu.side) && origin.isPlaced &&
-                    origin.target.isCurrent() &&
                     (application == null || tab != null && application.isSelectedHistoryAgent(tab, agent))
                 HistoryIndexMenuContent(
                     menu.opening, indexRenderer,

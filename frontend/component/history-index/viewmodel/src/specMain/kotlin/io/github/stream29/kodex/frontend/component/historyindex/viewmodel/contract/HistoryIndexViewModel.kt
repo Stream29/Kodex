@@ -4,6 +4,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAskUserEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.frontend.component.history.viewmodel.HistoryProjectionPort
+import io.github.stream29.kodex.frontend.component.historyindex.viewmodel.agent.toRequestUserInputDetail
 import kotlinx.coroutines.flow.StateFlow
 import kotlin.coroutines.cancellation.CancellationException
 import kotlin.time.Instant
@@ -11,8 +12,22 @@ import kotlin.time.Instant
 /** Default revert/fork capability flow used by callers and fakes that do not gate on runner kind. */
 public expect fun defaultHistoryIndexCanRevertAndForkState(): StateFlow<Boolean>
 
-/** Default load-failure flow used by callers and fakes without recoverable scan failure state. */
-public expect fun defaultHistoryIndexLoadFailureState(): StateFlow<HistoryIndexLoadFailure?>
+/**
+ * Read-only display snapshot combining the current sparse window and queue-head load failure.
+ *
+ * Read fields synchronously from [HistoryIndexViewModel.display]'s current value or a single
+ * emission. To observe only one field without unrelated updates, use
+ * `display.map { it.window }.distinctUntilChanged()` or
+ * `display.map { it.loadFailure }.distinctUntilChanged()` (including the initial `null`).
+ * Attach `onSubscription` to [HistoryIndexViewModel.display] before selecting fields.
+ *
+ * @property loadFailure Recoverable failure at the head of the pending queue; `null` when healthy.
+ */
+public interface HistoryIndexDisplay {
+    public val window: HistoryIndexWindow
+    public val loadFailure: HistoryIndexLoadFailure?
+        get() = null
+}
 
 /** Recoverable failure of the latest sparse index scan or older-page read. */
 public data class HistoryIndexLoadFailure(
@@ -42,32 +57,47 @@ public data class HistoryIndexWindow(
      */
     public val revision: Long = 0,
 ) {
+    private val groupedEntries: HistoryIndexWindowEntries = historyIndexWindowEntries(entries)
+
     /** Distinct group indexes used by the existing lazy renderers. */
-    public val indexes: List<Long> = entries.map(HistoryIndexEntry::index).distinct()
+    public val indexes: List<Long>
+        get() = groupedEntries.indexes
 
     public fun entryAtOrNull(index: Long, partIndex: Int? = null): HistoryIndexEntry? =
-        entriesAt(index).firstOrNull { partIndex == null || it.partIndex == partIndex }
+        groupedEntries.entryAtOrNull(index, partIndex)
 
     public fun entriesAt(index: Long): List<HistoryIndexEntry> =
-        positions[index]?.let { entries.subList(it.first, it.last + 1) }.orEmpty()
+        groupedEntries.entriesAt(index)
 
-    public fun positionOf(index: Long, partIndex: Int): Int? = positions[index]?.let { range ->
-        val offset = entriesAt(index).binarySearchBy(partIndex) { it.partIndex }
-        if (offset < 0) null else range.first + offset
-    }
-
-    private val positions: Map<Long, IntRange> = buildMap {
-        val rows = this@HistoryIndexWindow.entries
-        var start = 0
-        while (start < rows.size) {
-            val index = rows[start].index
-            var end = start + 1
-            while (end < rows.size && rows[end].index == index) end++
-            put(index, start until end)
-            start = end
-        }
-    }
+    public fun positionOf(index: Long, partIndex: Int): Int? =
+        groupedEntries.positionOf(index, partIndex)
 }
+
+/** Private grouped query view backing [HistoryIndexWindow] without exposing persistent collections. */
+internal interface HistoryIndexWindowEntries {
+    /** Distinct commit indexes in oldest-first display order. */
+    val indexes: List<Long>
+
+    /** Returns the contiguous group for [index], or an empty list when absent. */
+    fun entriesAt(index: Long): List<HistoryIndexEntry>
+
+    /**
+     * Returns the first entry at [index] when [partIndex] is `null`, or the entry matching [partIndex].
+     *
+     * @return The matching entry, or `null` when the group or part is absent.
+     */
+    fun entryAtOrNull(index: Long, partIndex: Int?): HistoryIndexEntry?
+
+    /**
+     * Returns the flat row position for ([index], [partIndex]).
+     *
+     * @return The zero-based window position, or `null` when the group or part is absent.
+     */
+    fun positionOf(index: Long, partIndex: Int): Int?
+}
+
+/** Reuses a grouped [entries] view directly, or builds one once from an ordered plain [List]. */
+internal expect fun historyIndexWindowEntries(entries: List<HistoryIndexEntry>): HistoryIndexWindowEntries
 
 /** Exact entry classification; renderer uses the corresponding message/tool title in hover. */
 public enum class HistoryIndexEntryKind {
@@ -76,17 +106,102 @@ public enum class HistoryIndexEntryKind {
 }
 
 /**
- * Full renderer-neutral hover. Text is trimmed, blank content becomes `[empty]`, image/encrypted
- * content uses placeholders, and secret answers are hidden. [requestUserInput] is the original
- * answered [StableAskUserEvent] for the shared pure visual projection: that renderer must also
- * hide secret answers.
+ * Full renderer-neutral hover detail. General text is trimmed and blank content becomes `[empty]`,
+ * image/encrypted content uses placeholders, and secret answers are hidden. For
+ * [HistoryIndexEntryKind.TurnAborted] without extra detail, [content] is the empty string `""`
+ * (without `[empty]` fallback); non-empty abort detail trims only trailing whitespace, preserving
+ * leading indentation and internal line breaks.
+ *
+ * When constructed with an explicit [content] string (even empty or alongside [requestUserInput]),
+ * that explicit string always takes precedence. When created internally from a non-null
+ * [StableAskUserEvent], [content] is formatted on demand from that event without caching,
+ * re-reading storage, or holding a ViewModel reference. When [requestUserInput] is non-null,
+ * structured form rows still take precedence over [content] in renderers.
+ *
+ * [component2] and [copy] with a defaulted `content` parameter read [content]. [equals] compares
+ * [kind], [titleOverride], and [requestUserInput] first and skips formatting when both instances
+ * derive from events; [hashCode] includes [content] only when [requestUserInput] is `null`, so
+ * mixed explicit/derived equal instances share a hash code. [toString] preserves the full format
+ * when [requestUserInput] is `null` and omits formatted text (printing `askId` only) otherwise.
+ *
+ * @property requestUserInput Original answered [StableAskUserEvent] for the shared pure visual
+ *   projection (which must also hide secret answers), or `null` when this detail is not backed by
+ *   an answered form event.
+ * @property titleOverride Replacement hover title, or `null` to use the default title for [kind].
  */
-public data class HistoryIndexEntryDetail(
-    public val kind: HistoryIndexEntryKind,
-    public val content: String,
-    public val requestUserInput: StableAskUserEvent? = null,
-    public val titleOverride: String? = null,
-)
+public class HistoryIndexEntryDetail {
+    public val kind: HistoryIndexEntryKind
+    private val explicitContent: String?
+    public val requestUserInput: StableAskUserEvent?
+    public val titleOverride: String?
+
+    public val content: String
+        get() = explicitContent ?: checkNotNull(requestUserInput).toRequestUserInputDetail()
+
+    public constructor(
+        kind: HistoryIndexEntryKind,
+        content: String,
+        requestUserInput: StableAskUserEvent? = null,
+        titleOverride: String? = null,
+    ) {
+        this.kind = kind
+        this.explicitContent = content
+        this.requestUserInput = requestUserInput
+        this.titleOverride = titleOverride
+    }
+
+    internal constructor(
+        kind: HistoryIndexEntryKind,
+        requestUserInput: StableAskUserEvent,
+        titleOverride: String? = null,
+    ) {
+        this.kind = kind
+        this.explicitContent = null
+        this.requestUserInput = requestUserInput
+        this.titleOverride = titleOverride
+    }
+
+    public operator fun component1(): HistoryIndexEntryKind = kind
+    public operator fun component2(): String = content
+    public operator fun component3(): StableAskUserEvent? = requestUserInput
+    public operator fun component4(): String? = titleOverride
+
+    public fun copy(
+        kind: HistoryIndexEntryKind = this.kind,
+        content: String = this.content,
+        requestUserInput: StableAskUserEvent? = this.requestUserInput,
+        titleOverride: String? = this.titleOverride,
+    ): HistoryIndexEntryDetail = HistoryIndexEntryDetail(kind, content, requestUserInput, titleOverride)
+
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is HistoryIndexEntryDetail) return false
+        if (kind != other.kind || titleOverride != other.titleOverride || requestUserInput != other.requestUserInput) {
+            return false
+        }
+        if (explicitContent == null && other.explicitContent == null) return true
+        return content == other.content
+    }
+
+    override fun hashCode(): Int {
+        var result = kind.hashCode()
+        result = 31 * result + (titleOverride?.hashCode() ?: 0)
+        result = 31 * result + (requestUserInput?.hashCode() ?: 0)
+        if (requestUserInput == null) {
+            result = 31 * result + content.hashCode()
+        }
+        return result
+    }
+
+    override fun toString(): String {
+        val event = requestUserInput
+        return if (event == null) {
+            "HistoryIndexEntryDetail(kind=$kind, content=$content, requestUserInput=null, titleOverride=$titleOverride)"
+        } else {
+            "HistoryIndexEntryDetail(kind=$kind, titleOverride=$titleOverride, askId=${event.askId.value})"
+        }
+    }
+}
 
 /**
  * One exact row: render graph plus summary, detail, and optional message timestamp.
@@ -144,16 +259,33 @@ public interface HistoryIndexDependencies {
  * Synchronous lifecycle/commands run on the owner's interaction dispatcher.
  */
 public interface HistoryIndexViewModel : AutoCloseable {
-    /** Sparse oldest-first projection. Initial empty value is not proof that scanning succeeded. */
-    public val window: StateFlow<HistoryIndexWindow>
-    /** Recoverable failure of the latest index scan or older-page load; null when healthy. */
-    public val loadFailure: StateFlow<HistoryIndexLoadFailure?>
-        get() = defaultHistoryIndexLoadFailureState()
+    /**
+     * Combined oldest-first sparse window and queue-head recoverable load failure.
+     *
+     * Initial empty window is not proof that scanning succeeded. Read fields synchronously from
+     * `display.value` or a single emission. To observe only one field without unrelated updates,
+     * use `display.map { it.window }.distinctUntilChanged()` or
+     * `display.map { it.loadFailure }.distinctUntilChanged()` (including the initial `null`).
+     * Attach `onSubscription` to this native [StateFlow] before selecting fields.
+     */
+    public val display: StateFlow<HistoryIndexDisplay>
     /** Whether this binding supports Revert / Edit / Fork, independent of current runtime availability. */
     public val canRevertAndFork: StateFlow<Boolean>
         get() = defaultHistoryIndexCanRevertAndForkState()
     /** False after close or owner cancellation; retained window is no longer actionable. */
     public val isActive: Boolean
+    /**
+     * Synchronously reads the current entry for [generation], [index], and [partIndex] without I/O.
+     *
+     * Defaults to checking [contains] and then calling [HistoryIndexWindow.entryAtOrNull] on
+     * `display.value.window` for compatibility with existing implementations.
+     *
+     * @param partIndex Exact part index to match; `null` selects the first entry of the group at [index].
+     * @return The matching entry when active and current; `null` if closed, stale, invalid, or absent.
+     */
+    public fun currentEntryOrNull(generation: Long, index: Long, partIndex: Int?): HistoryIndexEntry? =
+        if (contains(generation, index)) display.value.window.entryAtOrNull(index, partIndex) else null
+
     /** False for closed, removed index or a different generation. */
     public fun contains(generation: Long, index: Long): Boolean
 
@@ -172,7 +304,7 @@ public interface HistoryIndexViewModel : AutoCloseable {
      */
     public fun checkOut(generation: Long, index: Long): Boolean
     public fun checkOut(generation: Long, index: Long, partIndex: Int): Boolean =
-        window.value.entryAtOrNull(index, partIndex) != null && checkOut(generation, index)
+        display.value.window.entryAtOrNull(index, partIndex) != null && checkOut(generation, index)
     /** Retries the failed index scan or older-page load without tearing down live subscriptions. */
     public fun retry(): Unit {}
     /** Idempotently cancel child jobs only; never closes borrowed sources. */

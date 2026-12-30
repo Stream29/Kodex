@@ -65,6 +65,10 @@ internal fun EnvironmentHtmlPlaceholder(placement: EnvironmentHtmlPlacement, mod
     })
 }
 
+private class AppliedEnvironmentHtmlSource {
+    var source: String? = null
+}
+
 /**
  * Keep this at one call site above the dock, drawer and enlarged view. The browser resets an
  * iframe's document if its DOM node is detached, even if the same element is inserted again.
@@ -79,6 +83,7 @@ internal fun EnvironmentHtmlOverlay(
     val host = LocalBrowserFocusHost.current
     val bounds = placement.bounds().takeIf { visible }
     val source = remember(srcdoc) { "data:text/html;charset=utf-8;base64,${Base64.encode(srcdoc.encodeToByteArray())}" }
+    val applied = remember { AppliedEnvironmentHtmlSource() }
     HtmlElementView(
         factory = {
             (document.createElement("iframe") as HTMLIFrameElement).apply {
@@ -92,7 +97,8 @@ internal fun EnvironmentHtmlOverlay(
         update = { frame ->
             frame.title = title
             // Do not reassign src on geometry, title or visibility updates: it reloads the page.
-            if (frame.getAttribute("src") != source) frame.src = source
+            if (applied.source != source) frame.src = source
+            applied.source = source
             frame.showEnvironmentFrame(bounds != null, host)
         },
         onRelease = { it.releaseEnvironmentFocus(host) },

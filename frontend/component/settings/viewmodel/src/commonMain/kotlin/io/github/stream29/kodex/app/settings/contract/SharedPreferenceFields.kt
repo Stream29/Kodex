@@ -747,7 +747,7 @@ private fun formatStructuredSummary(
         )
         is LlmConfig.Gemini -> {
             val effortLabel = config.thinkingLevel?.wireName
-                ?: modelRow?.defaultEffort?.let { "Server default (${it.wireName})" }
+                ?: modelRow?.serverDefaultHint?.let { "Server default (${it.wireName})" }
                 ?: "Server default"
             "$effectiveProviderLabel / $modelLabel $effortLabel"
         }

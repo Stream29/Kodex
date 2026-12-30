@@ -13,19 +13,27 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.runtime.withFrameNanos
 import com.jakewharton.mosaic.focus.FocusRequester
+import com.jakewharton.mosaic.focus.focusCursor
+import com.jakewharton.mosaic.focus.focusable
 import com.jakewharton.mosaic.layout.drawBehind
 import com.jakewharton.mosaic.layout.fillMaxSize
 import com.jakewharton.mosaic.layout.fillMaxWidth
+import com.jakewharton.mosaic.layout.height
 import com.jakewharton.mosaic.layout.padding
+import com.jakewharton.mosaic.layout.width
 import com.jakewharton.mosaic.modifier.Modifier
+import com.jakewharton.mosaic.ui.Box
 import com.jakewharton.mosaic.ui.Color
 import com.jakewharton.mosaic.ui.Column
+import com.jakewharton.mosaic.ui.Row
+import com.jakewharton.mosaic.ui.Spacer
 import com.jakewharton.mosaic.ui.Text
 import com.jakewharton.mosaic.ui.TextStyle
 import com.jakewharton.mosaic.ui.unit.IntOffset
@@ -41,7 +49,13 @@ import io.github.stream29.kodex.app.tui.components.LazyListLayoutInfo
 import io.github.stream29.kodex.app.tui.components.LazyListState
 import io.github.stream29.kodex.app.tui.components.MutableScrollInteractionSource
 import io.github.stream29.kodex.app.tui.components.ScrollInputSource
+import io.github.stream29.kodex.app.tui.components.ScrollInteraction
 import io.github.stream29.kodex.app.tui.components.ScrollOrientation
+import io.github.stream29.kodex.app.tui.components.ScrollState
+import io.github.stream29.kodex.app.tui.components.rememberScrollState
+import io.github.stream29.kodex.app.tui.components.scrollable
+import io.github.stream29.kodex.app.tui.components.scrollablePaging
+import io.github.stream29.kodex.app.tui.components.verticalScroll
 import io.github.stream29.kodex.app.tui.components.TuiButton
 import io.github.stream29.kodex.app.tui.components.TuiPopupAnchor
 import io.github.stream29.kodex.app.tui.components.TuiPressable
@@ -55,6 +69,8 @@ import kotlin.time.Duration
 
 internal class MosaicHistoryListRenderer(
     private val viewState: AgentHistoryViewState,
+    private val columns: Int,
+    private val rows: Int,
     private val onOpenEntryContextMenu: ((
         generation: Long,
         storageIndex: Long,
@@ -66,7 +82,8 @@ internal class MosaicHistoryListRenderer(
     @Composable override fun List(
         model: AgentHistoryViewModel, window: HistoryItemWindow, followsLatest: Boolean,
         effect: HistoryScrollEffect?, firstCommittedIndex: Int, latestKey: Any?,
-        content: (HistoryListScope) -> Unit,
+        failure: String?,
+        content: (scope: HistoryListScope, pinned: Boolean) -> Unit,
     ) {
         val historyItems = window
         val pendingScrollEffect = effect
@@ -77,39 +94,47 @@ internal class MosaicHistoryListRenderer(
             mutableMapOf<HistoryItemViewModel, FocusRequester>()
         }
 
-        val displayedWindow = rememberUpdatedState(historyItems)
-        val displayedPrefix = rememberUpdatedState(transientPrefix)
         val onLatestReturn = key(viewState) {
             rememberHistoryLatestReturn(
                 model = model,
                 window = historyItems,
                 effect = pendingScrollEffect,
                 measuredAtLatest = {
-                    if (listState.layoutInfo.totalItemsCount > 0) !listState.canScrollForward else null
+                    val layout = listState.layoutInfo
+                    if (layout.totalItemsCount > 0 && layout.viewportSize > 0) !listState.canScrollForward else null
                 },
             )
         }
-        val currentOnLatestReturn = rememberUpdatedState(onLatestReturn)
+        val scrollEffectDispatched = remember(model, viewState, pendingScrollEffect) {
+            mutableStateOf(false)
+        }
+        val currentInput = rememberUpdatedState<(ScrollInteraction) -> Unit> { interaction ->
+            if (interaction.orientation == ScrollOrientation.Vertical &&
+                interaction.consumedDelta != 0 &&
+                (interaction.source == ScrollInputSource.Pointer || interaction.source == ScrollInputSource.Keyboard)
+            ) {
+                if (pendingScrollEffect != null && scrollEffectDispatched.value) {
+                    model.acknowledgeScrollEffect(pendingScrollEffect)
+                }
+                onLatestReturn(interaction.consumedDelta > 0)
+                if (interaction.consumedDelta < 0) {
+                    model.setFollowsLatest(historyItems, false)
+                } else if (!listState.canScrollForward && !historyItems.hasNewer &&
+                    model.pendingScrollEffect.value == null
+                ) {
+                    model.setFollowsLatest(historyItems, true)
+                }
+            }
+        }
         HistoryPagingFocusEffect(listState, interactionSource) { layout, towardTop ->
-            layout.historyPageFocusItem(displayedWindow.value, displayedPrefix.value, towardTop)
+            layout.historyPageFocusItem(historyItems, transientPrefix, towardTop)
                 ?.let(entryFocusRequesters::get)
         }
         DisposableEffect(model, viewState) {
             // Classify on the input emitter before its following measure pass can locally follow.
             // Keep this listener across window replacement; unbind only the actual surface.
             val unbindInput = viewState.bindInput { interaction ->
-                val current = displayedWindow.value
-                if (interaction.orientation == ScrollOrientation.Vertical &&
-                    interaction.consumedDelta != 0 &&
-                    (interaction.source == ScrollInputSource.Pointer || interaction.source == ScrollInputSource.Keyboard)
-                ) {
-                    currentOnLatestReturn.value(interaction.consumedDelta > 0)
-                    if (interaction.consumedDelta < 0) {
-                        model.setFollowsLatest(current, false)
-                    } else if (!listState.canScrollForward && !current.hasNewer) {
-                        model.setFollowsLatest(current, true)
-                    }
-                }
+                currentInput.value(interaction)
             }
             onDispose {
                 unbindInput()
@@ -141,6 +166,7 @@ internal class MosaicHistoryListRenderer(
             when (val target = expected.target) {
                 HistoryScrollTarget.Latest -> {
                     listState.requestScrollToStart()
+                    scrollEffectDispatched.value = true
                     // Wait for layout to consume the request before inspecting provider geometry.
                     withFrameNanos {}
                     withFrameNanos {}
@@ -154,6 +180,7 @@ internal class MosaicHistoryListRenderer(
                     val expectedKey = historyItems.committedKeyAt(position)
                     val rowIndex = transientPrefix + position
                     listState.scrollToItem(rowIndex)
+                    scrollEffectDispatched.value = true
                     withFrameNanos {}
                     withFrameNanos {}
                     snapshotFlow { listState.layoutInfo }.first { layout ->
@@ -164,13 +191,23 @@ internal class MosaicHistoryListRenderer(
             if (model.historyItems.value === historyItems) model.acknowledgeScrollEffect(expected)
         }
 
+        val failureScroll = if (failure != null) {
+            key(model, window.generation, failure) { rememberScrollState() }
+        } else null
+        val pinnedFailure = if (rows >= 2 && columns >= 10) failure else null
+        val pinnedScroll = if (pinnedFailure != null) failureScroll else null
         CompositionLocalProvider(LocalHistoryEntryFocus provides entryFocusRequesters) {
-            LazyColumn(
-                modifier = Modifier.fillMaxSize(), state = listState, reverseLayout = true,
-                interactionSource = interactionSource,
-                keyboardPageSize = { viewportSize -> (viewportSize / 2).coerceAtLeast(1) },
-            ) {
-                content(MosaicHistoryListScope(this))
+            Column(Modifier.fillMaxSize()) {
+                LazyColumn(
+                    modifier = Modifier.fillMaxWidth().weight(1f), state = listState, reverseLayout = true,
+                    interactionSource = interactionSource,
+                    keyboardPageSize = { viewportSize -> (viewportSize / 2).coerceAtLeast(1) },
+                ) {
+                    content(MosaicHistoryListScope(this), pinnedFailure != null && pinnedScroll != null)
+                }
+                if (pinnedFailure != null && pinnedScroll != null) {
+                    PinnedHistoryFailureBar(pinnedFailure, pinnedScroll, model::retry)
+                }
             }
         }
     }
@@ -219,6 +256,33 @@ internal class MosaicHistoryListRenderer(
     }
     override fun streamingContentChanged(model: AgentHistoryViewModel) {
         if (model.followsLatest.value && model.pendingScrollEffect.value == null) viewState.listState.requestScrollToStart()
+    }
+}
+
+@Composable
+private fun PinnedHistoryFailureBar(
+    message: String,
+    scrollState: ScrollState,
+    onRetry: () -> Unit,
+) {
+    Row(Modifier.fillMaxWidth().height(1)) {
+        Box(
+            Modifier
+                .weight(1f)
+                .height(1)
+                .scrollable(state = scrollState, wheelScrollLines = 1)
+                .scrollablePaging(state = scrollState, viewportSize = { scrollState.viewportSize })
+                .focusCursor(0)
+                .focusable()
+                .verticalScroll(state = scrollState, enabled = false),
+        ) {
+            WrappedHistoryText(
+                message.terminalDiagnosticText(),
+                color = TuiTheme.colorScheme.error,
+            )
+        }
+        Spacer(Modifier.width(1))
+        TuiButton("Retry", onClick = onRetry)
     }
 }
 

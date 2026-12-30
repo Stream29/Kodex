@@ -388,6 +388,7 @@ internal fun BoxScope.SidebarHoverPopupSurface(
     requestUserInputRows: List<RequestUserInputHistoryRowModel>? = null,
     titleColor: Color = SettingsDialogForeground,
     onHoverChanged: (Boolean) -> Unit,
+    popupMount: @Composable () -> Unit = {},
 ) {
     if (contentColumns <= 0 || contentRows <= 0) return
     val popupWidth = maxOf(
@@ -399,12 +400,18 @@ internal fun BoxScope.SidebarHoverPopupSurface(
             ?: content.lineSequence().maxOfOrNull(String::terminalCellWidth)
             ?: 0,
     ).coerceIn(1, contentColumns)
-    val lines = if (requestUserInputRows == null) content.wrapToTerminalWidth(popupWidth) else emptyList()
+    val titleLines = title.wrapToTerminalWidth(popupWidth)
+    val extraTitleLines = titleLines.drop(1)
+    val lines = if (requestUserInputRows == null && content.isNotEmpty()) {
+        content.wrapToTerminalWidth(popupWidth)
+    } else {
+        emptyList()
+    }
     val metadataLines = metadata.flatMap { it.wrapToTerminalWidth(popupWidth) }
     val bodyHeight = requestUserInputRows?.sumOf { row ->
         formatHistoryFormRowForTerminal(row).wrapToTerminalWidth(popupWidth).size.coerceAtLeast(1)
     } ?: lines.size
-    val popupHeight = (bodyHeight + metadataLines.size + 1).coerceIn(1, contentRows)
+    val popupHeight = (bodyHeight + metadataLines.size + titleLines.size).coerceIn(1, contentRows)
     val listState = remember(anchor, content, requestUserInputRows) { LazyListState() }
     TuiPopup(
         anchor = anchor,
@@ -424,6 +431,7 @@ internal fun BoxScope.SidebarHoverPopupSurface(
                 onPointerExit = { onHoverChanged(false) },
             ),
     ) {
+        popupMount()
         Column(
             modifier = Modifier
                 .width(popupWidth)
@@ -431,7 +439,7 @@ internal fun BoxScope.SidebarHoverPopupSurface(
                 .background(SettingsDialogHomeBackground),
         ) {
             Text(
-                value = title,
+                value = titleLines.first(),
                 modifier = Modifier
                     .fillMaxWidth()
                     .background(SettingsDialogHeaderBackground),
@@ -445,6 +453,15 @@ internal fun BoxScope.SidebarHoverPopupSurface(
                         .background(SettingsDialogHomeBackground),
                     state = listState,
                 ) {
+                    items(extraTitleLines) { line ->
+                        Text(
+                            value = line,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(SettingsDialogHeaderBackground),
+                            color = titleColor,
+                        )
+                    }
                     items(metadataLines) { line ->
                         Text(line, Modifier.fillMaxWidth(), color = SettingsDialogForeground, textStyle = TextStyle.Dim)
                     }

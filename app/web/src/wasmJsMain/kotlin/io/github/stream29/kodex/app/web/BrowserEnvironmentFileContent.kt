@@ -12,6 +12,7 @@ import io.github.stream29.kodex.frontend.component.application.viewmodel.contrac
 import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.EnvironmentFileWriteResult
 import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.FileReadCondition
 import io.github.stream29.kodex.backend.http.*
+import io.github.stream29.kodex.rpc.browser.copyBrowserBytes
 import io.github.stream29.kodex.rpc.browser.resolveBrowserBackendUrl
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.await
@@ -55,7 +56,7 @@ internal class BrowserEnvironmentFileContent(
                 condition.version
             }
         }
-        val url = contentUrl(location.environmentId, location.path) + "&maxBytes=$limit" +
+        val url = contentUrl(location.environmentId, location.path) + "&$EnvironmentFilePreviewParameter=$limit" +
             (ifVersion?.let { "&$EnvironmentFileIfVersionParameter=${encodeParam(it)}" } ?: "")
         return exchange(url, null) { response ->
             val status = status(response)
@@ -69,21 +70,40 @@ internal class BrowserEnvironmentFileContent(
                     throw EnvironmentFileProtocolException("Invalid environment file path header.", failure)
                 }
             }
+            val effectiveLimit = name?.environmentPreviewLimit(limit)
             val version = header(response, EnvironmentFileVersionHeader)
             if (status == 204) {
                 protocolCheck(
                     condition is FileReadCondition.IfChanged &&
                         version == condition.version &&
                         name != null &&
+                        effectiveLimit != null &&
                         size != null &&
-                        size in 0..limit,
+                        size in 0..effectiveLimit,
                 ) { "Invalid unchanged environment file response." }
                 return@exchange EnvironmentFileRead.Unchanged
             }
-            if (status == 413 && name != null && size != null && size > limit) {
-                return@exchange EnvironmentFileRead.Content(environmentFileTooLarge(name, size, limit), version = null)
+            if (status == 413 && name != null && effectiveLimit != null && size != null && size > effectiveLimit) {
+                return@exchange EnvironmentFileRead.Content(
+                    environmentFileTooLarge(name, size, effectiveLimit),
+                    version = null,
+                )
             }
             if (status != 200) {
+                val mediaType = responseMediaType(response)
+                if (mediaType != BusinessJsonContentType) {
+                    val content = if (mediaType == null) "missing Content-Type" else "unexpected Content-Type"
+                    val reason = "Environment file GET returned HTTP $status with $content; expected $BusinessJsonContentType."
+                    if (status in 502..504 && mediaType?.trim()?.lowercase() != BusinessJsonContentType) {
+                        throw BusinessCallException(
+                            BusinessCallFailure.Transient,
+                            EnvironmentFileContentPath,
+                            detail = reason,
+                        )
+                    }
+                    currentCoroutineContext().ensureActive()
+                    throw EnvironmentFileProtocolException(reason)
+                }
                 val error = readBusinessError(response)
                 val reason = when {
                     error.code == BusinessErrorCode.NOT_FOUND -> EnvironmentFileConflictReason.NotFound
@@ -96,7 +116,8 @@ internal class BrowserEnvironmentFileContent(
                 throw error.asCallException()
             }
             val verifiedName = name ?: throw EnvironmentFileProtocolException("Invalid environment file response.")
-            val verifiedSize = size?.takeIf { it in 0..limit }
+            val verifiedLimit = effectiveLimit ?: throw EnvironmentFileProtocolException("Invalid environment file response.")
+            val verifiedSize = size?.takeIf { it in 0..verifiedLimit }
                 ?: throw EnvironmentFileProtocolException("Invalid environment file response.")
             protocolCheck(
                 header(response, "Content-Type")?.substringBefore(';') == BinaryType &&
@@ -110,8 +131,9 @@ internal class BrowserEnvironmentFileContent(
             }
             // A matching byte count is not EOF. The backend can still reset the stream on digest mismatch.
             val raw = readBytes(response, verifiedSize.toInt()).await()
-            val bytes = ByteArray(verifiedSize.toInt()) { byteAt(raw, it).toByte() }
-            val preview = environmentFilePreview(verifiedName, bytes, limit).let {
+            val bytes = ByteArray(verifiedSize.toInt())
+            copyBrowserBytes(raw, 0, bytes, 0, bytes.size)
+            val preview = environmentFilePreview(verifiedName, bytes, verifiedLimit).let {
                 if (it.kind == EnvironmentFileKind.Text || it.kind == EnvironmentFileKind.Markdown) {
                     it.copy(contentSha256 = SHA256().digest(bytes).toHexString())
                 } else it
@@ -143,6 +165,7 @@ internal class BrowserEnvironmentFileContent(
         for (i in bytes.indices) putByte(body, i, bytes[i].toInt() and 0xff)
         return try {
             exchange(url, body) { response ->
+                check(responseMediaType(response) == BusinessJsonContentType)
                 if (status(response) == 200) {
                     val written = decodeJson(response, EnvironmentFileWrittenWire.serializer())
                     EnvironmentFileWriteResult.Written(written.canonicalPath, written.bytesWritten, written.contentSha256)
@@ -225,10 +248,11 @@ internal class BrowserEnvironmentFileContent(
     }
 }
 
-private suspend fun <T> decodeJson(response: JsAny, serializer: kotlinx.serialization.KSerializer<T>): T {
-    check(header(response, "Content-Type")?.substringBefore(';') == BusinessJsonContentType)
-    return BusinessJson.decode(serializer, readJson(response).await().toString())
-}
+private fun responseMediaType(response: JsAny): String? =
+    header(response, "Content-Type")?.substringBefore(';')
+
+private suspend fun <T> decodeJson(response: JsAny, serializer: kotlinx.serialization.KSerializer<T>): T =
+    BusinessJson.decode(serializer, readJson(response).await().toString())
 
 private fun BusinessError.asCallException(writing: Boolean = false): BusinessCallException =
     BusinessCallException(
@@ -322,8 +346,6 @@ private external fun header(response: JsAny, key: String): String?
     } finally { reader.releaseLock(); }
 })()""")
 private external fun readBytes(response: JsAny, size: Int): Promise<JsAny>
-@JsFun("(bytes, i) => bytes[i]")
-private external fun byteAt(bytes: JsAny, index: Int): Int
 @JsFun("""(response) => (async () => {
     const reader = response.body.getReader(), decoder = new TextDecoder('utf-8', {fatal:true});
     let remaining = 65536, text = '';

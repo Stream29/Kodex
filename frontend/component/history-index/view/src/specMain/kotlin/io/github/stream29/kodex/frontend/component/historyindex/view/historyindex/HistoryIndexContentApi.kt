@@ -59,7 +59,19 @@ public val LocalHistoryIndexNavigation: ProvidableCompositionLocal<HistoryIndexN
 public interface HistoryIndexInteraction {
     public val target: HistoryIndexTarget
     public val isPlaced: Boolean
+
+    /** Called synchronously on the same interaction only after [HistoryIndexTarget.checkOut] returns `true`. */
+    public fun onGoToAccepted(): Unit = Unit
 }
+
+/**
+ * Attempts [HistoryIndexInteraction.target] checkout once and synchronously invokes
+ * [HistoryIndexInteraction.onGoToAccepted] only when checkout returns `true`.
+ *
+ * @throws kotlinx.coroutines.CancellationException Propagated unchanged without notifying acceptance.
+ * @throws RuntimeException Propagated unchanged from checkout or acceptance notification.
+ */
+public expect fun HistoryIndexInteraction.goTo()
 
 public interface HistoryIndexRowInteraction : HistoryIndexInteraction {
     public fun emitHover(hovered: Boolean)
@@ -81,11 +93,20 @@ public data class HistoryIndexRowPresentation(
     public val position: HistoryIndexRowPosition,
 )
 
-/** Question rows are already redacted; raw fallback content is empty when those rows are present. */
+/**
+ * Display projection of one History Index entry detail.
+ *
+ * When [questionRows] is non-null, form rows take precedence and [content] is empty.
+ * For [HistoryIndexEntryKind.TurnAborted] without extra detail, [content] is empty.
+ *
+ * @property questionRows Redacted structured form rows when the entry is a form preview;
+ *   `null` when plain-text [content] should be displayed instead.
+ */
 public data class HistoryIndexDetailPresentation(
     public val title: String,
     public val content: String,
     public val questionRows: List<RequestUserInputHistoryRowModel>?,
+    public val kind: HistoryIndexEntryKind,
 )
 
 public expect fun historyIndexRowPresentation(
@@ -122,9 +143,14 @@ public interface HistoryIndexRenderer {
         interaction: HistoryIndexRowInteraction, presentation: HistoryIndexRowPresentation,
         onHoverChanged: (Boolean) -> Unit, onOpenMenu: () -> Unit, onEnterChild: (() -> Unit)?,
     )
+    /**
+     * @param popupMount Layout-free composition slot that must be invoked exactly once inside
+     *   the rendered popup content itself, not before opening or outside the popup surface.
+     */
     @Composable public fun Hover(
         interaction: HistoryIndexInteraction, presentation: HistoryIndexDetailPresentation, timestamp: String?,
         onHoverChanged: (Boolean) -> Unit,
+        popupMount: @Composable () -> Unit,
     )
     /** Actions own admission and dismissal; the renderer must not dismiss before invoking one. */
     @Composable public fun Menu(
@@ -140,10 +166,15 @@ public expect fun HistoryIndexContent(
     navigation: HistoryIndexNavigation? = null,
 )
 
+/**
+ * @param popupMount Layout-free composition slot forwarded to [HistoryIndexRenderer.Hover] and
+ *   invoked exactly once inside the rendered popup content itself.
+ */
 @Composable
 public expect fun HistoryIndexHoverContent(
     interaction: HistoryIndexInteraction?, renderer: HistoryIndexRenderer,
     onHoverChanged: (Boolean) -> Unit, onDismiss: () -> Unit,
+    popupMount: @Composable () -> Unit,
 )
 
 @Composable
@@ -153,4 +184,59 @@ public expect fun HistoryIndexMenuContent(
     admit: () -> Boolean = { true },
     edit: (HistoryIndexCommand, HistoryIndexTarget, String?) -> Unit = { _, _, _ -> },
     onDismiss: () -> Unit,
+)
+
+/**
+ * Read-only viewport snapshot sampled once when paused-follow compensation runs.
+ *
+ * Host renderers construct this from a single `layoutInfo.visibleItemsInfo` read for synchronous
+ * consumption inside [HistoryIndexPrependEffect]; do not retain or reuse the sequence across frames.
+ *
+ * @property currentFirstIndex Live `firstVisibleItemIndex` of the host list.
+ * @property currentFirstOffset Live `firstVisibleItemScrollOffset` of the host list.
+ * @property layoutFirstIndex Layout index of the first visible item.
+ * @property layoutFirstOffset Layout offset of the first visible item.
+ * @property firstIsOlderFailure Whether the first visible item's key is the host's older-page failure key.
+ * @property visibleRowKeys Lazy projection of `visibleItemsInfo` in original order using
+ *   `key as? HistoryIndexRowKey`; `null` marks a non-group slot (such as a parent action or failure row).
+ *   Slot `0` must correspond to the layout first item.
+ */
+public class HistoryIndexViewport(
+    public val currentFirstIndex: Int,
+    public val currentFirstOffset: Int,
+    public val layoutFirstIndex: Int,
+    public val layoutFirstOffset: Int,
+    public val firstIsOlderFailure: Boolean,
+    public val visibleRowKeys: Sequence<HistoryIndexRowKey?>,
+)
+
+/**
+ * Shared paused-follow anchor compensation for History Index lists.
+ *
+ * Tracks the last applied leading group key (generation, revision, commit index; `null` initially
+ * or after an empty window) and older-page failure message for the lifetime of this list mount and
+ * [viewModel]. Runs only in `SideEffect`, samples [readViewport] at most once when paused and either
+ * older groups were prepended or the older-page failure changed from non-null, issues at most one
+ * [scrollToItem] request, and always advances the recorded snapshot (even when following, unanchored,
+ * or when layout measurements do not match live scroll state). Unmounting or changing [viewModel]
+ * discards the remembered state without retaining old windows or layouts.
+ *
+ * @param viewModel Owning History Index view model scoping the remembered previous state.
+ * @param window Current window whose `indexes` list distinct commit groups once from oldest to newest.
+ * @param parentRowCount `0` without parent actions, `1` with creation only, or `2` with creation and completion.
+ * @param olderFailureMessage Message of the failure slot placed before the index groups;
+ *   `null` when no older-page failure row precedes the groups.
+ * @param followsLatest Returns the live follow-latest intent evaluated inside `SideEffect`.
+ * @param readViewport Reads the current host viewport snapshot; `null` when the layout has no visible item.
+ * @param scrollToItem Host positioning callback invoked with `(itemIndex, scrollOffset)`.
+ */
+@Composable
+public expect fun HistoryIndexPrependEffect(
+    viewModel: HistoryIndexViewModel,
+    window: HistoryIndexWindow,
+    parentRowCount: Int,
+    olderFailureMessage: String?,
+    followsLatest: () -> Boolean,
+    readViewport: () -> HistoryIndexViewport?,
+    scrollToItem: (Int, Int) -> Unit,
 )

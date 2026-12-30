@@ -9,19 +9,20 @@ import kotlinx.coroutines.flow.asStateFlow
 private val DefaultHistoryIndexCanRevertAndForkFlow: StateFlow<Boolean> =
     MutableStateFlow(true).asStateFlow()
 
-private val DefaultHistoryIndexLoadFailureFlow: StateFlow<HistoryIndexLoadFailure?> =
-    MutableStateFlow<HistoryIndexLoadFailure?>(null).asStateFlow()
-
 public actual fun defaultHistoryIndexCanRevertAndForkState(): StateFlow<Boolean> =
     DefaultHistoryIndexCanRevertAndForkFlow
 
-public actual fun defaultHistoryIndexLoadFailureState(): StateFlow<HistoryIndexLoadFailure?> =
-    DefaultHistoryIndexLoadFailureFlow
-
-public actual fun StableUserMessage.editableHistoryText(): String? = buildString {
-    for (segment in content) when (segment) {
+internal inline fun List<ContentItem>.joinHistoryText(onImage: () -> String): String = buildString {
+    for (segment in this@joinHistoryText) when (segment) {
         is ContentItem.InputText -> append(segment.text)
         is ContentItem.OutputText -> append(segment.text)
-        is ContentItem.InputImage -> return null
+        is ContentItem.InputImage -> append(onImage())
     }
 }
+
+/**
+ * @return Text content preserving whitespace and segment boundaries without separators,
+ * or `null` when the message contains any [ContentItem.InputImage].
+ */
+public actual fun StableUserMessage.editableHistoryText(): String? =
+    content.joinHistoryText { return null }

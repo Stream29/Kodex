@@ -186,18 +186,38 @@ internal fun ProfileSecurity(
     }
     state.error?.let { UiProse(it, UiTextRole.Error) }
     fields.Section("Email") {
+        val emailActionsEnabled = !state.emailBlocked && presentation.dialog == null
+        val canEmailActionNow: () -> Boolean = {
+            presentation.current() && presentation.dialog == null && !viewModel.state.value.emailBlocked
+        }
+        val openEmailDialog: (String, String?, Boolean?) -> Unit = { initialEmail, expectedEmail, expectedUnverified ->
+            val live = viewModel.state.value
+            val liveStatus = live.emailStatus
+            val liveBoundEmail = liveStatus?.email?.takeIf(String::isNotBlank)
+            if (presentation.current() &&
+                presentation.dialog == null &&
+                !live.emailBlocked &&
+                liveStatus != null &&
+                liveStatus.enabled &&
+                liveBoundEmail == expectedEmail &&
+                (expectedUnverified == null || (liveStatus.verifiedAt == null) == expectedUnverified)
+            ) {
+                presentation.dialog = AccessDialog.Email(initialEmail)
+            }
+        }
+        val emailRefreshing = isEmailStatusRefreshing(state, presentation)
         state.emailNotice?.let { UiProse(it, UiTextRole.Supporting) }
         state.emailError?.let { UiProse(it, UiTextRole.Error) }
         val emailStatus = state.emailStatus
         if (emailStatus == null) {
-            if (state.refreshing) {
+            if (emailRefreshing) {
                 UiText("Loading email verification status…", UiTextRole.Supporting)
             } else {
                 UiText("Email verification status is unavailable.", UiTextRole.Supporting)
                 fields.AccessAction(
                     label = "Refresh email",
-                    onClick = { if (presentation.current()) viewModel.refreshEmail() },
-                    enabled = enabled,
+                    onClick = { if (canEmailActionNow()) viewModel.refreshEmail() },
+                    enabled = emailActionsEnabled,
                 )
             }
         } else {
@@ -209,50 +229,34 @@ internal fun ProfileSecurity(
                 verifiedAt == null -> "Unverified"
                 else -> "Verified ${formatPopupTimestamp(verifiedAt, zone)}"
             }
-            fields.Item(label, supporting, enabled) {
+            fields.Item(label, supporting, emailActionsEnabled) {
                 if (emailStatus.enabled) {
                     when {
                         boundEmail == null -> {
                             fields.AccessAction(
                                 "Bind email",
-                                {
-                                    if (presentation.current()) {
-                                        presentation.dialog = AccessDialog.Email("", EmailDialogMode.Bind)
-                                    }
-                                },
-                                enabled,
+                                { openEmailDialog("", null, null) },
+                                emailActionsEnabled,
                             )
                         }
                         verifiedAt == null -> {
                             fields.AccessAction(
                                 "Verify email",
-                                {
-                                    if (presentation.current()) {
-                                        presentation.dialog = AccessDialog.Email(boundEmail, EmailDialogMode.Verify)
-                                    }
-                                },
-                                enabled,
+                                { openEmailDialog(boundEmail, boundEmail, true) },
+                                emailActionsEnabled,
                             )
                             fields.AccessAction(
                                 "Change email",
-                                {
-                                    if (presentation.current()) {
-                                        presentation.dialog = AccessDialog.Email("", EmailDialogMode.Change)
-                                    }
-                                },
-                                enabled,
+                                { openEmailDialog("", boundEmail, true) },
+                                emailActionsEnabled,
                                 role = UiActionRole.Secondary,
                             )
                         }
                         else -> {
                             fields.AccessAction(
                                 "Change email",
-                                {
-                                    if (presentation.current()) {
-                                        presentation.dialog = AccessDialog.Email("", EmailDialogMode.Change)
-                                    }
-                                },
-                                enabled,
+                                { openEmailDialog("", boundEmail, false) },
+                                emailActionsEnabled,
                             )
                         }
                     }
@@ -274,8 +278,8 @@ internal fun ProfileSecurity(
             if (state.emailError != null) {
                 fields.AccessAction(
                     label = "Refresh email",
-                    onClick = { if (presentation.current()) viewModel.refreshEmail() },
-                    enabled = enabled,
+                    onClick = { if (canEmailActionNow()) viewModel.refreshEmail() },
+                    enabled = emailActionsEnabled,
                 )
             }
         }
@@ -624,22 +628,23 @@ private fun EmailVerificationModal(
     val isCurrent = { presentation.dialog === dialog && presentation.current() }
     var targetEmail by remember(dialog) { mutableStateOf(dialog.initialEmail) }
     var password by remember(dialog) { mutableStateOf("") }
-    var code by remember(dialog) { mutableStateOf("") }
-    var sendAttempted by remember(dialog) { mutableStateOf(false) }
-    var issuedDelivery by remember(dialog) { mutableStateOf<EmailDelivery?>(null) }
-    var codeExpiresAt by remember(dialog) { mutableStateOf<Instant?>(null) }
+    var codeField by remember(dialog) { mutableStateOf(EmailCodeField()) }
+    val currentCodeField = codeField
+    var issuedReceipt by remember(dialog) { mutableStateOf<AccountEmailCodeOutcome.Issued?>(null) }
     var sendError by remember(dialog) { mutableStateOf<String?>(null) }
     var confirmError by remember(dialog) { mutableStateOf<String?>(null) }
     var verifiedPendingRefresh by remember(dialog) { mutableStateOf(false) }
     var pendingAction by remember(dialog) { mutableStateOf<EmailModalAction?>(null) }
 
+    val resetCodeField = {
+        codeField.text = ""
+        codeField = EmailCodeField()
+    }
     val clearEphemeral = {
         targetEmail = ""
         password = ""
-        code = ""
-        sendAttempted = false
-        issuedDelivery = null
-        codeExpiresAt = null
+        resetCodeField()
+        issuedReceipt = null
         sendError = null
         confirmError = null
         verifiedPendingRefresh = false
@@ -673,6 +678,8 @@ private fun EmailVerificationModal(
         if (ms <= 0L) 0L else (ms + 999L) / 1000L
     }
 
+    val receipt = issuedReceipt
+    val codeExpiresAt = receipt?.expiresAt
     var expiryNow by remember(codeExpiresAt) { mutableStateOf(Clock.System.now()) }
     LaunchedEffect(codeExpiresAt) {
         val expires = codeExpiresAt ?: return@LaunchedEffect
@@ -686,22 +693,41 @@ private fun EmailVerificationModal(
     }
 
     val emailStatus = state.emailStatus
+    val boundEmail = emailStatus?.email
+    val emailRefreshing = isEmailStatusRefreshing(state, presentation)
     val emailEnabled = emailStatus?.enabled == true
-    val editable = !state.busy && !state.refreshing && emailEnabled && !verifiedPendingRefresh
-    val isReadOnly = {
-        val live = viewModel.state.value
-        live.busy || live.refreshing || live.emailStatus?.enabled != true || verifiedPendingRefresh
+    val editable = !state.emailBlocked && emailEnabled && !verifiedPendingRefresh
+    val isReadOnlyState: (AccessSettingsState) -> Boolean = { live ->
+        live.emailBlocked || live.emailStatus?.enabled != true || verifiedPendingRefresh
     }
-    val parsedEmail = parseLoginIdentity(targetEmail) as? LoginIdentity.Email
-    val normalizedCode = code.trim(' ')
-    val validCode = normalizedCode.length == 8 && normalizedCode.all { it in '0'..'9' }
+    val isReadOnly = { isReadOnlyState(viewModel.state.value) }
+    fun emailKey(text: String) = (parseLoginIdentity(text) as? LoginIdentity.Email)?.value
+    val parsedEmail = emailKey(targetEmail)
+    val dialogMode = when {
+        emailStatus == null -> null
+        boundEmail == null -> EmailDialogMode.Bind
+        parsedEmail == boundEmail -> EmailDialogMode.Verify
+        else -> EmailDialogMode.Change
+    }
+    val normalizedCode = normalizedEmailCode(currentCodeField)
     val canSend = editable && parsedEmail != null && password.isNotEmpty() && cooldownRemainingSeconds <= 0L
-    val canConfirm = editable && parsedEmail != null && password.isNotEmpty() && validCode
+    val canConfirm = editable && parsedEmail != null && password.isNotEmpty() && normalizedCode != null
     val sendingCode = state.busy && pendingAction == EmailModalAction.Send
     val confirming = state.busy && pendingAction == EmailModalAction.Confirm
 
+    val canDispatch: () -> Boolean = {
+        val live = viewModel.state.value
+        isCurrent() &&
+            !isReadOnlyState(live) &&
+            emailStatus != null &&
+            live.emailStatus?.email == emailStatus.email &&
+            parsedEmail != null &&
+            emailKey(targetEmail) == parsedEmail &&
+            password.isNotEmpty()
+    }
+
     val submitSend: () -> Unit = {
-        if (isCurrent() && !isReadOnly() && parsedEmail != null && password.isNotEmpty() && cooldownRemainingSeconds <= 0L) {
+        if (canDispatch() && cooldownRemainingSeconds <= 0L) {
             sendError = null
             confirmError = null
             pendingAction = EmailModalAction.Send
@@ -710,9 +736,8 @@ private fun EmailVerificationModal(
                 pendingAction = null
                 when (outcome) {
                     is AccountEmailCodeOutcome.Issued -> {
-                        sendAttempted = true
-                        issuedDelivery = outcome.delivery
-                        codeExpiresAt = outcome.expiresAt
+                        issuedReceipt = outcome
+                        resetCodeField()
                         sendError = null
                     }
                     is AccountEmailCodeOutcome.Failed -> {
@@ -724,50 +749,67 @@ private fun EmailVerificationModal(
     }
 
     val submitConfirm: () -> Unit = {
-        if (isCurrent() && !isReadOnly() && parsedEmail != null && password.isNotEmpty() && validCode) {
-            sendError = null
-            confirmError = null
-            pendingAction = EmailModalAction.Confirm
-            viewModel.confirmAccountEmail(targetEmail, password, normalizedCode) { outcome ->
-                if (!isCurrent()) return@confirmAccountEmail
-                pendingAction = null
-                when (outcome) {
-                    AccountEmailConfirmOutcome.Verified -> {
-                        clearEphemeral()
-                        onDismiss()
-                    }
-                    is AccountEmailConfirmOutcome.VerifiedRefreshFailed -> {
-                        password = ""
-                        code = ""
-                        issuedDelivery = null
-                        codeExpiresAt = null
-                        sendError = null
-                        verifiedPendingRefresh = true
-                        confirmError = outcome.message
-                    }
-                    is AccountEmailConfirmOutcome.Failed -> {
-                        confirmError = outcome.message
+        if (canDispatch() && codeField === currentCodeField) {
+            val codeToSubmit = normalizedEmailCode(currentCodeField)
+            if (codeToSubmit != null) {
+                sendError = null
+                confirmError = null
+                pendingAction = EmailModalAction.Confirm
+                viewModel.confirmAccountEmail(targetEmail, password, codeToSubmit) { outcome ->
+                    if (!isCurrent()) return@confirmAccountEmail
+                    pendingAction = null
+                    when (outcome) {
+                        AccountEmailConfirmOutcome.Verified -> {
+                            clearEphemeral()
+                            onDismiss()
+                        }
+                        AccountEmailConfirmOutcome.VerifiedNeedsRefresh -> {
+                            clearEphemeral()
+                            verifiedPendingRefresh = true
+                        }
+                        is AccountEmailConfirmOutcome.Failed -> {
+                            confirmError = outcome.message
+                        }
                     }
                 }
             }
         }
     }
 
-    root.Modal(SettingsModalFrame.Access, dialog.mode.title, closeModal) {
-        val boundEmail = emailStatus?.email?.takeIf(String::isNotBlank)
-        if (!verifiedPendingRefresh && dialog.mode == EmailDialogMode.Change && boundEmail != null) {
-            val statusLabel = if (emailStatus.verifiedAt != null) "verified" else "unverified"
-            UiText(
-                "Current email: ${safeLabel(boundEmail)} ($statusLabel). It stays unchanged until verification succeeds.",
-                UiTextRole.Supporting,
-            )
-        } else if (!verifiedPendingRefresh && dialog.mode == EmailDialogMode.Verify && boundEmail != null) {
-            UiText("Verifying current unverified email: ${safeLabel(boundEmail)}.", UiTextRole.Supporting)
+    val modalTitle = if (confirming || verifiedPendingRefresh || dialogMode == null) {
+        "Email verification"
+    } else {
+        dialogMode.title
+    }
+    root.Modal(SettingsModalFrame.Access, modalTitle, closeModal) {
+        val emailSummary = if (emailStatus == null) {
+            null
+        } else {
+            val verifiedAt = emailStatus.verifiedAt
+            when {
+                boundEmail == null -> "not set"
+                verifiedAt == null -> "${safeLabel(boundEmail)} (unverified)"
+                else -> "${safeLabel(boundEmail)} (verified ${formatPopupTimestamp(verifiedAt, zone)})"
+            }
+        }
+        if (!verifiedPendingRefresh) {
+            emailSummary?.let { UiText("Last known email: $it.", UiTextRole.Supporting) }
+            if (!confirming && parsedEmail != null && dialogMode == EmailDialogMode.Change) {
+                UiText(
+                    "A new address replaces the current one only after verification.",
+                    UiTextRole.Supporting,
+                )
+            }
         }
         if (emailStatus != null && !emailEnabled) {
             UiProse("Email verification is currently disabled on this server.", UiTextRole.Error)
         } else if (emailStatus == null && !verifiedPendingRefresh) {
-            UiProse("Email verification status is unavailable. Refresh status before continuing.", UiTextRole.Error)
+            if (emailRefreshing) {
+                state.emailNotice?.let { UiProse(it, UiTextRole.Supporting) }
+                UiText("Refreshing email status…", UiTextRole.Supporting)
+            } else {
+                UiProse("Email verification status is unavailable. Refresh status before continuing.", UiTextRole.Error)
+            }
         }
         state.emailError?.takeIf { !verifiedPendingRefresh }?.let { UiProse(it, UiTextRole.Error) }
 
@@ -781,13 +823,14 @@ private fun EmailVerificationModal(
                 onSubmit = {},
                 onChange = { next ->
                     if (!isReadOnly() && next != targetEmail) {
+                        val old = emailKey(targetEmail)
                         targetEmail = next
-                        code = ""
-                        sendAttempted = false
-                        issuedDelivery = null
-                        codeExpiresAt = null
-                        sendError = null
-                        confirmError = null
+                        if (old == null || old != emailKey(next)) {
+                            resetCodeField()
+                            issuedReceipt = null
+                            sendError = null
+                            confirmError = null
+                        }
                     }
                 },
             )
@@ -807,18 +850,18 @@ private fun EmailVerificationModal(
                 val sendLabel = when {
                     sendingCode -> "Sending code…"
                     cooldownRemainingSeconds > 0L -> "Resend code (${cooldownRemainingSeconds}s)"
-                    sendAttempted -> "Resend code"
+                    receipt != null -> "Resend code"
                     else -> "Send code"
                 }
                 fields.AccessAction(sendLabel, submitSend, canSend, role = UiActionRole.Secondary)
             }
-            when (issuedDelivery) {
+            when (receipt?.delivery) {
                 EmailDelivery.Submitted -> UiProse(
                     "Verification code requested. Enter the 8-digit code if it arrives. Mail server acceptance does not guarantee inbox delivery.",
                     UiTextRole.Supporting,
                 )
                 EmailDelivery.DeliveryRejected -> UiProse(
-                    "A code was issued, but the mail server rejected sending. If you receive a code, you can still enter it below, or wait for the cooldown before resending.",
+                    "A code was issued, but the email could not be sent. If you receive this code, you can enter it below. Wait for the cooldown to end before requesting a new code.",
                     UiTextRole.Error,
                 )
                 EmailDelivery.DeliveryUnknown -> UiProse(
@@ -836,58 +879,45 @@ private fun EmailVerificationModal(
             }
             sendError?.let { UiProse(it, UiTextRole.Error) }
             fields.TextField(
-                token = dialog to "code",
+                token = currentCodeField,
                 label = "Verification code (8 digits)",
-                value = code,
+                value = currentCodeField.text,
                 autoFocus = false,
                 enabled = editable,
                 onSubmit = submitConfirm,
                 onChange = { next ->
-                    if (!isReadOnly()) {
-                        code = next
+                    if (isCurrent() && codeField === currentCodeField && !isReadOnly()) {
+                        currentCodeField.text = next
                         confirmError = null
                     }
                 },
             )
-            if (code.isNotEmpty() && !validCode) {
+            if (currentCodeField.text.isNotEmpty() && normalizedCode == null) {
                 UiText("Enter exactly 8 digits.", UiTextRole.Error)
             }
         }
         if (verifiedPendingRefresh) {
-            val refreshedEmail = emailStatus?.email?.takeIf(String::isNotBlank)
-            val refreshedVerifiedAt = emailStatus?.verifiedAt
-            val refreshedText = when {
-                emailStatus == null -> "Email status has not loaded yet."
-                refreshedEmail == null -> "Current email: not set."
-                refreshedVerifiedAt == null -> "Current email: ${safeLabel(refreshedEmail)} (unverified)."
-                else -> "Current email: ${safeLabel(refreshedEmail)} (verified ${formatPopupTimestamp(refreshedVerifiedAt, zone)})."
-            }
+            state.emailNotice?.let { UiProse(it, UiTextRole.Supporting) }
+            val emailError = state.emailError
             when {
-                state.refreshing -> UiText("Refreshing email status…", UiTextRole.Supporting)
-                state.emailError == null -> UiText("Email address verified.", UiTextRole.Supporting)
-                else -> {
-                    UiProse(
-                        confirmError?.lineSequence()?.firstOrNull()
-                            ?: "Email address verified, but could not refresh the current email status. Refresh before closing.",
-                        UiTextRole.Error,
-                    )
-                    state.emailError?.let { UiProse(it, UiTextRole.Error) }
-                }
+                emailRefreshing -> UiText("Refreshing email status…", UiTextRole.Supporting)
+                emailError != null -> UiProse(emailError, UiTextRole.Error)
+                emailSummary != null -> UiText("Current email: $emailSummary.", UiTextRole.Supporting)
+                else -> UiText("Email status has not loaded yet.", UiTextRole.Supporting)
             }
-            UiText(refreshedText, UiTextRole.Supporting)
         } else {
             confirmError?.let { UiProse(it, UiTextRole.Error) }
         }
         UiActions {
             fields.AccessAction(if (verifiedPendingRefresh) "Close" else "Cancel", closeModal, enabled = !state.busy)
             fields.AccessAction(
-                label = if (state.refreshing) "Refreshing…" else "Refresh status",
-                onClick = { if (isCurrent()) viewModel.refreshEmail() },
-                enabled = !state.busy && !state.refreshing,
+                label = if (emailRefreshing) "Refreshing…" else "Refresh status",
+                onClick = { if (isCurrent() && !viewModel.state.value.emailBlocked) viewModel.refreshEmail() },
+                enabled = !state.emailBlocked,
             )
             if (!verifiedPendingRefresh) {
                 fields.AccessAction(
-                    label = if (confirming) dialog.mode.confirmingLabel else dialog.mode.confirmLabel,
+                    label = if (confirming) "Verifying…" else dialogMode?.confirmLabel ?: "Confirm",
                     onClick = submitConfirm,
                     enabled = canConfirm,
                     role = UiActionRole.Primary,
@@ -897,17 +927,33 @@ private fun EmailVerificationModal(
     }
 }
 
+private fun isEmailStatusRefreshing(
+    state: AccessSettingsState,
+    presentation: AccessPagePresentation,
+): Boolean = state.emailRefreshing ||
+    (state.observedEnvironments != null && state.metadataRefreshing) ||
+    (state.busy && state.emailStatus == null && presentation.dialog is AccessDialog.Email)
+
+private class EmailCodeField {
+    var text by mutableStateOf("")
+}
+
+private fun normalizedEmailCode(field: EmailCodeField): String? {
+    val normalized = field.text.trim(' ')
+    return normalized.takeIf { it.length == 8 && it.all { ch -> ch in '0'..'9' } }
+}
+
 private enum class EmailModalAction { Send, Confirm }
 
-internal enum class EmailDialogMode(val title: String, val confirmLabel: String, val confirmingLabel: String) {
-    Bind("Bind email", "Verify and bind", "Verifying…"),
-    Verify("Verify email", "Verify email", "Verifying…"),
-    Change("Change email", "Verify and change", "Verifying…"),
+private enum class EmailDialogMode(val title: String, val confirmLabel: String) {
+    Bind("Bind email", "Verify and bind"),
+    Verify("Verify email", "Verify email"),
+    Change("Change email", "Verify and change"),
 }
 
 internal sealed interface AccessDialog {
     class CreateToken : AccessDialog
-    class Email(val initialEmail: String, val mode: EmailDialogMode) : AccessDialog
+    class Email(val initialEmail: String) : AccessDialog
     class Password : AccessDialog
     class Passkey : AccessDialog
     class Confirm(val title: String, val message: String, val confirmLabel: String, val confirm: () -> Unit) : AccessDialog

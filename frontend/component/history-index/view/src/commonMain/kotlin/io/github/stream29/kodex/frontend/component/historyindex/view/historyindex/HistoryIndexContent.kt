@@ -9,20 +9,45 @@ import io.github.stream29.kodex.frontend.component.widgets.ui.UiColumn
 import io.github.stream29.kodex.frontend.component.history.view.requestUserInputHistoryRows
 import io.github.stream29.kodex.frontend.component.widgets.components.formatPopupTimestamp
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.CancellationException
 import kotlinx.datetime.TimeZone
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Instant
 
+/**
+ * Synchronously resolves this target's entry against the live window revision and VM authority.
+ *
+ * When [window] is provided, its revision must also match [revision]; if it is the same instance
+ * as the live window, the live entry is reused, otherwise the live check must still succeed before
+ * reading the display entry from [window].
+ *
+ * @param window Collected display window snapshot to read the returned entry from; `null` returns
+ *   the entry from the live window directly.
+ * @return The resolved entry when the live target is current and present in [window] (if supplied);
+ *   `null` if the revision mismatches, the live target is invalid/stale, or the entry is absent.
+ */
+private fun HistoryIndexTarget.currentEntryOrNull(window: HistoryIndexWindow? = null): HistoryIndexEntry? {
+    val liveWindow = viewModel.display.value.window
+    if (liveWindow.revision != revision) return null
+    if (window != null && window.revision != revision) return null
+    val liveEntry = viewModel.currentEntryOrNull(generation, index, partIndex) ?: return null
+    return if (window == null || window === liveWindow) liveEntry else window.entryAtOrNull(index, partIndex)
+}
+
 public actual fun HistoryIndexTarget.isCurrent(): Boolean =
-    viewModel.window.value.revision == revision && viewModel.contains(generation, index) &&
-        viewModel.window.value.entryAtOrNull(index, partIndex) != null
+    currentEntryOrNull() != null
 
 public actual fun HistoryIndexTarget.checkOut(): Boolean {
-    if (!isCurrent()) return false
+    if (viewModel.display.value.window.revision != revision) return false
     val rowPart = partIndex
     return if (rowPart == null) viewModel.checkOut(generation, index)
     else viewModel.checkOut(generation, index, rowPart)
+}
+
+public actual fun HistoryIndexInteraction.goTo() {
+    if (target.checkOut()) onGoToAccepted()
 }
 
 @Composable
@@ -30,8 +55,15 @@ public actual fun HistoryIndexContent(
     viewModel: HistoryIndexViewModel, side: HistoryIndexSide, renderer: HistoryIndexRenderer,
     navigation: HistoryIndexNavigation?,
 ) {
-    val window = key(viewModel) { viewModel.window.collectAsState().value }
-    val loadFailure = key(viewModel) { viewModel.loadFailure.collectAsState().value }
+    val (window, loadFailure) = key(viewModel) {
+        val displayFlow = remember(viewModel) {
+            viewModel.display.map { it.window to it.loadFailure }.distinctUntilChanged()
+        }
+        val initial = remember(viewModel) {
+            viewModel.display.value.let { it.window to it.loadFailure }
+        }
+        displayFlow.collectAsState(initial = initial).value
+    }
     val currentViewModel = rememberUpdatedState(viewModel)
     val supplied = navigation ?: LocalHistoryIndexNavigation.current
     val currentNavigation = rememberUpdatedState(supplied)
@@ -50,10 +82,12 @@ public actual fun HistoryIndexContent(
         onDispose { mounted = false }
     }
     val retry: () -> Unit = {
-        if (mounted && currentViewModel.value === viewModel && viewModel.isActive &&
-            viewModel.window.value.generation == window.generation &&
-            loadFailure != null && viewModel.loadFailure.value == loadFailure
-        ) viewModel.retry()
+        if (mounted && currentViewModel.value === viewModel && viewModel.isActive) {
+            val latest = viewModel.display.value
+            if (latest.window.generation == window.generation &&
+                loadFailure != null && latest.loadFailure == loadFailure
+            ) viewModel.retry()
+        }
     }
     renderer.List(
         viewModel, window,
@@ -82,15 +116,20 @@ public actual fun HistoryIndexContent(
         // interactions still resolve against the full snapshot below.
         list.Rows(window) { index ->
             UiColumn {
-                for (entry in window.entriesAt(index)) key(index, entry.partIndex) {
+                val group = window.entriesAt(index)
+                for ((offset, entry) in group.withIndex()) key(index, entry.partIndex) {
                     val target = remember(viewModel, window.generation, window.revision, index, entry.partIndex) {
                         HistoryIndexTarget(viewModel, window.generation, index, window.revision, entry.partIndex)
                     }
                     val interaction = renderer.rememberInteraction(target, side)
-                    LaunchedEffect(target) { viewModel.onRowVisible(target.generation, target.index) }
                     DisposableEffect(interaction) { onDispose { interaction.emitHover(false) } }
-                    val position = checkNotNull(window.positionOf(index, entry.partIndex))
-                    val row = historyIndexRowPresentation(entry, historyIndexRowPosition(position, window.entries.size))
+                    val row = historyIndexRowPresentation(
+                        entry,
+                        historyIndexRowPosition(
+                            isFirst = offset == 0 && index == window.indexes.first(),
+                            isLast = offset == group.lastIndex && index == window.indexes.last(),
+                        ),
+                    )
                     val childId = entry.createdChildAgentId
                     renderer.Row(
                         interaction, row,
@@ -100,7 +139,7 @@ public actual fun HistoryIndexContent(
                             {
                                 if (mounted && currentNavigation.value === owned && interaction.isPlaced &&
                                     target.isCurrent() &&
-                                    viewModel.window.value.entryAtOrNull(index, entry.partIndex)?.createdChildAgentId == childId
+                                    viewModel.display.value.window.entryAtOrNull(index, entry.partIndex)?.createdChildAgentId == childId
                                 ) {
                                     owned.enterChild(target, childId)
                                 }
@@ -123,21 +162,34 @@ public actual fun HistoryIndexContent(
 public actual fun HistoryIndexHoverContent(
     interaction: HistoryIndexInteraction?, renderer: HistoryIndexRenderer,
     onHoverChanged: (Boolean) -> Unit, onDismiss: () -> Unit,
+    popupMount: @Composable () -> Unit,
 ) {
     val current = interaction ?: return
     val target = current.target
-    val window = target.viewModel.window.collectAsState().value
-    val entry = window.entryAtOrNull(target.index, target.partIndex)
-    val valid = window.revision == target.revision && target.isCurrent() && current.isPlaced && entry != null
+    val window = key(target.viewModel) {
+        val windowFlow = remember(target.viewModel) {
+            target.viewModel.display.map { it.window }.distinctUntilChanged()
+        }
+        val initial = remember(target.viewModel) { target.viewModel.display.value.window }
+        windowFlow.collectAsState(initial = initial).value
+    }
+    val entry = if (current.isPlaced) target.currentEntryOrNull(window) else null
+    val valid = entry != null
     LaunchedEffect(current, valid) { if (!valid) onDismiss() }
-    if (!valid || !renderer.canShowHover) return
+    if (entry == null || !renderer.canShowHover) return
     var delayed by remember(current) { mutableStateOf(false) }
     LaunchedEffect(current) {
         delay(300.milliseconds)
         delayed = true
     }
     if (!delayed) return
-    renderer.Hover(current, historyIndexDetailPresentation(entry.detail), popupTimestamp(entry.timestamp), onHoverChanged)
+    renderer.Hover(
+        current,
+        historyIndexDetailPresentation(entry.detail),
+        popupTimestamp(entry.timestamp),
+        onHoverChanged,
+        popupMount = popupMount,
+    )
 }
 
 @Composable
@@ -149,11 +201,17 @@ public actual fun HistoryIndexMenuContent(
     val current = opening ?: return
     val origin = current.interaction
     val target = origin.target
-    val window = target.viewModel.window.collectAsState().value
-    val entry = window.entryAtOrNull(target.index, target.partIndex)
-    val valid = window.revision == target.revision && target.isCurrent() && origin.isPlaced && entry != null
+    val window = key(target.viewModel) {
+        val windowFlow = remember(target.viewModel) {
+            target.viewModel.display.map { it.window }.distinctUntilChanged()
+        }
+        val initial = remember(target.viewModel) { target.viewModel.display.value.window }
+        windowFlow.collectAsState(initial = initial).value
+    }
+    val entry = if (origin.isPlaced) target.currentEntryOrNull(window) else null
+    val valid = entry != null
     LaunchedEffect(current, valid) { if (!valid) onDismiss() }
-    if (!valid) return
+    if (entry == null) return
     val currentAdmission by rememberUpdatedState(admit)
     val currentEdit by rememberUpdatedState(edit)
     val canRevertAndFork = target.viewModel.canRevertAndFork.collectAsState().value
@@ -169,11 +227,11 @@ public actual fun HistoryIndexMenuContent(
             if (!mounted || !origin.isPlaced || !target.isCurrent() || !currentAdmission()) return@callback
             if (command != HistoryIndexCommand.GoTo && (!editable || !target.viewModel.canRevertAndFork.value)) return@callback
             if (command == HistoryIndexCommand.RevertAndEdit &&
-                target.viewModel.window.value.entryAtOrNull(target.index, target.partIndex)?.editableUserText != text
+                target.viewModel.display.value.window.entryAtOrNull(target.index, target.partIndex)?.editableUserText != text
             ) return@callback
             if (command == HistoryIndexCommand.GoTo) {
                 onDismiss()
-                target.checkOut()
+                origin.goTo()
             } else currentEdit(command, target, text)
         }
     val actions = buildList {
@@ -209,6 +267,7 @@ public actual fun historyIndexDetailPresentation(
     val questions = detail.requestUserInput?.requestUserInputHistoryRows()
     return HistoryIndexDetailPresentation(
         detail.titleOverride ?: detail.kind.displayName, if (questions == null) detail.content else "", questions,
+        detail.kind,
     )
 }
 
@@ -228,9 +287,93 @@ private val HistoryIndexEntryKind.displayName: String
         HistoryIndexEntryKind.ScheduleEvent -> "Schedule"
     }
 
-internal fun historyIndexRowPosition(position: Int, size: Int): HistoryIndexRowPosition = when {
-    size <= 1 -> HistoryIndexRowPosition.Single
-    position == 0 -> HistoryIndexRowPosition.First
-    position == size - 1 -> HistoryIndexRowPosition.Last
+private fun historyIndexRowPosition(isFirst: Boolean, isLast: Boolean): HistoryIndexRowPosition = when {
+    isFirst && isLast -> HistoryIndexRowPosition.Single
+    isFirst -> HistoryIndexRowPosition.First
+    isLast -> HistoryIndexRowPosition.Last
     else -> HistoryIndexRowPosition.Middle
+}
+
+private class HistoryIndexPrependTracker {
+    var firstKey: HistoryIndexRowKey? = null
+    var olderFailureMessage: String? = null
+}
+
+@Composable
+public actual fun HistoryIndexPrependEffect(
+    viewModel: HistoryIndexViewModel,
+    window: HistoryIndexWindow,
+    parentRowCount: Int,
+    olderFailureMessage: String?,
+    followsLatest: () -> Boolean,
+    readViewport: () -> HistoryIndexViewport?,
+    scrollToItem: (Int, Int) -> Unit,
+) {
+    val tracker = remember(viewModel) { HistoryIndexPrependTracker() }
+    SideEffect {
+        val previousFirstKey = tracker.firstKey
+        val previousOlderFailure = tracker.olderFailureMessage
+        if (!followsLatest() &&
+            previousFirstKey != null &&
+            previousFirstKey.generation == window.generation &&
+            previousFirstKey.revision == window.revision
+        ) {
+            val previousFirstPos = window.indexes.binarySearch(previousFirstKey.index)
+            if (previousFirstPos >= 0) {
+                val hasPrepend = previousFirstPos > 0
+                val olderFailureChanged = previousOlderFailure != null && previousOlderFailure != olderFailureMessage
+                if (hasPrepend || olderFailureChanged) {
+                    val viewport = readViewport()
+                    if (viewport != null &&
+                        viewport.layoutFirstIndex == viewport.currentFirstIndex &&
+                        viewport.layoutFirstOffset == -viewport.currentFirstOffset
+                    ) {
+                        val olderFailureRemovedOrMoved = previousOlderFailure != null && olderFailureMessage == null
+                        val olderFailureMessageChangedWithOffset =
+                            previousOlderFailure != null &&
+                                olderFailureMessage != null &&
+                                olderFailureMessage != previousOlderFailure &&
+                                viewport.currentFirstOffset > 0
+                        if (hasPrepend ||
+                            (viewport.firstIsOlderFailure &&
+                                (olderFailureRemovedOrMoved || olderFailureMessageChangedWithOffset))
+                        ) {
+                            val prefix = (if (parentRowCount > 0) 1 else 0) +
+                                (if (olderFailureMessage != null) 1 else 0)
+                            var anchorSlot = -1
+                            var anchorPos = -1
+                            for ((slot, rowKey) in viewport.visibleRowKeys.withIndex()) {
+                                if (rowKey == null ||
+                                    rowKey.generation != window.generation ||
+                                    rowKey.revision != window.revision
+                                ) {
+                                    continue
+                                }
+                                val newPos = window.indexes.binarySearch(rowKey.index)
+                                if (newPos >= 0) {
+                                    anchorSlot = slot
+                                    anchorPos = newPos
+                                    break
+                                }
+                            }
+                            if (anchorPos >= 0) {
+                                val targetOffset = if (anchorSlot == 0) viewport.currentFirstOffset else 0
+                                scrollToItem(prefix + anchorPos, targetOffset)
+                            } else if (viewport.firstIsOlderFailure) {
+                                when {
+                                    olderFailureRemovedOrMoved -> scrollToItem(prefix + previousFirstPos, 0)
+                                    olderFailureMessageChangedWithOffset ->
+                                        scrollToItem(if (parentRowCount > 0) 1 else 0, 0)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        tracker.firstKey = window.indexes.firstOrNull()?.let {
+            HistoryIndexRowKey(window.generation, window.revision, it)
+        }
+        tracker.olderFailureMessage = olderFailureMessage
+    }
 }

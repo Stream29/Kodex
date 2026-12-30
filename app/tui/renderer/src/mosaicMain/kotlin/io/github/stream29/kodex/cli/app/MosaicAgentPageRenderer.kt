@@ -238,7 +238,10 @@ private class MosaicAgentPageScope(
     override fun History(viewModel: AgentHistoryViewModel, canEdit: Boolean) {
         Box(Modifier.width(columns).height(layout.historyRows)) {
             AgentHistoryView(
-                model = viewModel, viewState = historyViewState,
+                model = viewModel,
+                viewState = historyViewState,
+                columns = columns,
+                rows = layout.historyRows,
                 onOpenEntryContextMenu = if (canEdit) onOpenHistoryEntryContextMenu else null,
             )
         }

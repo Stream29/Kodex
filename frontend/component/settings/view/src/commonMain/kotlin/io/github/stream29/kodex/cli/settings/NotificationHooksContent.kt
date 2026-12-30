@@ -7,29 +7,40 @@ import io.github.stream29.kodex.identity.UserContext
 import io.github.stream29.kodex.rpc.models.UserNotificationHook
 import io.github.stream29.kodex.rpc.models.UserNotificationHookKind
 
+internal class HookTargets(val options: List<UiChoiceOption>) {
+    val labels: Map<String, String> = options.associate { it.key to it.label }
+}
+
 @Composable
-private fun hookOptions(
-    viewModel: GovernanceViewModel, identity: SettingsIdentity,
-): List<UiChoiceOption> {
-    val environments by viewModel.environments.collectAsState()
-    return remember(environments, identity) {
-        val caller = UserContext(identity.userId, identity.tenantId, identity.role)
-        environments.filter { it.isHookTarget(caller) }
-            .map { UiChoiceOption(it.environmentId.value, it.settingsDisplayLabel()) }
+internal fun rememberHookTargets(
+    viewModel: GovernanceViewModel,
+    caller: UserContext,
+): HookTargets = key(viewModel.environments, caller) {
+    val environments = viewModel.environments.collectAsState()
+    val options by remember {
+        derivedStateOf(structuralEqualityPolicy<List<UiChoiceOption>>()) {
+            environments.value.mapNotNull { environment ->
+                if (environment.isHookTarget(caller)) {
+                    UiChoiceOption(environment.environmentId.value, environment.settingsDisplayLabel())
+                } else {
+                    null
+                }
+            }
+        }
     }
+    remember(options) { HookTargets(options) }
 }
 
 @Composable
 internal fun NotificationHooksContent(
     viewModel: GovernanceViewModel,
-    identity: SettingsIdentity,
+    targets: HookTargets?,
     renderer: SettingsRenderer,
     kind: UserNotificationHookKind,
     state: GovernanceState<List<UserNotificationHook>, HookEdit>,
 ) {
     val page = viewModel.hooks(kind)
     GovernanceBody(state) {
-        val options = hookOptions(viewModel, identity)
         val title = when (kind) {
             UserNotificationHookKind.Notification -> "Notification hooks"
             UserNotificationHookKind.TuiLocalError -> "TUI local error hooks"
@@ -46,8 +57,8 @@ internal fun NotificationHooksContent(
             UiText("Hooks receive all notifications. Filter events in your script.", UiTextRole.Supporting)
         }
         if (hooks == null) return@GovernanceBody
+        val labels = checkNotNull(targets).labels
         if (hooks.isEmpty()) UiText("No hooks configured.", UiTextRole.Supporting)
-        val labels = remember(options) { options.associate { it.key to it.label } }
         val enabled = !state.busy && draft == null
         for (hook in hooks) key(hook.hookId) {
             val environment = labels[hook.environmentId]
@@ -69,13 +80,13 @@ internal fun NotificationHooksContent(
 
 @Composable
 internal fun HookDialog(
-    root: SettingsRootRenderer, viewModel: GovernanceViewModel, identity: SettingsIdentity,
+    root: SettingsRootRenderer, viewModel: GovernanceViewModel, targets: HookTargets?,
     kind: UserNotificationHookKind, state: GovernanceState<List<UserNotificationHook>, HookEdit>,
 ) {
     val page = viewModel.hooks(kind)
     when (val draft = state.draft) {
         is HookDraft -> page.EditorModal(root, state, if (draft.original == null) "Add hook" else "Edit hook") {
-            page.HookEditor(state, draft, root.fields.preferences, hookOptions(viewModel, identity))
+            page.HookEditor(state, draft, root.fields.preferences, checkNotNull(targets))
         }
         is HookEdit.Delete -> page.EditorModal(root, state, "Delete hook") {
             UiText("Delete hook '${draft.hook.name}'?")
@@ -86,17 +97,34 @@ internal fun HookDialog(
 }
 
 @Composable
-private fun GovernancePage<List<UserNotificationHook>, HookEdit>.HookEditor(
+private fun HookPage.HookEditor(
     state: GovernanceState<List<UserNotificationHook>, HookEdit>,
     draft: HookDraft,
     renderer: SettingsRenderer,
-    options: List<UiChoiceOption>,
+    targets: HookTargets,
 ) {
     val token = state.token
     fun update(change: (HookDraft) -> HookDraft) = edit(token) { change(it as HookDraft) }
-    val bound = options.any { it.key == draft.environmentId }
-    val duplicate = state.data.orEmpty().any { it.hookId != draft.original?.hookId && it.name == draft.name.trim() }
-    val valid = bound && !duplicate && draft.name.isNotBlank() && draft.command.isNotBlank()
+    val options = targets.options
+    val bound = targets.labels.containsKey(draft.environmentId)
+    val hooks = state.data
+    val original = draft.original
+    val originalId = original?.hookId
+    val name = draft.name
+    val check = draft.check
+    val duplicate = remember(hooks, originalId, name) {
+        val trimmedName = name.trim()
+        hooks.orEmpty().any { it.hookId != originalId && it.name == trimmedName }
+    }
+    val matchedHook = if (check?.refreshed == true) {
+        val submittedName = check.submittedName
+        remember(hooks, original, submittedName) {
+            if (original != null) hooks?.firstOrNull { it.hookId == original.hookId }
+            else hooks?.firstOrNull { it.name == submittedName }
+        }
+    } else null
+    val baselineMismatch = check?.refreshed == true && original != null && matchedHook != original
+    val valid = bound && !duplicate && !baselineMismatch && draft.name.isNotBlank() && draft.command.isNotBlank()
     renderer.TextField(token, "Name", draft.name, true, !state.busy, {}) { name -> update { it.copy(name = name) } }
     if (duplicate) UiText("A hook with this name already exists.", UiTextRole.Error)
     renderer.Choice(
@@ -114,5 +142,39 @@ private fun GovernancePage<List<UserNotificationHook>, HookEdit>.HookEditor(
         update { it.copy(command = command) }
     }
     renderer.Toggle("Enabled", draft.enabled, { enabled -> update { it.copy(enabled = enabled) } }, !state.busy, null)
+    if (baselineMismatch) {
+        UiProse(
+            "This hook changed or was removed in the latest snapshot. Close this dialog and reopen it from the list.",
+            UiTextRole.Error,
+        )
+    }
+    if (check != null) {
+        UiProse(
+            "Refresh checks only the latest unconfirmed save. Earlier requests may still apply; saving again sends a new request.",
+            UiTextRole.Supporting,
+        )
+    }
     EditorActions(state, valid = valid)
+    if (check != null) {
+        UiActions {
+            UiAction("Refresh", { refreshDraft(token) }, enabled = !state.busy)
+        }
+        if (check.refreshed) {
+            UiText("Last successful snapshot (not a write receipt):", UiTextRole.Supporting)
+            if (matchedHook == null) {
+                val missing = if (original != null) {
+                    "No hook with ID '${original.hookId}' was found in this snapshot."
+                } else {
+                    "No hook named '${check.submittedName}' was found in this snapshot."
+                }
+                UiProse(missing, UiTextRole.Supporting)
+            } else {
+                val environment = targets.labels[matchedHook.environmentId] ?: "Environment unavailable"
+                UiProse("Name: ${matchedHook.name}", UiTextRole.Supporting)
+                UiProse("Enabled: ${if (matchedHook.enabled) "Yes" else "No"}", UiTextRole.Supporting)
+                UiProse("Environment: $environment", UiTextRole.Supporting)
+                UiCodeBlock(matchedHook.command, UiTextRole.Body)
+            }
+        }
+    }
 }
