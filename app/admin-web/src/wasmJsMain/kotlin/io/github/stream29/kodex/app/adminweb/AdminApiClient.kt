@@ -8,21 +8,27 @@ package io.github.stream29.kodex.app.adminweb
 
 import io.github.stream29.kodex.admin.contract.AdminAcceptedResponse
 import io.github.stream29.kodex.admin.contract.AdminActiveTurnRecord
+import io.github.stream29.kodex.admin.contract.AdminAuditLogFilter
 import io.github.stream29.kodex.admin.contract.AdminAuditLogRecord
 import io.github.stream29.kodex.admin.contract.AdminAuditOutcome
 import io.github.stream29.kodex.admin.contract.AdminAuditTargetType
+import io.github.stream29.kodex.admin.contract.AdminBrowserSessionFilter
 import io.github.stream29.kodex.admin.contract.AdminBrowserSessionRecord
 import io.github.stream29.kodex.admin.contract.AdminChangeRoleRequest
 import io.github.stream29.kodex.admin.contract.AdminCreateInvitationRequest
 import io.github.stream29.kodex.admin.contract.AdminCreateTenantRequest
 import io.github.stream29.kodex.admin.contract.AdminCreateTenantResponse
+import io.github.stream29.kodex.admin.contract.AdminDeviceTokenFilter
 import io.github.stream29.kodex.admin.contract.AdminDeviceTokenRecord
+import io.github.stream29.kodex.admin.contract.AdminEnvironmentFilter
 import io.github.stream29.kodex.admin.contract.AdminEnvironmentRecord
 import io.github.stream29.kodex.admin.contract.AdminErrorCode
 import io.github.stream29.kodex.admin.contract.AdminErrorResponse
 import io.github.stream29.kodex.admin.contract.AdminIssuedInvitation
 import io.github.stream29.kodex.admin.contract.AdminLoginRequest
 import io.github.stream29.kodex.admin.contract.AdminPage
+import io.github.stream29.kodex.admin.contract.AdminPageQuery
+import io.github.stream29.kodex.admin.contract.AdminPageRequest
 import io.github.stream29.kodex.admin.contract.AdminRenameTenantRequest
 import io.github.stream29.kodex.admin.contract.AdminResetPasswordRequest
 import io.github.stream29.kodex.admin.contract.AdminRevokeResponse
@@ -32,11 +38,20 @@ import io.github.stream29.kodex.admin.contract.AdminSessionStatus
 import io.github.stream29.kodex.admin.contract.AdminSystemPolicy
 import io.github.stream29.kodex.admin.contract.AdminSystemStatus
 import io.github.stream29.kodex.admin.contract.AdminTenantDetail
+import io.github.stream29.kodex.admin.contract.AdminTenantFilter
 import io.github.stream29.kodex.admin.contract.AdminTenantSummary
 import io.github.stream29.kodex.admin.contract.AdminUpdateSystemPolicyRequest
 import io.github.stream29.kodex.admin.contract.AdminUserDetail
+import io.github.stream29.kodex.admin.contract.AdminUserFilter
 import io.github.stream29.kodex.admin.contract.AdminUserStatus
 import io.github.stream29.kodex.admin.contract.AdminUserSummary
+import io.github.stream29.kodex.admin.contract.encodeAdminAuditLogQuery
+import io.github.stream29.kodex.admin.contract.encodeAdminBrowserSessionQuery
+import io.github.stream29.kodex.admin.contract.encodeAdminDeviceTokenQuery
+import io.github.stream29.kodex.admin.contract.encodeAdminEnvironmentQuery
+import io.github.stream29.kodex.admin.contract.encodeAdminTenantQuery
+import io.github.stream29.kodex.admin.contract.encodeAdminUserQuery
+import io.github.stream29.kodex.admin.contract.wireName as contractWireName
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.TokenRole
 import io.github.stream29.kodex.identity.TenantId
@@ -64,14 +79,19 @@ internal class AdminApiException(
     val status: Int,
     val error: AdminErrorResponse?,
     override val message: String,
-) : RuntimeException(message) {
+    val decodeFailed: Boolean = false,
+    cause: Throwable? = null,
+) : RuntimeException(message, cause) {
     val code: AdminErrorCode? get() = error?.code
     val isUnauthenticated: Boolean get() = status == 401 && code == AdminErrorCode.Unauthenticated
     val isOwnerConfirmationRequired: Boolean get() = status == 409 && code == AdminErrorCode.OwnerConfirmationRequired
+    val isNotFound: Boolean get() = status == 404 && code == AdminErrorCode.NotFound
+    val isOutcomeUnknown: Boolean get() = status == 0 || status >= 500
 }
 
 internal class AdminApiClient(
-    private val onUnauthenticated: () -> Unit,
+    private val currentSessionEpoch: () -> Long,
+    private val onUnauthenticated: (sessionEpoch: Long) -> Unit,
 ) {
     suspend fun getSession(): AdminSessionStatus =
         get(AdminRoutes.AuthSession, AdminSessionStatus.serializer(), notifyUnauth = false)
@@ -105,16 +125,19 @@ internal class AdminApiClient(
         includeDeleting: Boolean,
         limit: Int,
         offset: Int,
-    ): AdminPage<AdminTenantSummary> = get(
-        buildQuery(
-            AdminRoutes.Tenants,
-            "q" to query?.trim()?.takeIf(String::isNotEmpty),
-            "includeDeleting" to includeDeleting.toString(),
-            "limit" to limit.toString(),
-            "offset" to offset.toString(),
-        ),
-        AdminPage.serializer(AdminTenantSummary.serializer()),
-    )
+    ): AdminPage<AdminTenantSummary> {
+        val pageQuery = AdminPageQuery(
+            filter = AdminTenantFilter(
+                query = query,
+                includeDeleting = includeDeleting,
+            ),
+            page = AdminPageRequest(limit = limit, offset = offset),
+        )
+        return get(
+            buildQuery(AdminRoutes.Tenants, encodeAdminTenantQuery(pageQuery)),
+            AdminPage.serializer(AdminTenantSummary.serializer()),
+        )
+    }
 
     suspend fun getTenantDetail(tenantId: TenantId): AdminTenantDetail =
         get("${AdminRoutes.Tenants}/${encodeSegment(tenantId.value)}", AdminTenantDetail.serializer())
@@ -166,18 +189,21 @@ internal class AdminApiClient(
         query: String?,
         limit: Int,
         offset: Int,
-    ): AdminPage<AdminUserSummary> = get(
-        buildQuery(
-            AdminRoutes.Users,
-            "tenantId" to tenantId?.value?.trim()?.takeIf(String::isNotEmpty),
-            "role" to role?.wireName(),
-            "status" to status?.wireName(),
-            "q" to query?.trim()?.takeIf(String::isNotEmpty),
-            "limit" to limit.toString(),
-            "offset" to offset.toString(),
-        ),
-        AdminPage.serializer(AdminUserSummary.serializer()),
-    )
+    ): AdminPage<AdminUserSummary> {
+        val pageQuery = AdminPageQuery(
+            filter = AdminUserFilter(
+                tenantId = tenantId,
+                role = role,
+                status = status,
+                query = query,
+            ),
+            page = AdminPageRequest(limit = limit, offset = offset),
+        )
+        return get(
+            buildQuery(AdminRoutes.Users, encodeAdminUserQuery(pageQuery)),
+            AdminPage.serializer(AdminUserSummary.serializer()),
+        )
+    }
 
     suspend fun getUserDetail(userId: UserId): AdminUserDetail =
         get("${AdminRoutes.Users}/${encodeSegment(userId.value)}", AdminUserDetail.serializer())
@@ -215,7 +241,7 @@ internal class AdminApiClient(
             method = "DELETE",
             path = buildQuery(
                 "${AdminRoutes.Users}/${encodeSegment(userId.value)}",
-                "confirmWithoutOwner" to confirmWithoutOwner.toString(),
+                listOf("confirmWithoutOwner" to confirmWithoutOwner.toString()),
             ),
             bodyJson = null,
             responseSerializer = AdminAcceptedResponse.serializer(),
@@ -227,17 +253,20 @@ internal class AdminApiClient(
         includeRevoked: Boolean,
         limit: Int,
         offset: Int,
-    ): AdminPage<AdminEnvironmentRecord> = get(
-        buildQuery(
-            AdminRoutes.Environments,
-            "tenantId" to tenantId?.value?.trim()?.takeIf(String::isNotEmpty),
-            "userId" to userId?.value?.trim()?.takeIf(String::isNotEmpty),
-            "includeRevoked" to includeRevoked.toString(),
-            "limit" to limit.toString(),
-            "offset" to offset.toString(),
-        ),
-        AdminPage.serializer(AdminEnvironmentRecord.serializer()),
-    )
+    ): AdminPage<AdminEnvironmentRecord> {
+        val pageQuery = AdminPageQuery(
+            filter = AdminEnvironmentFilter(
+                tenantId = tenantId,
+                userId = userId,
+                includeRevoked = includeRevoked,
+            ),
+            page = AdminPageRequest(limit = limit, offset = offset),
+        )
+        return get(
+            buildQuery(AdminRoutes.Environments, encodeAdminEnvironmentQuery(pageQuery)),
+            AdminPage.serializer(AdminEnvironmentRecord.serializer()),
+        )
+    }
 
     suspend fun revokeEnvironment(environmentId: EnvironmentId): AdminRevokeResponse =
         request(
@@ -255,19 +284,22 @@ internal class AdminApiClient(
         includeRevoked: Boolean,
         limit: Int,
         offset: Int,
-    ): AdminPage<AdminDeviceTokenRecord> = get(
-        buildQuery(
-            AdminRoutes.DeviceTokens,
-            "tenantId" to tenantId?.value?.trim()?.takeIf(String::isNotEmpty),
-            "userId" to userId?.value?.trim()?.takeIf(String::isNotEmpty),
-            "environmentId" to environmentId?.value?.trim()?.takeIf(String::isNotEmpty),
-            "role" to role?.name,
-            "includeRevoked" to includeRevoked.toString(),
-            "limit" to limit.toString(),
-            "offset" to offset.toString(),
-        ),
-        AdminPage.serializer(AdminDeviceTokenRecord.serializer()),
-    )
+    ): AdminPage<AdminDeviceTokenRecord> {
+        val pageQuery = AdminPageQuery(
+            filter = AdminDeviceTokenFilter(
+                tenantId = tenantId,
+                userId = userId,
+                environmentId = environmentId,
+                role = role,
+                includeRevoked = includeRevoked,
+            ),
+            page = AdminPageRequest(limit = limit, offset = offset),
+        )
+        return get(
+            buildQuery(AdminRoutes.DeviceTokens, encodeAdminDeviceTokenQuery(pageQuery)),
+            AdminPage.serializer(AdminDeviceTokenRecord.serializer()),
+        )
+    }
 
     suspend fun revokeDeviceToken(tokenId: String): AdminRevokeResponse =
         request(
@@ -283,17 +315,20 @@ internal class AdminApiClient(
         includeRevoked: Boolean,
         limit: Int,
         offset: Int,
-    ): AdminPage<AdminBrowserSessionRecord> = get(
-        buildQuery(
-            AdminRoutes.BrowserSessions,
-            "tenantId" to tenantId?.value?.trim()?.takeIf(String::isNotEmpty),
-            "userId" to userId?.value?.trim()?.takeIf(String::isNotEmpty),
-            "includeRevoked" to includeRevoked.toString(),
-            "limit" to limit.toString(),
-            "offset" to offset.toString(),
-        ),
-        AdminPage.serializer(AdminBrowserSessionRecord.serializer()),
-    )
+    ): AdminPage<AdminBrowserSessionRecord> {
+        val pageQuery = AdminPageQuery(
+            filter = AdminBrowserSessionFilter(
+                tenantId = tenantId,
+                userId = userId,
+                includeRevoked = includeRevoked,
+            ),
+            page = AdminPageRequest(limit = limit, offset = offset),
+        )
+        return get(
+            buildQuery(AdminRoutes.BrowserSessions, encodeAdminBrowserSessionQuery(pageQuery)),
+            AdminPage.serializer(AdminBrowserSessionRecord.serializer()),
+        )
+    }
 
     suspend fun revokeBrowserSession(sessionIdHash: String): AdminRevokeResponse =
         request(
@@ -329,20 +364,23 @@ internal class AdminApiClient(
         outcome: AdminAuditOutcome?,
         limit: Int,
         offset: Int,
-    ): AdminPage<AdminAuditLogRecord> = get(
-        buildQuery(
-            AdminRoutes.AuditLogs,
-            "from" to from?.toString(),
-            "to" to to?.toString(),
-            "action" to action?.trim()?.takeIf(String::isNotEmpty),
-            "targetType" to targetType?.wireName(),
-            "targetId" to targetId?.trim()?.takeIf(String::isNotEmpty),
-            "outcome" to outcome?.wireName(),
-            "limit" to limit.toString(),
-            "offset" to offset.toString(),
-        ),
-        AdminPage.serializer(AdminAuditLogRecord.serializer()),
-    )
+    ): AdminPage<AdminAuditLogRecord> {
+        val pageQuery = AdminPageQuery(
+            filter = AdminAuditLogFilter(
+                from = from,
+                to = to,
+                action = action,
+                targetType = targetType,
+                targetId = targetId,
+                outcome = outcome,
+            ),
+            page = AdminPageRequest(limit = limit, offset = offset),
+        )
+        return get(
+            buildQuery(AdminRoutes.AuditLogs, encodeAdminAuditLogQuery(pageQuery)),
+            AdminPage.serializer(AdminAuditLogRecord.serializer()),
+        )
+    }
 
     private suspend fun <R> get(
         path: String,
@@ -372,12 +410,35 @@ internal class AdminApiClient(
         notifyUnauth: Boolean = true,
     ): R {
         val controller = newAbortControllerJs()
+        val requestSessionEpoch = currentSessionEpoch()
         try {
-            val raw = fetchAdminJsonJs(path, method, bodyJson, controller).await<AdminFetchResultJs>()
-            val status = raw.status
-            val text = raw.body
+            val (status, text) = try {
+                val raw = fetchAdminJsonJs(path, method, bodyJson, controller).await<AdminFetchResultJs>()
+                raw.status to raw.body
+            } catch (failure: Exception) {
+                currentCoroutineContext().ensureActive()
+                if (failure is CancellationException) throw failure
+                throw AdminApiException(
+                    status = 0,
+                    error = null,
+                    message = "网络请求失败：${failure.message ?: "请检查连接"}",
+                    cause = failure,
+                )
+            }
+            currentCoroutineContext().ensureActive()
             if (status in 200..299) {
-                return AdminWireJson.decodeFromString(responseSerializer, text)
+                return try {
+                    AdminWireJson.decodeFromString(responseSerializer, text)
+                } catch (failure: Exception) {
+                    if (failure is CancellationException) throw failure
+                    throw AdminApiException(
+                        status = status,
+                        error = null,
+                        message = "已收到服务端响应（HTTP $status），但响应体解码失败：${failure.message ?: "格式不匹配"}",
+                        decodeFailed = true,
+                        cause = failure,
+                    )
+                }
             }
             val parsedError = runCatching {
                 AdminWireJson.decodeFromString(AdminErrorResponse.serializer(), text)
@@ -386,55 +447,28 @@ internal class AdminApiClient(
                 ?: "请求失败（HTTP $status）"
             val exception = AdminApiException(status, parsedError, message)
             if (notifyUnauth && exception.isUnauthenticated) {
-                onUnauthenticated()
+                currentCoroutineContext().ensureActive()
+                onUnauthenticated(requestSessionEpoch)
             }
             throw exception
-        } catch (failure: AdminApiException) {
-            throw failure
-        } catch (failure: Exception) {
-            currentCoroutineContext().ensureActive()
-            if (failure is CancellationException) throw failure
-            throw AdminApiException(0, null, "网络请求失败：${failure.message ?: "请检查连接"}")
         } finally {
             abortControllerJs(controller)
         }
     }
 }
 
-internal fun TenantRole.wireName(): String = when (this) {
-    TenantRole.Owner -> "owner"
-    TenantRole.Admin -> "admin"
-    TenantRole.Member -> "member"
-}
+internal fun TenantRole.wireName(): String = contractWireName()
 
-internal fun AdminUserStatus.wireName(): String = when (this) {
-    AdminUserStatus.Active -> "active"
-    AdminUserStatus.Deleting -> "deleting"
-}
+internal fun AdminUserStatus.wireName(): String = contractWireName()
 
-internal fun AdminAuditTargetType.wireName(): String = when (this) {
-    AdminAuditTargetType.Tenant -> "tenant"
-    AdminAuditTargetType.User -> "user"
-    AdminAuditTargetType.Invitation -> "invitation"
-    AdminAuditTargetType.Environment -> "environment"
-    AdminAuditTargetType.DeviceToken -> "device_token"
-    AdminAuditTargetType.BrowserSession -> "browser_session"
-    AdminAuditTargetType.Policy -> "policy"
-    AdminAuditTargetType.AdminSession -> "admin_session"
-}
+internal fun AdminAuditTargetType.wireName(): String = contractWireName()
 
-internal fun AdminAuditOutcome.wireName(): String = when (this) {
-    AdminAuditOutcome.Succeeded -> "succeeded"
-    AdminAuditOutcome.Accepted -> "accepted"
-    AdminAuditOutcome.Rejected -> "rejected"
-    AdminAuditOutcome.Failed -> "failed"
-}
+internal fun AdminAuditOutcome.wireName(): String = contractWireName()
 
-private fun buildQuery(base: String, vararg params: Pair<String, String?>): String {
-    val active = params.filter { !it.second.isNullOrEmpty() }
-    if (active.isEmpty()) return base
-    return active.joinToString(separator = "&", prefix = "$base?") { (k, v) ->
-        "${encodeSegment(k)}=${encodeSegment(v!!)}"
+private fun buildQuery(base: String, params: List<Pair<String, String>>): String {
+    if (params.isEmpty()) return base
+    return params.joinToString(separator = "&", prefix = "$base?") { (k, v) ->
+        "${encodeSegment(k)}=${encodeSegment(v)}"
     }
 }
 

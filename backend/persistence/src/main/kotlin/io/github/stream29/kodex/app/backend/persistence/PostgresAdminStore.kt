@@ -64,11 +64,12 @@ import org.jetbrains.exposed.v1.jdbc.JdbcTransaction
 
 private val adminStoreLogger = KotlinLogging.logger {}
 private val AuditJson: Json = Json { ignoreUnknownKeys = true }
+private const val ReadOnlySnapshotSql: String =
+    "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"
 
 public class AdminOperationException(
     public val code: AdminErrorCode,
     override val message: String,
-    public val existingOwnerId: UserId? = null,
 ) : RuntimeException(message)
 
 public data class AdminAuditContext(
@@ -97,7 +98,6 @@ public data class AdminTenantDeletionFinishResult(
 
 public data class AdminUserRoleChangeResult(
     public val user: AdminUserSummary,
-    public val previousRole: TenantRole,
     public val demotedOwnerId: UserId?,
 )
 
@@ -181,6 +181,37 @@ internal fun insertAdminAuditLogTx(
     }
 }
 
+/**
+ * Marks a locked user row as deleting when [existing] is `null`, then clears its email challenges
+ * in the caller's transaction.
+ *
+ * [existing] must come solely from the locked row for [userId] in the caller's tenant.
+ * [authorizeAndTimestamp] runs only when [existing] is `null` and may only return a timestamp for
+ * that same locked and authorized target; missing or cross-tenant targets must be rejected.
+ */
+internal fun JdbcTransaction.markLockedUserDeleting(
+    userId: UserId,
+    existing: Instant?,
+    authorizeAndTimestamp: () -> Instant,
+): Instant {
+    val deletingAt = existing ?: run {
+        val now = authorizeAndTimestamp()
+        val conn = connection.connection as Connection
+        conn.prepareStatement(
+            "UPDATE users SET deleting_at = ? WHERE user_id = ? AND deleting_at IS NULL RETURNING deleting_at",
+        ).use { stmt ->
+            stmt.setObject(1, now.toOffsetDateTime())
+            stmt.setString(2, userId.value)
+            stmt.executeQuery().use { rs ->
+                check(rs.next())
+                rs.getInstant("deleting_at")
+            }
+        }
+    }
+    deleteEmailChallengesForUser(userId)
+    return deletingAt
+}
+
 private fun AdminAuditTargetType.dbValue(): String = when (this) {
     AdminAuditTargetType.Tenant -> "tenant"
     AdminAuditTargetType.User -> "user"
@@ -261,7 +292,7 @@ public class PostgresAdminStore(
         outcome: AdminAuditOutcome?,
         limit: Int,
         offset: Int,
-    ): AdminPage<AdminAuditLogRecord> = database.suspendTransaction {
+    ): AdminPage<AdminAuditLogRecord> = readOnlySnapshot {
         val conn = connection.connection as Connection
         val clauses = mutableListOf<String>()
         val params = mutableListOf<Any>()
@@ -416,7 +447,7 @@ public class PostgresAdminStore(
         includeDeleting: Boolean,
         limit: Int,
         offset: Int,
-    ): AdminPage<AdminTenantSummary> = database.suspendTransaction {
+    ): AdminPage<AdminTenantSummary> = readOnlySnapshot {
         val conn = connection.connection as Connection
         val clauses = mutableListOf<String>()
         val params = mutableListOf<Any>()
@@ -457,7 +488,7 @@ public class PostgresAdminStore(
         AdminPage(items, total, limit, offset)
     }
 
-    public suspend fun getTenantDetail(tenantId: TenantId): AdminTenantDetail? = database.suspendTransaction {
+    public suspend fun getTenantDetail(tenantId: TenantId): AdminTenantDetail? = readOnlySnapshot {
         val conn = connection.connection as Connection
         val summary = conn.prepareStatement(
             """SELECT t.tenant_id, t.name, t.created_at, t.updated_at, t.deleting_at,
@@ -474,7 +505,7 @@ public class PostgresAdminStore(
         ).use { stmt ->
             stmt.setString(1, tenantId.value)
             stmt.executeQuery().use { rs -> if (rs.next()) rs.readTenantSummary() else null }
-        } ?: return@suspendTransaction null
+        } ?: return@readOnlySnapshot null
         val members = conn.prepareStatement(
             """SELECT u.user_id, u.tenant_id, t.name AS tenant_name, u.username, u.display_name, u.tenant_role,
                       u.deleting_at, u.created_at, u.password_updated_at
@@ -485,13 +516,22 @@ public class PostgresAdminStore(
             stmt.setString(1, tenantId.value)
             stmt.executeQuery().use { rs -> buildList { while (rs.next()) add(rs.readUserSummary()) } }
         }
+        var pendingInvitations = 0L
         val invitations = conn.prepareStatement(
-            """SELECT invite_id, tenant_id, role, invited_by, expires_at, accepted_at, accepted_user_id, created_at
+            """SELECT invite_id, tenant_id, role, invited_by, expires_at, accepted_at, accepted_user_id, created_at,
+                      (accepted_at IS NULL AND expires_at > now()) AS is_pending
                FROM tenant_invitations WHERE tenant_id = ?
                ORDER BY created_at DESC, invite_id ASC""",
         ).use { stmt ->
             stmt.setString(1, tenantId.value)
-            stmt.executeQuery().use { rs -> buildList { while (rs.next()) add(rs.readInvitationRecord()) } }
+            stmt.executeQuery().use { rs ->
+                buildList {
+                    while (rs.next()) {
+                        add(rs.readInvitationRecord())
+                        if (rs.getBoolean("is_pending")) pendingInvitations++
+                    }
+                }
+            }
         }
         val counts = conn.prepareStatement(
             """SELECT
@@ -499,10 +539,9 @@ public class PostgresAdminStore(
                    (SELECT count(*) FROM cloud_providers WHERE tenant_id = ?),
                    (SELECT count(*) FROM cloud_mcp_servers WHERE tenant_id = ?),
                    (SELECT count(*) FROM acp_client_configs WHERE tenant_id = ?),
-                   (SELECT count(*) FROM agents WHERE tenant_id = ?),
-                   (SELECT count(*) FROM tenant_invitations WHERE tenant_id = ? AND accepted_at IS NULL AND expires_at > now())""",
+                   (SELECT count(*) FROM agents WHERE tenant_id = ?)""",
         ).use { stmt ->
-            repeat(6) { stmt.setString(it + 1, tenantId.value) }
+            repeat(5) { stmt.setString(it + 1, tenantId.value) }
             stmt.executeQuery().use { rs ->
                 check(rs.next())
                 AdminTenantResourceCounts(
@@ -511,7 +550,7 @@ public class PostgresAdminStore(
                     mcpServers = rs.getLong(3),
                     acpConfigs = rs.getLong(4),
                     agents = rs.getLong(5),
-                    pendingInvitations = rs.getLong(6),
+                    pendingInvitations = pendingInvitations,
                 )
             }
         }
@@ -628,7 +667,6 @@ public class PostgresAdminStore(
                 }
                 val now = clock.now()
                 val nowOffset = now.toOffsetDateTime()
-                val expiresAt = now + expiresInHours.hours
                 val conn = connection.connection as Connection
                 val tenantId = conn.prepareStatement(
                     """INSERT INTO tenants (name, created_at, updated_at)
@@ -643,17 +681,14 @@ public class PostgresAdminStore(
                         TenantId(rs.getString(1))
                     }
                 }
-                conn.prepareStatement(
-                    """INSERT INTO tenant_invitations (invite_id, tenant_id, role, token_hash, invited_by, expires_at, created_at)
-                       VALUES (?, ?, 'owner', ?, NULL, ?, ?)""",
-                ).use { stmt ->
-                    stmt.setString(1, inviteId)
-                    stmt.setString(2, tenantId.value)
-                    stmt.setString(3, tokenHash)
-                    stmt.setObject(4, expiresAt.toOffsetDateTime())
-                    stmt.setObject(5, nowOffset)
-                    check(stmt.executeUpdate() == 1)
-                }
+                val invite = conn.insertAdminInvitation(
+                    tenantId = tenantId,
+                    inviteId = inviteId,
+                    role = TenantRole.Owner,
+                    now = now,
+                    expiresInHours = expiresInHours,
+                    tokenHash = tokenHash,
+                )
                 insertAdminAuditLogTx(
                     tx = this,
                     sourceIp = sourceIp,
@@ -681,16 +716,6 @@ public class PostgresAdminStore(
                     ownerUserId = null,
                     ownerUsername = null,
                     ownerDisplayName = null,
-                )
-                val invite = AdminInvitationRecord(
-                    inviteId = inviteId,
-                    tenantId = tenantId,
-                    role = TenantRole.Owner,
-                    invitedBy = null,
-                    expiresAt = expiresAt,
-                    acceptedAt = null,
-                    acceptedUserId = null,
-                    createdAt = now,
                 )
                 summary to invite
             }
@@ -782,19 +807,14 @@ public class PostgresAdminStore(
             }
         }
         val now = clock.now()
-        val expiresAt = now + expiresInHours.hours
-        conn.prepareStatement(
-            """INSERT INTO tenant_invitations (invite_id, tenant_id, role, token_hash, invited_by, expires_at, created_at)
-               VALUES (?, ?, ?, ?, NULL, ?, ?)""",
-        ).use { stmt ->
-            stmt.setString(1, inviteId)
-            stmt.setString(2, tenantId.value)
-            stmt.setString(3, role.name.lowercase())
-            stmt.setString(4, tokenHash)
-            stmt.setObject(5, expiresAt.toOffsetDateTime())
-            stmt.setObject(6, now.toOffsetDateTime())
-            check(stmt.executeUpdate() == 1)
-        }
+        val invite = conn.insertAdminInvitation(
+            tenantId = tenantId,
+            inviteId = inviteId,
+            role = role,
+            now = now,
+            expiresInHours = expiresInHours,
+            tokenHash = tokenHash,
+        )
         insertAdminAuditLogTx(
             tx = this,
             sourceIp = sourceIp,
@@ -810,7 +830,7 @@ public class PostgresAdminStore(
             ),
             now = now,
         )
-        AdminInvitationRecord(inviteId, tenantId, role, null, expiresAt, null, null, now)
+        invite
     }
 
     public suspend fun revokeInvitation(
@@ -1063,7 +1083,7 @@ public class PostgresAdminStore(
         query: String?,
         limit: Int,
         offset: Int,
-    ): AdminPage<AdminUserSummary> = database.suspendTransaction {
+    ): AdminPage<AdminUserSummary> = readOnlySnapshot {
         val conn = connection.connection as Connection
         val clauses = mutableListOf<String>()
         val params = mutableListOf<Any>()
@@ -1108,7 +1128,7 @@ public class PostgresAdminStore(
         AdminPage(items, total, limit, offset)
     }
 
-    public suspend fun getUserDetail(userId: UserId): AdminUserDetail? = database.suspendTransaction {
+    public suspend fun getUserDetail(userId: UserId): AdminUserDetail? = readOnlySnapshot {
         val conn = connection.connection as Connection
         val row = conn.prepareStatement(
             """SELECT u.user_id, u.tenant_id, t.name AS tenant_name, t.deleting_at AS tenant_deleting_at,
@@ -1121,7 +1141,7 @@ public class PostgresAdminStore(
                 if (!rs.next()) null
                 else rs.readUserSummary() to rs.getInstantOrNull("tenant_deleting_at")
             }
-        } ?: return@suspendTransaction null
+        } ?: return@readOnlySnapshot null
         val counts = conn.prepareStatement(
             """SELECT
                    (SELECT count(*) FROM cloud_browser_sessions WHERE user_id = ? AND revoked_at IS NULL AND expires_at > now()),
@@ -1234,15 +1254,13 @@ public class PostgresAdminStore(
         if (!canAcceptTenantMutation(tenantRow.second)) {
             throw AdminOperationException(AdminErrorCode.TenantDeleting, "Tenant is deleting.")
         }
-        val lockedUsers = lockTenantUsers(conn, tenantId)
-        val target = lockedUsers.singleOrNull { it.userId == userId }
-            ?: throw AdminOperationException(AdminErrorCode.NotFound, "User not found.")
-        val activeOwner = lockedUsers.singleOrNull { it.deletingAt == null && it.role == TenantRole.Owner }?.userId
+        val lockedUsers = lockTenantUsers(conn, tenantId, targetUserId = userId, withOwnerLabel = true)
+        val activeOwner = lockedUsers.activeOwner
         val decision = evaluateAdminRoleChange(
-            targetUserId = target.userId,
-            targetRole = target.role,
-            targetDeleting = target.deletingAt != null,
-            activeOwnerId = activeOwner,
+            targetUserId = userId,
+            targetRole = lockedUsers.targetRole,
+            targetDeleting = lockedUsers.targetDeletingAt != null,
+            activeOwnerId = activeOwner?.id,
             nextRole = nextRole,
             replaceExistingOwner = replaceExistingOwner,
             confirmWithoutOwner = confirmWithoutOwner,
@@ -1252,12 +1270,10 @@ public class PostgresAdminStore(
             AdminRoleDecision.TargetDeleting ->
                 throw AdminOperationException(AdminErrorCode.UserDeleting, "User is deleting.")
             is AdminRoleDecision.RequiresOwnerReplacementConfirmation -> {
-                val existingOwner = lockedUsers.singleOrNull { it.userId == decision.existingOwnerId }
-                val ownerLabel = existingOwner?.let { "${it.displayName} (@${it.username})" } ?: "current Owner"
+                val ownerLabel = activeOwner?.takeIf { it.id == decision.existingOwnerId }?.label ?: "current Owner"
                 throw AdminOperationException(
                     AdminErrorCode.OwnerConfirmationRequired,
                     "Confirm replacing the existing active Owner ($ownerLabel).",
-                    existingOwnerId = decision.existingOwnerId,
                 )
             }
             AdminRoleDecision.RequiresNoOwnerConfirmation ->
@@ -1276,13 +1292,37 @@ public class PostgresAdminStore(
                 check(stmt.executeUpdate() == 1)
             }
         }
-        conn.prepareStatement(
-            "UPDATE users SET tenant_role = ? WHERE user_id = ? AND tenant_id = ? AND deleting_at IS NULL",
-        ).use { stmt ->
-            stmt.setString(1, nextRole.name.lowercase())
-            stmt.setString(2, userId.value)
-            stmt.setString(3, tenantId.value)
-            check(stmt.executeUpdate() == 1)
+        val summaryColumns = "u.user_id, u.tenant_id, t.name AS tenant_name, u.username, u.display_name, " +
+            "u.tenant_role, u.deleting_at, u.created_at, u.password_updated_at"
+        fun java.sql.PreparedStatement.querySingleUserSummary(): AdminUserSummary = executeQuery().use { rs ->
+            check(rs.next())
+            val summary = rs.readUserSummary()
+            check(!rs.next())
+            summary
+        }
+
+        val updated = if (lockedUsers.targetRole != nextRole) {
+            conn.prepareStatement(
+                """UPDATE users AS u SET tenant_role = ?
+                   FROM tenants AS t
+                   WHERE u.user_id = ? AND u.tenant_id = ? AND u.deleting_at IS NULL
+                     AND t.tenant_id = u.tenant_id
+                   RETURNING $summaryColumns""",
+            ).use { stmt ->
+                stmt.setString(1, nextRole.name.lowercase())
+                stmt.setString(2, userId.value)
+                stmt.setString(3, tenantId.value)
+                stmt.querySingleUserSummary()
+            }
+        } else {
+            conn.prepareStatement(
+                """SELECT $summaryColumns
+                   FROM users u JOIN tenants t ON t.tenant_id = u.tenant_id
+                   WHERE u.user_id = ?""",
+            ).use { stmt ->
+                stmt.setString(1, userId.value)
+                stmt.querySingleUserSummary()
+            }
         }
         insertAdminAuditLogTx(
             tx = this,
@@ -1294,7 +1334,7 @@ public class PostgresAdminStore(
             rawDetail = buildMap {
                 put("tenantId", tenantId.value)
                 put("userId", userId.value)
-                put("previousRole", target.role.name.lowercase())
+                put("previousRole", lockedUsers.targetRole.name.lowercase())
                 put("nextRole", nextRole.name.lowercase())
                 put("replaceExistingOwner", replaceExistingOwner.toString())
                 put("confirmWithoutOwner", confirmWithoutOwner.toString())
@@ -1302,19 +1342,7 @@ public class PostgresAdminStore(
             },
             now = clock.now(),
         )
-        val updated = conn.prepareStatement(
-            """SELECT u.user_id, u.tenant_id, t.name AS tenant_name, u.username, u.display_name, u.tenant_role,
-                      u.deleting_at, u.created_at, u.password_updated_at
-               FROM users u JOIN tenants t ON t.tenant_id = u.tenant_id
-               WHERE u.user_id = ?""",
-        ).use { stmt ->
-            stmt.setString(1, userId.value)
-            stmt.executeQuery().use { rs ->
-                check(rs.next())
-                rs.readUserSummary()
-            }
-        }
-        AdminUserRoleChangeResult(updated, target.role, demoteOwnerId)
+        AdminUserRoleChangeResult(updated, demoteOwnerId)
     }
 
     public suspend fun beginUserDeletion(
@@ -1329,15 +1357,19 @@ public class PostgresAdminStore(
         } ?: throw AdminOperationException(AdminErrorCode.NotFound, "User not found.")
         lockTenantRow(conn, tenantId)
             ?: throw AdminOperationException(AdminErrorCode.NotFound, "Tenant not found.")
-        val lockedUsers = lockTenantUsers(conn, tenantId)
-        val target = lockedUsers.singleOrNull { it.userId == userId }
-            ?: throw AdminOperationException(AdminErrorCode.NotFound, "User not found.")
-        val activeOwner = lockedUsers.singleOrNull { it.deletingAt == null && it.role == TenantRole.Owner }?.userId
-        val alreadyDeleting = target.deletingAt != null
-        val deletingAt = if (alreadyDeleting) {
-            checkNotNull(target.deletingAt)
-        } else {
-            when (evaluateAdminUserDeletion(target.userId, target.role, false, activeOwner, confirmWithoutOwner)) {
+        val lockedUsers = lockTenantUsers(conn, tenantId, targetUserId = userId, withOwnerLabel = false)
+        val targetDeletingAt = lockedUsers.targetDeletingAt
+        val alreadyDeleting = targetDeletingAt != null
+        val deletingAt = markLockedUserDeleting(userId, targetDeletingAt) {
+            when (
+                evaluateAdminUserDeletion(
+                    targetUserId = userId,
+                    targetRole = lockedUsers.targetRole,
+                    targetDeleting = false,
+                    activeOwnerId = lockedUsers.activeOwner?.id,
+                    confirmWithoutOwner = confirmWithoutOwner,
+                )
+            ) {
                 is AdminRoleDecision.Allowed -> Unit
                 AdminRoleDecision.RequiresNoOwnerConfirmation ->
                     throw AdminOperationException(
@@ -1346,19 +1378,8 @@ public class PostgresAdminStore(
                     )
                 else -> throw AdminOperationException(AdminErrorCode.UserDeleting, "User is deleting.")
             }
-            val now = clock.now()
-            conn.prepareStatement(
-                "UPDATE users SET deleting_at = ? WHERE user_id = ? AND deleting_at IS NULL RETURNING deleting_at",
-            ).use { stmt ->
-                stmt.setObject(1, now.toOffsetDateTime())
-                stmt.setString(2, userId.value)
-                stmt.executeQuery().use { rs ->
-                    check(rs.next())
-                    rs.getInstant("deleting_at")
-                }
-            }
+            clock.now()
         }
-        deleteEmailChallengesForUser(userId)
         insertAdminAuditLogTx(
             tx = this,
             sourceIp = sourceIp,
@@ -1374,6 +1395,7 @@ public class PostgresAdminStore(
             ),
             now = clock.now(),
         )
+        hintAfterCommit(MemberRemovalsPending)
         AdminUserDeletionBeginResult(
             response = AdminAcceptedResponse(true, alreadyDeleting, userId.value, deletingAt),
             fence = RemovalFence(ResourceOwner.User(userId, tenantId), deletingAt),
@@ -1386,7 +1408,7 @@ public class PostgresAdminStore(
         includeRevoked: Boolean,
         limit: Int,
         offset: Int,
-    ): AdminPage<Pair<AdminEnvironmentRecord, Boolean>> = database.suspendTransaction {
+    ): AdminPage<AdminEnvironmentRecord> = readOnlySnapshot {
         val conn = connection.connection as Connection
         val clauses = mutableListOf<String>()
         val params = mutableListOf<Any>()
@@ -1437,7 +1459,7 @@ public class PostgresAdminStore(
                                 createdAt = rs.getInstant("created_at"),
                                 online = false,
                                 ownerInstanceId = null,
-                            ) to (rs.getInstantOrNull("revoked_at") == null),
+                            ),
                         )
                     }
                 }
@@ -1499,7 +1521,7 @@ public class PostgresAdminStore(
         includeRevoked: Boolean,
         limit: Int,
         offset: Int,
-    ): AdminPage<AdminDeviceTokenRecord> = database.suspendTransaction {
+    ): AdminPage<AdminDeviceTokenRecord> = readOnlySnapshot {
         val conn = connection.connection as Connection
         val clauses = mutableListOf<String>()
         val params = mutableListOf<Any>()
@@ -1629,7 +1651,7 @@ public class PostgresAdminStore(
         includeRevoked: Boolean,
         limit: Int,
         offset: Int,
-    ): AdminPage<AdminBrowserSessionRecord> = database.suspendTransaction {
+    ): AdminPage<AdminBrowserSessionRecord> = readOnlySnapshot {
         val conn = connection.connection as Connection
         val clauses = mutableListOf<String>()
         val params = mutableListOf<Any>()
@@ -1756,12 +1778,37 @@ public class PostgresAdminStore(
 
     public fun expectedSchemaVersion(): Int = PostgresSchemaVersion
 
-    private data class LockedTenantUser(
-        val userId: UserId,
-        val username: String,
-        val displayName: String,
-        val role: TenantRole,
-        val deletingAt: Instant?,
+    /** Runs multi-statement admin reads in a transaction-local REPEATABLE READ, READ ONLY snapshot. */
+    private suspend fun <T> readOnlySnapshot(block: JdbcTransaction.() -> T): T =
+        database.suspendTransaction {
+            val conn = connection.connection as Connection
+            conn.createStatement().use { stmt ->
+                stmt.execute(ReadOnlySnapshotSql)
+            }
+            block()
+        }
+
+    /**
+     * Snapshot of the tenant's active owner retained from a locked roster scan.
+     *
+     * @property label Formatted owner label, or `null` when owner name columns were not requested.
+     */
+    private data class LockedActiveOwner(
+        val id: UserId,
+        val label: String?,
+    )
+
+    /**
+     * Minimal state retained after locking all users in a tenant for an admin mutation.
+     *
+     * @property targetDeletingAt Target deletion timestamp, or `null` when the target is not marked for deletion.
+     * @property activeOwner Active owner snapshot, or `null` when the tenant has no active owner;
+     *   its [LockedActiveOwner.label] is `null` when owner name columns were not requested.
+     */
+    private data class LockedTenantUsers(
+        val targetRole: TenantRole,
+        val targetDeletingAt: Instant?,
+        val activeOwner: LockedActiveOwner?,
     )
 
     private fun lockTenantRow(conn: Connection, tenantId: TenantId): Pair<TenantId, Instant?>? =
@@ -1772,27 +1819,55 @@ public class PostgresAdminStore(
             }
         }
 
-    private fun lockTenantUsers(conn: Connection, tenantId: TenantId): List<LockedTenantUser> =
-        conn.prepareStatement(
-            "SELECT user_id, username, display_name, tenant_role, deleting_at FROM users WHERE tenant_id = ? ORDER BY user_id FOR UPDATE",
+    private fun lockTenantUsers(
+        conn: Connection,
+        tenantId: TenantId,
+        targetUserId: UserId,
+        withOwnerLabel: Boolean,
+    ): LockedTenantUsers {
+        val columns = if (withOwnerLabel) {
+            "user_id, tenant_role, deleting_at, username, display_name"
+        } else {
+            "user_id, tenant_role, deleting_at"
+        }
+        return conn.prepareStatement(
+            "SELECT $columns FROM users WHERE tenant_id = ? ORDER BY user_id FOR UPDATE",
         ).use { stmt ->
             stmt.setString(1, tenantId.value)
             stmt.executeQuery().use { rs ->
-                buildList {
-                    while (rs.next()) {
-                        add(
-                            LockedTenantUser(
-                                userId = UserId(rs.getString(1)),
-                                username = rs.getString(2),
-                                displayName = rs.getString(3),
-                                role = tenantRole(rs.getString(4)),
-                                deletingAt = rs.getInstantOrNull("deleting_at"),
-                            ),
-                        )
+                var targetRole: TenantRole? = null
+                var targetDeletingAt: Instant? = null
+                var activeOwner: LockedActiveOwner? = null
+                while (rs.next()) {
+                    val rowUserId = rs.getString(1)
+                    val role = tenantRole(rs.getString(2))
+                    val isTarget = rowUserId == targetUserId.value
+                    val isOwner = role == TenantRole.Owner
+                    if (!isTarget && !isOwner) continue
+                    val deletingAt = rs.getInstantOrNull("deleting_at")
+                    if (isTarget) {
+                        targetRole = role
+                        targetDeletingAt = deletingAt
+                    }
+                    if (isOwner && deletingAt == null) {
+                        val label = if (withOwnerLabel) {
+                            "${rs.getString("display_name")} (@${rs.getString("username")})"
+                        } else {
+                            null
+                        }
+                        activeOwner = LockedActiveOwner(UserId(rowUserId), label)
                     }
                 }
+                val resolvedTargetRole = targetRole
+                    ?: throw AdminOperationException(AdminErrorCode.NotFound, "User not found.")
+                LockedTenantUsers(
+                    targetRole = resolvedTargetRole,
+                    targetDeletingAt = targetDeletingAt,
+                    activeOwner = activeOwner,
+                )
             }
         }
+    }
 
     private fun ResultSet.readTenantSummary(): AdminTenantSummary = AdminTenantSummary(
         tenantId = TenantId(getString("tenant_id")),
@@ -1833,6 +1908,37 @@ public class PostgresAdminStore(
         acceptedUserId = getString("accepted_user_id")?.let(::UserId),
         createdAt = getInstant("created_at"),
     )
+
+    private fun Connection.insertAdminInvitation(
+        tenantId: TenantId,
+        inviteId: String,
+        role: TenantRole,
+        now: Instant,
+        expiresInHours: Int,
+        tokenHash: String,
+    ): AdminInvitationRecord {
+        val record = AdminInvitationRecord(
+            inviteId = inviteId,
+            tenantId = tenantId,
+            role = role,
+            expiresAt = now + expiresInHours.hours,
+            createdAt = now,
+        )
+        prepareStatement(
+            """INSERT INTO tenant_invitations (invite_id, tenant_id, role, token_hash, invited_by, expires_at, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?)""",
+        ).use { stmt ->
+            stmt.setString(1, record.inviteId)
+            stmt.setString(2, record.tenantId.value)
+            stmt.setString(3, record.role.name.lowercase())
+            stmt.setString(4, tokenHash)
+            stmt.setString(5, record.invitedBy?.value)
+            stmt.setObject(6, record.expiresAt.toOffsetDateTime())
+            stmt.setObject(7, record.createdAt.toOffsetDateTime())
+            check(stmt.executeUpdate() == 1)
+        }
+        return record
+    }
 
     private fun escapeLike(raw: String): String =
         raw.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")

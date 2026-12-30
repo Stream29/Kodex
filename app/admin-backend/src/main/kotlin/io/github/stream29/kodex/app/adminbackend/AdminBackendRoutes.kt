@@ -18,6 +18,8 @@ import io.github.stream29.kodex.admin.contract.AdminErrorResponse
 import io.github.stream29.kodex.admin.contract.AdminHealthResponse
 import io.github.stream29.kodex.admin.contract.AdminIssuedInvitation
 import io.github.stream29.kodex.admin.contract.AdminLoginRequest
+import io.github.stream29.kodex.admin.contract.AdminPageQuery
+import io.github.stream29.kodex.admin.contract.AdminQueryParseResult
 import io.github.stream29.kodex.admin.contract.AdminReadyResponse
 import io.github.stream29.kodex.admin.contract.AdminRenameTenantRequest
 import io.github.stream29.kodex.admin.contract.AdminResetPasswordRequest
@@ -27,12 +29,18 @@ import io.github.stream29.kodex.admin.contract.AdminRuntimeOverview
 import io.github.stream29.kodex.admin.contract.AdminSessionStatus
 import io.github.stream29.kodex.admin.contract.AdminSystemStatus
 import io.github.stream29.kodex.admin.contract.AdminUpdateSystemPolicyRequest
-import io.github.stream29.kodex.admin.contract.AdminUserStatus
+import io.github.stream29.kodex.admin.contract.parseAdminAuditLogQuery
+import io.github.stream29.kodex.admin.contract.parseAdminBrowserSessionQuery
+import io.github.stream29.kodex.admin.contract.parseAdminDeviceTokenQuery
+import io.github.stream29.kodex.admin.contract.parseAdminEnvironmentQuery
+import io.github.stream29.kodex.admin.contract.parseAdminTenantQuery
+import io.github.stream29.kodex.admin.contract.parseAdminUserQuery
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.agentturn.contract.TurnStore
 import io.github.stream29.kodex.app.backend.persistence.AdminAuditContext
 import io.github.stream29.kodex.app.backend.persistence.AdminOperationException
+import io.github.stream29.kodex.app.backend.persistence.AdminSystemCounts
 import io.github.stream29.kodex.app.backend.persistence.PostgresAdminStore
 import io.github.stream29.kodex.app.backend.persistence.RedisEnvironmentOwnerDirectory
 import io.github.stream29.kodex.app.backend.persistence.RedisIpAttemptLimiter
@@ -43,14 +51,13 @@ import io.github.stream29.kodex.auth.parseIpLiteralBytesOrNull
 import io.github.stream29.kodex.auth.randomUrlSafeToken
 import io.github.stream29.kodex.auth.sha256Hex
 import io.github.stream29.kodex.env.protocol.EnvironmentId
-import io.github.stream29.kodex.env.protocol.TokenRole
 import io.github.stream29.kodex.identity.TenantId
-import io.github.stream29.kodex.identity.TenantRole
 import io.github.stream29.kodex.identity.UserId
 import io.github.stream29.kodex.identity.validUserId
 import io.github.stream29.kodex.rpc.models.LoginIdentity
 import io.github.stream29.kodex.rpc.models.normalizeDisplayName
 import io.github.stream29.kodex.rpc.models.parseLoginIdentity
+import io.github.stream29.kodex.utils.coroutines.runCatchingCancellable
 import io.github.stream29.kodex.utils.redis.SharedRedisClient
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
@@ -76,10 +83,11 @@ import io.ktor.server.routing.post
 import io.ktor.server.routing.put
 import io.ktor.server.routing.route
 import io.ktor.server.routing.routing
+import io.ktor.util.toMap
 import java.io.File
 import java.util.UUID
 import java.util.zip.GZIPInputStream
-import kotlin.time.Instant
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.withContext
@@ -103,6 +111,7 @@ internal class AdminBackendDependencies(
     val owners: RedisEnvironmentOwnerDirectory,
     val revokeUser: (UserId) -> Unit,
     val revokeAll: () -> Unit,
+    val revokeRemoval: (UserId) -> Unit,
     val checkPostgresReady: suspend () -> Boolean,
     val checkRedisReady: suspend () -> Boolean,
 ) {
@@ -199,10 +208,13 @@ internal fun Application.installAdminRoutes(deps: AdminBackendDependencies) {
 
                 // --- Tenant Governance ---
                 get("/tenants") {
-                    val (limit, offset) = call.pageParams()
-                    val query = call.request.queryParameters["q"]
-                    val includeDeleting = call.request.queryParameters["includeDeleting"]?.toBooleanStrictOrNull() ?: true
-                    call.respondNoStore(HttpStatusCode.OK, deps.adminStore.listTenants(query, includeDeleting, limit, offset))
+                    val parsed = call.parsePageQuery(::parseAdminTenantQuery) ?: return@get
+                    val filter = parsed.filter
+                    val page = parsed.page
+                    call.respondNoStore(
+                        HttpStatusCode.OK,
+                        deps.adminStore.listTenants(filter.query, filter.includeDeleting, page.limit, page.offset),
+                    )
                 }
 
                 get("/tenants/{tenantId}") {
@@ -353,16 +365,13 @@ internal fun Application.installAdminRoutes(deps: AdminBackendDependencies) {
 
                 // --- User Governance ---
                 get("/users") {
-                    val (limit, offset) = call.pageParams()
-                    val tenantId = when (val parsed = call.optionalTenantIdQuery("tenantId")) {
-                        OptionalQueryId.Absent -> null
-                        is OptionalQueryId.Present -> parsed.value
-                        OptionalQueryId.Invalid -> return@get
-                    }
-                    val role = call.request.queryParameters["role"]?.let(::parseTenantRoleOrNull)
-                    val status = call.request.queryParameters["status"]?.let(::parseUserStatusOrNull)
-                    val query = call.request.queryParameters["q"]
-                    call.respondNoStore(HttpStatusCode.OK, deps.adminStore.listUsers(tenantId, role, status, query, limit, offset))
+                    val parsed = call.parsePageQuery(::parseAdminUserQuery) ?: return@get
+                    val filter = parsed.filter
+                    val page = parsed.page
+                    call.respondNoStore(
+                        HttpStatusCode.OK,
+                        deps.adminStore.listUsers(filter.tenantId, filter.role, filter.status, filter.query, page.limit, page.offset),
+                    )
                 }
 
                 get("/users/{userId}") {
@@ -430,22 +439,28 @@ internal fun Application.installAdminRoutes(deps: AdminBackendDependencies) {
                     val confirmWithoutOwner = call.request.queryParameters["confirmWithoutOwner"]?.toBooleanStrictOrNull()
                         ?: runCatching { call.receive<AdminDeleteUserRequest>().confirmWithoutOwner }.getOrDefault(false)
                     val result = deps.adminStore.beginUserDeletion(userId, confirmWithoutOwner, sourceIp)
-                    deps.revokeUser(userId)
-                    deps.revokeAll()
+                    deps.revokeRemoval(userId)
                     call.respondNoStore(HttpStatusCode.Accepted, result.response)
                 }
 
                 // --- Runtime & Environments ---
                 get("/runtime/overview") {
-                    val pgHealthy = runCatching { deps.checkPostgresReady() }.getOrDefault(false)
+                    val pgHealthy = runCatchingCancellable { deps.checkPostgresReady() }.getOrDefault(false)
                     val redisHealthy = runCatching { deps.checkRedisReady() }.getOrDefault(false)
                     val instances = if (redisHealthy) runCatching { readClusterInstanceHeartbeats(deps.redis) }.getOrDefault(emptyList()) else emptyList()
                     val activeTurnCount = if (redisHealthy) runCatching { deps.turnStore.listActiveAgents(null).size.toLong() }.getOrDefault(0L) else 0L
-                    val counts = if (pgHealthy) runCatching { deps.adminStore.readSystemCounts() }.getOrNull() else null
-                    val onlineEnvs = if (pgHealthy && redisHealthy) {
-                        val activeEnvIds = deps.adminStore.listEnvironments(null, null, includeRevoked = false, limit = 500, offset = 0)
-                            .items.map { it.first.environmentId }
-                        runCatching { deps.owners.snapshot(activeEnvIds).size.toLong() }.getOrDefault(0L)
+                    val counts = deps.readSystemCountsIfReady(pgHealthy)
+                    val activeEnvs = if (pgHealthy) {
+                        val sampleLimit = if (redisHealthy) 500 else 1
+                        runCatching {
+                            deps.adminStore.listEnvironments(null, null, includeRevoked = false, limit = sampleLimit, offset = 0)
+                        }.onFailure { if (it is CancellationException) throw it }.getOrNull()
+                    } else null
+                    val onlineEnvs = if (activeEnvs != null && redisHealthy) {
+                        val activeEnvIds = activeEnvs.items.map { it.environmentId }
+                        runCatching { deps.owners.snapshot(activeEnvIds).size.toLong() }
+                            .onFailure { if (it is CancellationException) throw it }
+                            .getOrDefault(0L)
                     } else 0L
                     call.respondNoStore(
                         HttpStatusCode.OK,
@@ -457,11 +472,11 @@ internal fun Application.installAdminRoutes(deps: AdminBackendDependencies) {
                             totalSseStreams = instances.sumOf { it.sseStreams.toLong() },
                             activeTurnCount = activeTurnCount,
                             onlineEnvironmentCount = onlineEnvs,
-                            totalEnvironmentCount = counts?.totalEnvironmentCount ?: 0L,
-                            tenantCount = counts?.tenantCount ?: 0L,
-                            activeUserCount = counts?.activeUserCount ?: 0L,
-                            deletingUserCount = counts?.deletingUserCount ?: 0L,
-                            deletingTenantCount = counts?.deletingTenantCount ?: 0L,
+                            totalEnvironmentCount = activeEnvs?.total ?: 0L,
+                            tenantCount = counts?.tenantCount,
+                            activeUserCount = counts?.activeUserCount,
+                            deletingUserCount = counts?.deletingUserCount,
+                            deletingTenantCount = counts?.deletingTenantCount,
                         ),
                     )
                 }
@@ -493,22 +508,18 @@ internal fun Application.installAdminRoutes(deps: AdminBackendDependencies) {
                 }
 
                 get("/environments") {
-                    val (limit, offset) = call.pageParams()
-                    val tenantId = when (val parsed = call.optionalTenantIdQuery("tenantId")) {
-                        OptionalQueryId.Absent -> null
-                        is OptionalQueryId.Present -> parsed.value
-                        OptionalQueryId.Invalid -> return@get
-                    }
-                    val userId = when (val parsed = call.optionalUserIdQuery("userId")) {
-                        OptionalQueryId.Absent -> null
-                        is OptionalQueryId.Present -> parsed.value
-                        OptionalQueryId.Invalid -> return@get
-                    }
-                    val includeRevoked = call.request.queryParameters["includeRevoked"]?.toBooleanStrictOrNull() ?: true
-                    val page = deps.adminStore.listEnvironments(tenantId, userId, includeRevoked, limit, offset)
-                    val activeIds = page.items.filter { it.second }.map { it.first.environmentId }
+                    val parsed = call.parsePageQuery(::parseAdminEnvironmentQuery) ?: return@get
+                    val filter = parsed.filter
+                    val page = deps.adminStore.listEnvironments(
+                        filter.tenantId,
+                        filter.userId,
+                        filter.includeRevoked,
+                        parsed.page.limit,
+                        parsed.page.offset,
+                    )
+                    val activeIds = page.items.filter { it.revokedAt == null }.map { it.environmentId }
                     val liveOwners = runCatching { deps.owners.snapshot(activeIds) }.getOrDefault(emptyMap())
-                    val enriched = page.items.map { (record, _) ->
+                    val enriched = page.items.map { record ->
                         val live = liveOwners[record.environmentId]
                         record.copy(online = live != null && record.revokedAt == null, ownerInstanceId = live?.replicaId)
                     }
@@ -533,21 +544,21 @@ internal fun Application.installAdminRoutes(deps: AdminBackendDependencies) {
                 }
 
                 get("/access/device-tokens") {
-                    val (limit, offset) = call.pageParams()
-                    val tenantId = when (val parsed = call.optionalTenantIdQuery("tenantId")) {
-                        OptionalQueryId.Absent -> null
-                        is OptionalQueryId.Present -> parsed.value
-                        OptionalQueryId.Invalid -> return@get
-                    }
-                    val userId = when (val parsed = call.optionalUserIdQuery("userId")) {
-                        OptionalQueryId.Absent -> null
-                        is OptionalQueryId.Present -> parsed.value
-                        OptionalQueryId.Invalid -> return@get
-                    }
-                    val envId = call.request.queryParameters["environmentId"]?.trim()?.takeIf(String::isNotEmpty)?.let(::EnvironmentId)
-                    val role = call.request.queryParameters["role"]?.let(::parseTokenRoleOrNull)
-                    val includeRevoked = call.request.queryParameters["includeRevoked"]?.toBooleanStrictOrNull() ?: true
-                    call.respondNoStore(HttpStatusCode.OK, deps.adminStore.listDeviceTokens(tenantId, userId, envId, role, includeRevoked, limit, offset))
+                    val parsed = call.parsePageQuery(::parseAdminDeviceTokenQuery) ?: return@get
+                    val filter = parsed.filter
+                    val page = parsed.page
+                    call.respondNoStore(
+                        HttpStatusCode.OK,
+                        deps.adminStore.listDeviceTokens(
+                            filter.tenantId,
+                            filter.userId,
+                            filter.environmentId,
+                            filter.role,
+                            filter.includeRevoked,
+                            page.limit,
+                            page.offset,
+                        ),
+                    )
                 }
 
                 post("/access/device-tokens/{tokenId}/revoke") {
@@ -566,19 +577,19 @@ internal fun Application.installAdminRoutes(deps: AdminBackendDependencies) {
                 }
 
                 get("/access/browser-sessions") {
-                    val (limit, offset) = call.pageParams()
-                    val tenantId = when (val parsed = call.optionalTenantIdQuery("tenantId")) {
-                        OptionalQueryId.Absent -> null
-                        is OptionalQueryId.Present -> parsed.value
-                        OptionalQueryId.Invalid -> return@get
-                    }
-                    val userId = when (val parsed = call.optionalUserIdQuery("userId")) {
-                        OptionalQueryId.Absent -> null
-                        is OptionalQueryId.Present -> parsed.value
-                        OptionalQueryId.Invalid -> return@get
-                    }
-                    val includeRevoked = call.request.queryParameters["includeRevoked"]?.toBooleanStrictOrNull() ?: false
-                    call.respondNoStore(HttpStatusCode.OK, deps.adminStore.listBrowserSessions(tenantId, userId, includeRevoked, limit, offset))
+                    val parsed = call.parsePageQuery(::parseAdminBrowserSessionQuery) ?: return@get
+                    val filter = parsed.filter
+                    val page = parsed.page
+                    call.respondNoStore(
+                        HttpStatusCode.OK,
+                        deps.adminStore.listBrowserSessions(
+                            filter.tenantId,
+                            filter.userId,
+                            filter.includeRevoked,
+                            page.limit,
+                            page.offset,
+                        ),
+                    )
                 }
 
                 post("/access/browser-sessions/{sessionId}/revoke") {
@@ -594,9 +605,9 @@ internal fun Application.installAdminRoutes(deps: AdminBackendDependencies) {
 
                 // --- System Config & Audit ---
                 get("/system/status") {
-                    val pgHealthy = runCatching { deps.checkPostgresReady() }.getOrDefault(false)
+                    val pgHealthy = runCatchingCancellable { deps.checkPostgresReady() }.getOrDefault(false)
                     val redisHealthy = runCatching { deps.checkRedisReady() }.getOrDefault(false)
-                    val counts = if (pgHealthy) runCatching { deps.adminStore.readSystemCounts() }.getOrNull() else null
+                    val counts = deps.readSystemCountsIfReady(pgHealthy)
                     call.respondNoStore(
                         HttpStatusCode.OK,
                         AdminSystemStatus(
@@ -610,13 +621,13 @@ internal fun Application.installAdminRoutes(deps: AdminBackendDependencies) {
                             postgresHealthy = pgHealthy,
                             redisHealthy = redisHealthy,
                             schemaVersion = counts?.schemaVersion,
-                            invitationsEnabled = counts?.invitationsEnabled ?: true,
-                            tenantCount = counts?.tenantCount ?: 0L,
-                            activeUserCount = counts?.activeUserCount ?: 0L,
-                            deletingUserCount = counts?.deletingUserCount ?: 0L,
-                            activeDeviceTokenCount = counts?.activeDeviceTokenCount ?: 0L,
-                            activeSessionCount = counts?.activeSessionCount ?: 0L,
-                            pendingInvitationCount = counts?.pendingInvitationCount ?: 0L,
+                            invitationsEnabled = counts?.invitationsEnabled,
+                            tenantCount = counts?.tenantCount,
+                            activeUserCount = counts?.activeUserCount,
+                            deletingUserCount = counts?.deletingUserCount,
+                            activeDeviceTokenCount = counts?.activeDeviceTokenCount,
+                            activeSessionCount = counts?.activeSessionCount,
+                            pendingInvitationCount = counts?.pendingInvitationCount,
                         ),
                     )
                 }
@@ -632,14 +643,22 @@ internal fun Application.installAdminRoutes(deps: AdminBackendDependencies) {
                 }
 
                 get("/audit-logs") {
-                    val (limit, offset) = call.pageParams()
-                    val from = call.request.queryParameters["from"]?.let { runCatching { Instant.parse(it) }.getOrNull() }
-                    val to = call.request.queryParameters["to"]?.let { runCatching { Instant.parse(it) }.getOrNull() }
-                    val action = call.request.queryParameters["action"]
-                    val targetType = call.request.queryParameters["targetType"]?.let(::parseAuditTargetTypeOrNull)
-                    val targetId = call.request.queryParameters["targetId"]
-                    val outcome = call.request.queryParameters["outcome"]?.let(::parseAuditOutcomeOrNull)
-                    call.respondNoStore(HttpStatusCode.OK, deps.adminStore.listAuditLogs(from, to, action, targetType, targetId, outcome, limit, offset))
+                    val parsed = call.parsePageQuery(::parseAdminAuditLogQuery) ?: return@get
+                    val filter = parsed.filter
+                    val page = parsed.page
+                    call.respondNoStore(
+                        HttpStatusCode.OK,
+                        deps.adminStore.listAuditLogs(
+                            filter.from,
+                            filter.to,
+                            filter.action,
+                            filter.targetType,
+                            filter.targetId,
+                            filter.outcome,
+                            page.limit,
+                            page.offset,
+                        ),
+                    )
                 }
             }
         }
@@ -766,39 +785,24 @@ private fun auditSourceIp(call: ApplicationCall, proxies: TrustedProxyAllowlist)
     return client.filterNot { it.isISOControl() }.take(128).ifEmpty { "unknown" }
 }
 
-private fun ApplicationCall.pageParams(): Pair<Int, Int> {
-    val limit = (request.queryParameters["limit"]?.toIntOrNull() ?: AdminRoutes.DefaultPageLimit)
-        .coerceIn(1, AdminRoutes.MaxPageLimit)
-    val offset = (request.queryParameters["offset"]?.toIntOrNull() ?: 0).coerceAtLeast(0)
-    return limit to offset
-}
+/**
+ * Reads global system counts when the PostgreSQL readiness probe succeeded.
+ *
+ * @return queried system counts, or `null` when [pgHealthy] is `false` or the query fails.
+ */
+private suspend fun AdminBackendDependencies.readSystemCountsIfReady(
+    pgHealthy: Boolean,
+): AdminSystemCounts? =
+    if (pgHealthy) runCatchingCancellable { adminStore.readSystemCounts() }.getOrNull() else null
 
-private sealed interface OptionalQueryId<out T> {
-    data object Absent : OptionalQueryId<Nothing>
-    data class Present<T>(val value: T) : OptionalQueryId<T>
-    data object Invalid : OptionalQueryId<Nothing>
-}
-
-private suspend fun ApplicationCall.optionalTenantIdQuery(param: String): OptionalQueryId<TenantId> {
-    val raw = request.queryParameters[param] ?: return OptionalQueryId.Absent
-    if (raw.isEmpty()) return OptionalQueryId.Absent
-    return runCatching { TenantId(raw) }.fold(
-        onSuccess = { OptionalQueryId.Present(it) },
-        onFailure = {
-            respondInvalid("Invalid $param.")
-            OptionalQueryId.Invalid
-        },
-    )
-}
-
-private suspend fun ApplicationCall.optionalUserIdQuery(param: String): OptionalQueryId<UserId> {
-    val raw = request.queryParameters[param] ?: return OptionalQueryId.Absent
-    if (raw.isEmpty()) return OptionalQueryId.Absent
-    if (!validUserId(raw)) {
-        respondInvalid("Invalid $param.")
-        return OptionalQueryId.Invalid
+private suspend fun <F> ApplicationCall.parsePageQuery(
+    parser: (Map<String, List<String>>) -> AdminQueryParseResult<AdminPageQuery<F>>,
+): AdminPageQuery<F>? = when (val parsed = parser(request.queryParameters.toMap())) {
+    is AdminQueryParseResult.Success -> parsed.value
+    is AdminQueryParseResult.Failure -> {
+        respondInvalid(parsed.message)
+        null
     }
-    return OptionalQueryId.Present(UserId(raw))
 }
 
 private suspend fun ApplicationCall.requireTenantId(param: String): TenantId? {
@@ -826,42 +830,6 @@ private suspend fun ApplicationCall.respondNotFound(message: String) =
 
 private suspend fun ApplicationCall.respondInvalid(message: String) =
     respondNoStore(HttpStatusCode.BadRequest, AdminErrorResponse(AdminErrorCode.InvalidRequest, message, callId))
-
-private fun parseTenantRoleOrNull(raw: String): TenantRole? = when (raw.trim().lowercase()) {
-    "owner" -> TenantRole.Owner
-    "admin" -> TenantRole.Admin
-    "member" -> TenantRole.Member
-    else -> null
-}
-
-private fun parseUserStatusOrNull(raw: String): AdminUserStatus? = when (raw.trim().lowercase()) {
-    "active" -> AdminUserStatus.Active
-    "deleting" -> AdminUserStatus.Deleting
-    else -> null
-}
-
-private fun parseTokenRoleOrNull(raw: String): TokenRole? =
-    TokenRole.entries.firstOrNull { it.name.equals(raw.trim(), ignoreCase = true) }
-
-private fun parseAuditTargetTypeOrNull(raw: String): AdminAuditTargetType? = when (raw.trim().lowercase()) {
-    "tenant" -> AdminAuditTargetType.Tenant
-    "user" -> AdminAuditTargetType.User
-    "invitation" -> AdminAuditTargetType.Invitation
-    "environment" -> AdminAuditTargetType.Environment
-    "device_token" -> AdminAuditTargetType.DeviceToken
-    "browser_session" -> AdminAuditTargetType.BrowserSession
-    "policy" -> AdminAuditTargetType.Policy
-    "admin_session" -> AdminAuditTargetType.AdminSession
-    else -> null
-}
-
-private fun parseAuditOutcomeOrNull(raw: String): AdminAuditOutcome? = when (raw.trim().lowercase()) {
-    "succeeded" -> AdminAuditOutcome.Succeeded
-    "accepted" -> AdminAuditOutcome.Accepted
-    "rejected" -> AdminAuditOutcome.Rejected
-    "failed" -> AdminAuditOutcome.Failed
-    else -> null
-}
 
 internal fun AdminOperationException.httpStatus(): HttpStatusCode = when (code) {
     AdminErrorCode.Unauthenticated, AdminErrorCode.InvalidCredentials -> HttpStatusCode.Unauthorized

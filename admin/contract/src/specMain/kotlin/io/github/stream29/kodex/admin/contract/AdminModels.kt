@@ -243,6 +243,16 @@ public data class ClusterInstanceHeartbeat(
     public val activeAgentsLocal: Int = 0,
 )
 
+/**
+ * Snapshot of `/admin/api/v1/runtime/overview`.
+ *
+ * @property schemaVersion Schema version from the global system-counts query; `null` iff counts were not obtained.
+ * @property tenantCount Total tenant count from the same system-counts query as [schemaVersion]; present together with
+ *   [activeUserCount], [deletingUserCount], and [deletingTenantCount], or all `null` when counts were not obtained.
+ * @property activeUserCount Active user count from the same system-counts query as [schemaVersion]; `null` only when counts were not obtained.
+ * @property deletingUserCount Deleting user count from the same system-counts query as [schemaVersion]; `null` only when counts were not obtained.
+ * @property deletingTenantCount Deleting tenant count from the same system-counts query as [schemaVersion]; `null` only when counts were not obtained.
+ */
 @Serializable
 public data class AdminRuntimeOverview(
     public val postgresHealthy: Boolean,
@@ -253,10 +263,10 @@ public data class AdminRuntimeOverview(
     public val activeTurnCount: Long,
     public val onlineEnvironmentCount: Long,
     public val totalEnvironmentCount: Long,
-    public val tenantCount: Long,
-    public val activeUserCount: Long,
-    public val deletingUserCount: Long,
-    public val deletingTenantCount: Long,
+    public val tenantCount: Long?,
+    public val activeUserCount: Long?,
+    public val deletingUserCount: Long?,
+    public val deletingTenantCount: Long?,
 )
 
 @Serializable
@@ -313,6 +323,20 @@ public data class AdminBrowserSessionRecord(
     public val lastSeenAt: Instant? = null,
 )
 
+/**
+ * Snapshot of `/admin/api/v1/system/status`.
+ *
+ * @property schemaVersion Schema version from the global system-counts query; `null` iff counts were not obtained.
+ * @property invitationsEnabled Policy flag from the same system-counts query as [schemaVersion]; present together with
+ *   [tenantCount], [activeUserCount], [deletingUserCount], [activeDeviceTokenCount], [activeSessionCount], and
+ *   [pendingInvitationCount], or all `null` when counts were not obtained.
+ * @property tenantCount Total tenant count from the same system-counts query as [schemaVersion]; `null` only when counts were not obtained.
+ * @property activeUserCount Active user count from the same system-counts query as [schemaVersion]; `null` only when counts were not obtained.
+ * @property deletingUserCount Deleting user count from the same system-counts query as [schemaVersion]; `null` only when counts were not obtained.
+ * @property activeDeviceTokenCount Active device token count from the same system-counts query as [schemaVersion]; `null` only when counts were not obtained.
+ * @property activeSessionCount Active browser session count from the same system-counts query as [schemaVersion]; `null` only when counts were not obtained.
+ * @property pendingInvitationCount Pending invitation count from the same system-counts query as [schemaVersion]; `null` only when counts were not obtained.
+ */
 @Serializable
 public data class AdminSystemStatus(
     public val version: String,
@@ -325,13 +349,13 @@ public data class AdminSystemStatus(
     public val postgresHealthy: Boolean,
     public val redisHealthy: Boolean,
     public val schemaVersion: Int?,
-    public val invitationsEnabled: Boolean,
-    public val tenantCount: Long,
-    public val activeUserCount: Long,
-    public val deletingUserCount: Long,
-    public val activeDeviceTokenCount: Long,
-    public val activeSessionCount: Long,
-    public val pendingInvitationCount: Long,
+    public val invitationsEnabled: Boolean?,
+    public val tenantCount: Long?,
+    public val activeUserCount: Long?,
+    public val deletingUserCount: Long?,
+    public val activeDeviceTokenCount: Long?,
+    public val activeSessionCount: Long?,
+    public val pendingInvitationCount: Long?,
 )
 
 @Serializable

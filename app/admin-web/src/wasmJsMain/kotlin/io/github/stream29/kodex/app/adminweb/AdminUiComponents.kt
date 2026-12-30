@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -241,43 +242,10 @@ internal fun KeyValueRow(label: String, value: String, monospace: Boolean = fals
 }
 
 @Composable
-internal fun PaginationBar(
-    total: Long,
-    limit: Int,
-    offset: Int,
-    busy: Boolean,
-    onPageChange: (Int) -> Unit,
-) {
-    val start = if (total == 0L) 0L else offset + 1L
-    val end = minOf(total, (offset + limit).toLong())
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.SpaceBetween,
-    ) {
-        Text(
-            text = "显示 $start–$end / 共 $total 条",
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            OutlinedButton(
-                onClick = { onPageChange((offset - limit).coerceAtLeast(0)) },
-                enabled = !busy && offset > 0,
-            ) { Text("上一页") }
-            OutlinedButton(
-                onClick = { onPageChange(offset + limit) },
-                enabled = !busy && (offset + limit).toLong() < total,
-            ) { Text("下一页") }
-        }
-    }
-}
-
-@Composable
-internal fun SegmentedChoiceRow(
-    options: List<Pair<String, String>>,
-    selectedKey: String,
-    onSelect: (String) -> Unit,
+internal fun <K : Any> SegmentedChoiceRow(
+    options: List<Pair<K, String>>,
+    selectedKey: K,
+    onSelect: (K) -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
     Row(
@@ -349,13 +317,17 @@ internal fun OneTimeInvitationDialog(
         onDismissRequest = onDismiss,
         title = { Text(title, style = MaterialTheme.typography.titleLarge) },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
                 Text(
                     text = "此邀请链接仅在当前窗口展示一次，服务端仅保存哈希值。关闭后将无法再次查看，请立即复制 invitePath 并拼接到业务前端域名后交给受邀人。",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.error,
                 )
                 KeyValueRow("租户", issued.invitation.tenantId.value, monospace = true)
+                KeyValueRow("邀请 ID", issued.invitation.inviteId)
                 KeyValueRow("角色", issued.invitation.role.name)
                 KeyValueRow("到期时间", formatInstantShort(issued.invitation.expiresAt), monospace = true)
                 Text("邀请路径（invitePath）", style = MaterialTheme.typography.labelMedium)

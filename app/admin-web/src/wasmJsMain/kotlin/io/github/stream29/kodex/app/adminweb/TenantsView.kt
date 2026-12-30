@@ -9,6 +9,8 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -18,12 +20,12 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -34,10 +36,14 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import io.github.stream29.kodex.admin.contract.AdminCreateTenantMode
 import io.github.stream29.kodex.admin.contract.AdminCreateTenantRequest
+import io.github.stream29.kodex.admin.contract.AdminErrorCode
 import io.github.stream29.kodex.admin.contract.AdminIssuedInvitation
 import io.github.stream29.kodex.admin.contract.AdminPage
+import io.github.stream29.kodex.admin.contract.AdminPageQuery
+import io.github.stream29.kodex.admin.contract.AdminPageRequest
 import io.github.stream29.kodex.admin.contract.AdminRoutes
 import io.github.stream29.kodex.admin.contract.AdminTenantDetail
+import io.github.stream29.kodex.admin.contract.AdminTenantFilter
 import io.github.stream29.kodex.admin.contract.AdminTenantSummary
 import io.github.stream29.kodex.admin.contract.AdminUserStatus
 import io.github.stream29.kodex.admin.contract.canIssueAdminOwnerInvite
@@ -46,6 +52,8 @@ import io.github.stream29.kodex.identity.TenantRole
 import io.github.stream29.kodex.rpc.models.LoginIdentity
 import io.github.stream29.kodex.rpc.models.normalizeDisplayName
 import io.github.stream29.kodex.rpc.models.parseLoginIdentity
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 @Composable
@@ -55,16 +63,29 @@ internal fun TenantsView(
     onOpenTenantUsers: (TenantId) -> Unit,
 ) {
     val scope = rememberCoroutineScope()
-    var query by remember { mutableStateOf("") }
-    var appliedQuery by remember { mutableStateOf("") }
-    var includeDeleting by remember { mutableStateOf(true) }
-    var offset by remember { mutableIntStateOf(0) }
-    var reloadTick by remember { mutableIntStateOf(0) }
-    var page by remember { mutableStateOf<AdminPage<AdminTenantSummary>?>(null) }
-    var selectedId by remember { mutableStateOf<TenantId?>(null) }
-    var detail by remember { mutableStateOf<AdminTenantDetail?>(null) }
-    var loading by remember { mutableStateOf(false) }
-    var detailLoading by remember { mutableStateOf(false) }
+    val initialQuery = remember {
+        AdminPageQuery(
+            filter = AdminTenantFilter(),
+            page = AdminPageRequest(limit = AdminRoutes.DefaultPageLimit, offset = 0),
+        )
+    }
+    var queryInput by remember { mutableStateOf("") }
+
+    val listSlot = rememberAdminReadSlot<AdminPageQuery<AdminTenantFilter>, AdminPage<AdminTenantSummary>>(
+        initialQuery = initialQuery,
+        key = api,
+        load = { targetQuery ->
+            val result = api.listTenants(
+                query = targetQuery.filter.query,
+                includeDeleting = targetQuery.filter.includeDeleting,
+                limit = targetQuery.page.limit,
+                offset = targetQuery.page.offset,
+            )
+            requireValidAdminPageStrict(targetQuery.page, result)
+        },
+        onError = { _, message -> onFeedback(message, true) },
+    )
+
     var mutating by remember { mutableStateOf(false) }
 
     var showCreateDialog by remember { mutableStateOf(false) }
@@ -74,33 +95,187 @@ internal fun TenantsView(
     var revokeInviteTarget by remember { mutableStateOf<Pair<TenantId, String>?>(null) }
     var oneTimeInvitation by remember { mutableStateOf<Pair<String, AdminIssuedInvitation>?>(null) }
 
-    LaunchedEffect(appliedQuery, includeDeleting, offset, reloadTick) {
-        loading = true
-        try {
-            page = api.listTenants(appliedQuery, includeDeleting, AdminRoutes.DefaultPageLimit, offset)
-        } catch (failure: AdminApiException) {
-            if (!failure.isUnauthenticated) onFeedback(failure.message, true)
-        } finally {
-            loading = false
+    fun clearDialogsForTenant(tenantId: TenantId) {
+        if (revokeInviteTarget?.first == tenantId) revokeInviteTarget = null
+        if (renameTarget?.tenantId == tenantId) renameTarget = null
+        if (inviteTarget?.tenantId == tenantId) inviteTarget = null
+        if (deleteTarget?.tenantId == tenantId) deleteTarget = null
+    }
+
+    val detailSlot = rememberAdminReadSlot<TenantId?, AdminTenantDetail>(
+        initialQuery = null,
+        key = api,
+        initialPhase = ReadPhase.Idle,
+        treatNotFoundAsMissing = true,
+        load = { tenantId ->
+            val id = checkNotNull(tenantId) { "未选中租户详情目标。" }
+            api.getTenantDetail(id)
+        },
+        onNotFound = { missingId, message ->
+            if (missingId != null) {
+                clearDialogsForTenant(missingId)
+                listSlot.invalidateAndReload()
+                onFeedback("租户 ${missingId.value} 已不存在（$message），已重新加载租户列表。", true)
+            }
+        },
+        onError = { _, message -> onFeedback(message, true) },
+    )
+
+    fun selectDetail(tenantId: TenantId) {
+        if (!mutating && revokeInviteTarget?.first != tenantId) {
+            revokeInviteTarget = null
+        }
+        detailSlot.select(tenantId)
+    }
+
+    fun reloadDetailIfViewing(tenantId: TenantId) {
+        val current = detailSlot.state
+        if (current.query == tenantId && current.phase !is ReadPhase.Idle) {
+            detailSlot.invalidateAndReload()
         }
     }
 
-    LaunchedEffect(selectedId, reloadTick) {
-        val id = selectedId
-        if (id == null) {
-            detail = null
-            return@LaunchedEffect
+    fun selectAndReloadDetail(tenantId: TenantId) {
+        if (revokeInviteTarget?.first != tenantId) {
+            revokeInviteTarget = null
         }
-        detailLoading = true
-        try {
-            detail = api.getTenantDetail(id)
-        } catch (failure: AdminApiException) {
-            if (!failure.isUnauthenticated) onFeedback(failure.message, true)
-            detail = null
-        } finally {
-            detailLoading = false
+        val current = detailSlot.state
+        if (current.query == tenantId && current.phase !is ReadPhase.Idle) {
+            detailSlot.invalidateAndReload()
+        } else {
+            detailSlot.select(tenantId)
         }
     }
+
+    fun revokeDetailFreshnessIfViewing(tenantId: TenantId, message: String) {
+        val current = detailSlot.state
+        if (current.query == tenantId && current.phase !is ReadPhase.Idle) {
+            detailSlot.revokeFreshness(message)
+        }
+    }
+
+    fun launchMutation(block: suspend () -> Unit) {
+        if (mutating || !scope.isActive) return
+        mutating = true
+        val job = scope.launch {
+            try {
+                block()
+            } catch (failure: CancellationException) {
+                throw failure
+            } finally {
+                mutating = false
+            }
+        }
+        if (job.isCancelled && mutating) {
+            mutating = false
+        }
+    }
+
+    fun launchListRowMutation(
+        targetId: TenantId,
+        requireNotDeleting: Boolean,
+        closeDialog: () -> Unit,
+        block: suspend () -> Unit,
+    ) {
+        if (mutating || !scope.isActive) return
+        val listSnapshot = listSlot.state
+        val currentRow = listSnapshot.value?.items?.firstOrNull { it.tenantId == targetId }
+        if (!listSnapshot.isFresh || currentRow == null || (requireNotDeleting && currentRow.deletingAt != null)) {
+            closeDialog()
+            onFeedback("租户列表状态已变化，请刷新核对后再操作。", true)
+            return
+        }
+        launchMutation(block)
+    }
+
+    fun launchDetailInviteMutation(
+        tenantId: TenantId,
+        inviteId: String,
+        closeDialog: () -> Unit,
+        block: suspend () -> Unit,
+    ) {
+        if (mutating || !scope.isActive) return
+        val detailSnapshot = detailSlot.state
+        val inviteExists = detailSnapshot.value?.invitations?.any {
+            it.inviteId == inviteId && it.acceptedAt == null
+        } == true
+        if (!detailSnapshot.isFresh || detailSnapshot.query != tenantId || !inviteExists) {
+            closeDialog()
+            onFeedback("租户详情状态已变化，请刷新核对后再操作。", true)
+            return
+        }
+        launchMutation(block)
+    }
+
+    fun handleMutationFailure(
+        failure: AdminApiException,
+        actionLabel: String,
+        affectsList: Boolean,
+        targetTenantId: TenantId?,
+        decodeFailedMessage: String? = null,
+        closeDialog: () -> Unit,
+        onInvalidated: (() -> Unit)? = null,
+    ) {
+        if (failure.isUnauthenticated) return
+        when {
+            failure.decodeFailed -> {
+                closeDialog()
+                val msg = decodeFailedMessage
+                    ?: "已收到${actionLabel}响应（HTTP ${failure.status}），但响应体解码失败。操作可能已生效，请勿重复提交，请刷新核对。"
+                if (affectsList) {
+                    listSlot.revokeFreshness(msg)
+                }
+                if (targetTenantId != null) {
+                    revokeDetailFreshnessIfViewing(targetTenantId, msg)
+                }
+                onFeedback(msg, true)
+            }
+
+            failure.isOutcomeUnknown -> {
+                closeDialog()
+                val msg = "${actionLabel}结果未知（${failure.message}）。请勿自动或盲目重复提交，请刷新核对。"
+                if (affectsList) {
+                    listSlot.revokeFreshness(msg)
+                }
+                if (targetTenantId != null) {
+                    revokeDetailFreshnessIfViewing(targetTenantId, msg)
+                }
+                onFeedback(msg, true)
+            }
+
+            failure.isNotFound || failure.code == AdminErrorCode.TenantDeleting -> {
+                closeDialog()
+                if (onInvalidated != null) {
+                    onInvalidated()
+                } else {
+                    listSlot.invalidateAndReload()
+                    if (targetTenantId != null) {
+                        reloadDetailIfViewing(targetTenantId)
+                    }
+                }
+                onFeedback(failure.message, true)
+            }
+
+            else -> onFeedback(failure.message, true)
+        }
+    }
+
+    LaunchedEffect(listSlot) {
+        listSlot.reload()
+    }
+
+    val listState = listSlot.state
+    val activeQuery = listState.query
+    val isListLoading = listState.phase is ReadPhase.Loading
+    val listErrorMessage = (listState.phase as? ReadPhase.Failed)?.message
+
+    val detailState = detailSlot.state
+    val selectedId = detailState.query
+    val detailPhase = detailState.phase
+    val currentDetail = detailState.value
+    val isDetailLoading = detailPhase is ReadPhase.Loading
+    val hasDetailTarget = selectedId != null && detailPhase !is ReadPhase.Idle
+    val detailActionsEnabled = detailState.isFresh && !mutating
 
     Column(
         modifier = Modifier
@@ -113,8 +288,25 @@ internal fun TenantsView(
             title = "租户治理",
             subtitle = "跨租户检索、创建（直设首任 Owner 或一次性 Owner 邀请链接）、改名、邀请管理与两阶段围栏删除",
             actions = {
-                Button(onClick = { showCreateDialog = true }) { Text("新建租户") }
-                OutlinedButton(onClick = { reloadTick++ }, enabled = !loading) { Text("刷新") }
+                Button(
+                    onClick = { if (!mutating) showCreateDialog = true },
+                    enabled = !mutating,
+                ) { Text("新建租户") }
+                OutlinedButton(
+                    onClick = {
+                        if (listSlot.state.phase !is ReadPhase.Loading && listSlot.state.phase !is ReadPhase.Idle) {
+                            listSlot.reload()
+                        }
+                        if (detailSlot.state.query != null &&
+                            detailSlot.state.phase !is ReadPhase.Idle &&
+                            detailSlot.state.phase !is ReadPhase.Loading
+                        ) {
+                            detailSlot.reload()
+                        }
+                    },
+                    enabled = (!isListLoading && listState.phase !is ReadPhase.Idle) ||
+                        (hasDetailTarget && !isDetailLoading),
+                ) { Text("刷新") }
             },
         )
 
@@ -125,38 +317,74 @@ internal fun TenantsView(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 OutlinedTextField(
-                    value = query,
-                    onValueChange = { query = it },
+                    value = queryInput,
+                    onValueChange = { queryInput = it },
                     label = { Text("按租户 ID 或名称搜索") },
                     singleLine = true,
                     modifier = Modifier.weight(1f),
                 )
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Checkbox(
-                        checked = includeDeleting,
-                        onCheckedChange = {
-                            includeDeleting = it
-                            offset = 0
+                        checked = activeQuery.filter.includeDeleting,
+                        onCheckedChange = { checked ->
+                            val current = listSlot.state.query
+                            listSlot.request(
+                                current.copy(
+                                    filter = current.filter.copy(includeDeleting = checked),
+                                    page = AdminPageRequest(limit = current.page.limit, offset = 0),
+                                ),
+                            )
                         },
                     )
                     Text("包含删除中", style = MaterialTheme.typography.bodySmall)
                 }
                 Button(onClick = {
-                    appliedQuery = query
-                    offset = 0
-                    reloadTick++
+                    if ('\u0000' in queryInput) {
+                        onFeedback("搜索关键词不能包含 NUL 字符。", true)
+                        return@Button
+                    }
+                    val current = listSlot.state.query
+                    listSlot.request(
+                        AdminPageQuery(
+                            filter = current.filter.copy(
+                                query = queryInput.trim().takeIf(String::isNotEmpty),
+                            ),
+                            page = AdminPageRequest(limit = current.page.limit, offset = 0),
+                        ),
+                    )
                 }) { Text("检索") }
             }
+            Text(
+                text = "当前查询：关键词 ${activeQuery.filter.query ?: "全部"} · " +
+                    "${if (activeQuery.filter.includeDeleting) "包含删除中" else "不含删除中"} · " +
+                    "每页 ${activeQuery.page.limit} · 偏移 ${activeQuery.page.offset}",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
         }
 
-        val currentPage = page
         AdminCard {
-            if (currentPage == null) {
-                EmptyStateText(if (loading) "正在加载租户…" else "暂无租户数据")
-            } else if (currentPage.items.isEmpty()) {
-                EmptyStateText("未找到匹配的租户")
-            } else {
-                for ((idx, tenant) in currentPage.items.withIndex()) {
+            AdminPagedContent(
+                requestedPage = activeQuery.page,
+                page = listState.value,
+                isFresh = listState.isFresh,
+                loading = isListLoading,
+                errorMessage = listErrorMessage,
+                loadingMessage = "正在加载租户…",
+                emptyMessage = "未找到匹配的租户",
+                onPageChange = { nextOffset ->
+                    if (nextOffset >= 0 && listSlot.state.isFresh) {
+                        val current = listSlot.state.query
+                        listSlot.request(
+                            current.copy(
+                                page = AdminPageRequest(limit = current.page.limit, offset = nextOffset),
+                            ),
+                        )
+                    }
+                },
+                onRetry = { listSlot.reload() },
+            ) { items, actionsEnabled ->
+                for ((idx, tenant) in items.withIndex()) {
                     if (idx > 0) HorizontalDivider()
                     val isDeleting = tenant.deletingAt != null
                     Row(
@@ -193,42 +421,88 @@ internal fun TenantsView(
                             )
                         }
                         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            OutlinedButton(onClick = { selectedId = tenant.tenantId }) { Text("详情") }
-                            OutlinedButton(onClick = { onOpenTenantUsers(tenant.tenantId) }) { Text("成员") }
-                            OutlinedButton(onClick = { renameTarget = tenant }, enabled = !isDeleting) { Text("改名") }
-                            OutlinedButton(onClick = { inviteTarget = tenant }, enabled = !isDeleting) { Text("发邀请") }
+                            OutlinedButton(
+                                onClick = { if (actionsEnabled && listSlot.state.isFresh) selectDetail(tenant.tenantId) },
+                                enabled = actionsEnabled,
+                            ) { Text("详情") }
+                            OutlinedButton(
+                                onClick = { if (actionsEnabled && listSlot.state.isFresh) onOpenTenantUsers(tenant.tenantId) },
+                                enabled = actionsEnabled,
+                            ) { Text("成员") }
+                            OutlinedButton(
+                                onClick = { if (actionsEnabled && listSlot.state.isFresh && !isDeleting && !mutating) renameTarget = tenant },
+                                enabled = actionsEnabled && !isDeleting && !mutating,
+                            ) { Text("改名") }
+                            OutlinedButton(
+                                onClick = { if (actionsEnabled && listSlot.state.isFresh && !isDeleting && !mutating) inviteTarget = tenant },
+                                enabled = actionsEnabled && !isDeleting && !mutating,
+                            ) { Text("发邀请") }
                             TextButton(
-                                onClick = { deleteTarget = tenant },
+                                onClick = { if (actionsEnabled && listSlot.state.isFresh && !mutating) deleteTarget = tenant },
+                                enabled = actionsEnabled && !mutating,
                                 colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error),
                             ) { Text(if (isDeleting) "重入删除" else "删除") }
                         }
                     }
                 }
-                HorizontalDivider()
-                PaginationBar(
-                    total = currentPage.total,
-                    limit = currentPage.limit,
-                    offset = currentPage.offset,
-                    busy = loading,
-                    onPageChange = { offset = it },
-                )
             }
         }
 
-        val currentDetail = detail
-        if (selectedId != null) {
+        if (selectedId != null && detailPhase !is ReadPhase.Idle) {
             AdminCard {
                 SectionHeader(
-                    title = "租户详情：${currentDetail?.tenant?.name ?: selectedId!!.value}",
+                    title = "租户详情：${currentDetail?.tenant?.name ?: selectedId.value}",
                     subtitle = currentDetail?.tenant?.tenantId?.value,
                     actions = {
-                        TextButton(onClick = { selectedId = null }) { Text("收起详情") }
+                        OutlinedButton(
+                            onClick = {
+                                if (detailSlot.state.query != null && detailSlot.state.phase !is ReadPhase.Loading) {
+                                    detailSlot.reload()
+                                }
+                            },
+                            enabled = !isDetailLoading,
+                        ) { Text("刷新详情") }
+                        TextButton(onClick = {
+                            if (revokeInviteTarget?.first == selectedId) revokeInviteTarget = null
+                            detailSlot.clear(null)
+                        }) { Text("收起详情") }
                     },
                 )
                 HorizontalDivider()
-                if (detailLoading || currentDetail == null) {
-                    EmptyStateText(if (detailLoading) "正在加载详情…" else "无法加载租户详情")
-                } else {
+                when (detailPhase) {
+                    is ReadPhase.Idle -> Unit
+                    is ReadPhase.Loading -> {
+                        if (currentDetail == null) {
+                            EmptyStateText("正在加载详情…")
+                        } else {
+                            Text(
+                                text = "正在刷新当前租户详情，操作暂不可用…",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                    is ReadPhase.Failed -> {
+                        val bannerMessage = when {
+                            detailPhase.notFound -> "对象已不存在：${detailPhase.message}（已联动重新加载租户列表）"
+                            currentDetail != null -> "当前详情可能已过期：${detailPhase.message}"
+                            else -> detailPhase.message
+                        }
+                        TenantDetailStatusBanner(
+                            message = bannerMessage,
+                            onRetry = { detailSlot.reload() },
+                        )
+                    }
+                    is ReadPhase.Ready -> {
+                        if (currentDetail == null) {
+                            TenantDetailStatusBanner(
+                                message = "无法加载租户详情",
+                                onRetry = { detailSlot.reload() },
+                            )
+                        }
+                    }
+                }
+                if (currentDetail != null && !(detailPhase is ReadPhase.Failed && detailPhase.notFound)) {
                     val res = currentDetail.resources
                     Text(
                         text = "资源计数：环境 ${res.environments} · Provider ${res.providers} · MCP ${res.mcpServers}" +
@@ -243,16 +517,16 @@ internal fun TenantsView(
                         for (member in currentDetail.members) {
                             Row(
                                 modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
-                                horizontalArrangement = Arrangement.SpaceBetween,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
-                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                                Column(modifier = Modifier.weight(1f)) {
                                     Text(member.displayName, style = MaterialTheme.typography.bodySmall)
-                                    MonoText("@${member.username}", color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                    StatusBadge(member.role.name, if (member.role == TenantRole.Owner) BadgeTone.Info else BadgeTone.Neutral)
-                                    if (member.status == AdminUserStatus.Deleting) {
-                                        StatusBadge("删除中", BadgeTone.Error)
-                                    }
+                                    MonoText("@${member.username}", color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = Int.MAX_VALUE)
+                                }
+                                StatusBadge(member.role.name, if (member.role == TenantRole.Owner) BadgeTone.Info else BadgeTone.Neutral)
+                                if (member.status == AdminUserStatus.Deleting) {
+                                    StatusBadge("删除中", BadgeTone.Error)
                                 }
                                 Text(
                                     formatInstantShort(member.createdAt),
@@ -267,6 +541,7 @@ internal fun TenantsView(
                     if (currentDetail.invitations.isEmpty()) {
                         EmptyStateText("暂无邀请记录")
                     } else {
+                        val membersById = currentDetail.members.associateBy { it.userId }
                         for (inv in currentDetail.invitations) {
                             val accepted = inv.acceptedAt != null
                             Row(
@@ -275,21 +550,53 @@ internal fun TenantsView(
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
                                 Column(modifier = Modifier.weight(1f)) {
+                                    MonoText(inv.inviteId, maxLines = Int.MAX_VALUE)
                                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                                        MonoText(inv.inviteId)
                                         StatusBadge(inv.role.name, BadgeTone.Info)
-                                        StatusBadge(if (accepted) "已接受" else "待使用", if (accepted) BadgeTone.Positive else BadgeTone.Warning)
+                                        StatusBadge(if (accepted) "已接受" else "未接受", if (accepted) BadgeTone.Positive else BadgeTone.Warning)
                                     }
                                     Text(
-                                        text = "到期：${formatInstantShort(inv.expiresAt)}" +
-                                            (inv.acceptedUserId?.let { " · 接受者：${it.value}" } ?: ""),
+                                        text = "到期：${formatInstantShort(inv.expiresAt)}",
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     )
+                                    val acceptedUserId = inv.acceptedUserId
+                                    if (accepted) {
+                                        val member = acceptedUserId?.let { membersById[it] }
+                                        val recipient = when {
+                                            acceptedUserId == null -> "接受者用户 ID 不可用"
+                                            member == null -> "本次成员名单中无匹配用户"
+                                            else -> "接受者：${member.displayName}"
+                                        }
+                                        Text(recipient, style = MaterialTheme.typography.bodySmall)
+                                        if (member != null) {
+                                            MonoText(
+                                                "@${member.username}",
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                maxLines = Int.MAX_VALUE,
+                                            )
+                                            if (member.status == AdminUserStatus.Deleting) {
+                                                StatusBadge("删除中", BadgeTone.Error)
+                                            }
+                                        }
+                                    }
+                                    if (acceptedUserId != null) {
+                                        val label = if (accepted) "接受者用户 ID" else "acceptedUserId"
+                                        MonoText(
+                                            "$label：${acceptedUserId.value}",
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = Int.MAX_VALUE,
+                                        )
+                                    }
                                 }
                                 if (!accepted) {
                                     TextButton(
-                                        onClick = { revokeInviteTarget = currentDetail.tenant.tenantId to inv.inviteId },
+                                        onClick = {
+                                            if (detailSlot.state.isFresh && !mutating && detailSlot.state.query == currentDetail.tenant.tenantId) {
+                                                revokeInviteTarget = currentDetail.tenant.tenantId to inv.inviteId
+                                            }
+                                        },
+                                        enabled = detailActionsEnabled,
                                         colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error),
                                     ) { Text("吊销") }
                                 }
@@ -306,13 +613,12 @@ internal fun TenantsView(
             busy = mutating,
             onDismiss = { if (!mutating) showCreateDialog = false },
             onSubmit = { request ->
-                scope.launch {
-                    mutating = true
+                launchMutation {
                     try {
                         val response = api.createTenant(request)
                         showCreateDialog = false
-                        selectedId = response.tenant.tenantId
-                        reloadTick++
+                        listSlot.invalidateAndReload()
+                        selectAndReloadDetail(response.tenant.tenantId)
                         val issued = response.issuedInvitation
                         if (issued != null) {
                             oneTimeInvitation = "租户已创建（一次性 Owner 邀请）" to issued
@@ -323,9 +629,15 @@ internal fun TenantsView(
                             onFeedback("租户「${response.tenant.name}」（${response.tenant.tenantId.value}）与首任 Owner $ownerLabel 已创建。", false)
                         }
                     } catch (failure: AdminApiException) {
-                        if (!failure.isUnauthenticated) onFeedback(failure.message, true)
-                    } finally {
-                        mutating = false
+                        handleMutationFailure(
+                            failure = failure,
+                            actionLabel = "创建租户",
+                            affectsList = true,
+                            targetTenantId = null,
+                            decodeFailedMessage = "已收到创建租户响应（HTTP ${failure.status}），但响应体解码失败。操作可能已生效（若为邀请模式，一次性链接可能无法恢复），请勿重复提交，请刷新租户列表核对。",
+                            closeDialog = { showCreateDialog = false },
+                            onInvalidated = { listSlot.invalidateAndReload() },
+                        )
                     }
                 }
             },
@@ -338,17 +650,25 @@ internal fun TenantsView(
             busy = mutating,
             onDismiss = { if (!mutating) renameTarget = null },
             onSubmit = { newName ->
-                scope.launch {
-                    mutating = true
+                launchListRowMutation(
+                    targetId = target.tenantId,
+                    requireNotDeleting = true,
+                    closeDialog = { renameTarget = null },
+                ) {
                     try {
                         val updated = api.renameTenant(target.tenantId, newName)
                         renameTarget = null
-                        reloadTick++
+                        listSlot.invalidateAndReload()
+                        reloadDetailIfViewing(target.tenantId)
                         onFeedback("租户 ${updated.tenantId.value} 已改名为「${updated.name}」。", false)
                     } catch (failure: AdminApiException) {
-                        if (!failure.isUnauthenticated) onFeedback(failure.message, true)
-                    } finally {
-                        mutating = false
+                        handleMutationFailure(
+                            failure = failure,
+                            actionLabel = "租户改名",
+                            affectsList = true,
+                            targetTenantId = target.tenantId,
+                            closeDialog = { renameTarget = null },
+                        )
                     }
                 }
             },
@@ -361,18 +681,25 @@ internal fun TenantsView(
             busy = mutating,
             onDismiss = { if (!mutating) inviteTarget = null },
             onSubmit = { role, hours ->
-                scope.launch {
-                    mutating = true
+                launchListRowMutation(
+                    targetId = target.tenantId,
+                    requireNotDeleting = true,
+                    closeDialog = { inviteTarget = null },
+                ) {
                     try {
                         val issued = api.createInvitation(target.tenantId, role, hours)
                         inviteTarget = null
-                        selectedId = target.tenantId
-                        reloadTick++
+                        selectAndReloadDetail(target.tenantId)
                         oneTimeInvitation = "邀请已签发（仅展示一次）" to issued
                     } catch (failure: AdminApiException) {
-                        if (!failure.isUnauthenticated) onFeedback(failure.message, true)
-                    } finally {
-                        mutating = false
+                        handleMutationFailure(
+                            failure = failure,
+                            actionLabel = "签发邀请",
+                            affectsList = false,
+                            targetTenantId = target.tenantId,
+                            decodeFailedMessage = "已收到签发邀请响应（HTTP ${failure.status}），但响应体解码失败。邀请可能已签发且一次性链接可能无法恢复，请勿重复提交，请刷新租户详情核对。",
+                            closeDialog = { inviteTarget = null },
+                        )
                     }
                 }
             },
@@ -388,17 +715,24 @@ internal fun TenantsView(
             busy = mutating,
             onDismiss = { if (!mutating) revokeInviteTarget = null },
             onConfirm = {
-                scope.launch {
-                    mutating = true
+                launchDetailInviteMutation(
+                    tenantId = tenantId,
+                    inviteId = inviteId,
+                    closeDialog = { revokeInviteTarget = null },
+                ) {
                     try {
                         val res = api.revokeInvitation(tenantId, inviteId)
                         revokeInviteTarget = null
-                        reloadTick++
+                        reloadDetailIfViewing(tenantId)
                         onFeedback(if (res.revoked) "邀请 $inviteId 已吊销。" else "邀请不存在或已失效。", !res.revoked)
                     } catch (failure: AdminApiException) {
-                        if (!failure.isUnauthenticated) onFeedback(failure.message, true)
-                    } finally {
-                        mutating = false
+                        handleMutationFailure(
+                            failure = failure,
+                            actionLabel = "吊销邀请",
+                            affectsList = false,
+                            targetTenantId = tenantId,
+                            closeDialog = { revokeInviteTarget = null },
+                        )
                     }
                 }
             },
@@ -415,21 +749,30 @@ internal fun TenantsView(
             busy = mutating,
             onDismiss = { if (!mutating) deleteTarget = null },
             onConfirm = {
-                scope.launch {
-                    mutating = true
+                launchListRowMutation(
+                    targetId = target.tenantId,
+                    requireNotDeleting = false,
+                    closeDialog = { deleteTarget = null },
+                ) {
                     try {
                         val accepted = api.deleteTenant(target.tenantId)
                         deleteTarget = null
-                        reloadTick++
+                        if (revokeInviteTarget?.first == target.tenantId) revokeInviteTarget = null
+                        listSlot.invalidateAndReload()
+                        reloadDetailIfViewing(target.tenantId)
                         val note = if (accepted.alreadyDeleting) "（已在围栏中，幂等返回）" else ""
                         onFeedback(
                             "已受理删除请求（HTTP 202）$note：${accepted.targetId}，围栏时间 ${formatInstantShort(accepted.deletingAt)}。",
                             false,
                         )
                     } catch (failure: AdminApiException) {
-                        if (!failure.isUnauthenticated) onFeedback(failure.message, true)
-                    } finally {
-                        mutating = false
+                        handleMutationFailure(
+                            failure = failure,
+                            actionLabel = "租户删除",
+                            affectsList = true,
+                            targetTenantId = target.tenantId,
+                            closeDialog = { deleteTarget = null },
+                        )
                     }
                 }
             },
@@ -444,6 +787,39 @@ internal fun TenantsView(
         )
     }
 }
+
+@Composable
+private fun TenantDetailStatusBanner(
+    message: String,
+    onRetry: () -> Unit,
+) {
+    val colors = MaterialTheme.colorScheme
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(8.dp),
+        color = colors.errorContainer,
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            SelectionContainer(modifier = Modifier.weight(1f)) {
+                Text(message, style = MaterialTheme.typography.bodySmall, color = colors.onErrorContainer)
+            }
+            TextButton(
+                onClick = onRetry,
+                colors = ButtonDefaults.textButtonColors(contentColor = colors.onErrorContainer),
+            ) { Text("重试") }
+        }
+    }
+}
+
+private const val INVALID_INVITATION_HOURS = "邀请有效期须为整数，范围为 1–720 小时。"
+
+/** @return 邀请有效期的小时数；输入不是 1–720 范围内的整数时返回 `null`。 */
+private fun parseInvitationHours(text: String): Int? =
+    text.trim().toIntOrNull()?.takeIf { it in 1..720 }
 
 @Composable
 private fun CreateTenantDialog(
@@ -518,7 +894,7 @@ private fun CreateTenantDialog(
                 } else {
                     OutlinedTextField(
                         value = expiresInHours,
-                        onValueChange = { expiresInHours = it.filter(Char::isDigit) },
+                        onValueChange = { expiresInHours = it },
                         label = { Text("邀请有效期（小时，1–720）") },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth(),
@@ -568,9 +944,9 @@ private fun CreateTenantDialog(
                             ),
                         )
                     } else {
-                        val hours = expiresInHours.toIntOrNull()
-                        if (hours == null || hours !in 1..720) {
-                            localError = "邀请有效期须在 1–720 小时之间。"
+                        val hours = parseInvitationHours(expiresInHours)
+                        if (hours == null) {
+                            localError = INVALID_INVITATION_HOURS
                             return@Button
                         }
                         localError = null
@@ -639,14 +1015,12 @@ private fun CreateInvitationDialog(
         tenantDeleting = tenant.deletingAt != null,
         hasActiveOwner = tenant.ownerUserId != null,
     )
-    var roleKey by remember(tenant.tenantId) { mutableStateOf(if (ownerAllowed) "owner" else "member") }
+    var role by remember(tenant.tenantId) { mutableStateOf(if (ownerAllowed) TenantRole.Owner else TenantRole.Member) }
     var hoursText by remember(tenant.tenantId) { mutableStateOf("24") }
     var localError by remember { mutableStateOf<String?>(null) }
 
-    val roleOptions = buildList {
-        if (ownerAllowed) add("owner" to "Owner")
-        add("admin" to "Admin")
-        add("member" to "Member")
+    val roleOptions = TenantRole.entries.mapNotNull {
+        if (it == TenantRole.Owner && !ownerAllowed) null else it to it.name
     }
 
     AlertDialog(
@@ -655,7 +1029,7 @@ private fun CreateInvitationDialog(
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 KeyValueRow("租户", tenant.tenantId.value, monospace = true)
-                SegmentedChoiceRow(options = roleOptions, selectedKey = roleKey, onSelect = { roleKey = it })
+                SegmentedChoiceRow(options = roleOptions, selectedKey = role, onSelect = { role = it })
                 if (!ownerAllowed) {
                     Text(
                         "当前租户已有活跃 Owner，不可再签发 Owner 邀请。",
@@ -665,7 +1039,7 @@ private fun CreateInvitationDialog(
                 }
                 OutlinedTextField(
                     value = hoursText,
-                    onValueChange = { hoursText = it.filter(Char::isDigit) },
+                    onValueChange = { hoursText = it },
                     label = { Text("有效期（小时，1–720）") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
@@ -679,16 +1053,12 @@ private fun CreateInvitationDialog(
             Button(
                 enabled = !busy,
                 onClick = {
-                    val hours = hoursText.toIntOrNull()
-                    if (hours == null || hours !in 1..720) {
-                        localError = "有效期须在 1–720 小时之间。"
+                    val hours = parseInvitationHours(hoursText)
+                    if (hours == null) {
+                        localError = INVALID_INVITATION_HOURS
                         return@Button
                     }
-                    val role = when (roleKey) {
-                        "owner" -> TenantRole.Owner
-                        "admin" -> TenantRole.Admin
-                        else -> TenantRole.Member
-                    }
+                    localError = null
                     onSubmit(role, hours)
                 },
             ) { Text(if (busy) "签发中…" else "签发") }

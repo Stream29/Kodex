@@ -22,6 +22,8 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -32,8 +34,13 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import io.github.stream29.kodex.admin.contract.AdminSessionStatus
 import io.github.stream29.kodex.identity.TenantId
+import kotlin.time.TimeSource
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 private enum class AdminAuthPhase {
     Checking,
@@ -41,47 +48,193 @@ private enum class AdminAuthPhase {
     Authenticated,
 }
 
+private enum class AdminAuthOperation {
+    CheckingSession,
+    LoggingIn,
+    LoggingOut,
+}
+
+private class AuthOpSequence {
+    var value: Long = 0L
+}
+
 @Composable
 internal fun AdminApp(version: String) {
     val scope = rememberCoroutineScope()
+    val authMutex = remember { Mutex() }
+    val authOpSeq = remember { AuthOpSequence() }
+    var activeAuthOp by remember { mutableStateOf<AdminAuthOperation?>(null) }
     var authPhase by remember { mutableStateOf(AdminAuthPhase.Checking) }
+    var sessionEpoch by remember { mutableLongStateOf(0L) }
     var sessionStatus by remember { mutableStateOf<AdminSessionStatus?>(null) }
     var remainingSeconds by remember { mutableStateOf<Long?>(null) }
     var authError by remember { mutableStateOf<String?>(null) }
-    var loginBusy by remember { mutableStateOf(false) }
 
     var activeTab by remember { mutableStateOf(AdminNavTab.Overview) }
     var pendingTenantUserFilter by remember { mutableStateOf<TenantId?>(null) }
     var feedback by remember { mutableStateOf<Pair<String, Boolean>?>(null) }
 
+    fun clearSessionAndAdvanceEpoch(
+        nextPhase: AdminAuthPhase,
+        nextError: String?,
+    ): Long {
+        sessionEpoch += 1L
+        sessionStatus = null
+        remainingSeconds = null
+        pendingTenantUserFilter = null
+        feedback = null
+        authError = nextError
+        authPhase = nextPhase
+        return sessionEpoch
+    }
+
+    fun applyAuthenticatedStatus(status: AdminSessionStatus) {
+        val remaining = status.remainingSeconds
+        if (remaining != null && remaining <= 0L) {
+            clearSessionAndAdvanceEpoch(
+                nextPhase = AdminAuthPhase.Unauthenticated,
+                nextError = "管理会话已到期，请重新登录。",
+            )
+            return
+        }
+        pendingTenantUserFilter = null
+        feedback = null
+        authError = null
+        sessionStatus = status
+        remainingSeconds = remaining
+        authPhase = AdminAuthPhase.Authenticated
+    }
+
+    fun launchAuthOperation(
+        op: AdminAuthOperation,
+        prepare: () -> Long,
+        block: suspend (opEpoch: Long) -> Unit,
+    ) {
+        if (activeAuthOp != null) return
+        activeAuthOp = op
+        val myOpId = ++authOpSeq.value
+        val opEpoch = prepare()
+        scope.launch {
+            try {
+                authMutex.withLock {
+                    currentCoroutineContext().ensureActive()
+                    if (opEpoch != sessionEpoch) return@withLock
+                    block(opEpoch)
+                }
+            } finally {
+                if (authOpSeq.value == myOpId) {
+                    activeAuthOp = null
+                }
+            }
+        }
+    }
+
     val api = remember {
         AdminApiClient(
-            onUnauthenticated = {
-                sessionStatus = null
-                remainingSeconds = null
-                authPhase = AdminAuthPhase.Unauthenticated
-                authError = "管理会话已过期或已注销，请重新登录。"
+            currentSessionEpoch = { sessionEpoch },
+            onUnauthenticated = { requestEpoch ->
+                if (authPhase == AdminAuthPhase.Authenticated && requestEpoch == sessionEpoch) {
+                    clearSessionAndAdvanceEpoch(
+                        nextPhase = AdminAuthPhase.Unauthenticated,
+                        nextError = "管理会话已过期或已注销，请重新登录。",
+                    )
+                }
             },
         )
     }
 
-    suspend fun refreshSession() {
-        authPhase = AdminAuthPhase.Checking
-        authError = null
-        try {
-            val status = api.getSession()
-            if (status.authenticated) {
-                sessionStatus = status
-                remainingSeconds = status.remainingSeconds
-                authPhase = AdminAuthPhase.Authenticated
-            } else {
-                sessionStatus = null
-                remainingSeconds = null
+    fun refreshSession() {
+        if (authPhase == AdminAuthPhase.Authenticated) return
+        launchAuthOperation(
+            op = AdminAuthOperation.CheckingSession,
+            prepare = { clearSessionAndAdvanceEpoch(AdminAuthPhase.Checking, null) },
+        ) { opEpoch ->
+            try {
+                val status = api.getSession()
+                currentCoroutineContext().ensureActive()
+                if (opEpoch != sessionEpoch) return@launchAuthOperation
+                if (status.authenticated) {
+                    applyAuthenticatedStatus(status)
+                } else {
+                    clearSessionAndAdvanceEpoch(
+                        nextPhase = AdminAuthPhase.Unauthenticated,
+                        nextError = null,
+                    )
+                }
+            } catch (failure: AdminApiException) {
+                if (opEpoch != sessionEpoch) return@launchAuthOperation
+                clearSessionAndAdvanceEpoch(
+                    nextPhase = AdminAuthPhase.Unauthenticated,
+                    nextError = failure.message,
+                )
+            }
+        }
+    }
+
+    fun submitLogin(rawToken: String) {
+        if (authPhase != AdminAuthPhase.Unauthenticated) return
+        launchAuthOperation(
+            op = AdminAuthOperation.LoggingIn,
+            prepare = {
+                sessionEpoch += 1L
+                authError = null
+                sessionEpoch
+            },
+        ) { opEpoch ->
+            try {
+                val status = api.login(rawToken)
+                currentCoroutineContext().ensureActive()
+                if (opEpoch != sessionEpoch) return@launchAuthOperation
+                if (status.authenticated) {
+                    applyAuthenticatedStatus(status)
+                } else {
+                    clearSessionAndAdvanceEpoch(
+                        nextPhase = AdminAuthPhase.Unauthenticated,
+                        nextError = "登录未返回有效会话，请重试。",
+                    )
+                }
+            } catch (failure: AdminApiException) {
+                if (opEpoch != sessionEpoch) return@launchAuthOperation
+                val message = when {
+                    failure.decodeFailed ->
+                        "已收到登录响应（HTTP ${failure.status}），但响应体解码失败，请点击“重试会话”核对当前状态。"
+                    failure.isOutcomeUnknown ->
+                        "登录结果未知（${failure.message}）。请勿盲目重复提交，可先点击“重试会话”核对。"
+                    else -> failure.message
+                }
+                clearSessionAndAdvanceEpoch(
+                    nextPhase = AdminAuthPhase.Unauthenticated,
+                    nextError = message,
+                )
+            }
+        }
+    }
+
+    fun requestLogout() {
+        if (authPhase != AdminAuthPhase.Authenticated) return
+        launchAuthOperation(
+            op = AdminAuthOperation.LoggingOut,
+            prepare = { clearSessionAndAdvanceEpoch(AdminAuthPhase.Checking, null) },
+        ) { opEpoch ->
+            try {
+                api.logout()
+                currentCoroutineContext().ensureActive()
+                if (opEpoch != sessionEpoch) return@launchAuthOperation
+                authError = null
+                authPhase = AdminAuthPhase.Unauthenticated
+            } catch (failure: AdminApiException) {
+                if (opEpoch != sessionEpoch) return@launchAuthOperation
+                authError = when {
+                    failure.isUnauthenticated -> null
+                    failure.decodeFailed ->
+                        "服务端已响应登出（HTTP ${failure.status}），但响应体解码失败，请按需点击“重试会话”确认。"
+                    failure.isOutcomeUnknown ->
+                        "本地已退出控制台，但服务端注销结果未知（${failure.message}）。如需确认会话已销毁，请点击“重试会话”。"
+                    else ->
+                        "本地已退出控制台，但服务端拒绝注销（${failure.message}）。"
+                }
                 authPhase = AdminAuthPhase.Unauthenticated
             }
-        } catch (failure: AdminApiException) {
-            authPhase = AdminAuthPhase.Unauthenticated
-            authError = failure.message
         }
     }
 
@@ -89,26 +242,45 @@ internal fun AdminApp(version: String) {
         refreshSession()
     }
 
-    LaunchedEffect(authPhase, sessionStatus) {
+    LaunchedEffect(authPhase, sessionEpoch, sessionStatus) {
         if (authPhase != AdminAuthPhase.Authenticated) return@LaunchedEffect
+        val effectEpoch = sessionEpoch
+        val initialRemaining = sessionStatus?.remainingSeconds ?: return@LaunchedEffect
+        if (initialRemaining <= 0L) {
+            clearSessionAndAdvanceEpoch(
+                nextPhase = AdminAuthPhase.Unauthenticated,
+                nextError = "管理会话已到期，请重新登录。",
+            )
+            return@LaunchedEffect
+        }
+        remainingSeconds = initialRemaining
+        val startedAt = TimeSource.Monotonic.markNow()
         while (true) {
             delay(1_000L)
-            val current = remainingSeconds ?: continue
-            if (current <= 0L) {
-                sessionStatus = null
-                remainingSeconds = null
-                authPhase = AdminAuthPhase.Unauthenticated
-                authError = "管理会话已到期，请重新登录。"
+            if (effectEpoch != sessionEpoch || authPhase != AdminAuthPhase.Authenticated) {
+                return@LaunchedEffect
+            }
+            val elapsed = startedAt.elapsedNow().inWholeSeconds.coerceAtLeast(0L)
+            val next = initialRemaining - elapsed
+            if (next <= 0L) {
+                clearSessionAndAdvanceEpoch(
+                    nextPhase = AdminAuthPhase.Unauthenticated,
+                    nextError = "管理会话已到期，请重新登录。",
+                )
                 break
             }
-            remainingSeconds = current - 1L
+            remainingSeconds = next
         }
     }
 
     when (authPhase) {
         AdminAuthPhase.Checking -> {
             Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                Text("正在校验管理会话…", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text(
+                    text = if (activeAuthOp == AdminAuthOperation.LoggingOut) "正在退出管理会话…" else "正在校验管理会话…",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
             }
         }
 
@@ -116,126 +288,127 @@ internal fun AdminApp(version: String) {
             AdminLoginGate(
                 version = version,
                 errorMessage = authError,
-                busy = loginBusy,
-                onRetrySession = { scope.launch { refreshSession() } },
-                onSubmitToken = { rawToken ->
-                    scope.launch {
-                        loginBusy = true
-                        authError = null
-                        try {
-                            val status = api.login(rawToken)
-                            if (status.authenticated) {
-                                sessionStatus = status
-                                remainingSeconds = status.remainingSeconds
-                                feedback = null
-                                authPhase = AdminAuthPhase.Authenticated
-                            } else {
-                                authError = "登录未返回有效会话，请重试。"
-                            }
-                        } catch (failure: AdminApiException) {
-                            authError = failure.message
-                        } finally {
-                            loginBusy = false
-                        }
-                    }
-                },
+                busy = activeAuthOp != null,
+                onRetrySession = { refreshSession() },
+                onSubmitToken = { rawToken -> submitLogin(rawToken) },
             )
         }
 
         AdminAuthPhase.Authenticated -> {
-            Column(modifier = Modifier.fillMaxSize()) {
-                Surface(
-                    modifier = Modifier.fillMaxWidth(),
-                    color = MaterialTheme.colorScheme.surfaceContainerLow,
-                ) {
-                    Column {
-                        Row(
-                            modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 12.dp),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
+            val authenticatedEpoch = sessionEpoch
+            val isCurrentSession: () -> Boolean = {
+                authPhase == AdminAuthPhase.Authenticated && sessionEpoch == authenticatedEpoch
+            }
+            val onSessionFeedback: (String, Boolean) -> Unit = { msg, err ->
+                if (isCurrentSession()) {
+                    feedback = msg to err
+                }
+            }
+            key(authenticatedEpoch) {
+                Column(modifier = Modifier.fillMaxSize()) {
+                    Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        color = MaterialTheme.colorScheme.surfaceContainerLow,
+                    ) {
+                        Column {
                             Row(
-                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 12.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
-                                Text("Kodex 内网管理控制台", style = MaterialTheme.typography.titleMedium)
-                                StatusBadge("v$version", BadgeTone.Info)
-                                StatusBadge("独立同源 Cookie 会话", BadgeTone.Neutral)
-                            }
-                            Row(
-                                horizontalArrangement = Arrangement.spacedBy(12.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                val ttl = remainingSeconds
-                                if (ttl != null) {
-                                    Text(
-                                        text = "会话剩余 ${formatDurationSeconds(ttl)}",
-                                        style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    )
+                                Row(
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Text("Kodex 内网管理控制台", style = MaterialTheme.typography.titleMedium)
+                                    StatusBadge("v$version", BadgeTone.Info)
+                                    StatusBadge("独立同源 Cookie 会话", BadgeTone.Neutral)
                                 }
-                                OutlinedButton(onClick = {
-                                    scope.launch {
-                                        runCatching { api.logout() }
-                                        sessionStatus = null
-                                        remainingSeconds = null
-                                        feedback = null
-                                        authError = null
-                                        authPhase = AdminAuthPhase.Unauthenticated
+                                Row(
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    val ttl = remainingSeconds
+                                    if (ttl != null) {
+                                        Text(
+                                            text = "会话剩余 ${formatDurationSeconds(ttl)}",
+                                            style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
                                     }
-                                }) { Text("登出") }
+                                    OutlinedButton(
+                                        enabled = activeAuthOp == null,
+                                        onClick = {
+                                            if (isCurrentSession()) {
+                                                requestLogout()
+                                            }
+                                        },
+                                    ) { Text("登出") }
+                                }
                             }
+                            Row(
+                                modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 8.dp),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                SegmentedChoiceRow(
+                                    options = AdminNavTab.entries.map { it.name to it.label },
+                                    selectedKey = activeTab.name,
+                                    onSelect = { key ->
+                                        if (isCurrentSession()) {
+                                            activeTab = AdminNavTab.entries.first { it.name == key }
+                                        }
+                                    },
+                                )
+                            }
+                            HorizontalDivider()
                         }
-                        Row(
-                            modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 8.dp),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            SegmentedChoiceRow(
-                                options = AdminNavTab.entries.map { it.name to it.label },
-                                selectedKey = activeTab.name,
-                                onSelect = { key ->
-                                    activeTab = AdminNavTab.entries.first { it.name == key }
+                    }
+
+                    feedback?.let { (message, isError) ->
+                        Box(modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 10.dp)) {
+                            FeedbackBanner(
+                                message = message,
+                                isError = isError,
+                                onDismiss = {
+                                    if (isCurrentSession()) {
+                                        feedback = null
+                                    }
                                 },
                             )
                         }
-                        HorizontalDivider()
                     }
-                }
 
-                feedback?.let { (message, isError) ->
-                    Box(modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 10.dp)) {
-                        FeedbackBanner(
-                            message = message,
-                            isError = isError,
-                            onDismiss = { feedback = null },
-                        )
-                    }
-                }
-
-                Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
-                    when (activeTab) {
-                        AdminNavTab.Overview -> OverviewView(
-                            api = api,
-                            onFeedback = { msg, err -> feedback = msg to err },
-                        )
-                        AdminNavTab.Tenants -> TenantsView(
-                            api = api,
-                            onFeedback = { msg, err -> feedback = msg to err },
-                            onOpenTenantUsers = { tenantId ->
-                                pendingTenantUserFilter = tenantId
-                                activeTab = AdminNavTab.Users
-                            },
-                        )
-                        AdminNavTab.Users -> UsersView(
-                            api = api,
-                            initialTenantFilter = pendingTenantUserFilter,
-                            onClearInitialTenantFilter = { pendingTenantUserFilter = null },
-                            onFeedback = { msg, err -> feedback = msg to err },
-                        )
-                        AdminNavTab.OpsAndAudit -> OpsAndAuditView(
-                            api = api,
-                            onFeedback = { msg, err -> feedback = msg to err },
-                        )
+                    Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                        when (activeTab) {
+                            AdminNavTab.Overview -> OverviewView(
+                                api = api,
+                                onFeedback = onSessionFeedback,
+                            )
+                            AdminNavTab.Tenants -> TenantsView(
+                                api = api,
+                                onFeedback = onSessionFeedback,
+                                onOpenTenantUsers = { tenantId ->
+                                    if (isCurrentSession()) {
+                                        pendingTenantUserFilter = tenantId
+                                        activeTab = AdminNavTab.Users
+                                    }
+                                },
+                            )
+                            AdminNavTab.Users -> UsersView(
+                                api = api,
+                                initialTenantFilter = pendingTenantUserFilter,
+                                onClearInitialTenantFilter = {
+                                    if (isCurrentSession()) {
+                                        pendingTenantUserFilter = null
+                                    }
+                                },
+                                onFeedback = onSessionFeedback,
+                            )
+                            AdminNavTab.OpsAndAudit -> OpsAndAuditView(
+                                api = api,
+                                onFeedback = onSessionFeedback,
+                            )
+                        }
                     }
                 }
             }

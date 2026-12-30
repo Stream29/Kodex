@@ -22,9 +22,11 @@ import io.github.stream29.kodex.agentturn.redis.RedisTurnStore
 import io.github.stream29.kodex.app.backend.persistence.PostgresAdminStore
 import io.github.stream29.kodex.app.backend.persistence.RedisEnvironmentOwnerDirectory
 import io.github.stream29.kodex.app.backend.persistence.RedisIpAttemptLimiter
+import io.github.stream29.kodex.app.backend.persistence.authRemovalPublisher
 import io.github.stream29.kodex.app.backend.persistence.authRevocationAllPublisher
 import io.github.stream29.kodex.app.backend.persistence.authRevocationPublisher
 import io.github.stream29.kodex.app.backend.persistence.schema.requireKodexPostgresSchema
+import io.github.stream29.kodex.app.backend.persistence.withAdminCommitHints
 import io.github.stream29.kodex.auth.CloudTlsConfig
 import io.github.stream29.kodex.utils.coroutines.use
 import io.github.stream29.kodex.utils.redis.RedisConnectionConfig
@@ -174,30 +176,33 @@ internal class AdminServeCommand : CoreCliktCommand(name = "serve") {
                     ).use { turnStore ->
                         runBlocking {
                             val namespace = config.commandAdmissionNamespace
-                            val deps = AdminBackendDependencies(
-                                config = config,
-                                trustedProxies = proxies,
-                                database = database,
-                                redis = redis,
-                                turnStore = turnStore,
-                                adminStore = PostgresAdminStore(database),
-                                sessionStore = RedisAdminSessionStore(redis, namespace, config.sessionTtlSeconds),
-                                loginLimiter = RedisIpAttemptLimiter(redis, namespace, "admin-login", 10, 5.minutes),
-                                owners = RedisEnvironmentOwnerDirectory(redis.bus, redis, namespace, 60_000L),
-                                revokeUser = authRevocationPublisher(redis, namespace),
-                                revokeAll = authRevocationAllPublisher(redis, namespace),
-                                checkPostgresReady = database::isReady,
-                                checkRedisReady = { redis.connectStrings().async().ping().awaitRedisCancellable() == "PONG" },
-                            )
-                            val engine = createAdminEngine(config, deps)
-                            try {
-                                engine.startSuspend(wait = false)
-                                val boundPort = engine.engine.resolvedConnectors().single().port
-                                val scheme = if (config.tls != null) "https" else "http"
-                                logger.info { "kodex-admin-backend listening on $scheme://${config.host}:$boundPort" }
-                                shutdownSignal.await()
-                            } finally {
-                                engine.stopSuspend(gracePeriodMillis = 200, timeoutMillis = 2_000)
+                            withAdminCommitHints(database, redis, namespace) {
+                                val deps = AdminBackendDependencies(
+                                    config = config,
+                                    trustedProxies = proxies,
+                                    database = database,
+                                    redis = redis,
+                                    turnStore = turnStore,
+                                    adminStore = PostgresAdminStore(database),
+                                    sessionStore = RedisAdminSessionStore(redis, namespace, config.sessionTtlSeconds),
+                                    loginLimiter = RedisIpAttemptLimiter(redis, namespace, "admin-login", 10, 5.minutes),
+                                    owners = RedisEnvironmentOwnerDirectory(redis.bus, redis, namespace, 60_000L),
+                                    revokeUser = authRevocationPublisher(redis, namespace),
+                                    revokeAll = authRevocationAllPublisher(redis, namespace),
+                                    revokeRemoval = authRemovalPublisher(redis, namespace),
+                                    checkPostgresReady = database::isReady,
+                                    checkRedisReady = { redis.connectStrings().async().ping().awaitRedisCancellable() == "PONG" },
+                                )
+                                val engine = createAdminEngine(config, deps)
+                                try {
+                                    engine.startSuspend(wait = false)
+                                    val boundPort = engine.engine.resolvedConnectors().single().port
+                                    val scheme = if (config.tls != null) "https" else "http"
+                                    logger.info { "kodex-admin-backend listening on $scheme://${config.host}:$boundPort" }
+                                    shutdownSignal.await()
+                                } finally {
+                                    engine.stopSuspend(gracePeriodMillis = 200, timeoutMillis = 2_000)
+                                }
                             }
                         }
                     }
