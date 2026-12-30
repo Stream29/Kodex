@@ -69,7 +69,6 @@ internal class ResponsesLlmProvider(
     private val providerResolver: (suspend (String) -> ProviderExecutionTarget?)? = null,
     private val clock: Clock = Clock.System,
     private val defaultProtocol: OpenAiResponsesProtocol = OpenAiResponsesProtocol.Unknown,
-    private val writeNewFormat: Boolean = false,
 ) : LlmProtocol, AutoCloseable {
     private var openAiSession: ResponsesTurnSession? = null
     private var openAiSessionCatalogIdentity: Any? = null
@@ -108,7 +107,6 @@ internal class ResponsesLlmProvider(
         tools = toolSpecs,
         protocol = defaultProtocol,
         providerResolver = providerResolver,
-        writeNewFormat = writeNewFormat,
     )
 
     private class ResponsesSamplingState(
@@ -287,7 +285,6 @@ internal class ResponsesLlmProvider(
             epoch = frontier.revertClock.value,
             checkpointPosition = modelWindow.checkpoint?.position,
             privateInvalidThrough = settings.privateInvalidThrough,
-            writeNewFormat = writeNewFormat,
             allowSuffixOpaque = allowSuffixOpaque,
             privateBindingGeneration = binding.executionTarget.privateBindingGeneration,
         )
@@ -340,7 +337,6 @@ internal class ResponsesLlmProvider(
                 allowImages = binding.supportsImage,
                 allowSuffixOpaque = allowSuffixOpaque,
                 privateBindingGeneration = binding.executionTarget.privateBindingGeneration,
-                writeNewFormat = writeNewFormat,
             )
         }
         val changed = when {
@@ -370,8 +366,7 @@ internal class ResponsesLlmProvider(
                         cause = HandoffCause.Soft,
                         fallback = fallback,
                         initialRequiresImage = originalRequiresImage,
-                        allowEncryptedCompactionSelfHeal = writeNewFormat &&
-                            !(turnSession?.hasHealedEncryptedCompaction() ?: false) &&
+                        allowEncryptedCompactionSelfHeal = !(turnSession?.hasHealedEncryptedCompaction() ?: false) &&
                             !budget.cipherRecoveryAttempted,
                         onHealedEncryptedCompaction = {
                             turnSession?.markHealedEncryptedCompaction()
@@ -545,7 +540,6 @@ internal class ResponsesLlmProvider(
                 epoch = state.frontier.revertClock.value,
                 checkpointPosition = modelWindow.checkpoint?.position,
                 privateInvalidThrough = state.settings.privateInvalidThrough,
-                writeNewFormat = writeNewFormat,
                 allowSuffixOpaque = allowSuffixOpaque,
                 privateBindingGeneration = binding.executionTarget.privateBindingGeneration,
             )
@@ -581,7 +575,6 @@ internal class ResponsesLlmProvider(
                         allowImages = binding.supportsImage,
                         allowSuffixOpaque = allowSuffixOpaque,
                         privateBindingGeneration = binding.executionTarget.privateBindingGeneration,
-                        writeNewFormat = writeNewFormat,
                     )
                 } != null
             }
@@ -589,7 +582,6 @@ internal class ResponsesLlmProvider(
                 sentNativeCompaction: Boolean,
                 sentEncryptedReasoning: Boolean,
             ): Boolean {
-                if (!writeNewFormat) return false
                 host.requireActiveTurn()
                 if (sentNativeCompaction) {
                     if (!windowCommits.containsNativeCompaction()) return false
@@ -641,8 +633,7 @@ internal class ResponsesLlmProvider(
                     cause = cause,
                     fallback = compactionFallback,
                     initialRequiresImage = originalRequiresImage,
-                    allowEncryptedCompactionSelfHeal = writeNewFormat &&
-                        !(turnSession?.hasHealedEncryptedCompaction() ?: false),
+                    allowEncryptedCompactionSelfHeal = !(turnSession?.hasHealedEncryptedCompaction() ?: false),
                     onHealedEncryptedCompaction = { turnSession?.markHealedEncryptedCompaction() },
                     onSettingsUpdated = { nextFrontier, nextSettingsEntry ->
                         state.frontier = nextFrontier
@@ -783,7 +774,7 @@ internal class ResponsesLlmProvider(
                             val meta = result.requestMeta(
                                 retries = state.retries,
                                 diagnostics = diagnostics,
-                                privateBinding = if (writeNewFormat && protocol.policy.nativeCompaction) {
+                                privateBinding = if (protocol.policy.nativeCompaction) {
                                     binding.executionTarget.privateBindingGeneration?.takeIf(String::isNotBlank)?.let { generation ->
                                         CompactionPrivateBinding(
                                             protocol = protocol.name,
@@ -890,7 +881,6 @@ internal class ResponsesLlmProvider(
                         }
                     }
                     if (allowSpecialRecovery &&
-                        writeNewFormat &&
                         !state.invalidEncryptedHealed &&
                         state.retries < MAX_RETRIES &&
                         failure.diagnostic.isStructuredInvalidEncryptedContent() &&
@@ -1378,8 +1368,7 @@ internal class ResponsesLlmProvider(
                 cause = if (trigger == CompactionTrigger.Manual) HandoffCause.Manual else HandoffCause.Soft,
                 fallback = LocalCompactionFallback(),
                 initialRequiresImage = originalRequiresImage,
-                allowEncryptedCompactionSelfHeal = writeNewFormat &&
-                    !(turnSession?.hasHealedEncryptedCompaction() ?: false),
+                allowEncryptedCompactionSelfHeal = !(turnSession?.hasHealedEncryptedCompaction() ?: false),
                 onHealedEncryptedCompaction = { turnSession?.markHealedEncryptedCompaction() },
                 frozenHeadIndex = headIndex,
                 frozenWindow = modelWindow,
@@ -1486,7 +1475,6 @@ internal class ResponsesLlmProvider(
                         allowImages = allowImages,
                         allowSuffixOpaque = allowSuffixOpaque,
                         privateBindingGeneration = privateBindingGeneration,
-                        writeNewFormat = writeNewFormat,
                         onRefused = { refusal = it },
                     )
                 } catch (unavailable: ProviderUnavailableException) {
@@ -1514,7 +1502,6 @@ internal class ResponsesLlmProvider(
                         allowImages = true,
                         allowSuffixOpaque = false,
                         privateBindingGeneration = null,
-                        writeNewFormat = writeNewFormat,
                         onRefused = { refusal = it },
                     )
                 } catch (failure: ReplayProjectionFailure) {
@@ -1577,8 +1564,7 @@ internal class ResponsesLlmProvider(
                     cause = HandoffCause.Manual,
                     fallback = LocalCompactionFallback(),
                     initialRequiresImage = originalRequiresImage,
-                    allowEncryptedCompactionSelfHeal = writeNewFormat &&
-                        !(turnSession?.hasHealedEncryptedCompaction() ?: false),
+                    allowEncryptedCompactionSelfHeal = !(turnSession?.hasHealedEncryptedCompaction() ?: false),
                     onHealedEncryptedCompaction = { turnSession?.markHealedEncryptedCompaction() },
                     frozenHeadIndex = headIndex,
                     frozenWindow = modelWindow,
@@ -1626,9 +1612,6 @@ internal class ResponsesLlmProvider(
         initialSettings: KodexAgentSettings,
         targetThrough: HistoryPosition,
     ): Pair<MainTrackFrontier, IndexedAgentCommit> {
-        check(writeNewFormat) {
-            "Cannot persist privateInvalidThrough while writeNewFormat is disabled."
-        }
         val storage = host.storage
         val frontier = initialFrontier
         val settingsEntry = initialSettingsEntry
@@ -1704,7 +1687,7 @@ internal class ResponsesLlmProvider(
         cause: HandoffCause,
         fallback: LocalCompactionFallback,
         initialRequiresImage: Boolean = false,
-        allowEncryptedCompactionSelfHeal: Boolean = writeNewFormat,
+        allowEncryptedCompactionSelfHeal: Boolean = true,
         onHealedEncryptedCompaction: () -> Unit = {},
         frozenHeadIndex: Long? = null,
         frozenWindow: ModelWindow? = null,
@@ -1766,7 +1749,6 @@ internal class ResponsesLlmProvider(
                     allowImages = binding.supportsImage,
                     allowSuffixOpaque = allowSuffixOpaque,
                     privateBindingGeneration = binding.executionTarget.privateBindingGeneration,
-                    writeNewFormat = writeNewFormat,
                     onRefused = onRefused,
                 )
             }
@@ -1786,8 +1768,7 @@ internal class ResponsesLlmProvider(
                 }
                 val canUseRemoteV2 = split != null &&
                     evidence.work.none { it.item is UnknownWork } &&
-                    rawActiveSlots.none { it.item is UnknownWork || it.item is CompactionPoint } &&
-                    (writeNewFormat || (evidence.windowState == null && split.active.isEmpty() && split.groups.isEmpty()))
+                    rawActiveSlots.none { it.item is UnknownWork || it.item is CompactionPoint }
                 if (!canUseRemoteV2) {
                     return handoff(
                         if (evidence.ambiguous) HandoffCause.Unreadable else cause,
@@ -1795,12 +1776,7 @@ internal class ResponsesLlmProvider(
                     )
                 }
                 val rawPrefix = evidence.prefix(split)
-                val nonLegacy = if (writeNewFormat) emptySet() else {
-                    rawPrefix.retainedItems.indices.filterTo(mutableSetOf()) { index ->
-                        !rawPrefix.retainedItems[index].isLegacyCompactionLeaf()
-                    }
-                }
-                val retained = rawPrefix.excluding(nonLegacy).retainedItems
+                val retained = rawPrefix.retainedItems
                 // RemoteV2 only receives safely separable closed history; active work stays local.
                 val remoteEvidence = ResponsesEvidence(
                     history = evidence.history.filterNot { it is IndexEvent.NoSteer.ProgressNote },
@@ -1825,7 +1801,6 @@ internal class ResponsesLlmProvider(
                     epoch = frontier.revertClock.value,
                     checkpointPosition = modelWindow.checkpoint?.position,
                     privateInvalidThrough = settings.privateInvalidThrough,
-                    writeNewFormat = writeNewFormat,
                     allowSuffixOpaque = allowSuffixOpaque,
                     privateBindingGeneration = binding.executionTarget.privateBindingGeneration,
                 )
@@ -1882,7 +1857,6 @@ internal class ResponsesLlmProvider(
                     native: CompactionPoint.Native,
                     trailingProgress: List<AgentCommit> = emptyList(),
                 ): CompactionPoint {
-                    if (!writeNewFormat) return native
                     val inner = native.copy(windowState = null)
                     val outerState = CompactionWindowState(
                         v = 1,
@@ -1902,7 +1876,7 @@ internal class ResponsesLlmProvider(
                     headIndex = headIndex,
                     purpose = purpose,
                     window = remoteWindowCommits,
-                    allowCipherRecovery = writeNewFormat && allowEncryptedCompactionSelfHeal,
+                    allowCipherRecovery = allowEncryptedCompactionSelfHeal,
                     compact = {
                         val result = client.createRemoteCompactionV2Response(
                             request,
@@ -1913,9 +1887,6 @@ internal class ResponsesLlmProvider(
                         CompactionPoint.Native(result.compactionOutput.id, result.compactionOutput.encryptedContent, retained)
                     },
                     recoverCipher = { invalidThrough ->
-                        check(writeNewFormat) {
-                            "Cannot persist privateInvalidThrough while writeNewFormat is disabled."
-                        }
                         onHealedEncryptedCompaction()
                         onBeforeNonCheckpointWrite()
                         val (nextFrontier, nextSettingsEntry) = persistPrivateInvalidThrough(
@@ -1939,31 +1910,27 @@ internal class ResponsesLlmProvider(
                     blocksCompaction = sampling.blocksCompaction,
                     through = frozenThrough,
                     onRefused = onRefused,
-                    wrapCheckpoint = if (writeNewFormat) ({ wrapRemoteCheckpoint(it) }) else null,
-                    rebuild = if (writeNewFormat) {
-                        { newHead, originalNative ->
-                            val latestWindow = storage.modelWindowAt(
-                                TimelineHead(frontier.revertClock, newHead),
-                                setOf(CommitType.IndexEventNoSteer, CommitType.SnapshotAskUser, CommitType.CompactionPoint),
-                            )
-                            if ((latestWindow.checkpoint?.commitIndex ?: 0L) > headIndex) {
+                    wrapCheckpoint = { wrapRemoteCheckpoint(it) },
+                    rebuild = { newHead, originalNative ->
+                        val latestWindow = storage.modelWindowAt(
+                            TimelineHead(frontier.revertClock, newHead),
+                            setOf(CommitType.IndexEventNoSteer, CommitType.SnapshotAskUser, CommitType.CompactionPoint),
+                        )
+                        if ((latestWindow.checkpoint?.commitIndex ?: 0L) > headIndex) {
+                            null
+                        } else {
+                            val delta = latestWindow.suffix
+                                .dropWhile { it.commitIndex <= headIndex }
+                                .map { it.commit }
+                            if (delta.isEmpty() || delta.any { it !is IndexEvent.NoSteer.ProgressNote }) {
                                 null
                             } else {
-                                val delta = latestWindow.suffix
-                                    .dropWhile { it.commitIndex <= headIndex }
-                                    .map { it.commit }
-                                if (delta.isEmpty() || delta.any { it !is IndexEvent.NoSteer.ProgressNote }) {
-                                    null
-                                } else {
-                                    listOfNotNull(
-                                        wrapRemoteCheckpoint(originalNative, delta),
-                                        settings.nextContextWindow(),
-                                    )
-                                }
+                                listOfNotNull(
+                                    wrapRemoteCheckpoint(originalNative, delta),
+                                    settings.nextContextWindow(),
+                                )
                             }
                         }
-                    } else {
-                        null
                     },
                 )
             }

@@ -33,7 +33,6 @@ private const val GeminiHistoryProjectionVersion = "script-projection-v1"
 internal class GeminiRecovery(
     private val resolveTarget: suspend (String) -> GeminiExecutionTarget?,
     private val tools: List<JsonObject>,
-    internal val writeNewFormat: Boolean = false,
 ) {
     suspend fun binding(settings: KodexAgentSettings): Binding =
         binding(settings, resolveTarget((settings.runner as AgentRunnerSettings.Gemini).providerConfig.value.providerId))
@@ -281,7 +280,6 @@ internal class GeminiRecovery(
                         softLimit = null,
                         rejectedCost = null,
                         mode = GeminiSelectionMode.Forced,
-                        writeNewFormat = writeNewFormat,
                     )
                     if (candidate != null) {
                         SwitchWindowPlan(
@@ -393,13 +391,6 @@ internal const val GeminiRecoveryBudgetMessage =
 
 private enum class GeminiSelectionMode { Soft, Manual, Forced }
 
-private fun CompactionRetainedItem.isLegacyGeminiLeaf(): Boolean =
-    this is StableUserMessage ||
-        this is StableAskUserEvent ||
-        this is StableScheduleEvent ||
-        this is IndexEvent.NoSteer.ProgressNote ||
-        this is IndexEvent.NoSteer.SubagentCreated
-
 private fun isProjectableRetainedItem(item: CompactionRetainedItem): Boolean = try {
     item.toCompactionRetainedResponseHistoryItems().all {
         it is ResponseItem.Message && it.role != MessageRole.Tool
@@ -495,10 +486,8 @@ private fun selectGeminiCheckpoint(
     softLimit: Long?,
     rejectedCost: Long?,
     mode: GeminiSelectionMode,
-    writeNewFormat: Boolean,
 ): CompactionPoint? {
     if (evidence.ambiguous) return null
-    if (!writeNewFormat && evidence.windowState != null) return null
 
     val pointerPosition = HistoryPosition(pointer.throughCommitIndex, pointer.throughPartIndex)
     val currentCost = currentInput?.let(context::cost)
@@ -511,7 +500,6 @@ private fun selectGeminiCheckpoint(
     }
 
     val split = evidence.split(geminiWorkSpans(evidence.work))
-    if (!writeNewFormat && split.groups.isNotEmpty()) return null
     val activeItems = split.active
     if (activeItems.any { it is UnknownWork || it is CompactionPoint }) return null
 
@@ -525,24 +513,18 @@ private fun selectGeminiCheckpoint(
     var prefix = evidence.prefix(split)
     val unsupported = mutableSetOf<Int>()
     for ((index, item) in prefix.retainedItems.withIndex()) {
-        if (!writeNewFormat && !item.isLegacyGeminiLeaf()) {
-            unsupported += index
-            continue
-        }
         if (!isProjectableRetainedItem(item)) unsupported += index
     }
     if (unsupported.isNotEmpty()) prefix = prefix.excluding(unsupported)
 
     fun buildCandidate(current: CompactionPrefix): CompactionPoint {
-        val state = if (writeNewFormat) {
-            CompactionWindowState(
-                v = 1,
-                anchor = current.anchor,
-                groups = split.groups,
-                privateBinding = null,
-                acp = null,
-            )
-        } else null
+        val state = CompactionWindowState(
+            v = 1,
+            anchor = current.anchor,
+            groups = split.groups,
+            privateBinding = null,
+            acp = null,
+        )
         return if (activeItems.isEmpty()) {
             CompactionPoint.Handoff(
                 pointer.throughCommitIndex,
@@ -813,7 +795,6 @@ internal class GeminiRecoveryWindow(
                 softLimit = softLimit,
                 rejectedCost = rejectedCost,
                 mode = mode,
-                writeNewFormat = recovery.writeNewFormat,
             )
             if (point == null) {
                 if (stage == LocalCompactionFallbackStage.PrunedWithHandoff) {

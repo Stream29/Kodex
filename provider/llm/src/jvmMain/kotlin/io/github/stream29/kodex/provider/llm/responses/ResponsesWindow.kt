@@ -69,13 +69,6 @@ internal fun maxHistoryPosition(first: HistoryPosition?, second: HistoryPosition
     else -> second
 }
 
-internal fun CompactionRetainedItem.isLegacyCompactionLeaf(): Boolean =
-    this is StableUserMessage ||
-        this is StableAskUserEvent ||
-        this is StableScheduleEvent ||
-        this is IndexEvent.NoSteer.ProgressNote ||
-        this is IndexEvent.NoSteer.SubagentCreated
-
 internal fun ResponsesEvidence.containsImageInput(): Boolean =
     history.containsImageRetainedInput() || work.containsImageSlotInput()
 
@@ -83,7 +76,6 @@ private class WorkSegments(slots: List<ReplaySlot>, deepSeekTarget: LlmConfig.De
     val boundaries = mutableSetOf<Int>()
     val tools = mutableListOf<IntRange>()
     val invalidToolRanges = mutableListOf<IntRange>()
-    val nativeToolRangesWithoutProof = mutableListOf<IntRange>()
 
     init {
         val user = slots.indexOfLast { it.inbound }
@@ -91,34 +83,31 @@ private class WorkSegments(slots: List<ReplaySlot>, deepSeekTarget: LlmConfig.De
         var owner: Long? = null
         val pairs = mutableListOf<Int>()
 
-        fun validateDeepSeekRange(range: IntRange, requireAfterUser: Boolean): Pair<Boolean, Boolean> {
-            val target = deepSeekTarget ?: return false to false
-            if (requireAfterUser && range.last <= user) return false to false
-            val generation = owner ?: return true to false
-            val group = slots[pairs.first()].group ?: return true to false
-            if (group.callIds.size != pairs.size) return true to false
+        fun validateDeepSeekRange(range: IntRange, requireAfterUser: Boolean): Boolean {
+            val target = deepSeekTarget ?: return false
+            if (requireAfterUser && range.last <= user) return false
+            val generation = owner ?: return true
+            val group = slots[pairs.first()].group ?: return true
+            if (group.callIds.size != pairs.size) return true
             // Settlement verified payloads; a retained group must still carry every original ID.
             val ids = pairs.mapTo(mutableSetOf()) { i ->
                 val slot = slots[i]
-                if (slot.generation != generation || slot.group != group) return true to false
-                (slot.item as AgentCommit.CompletedTool).callId ?: return true to false
+                if (slot.generation != generation || slot.group != group) return true
+                (slot.item as AgentCommit.CompletedTool).callId ?: return true
             }
-            if (ids != group.callIds) return true to false
+            if (ids != group.callIds) return true
             val hasProof = ids.any { it.isDeepSeekEmptyThinkingCallId() } || range.any {
                 slots[it].generation == generation && (slots[it].item as? StableReasoning)?.plaintext() != null
             }
             val native = group.providerId == target.providerId && group.requestedModel == target.model.value
-            if (native) return false to !hasProof
-            return !hasProof to false
+            return !native && !hasProof
         }
 
         fun finish() {
             if (pairs.isNotEmpty()) {
                 val range = start..pairs.last()
                 tools += range
-                val (invalid, needsBinding) = validateDeepSeekRange(range, requireAfterUser = true)
-                if (invalid) invalidToolRanges += range
-                if (needsBinding) nativeToolRangesWithoutProof += range
+                if (validateDeepSeekRange(range, requireAfterUser = true)) invalidToolRanges += range
             }
             pairs.clear()
             owner = null
@@ -167,7 +156,6 @@ internal class ResponsesWindow(
     private val epoch: Long,
     private val checkpointPosition: HistoryPosition? = null,
     private val privateInvalidThrough: HistoryPosition? = settings.privateInvalidThrough,
-    private val writeNewFormat: Boolean = false,
     private val allowSuffixOpaque: Boolean = false,
     private val privateBindingGeneration: String? = null,
 ) {
@@ -181,7 +169,7 @@ internal class ResponsesWindow(
     }
 
     internal fun currentPrivateBinding(): CompactionPrivateBinding? {
-        if (!writeNewFormat || !protocol.policy.nativeCompaction) return null
+        if (!protocol.policy.nativeCompaction) return null
         val generation = privateBindingGeneration?.takeIf(String::isNotBlank) ?: return null
         return CompactionPrivateBinding(
             protocol = protocol.name,
@@ -408,14 +396,6 @@ internal class ResponsesWindow(
             onRefused?.invoke(HandoffRefusal("Cannot compact: ambiguous legacy checkpoint boundaries."))
             return null
         }
-        if (!writeNewFormat && evidence.windowState != null) {
-            onRefused?.invoke(
-                HandoffRefusal(
-                    "Cannot compact: existing window_state cannot be replaced while new checkpoint format writes are disabled.",
-                ),
-            )
-            return null
-        }
 
         val pointerPosition = HistoryPosition(pointer.throughCommitIndex, pointer.throughPartIndex)
         val effectiveInvalidThrough = if (cause == HandoffCause.Cipher) {
@@ -453,33 +433,6 @@ internal class ResponsesWindow(
             )
             return null
         }
-        if (!writeNewFormat && split.groups.isNotEmpty()) {
-            onRefused?.invoke(
-                HandoffRefusal(
-                    "Cannot compact: active group metadata cannot be preserved while new checkpoint format writes are disabled.",
-                ),
-            )
-            return null
-        }
-        if (!writeNewFormat && deepSeekTarget != null) {
-            val activeSegments = WorkSegments(activeSlots, deepSeekTarget)
-            if (activeSegments.invalidToolRanges.isNotEmpty()) {
-                onRefused?.invoke(
-                    HandoffRefusal(
-                        "Cannot compact: active DeepSeek tool group cannot be safely rewritten while new checkpoint format writes are disabled.",
-                    ),
-                )
-                return null
-            }
-            if (activeSegments.nativeToolRangesWithoutProof.isNotEmpty()) {
-                onRefused?.invoke(
-                    HandoffRefusal(
-                        "Cannot compact: active DeepSeek native tool group lacks replay proof while new checkpoint format writes are disabled.",
-                    ),
-                )
-                return null
-            }
-        }
 
         val activeItems = activeSlots.map { it.item }
         val activeArtifact = pointer.copy(retainedItems = emptyList(), windowState = null)
@@ -512,10 +465,6 @@ internal class ResponsesWindow(
         var prefix = evidence.prefix(split)
         val unsupported = mutableSetOf<Int>()
         for ((index, item) in prefix.retainedItems.withIndex()) {
-            if (!writeNewFormat && !item.isLegacyCompactionLeaf()) {
-                unsupported += index
-                continue
-            }
             if (!allowImages && item.containsImageRetainedInput()) {
                 unsupported += index
                 continue
@@ -537,17 +486,13 @@ internal class ResponsesWindow(
             val hasTrustedActivePrivate = activeSlots.any { slot ->
                 slot.item is StableReasoning && hasNonEmptyEncryptedContent(slot.item)
             }
-            val state = if (writeNewFormat) {
-                CompactionWindowState(
-                    v = 1,
-                    anchor = current.anchor,
-                    groups = split.groups,
-                    privateBinding = if (hasTrustedActivePrivate) currentPrivateBinding() else null,
-                    acp = null,
-                )
-            } else {
-                null
-            }
+            val state = CompactionWindowState(
+                v = 1,
+                anchor = current.anchor,
+                groups = split.groups,
+                privateBinding = if (hasTrustedActivePrivate) currentPrivateBinding() else null,
+                acp = null,
+            )
             val point = if (activeItems.isEmpty()) {
                 CompactionPoint.Handoff(
                     pointer.throughCommitIndex,

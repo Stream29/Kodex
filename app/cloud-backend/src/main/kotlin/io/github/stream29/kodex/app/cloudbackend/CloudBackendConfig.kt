@@ -8,7 +8,6 @@ import io.github.stream29.kodex.app.backend.persistence.CommandAdmissionRedisRoo
 import io.github.stream29.kodex.agentturn.core.TurnWatchdog
 import io.github.stream29.kodex.env.protocol.BackendInstanceId
 import io.github.stream29.kodex.env.protocol.parseNormalizedBackendEndpoint
-import io.github.stream29.kodex.provider.llm.UnifiedCompactionAndSwitchFormatGate
 import java.net.URI
 
 public enum class CloudBackendRole(public val wireValue: String) {
@@ -51,8 +50,6 @@ public data class CloudBackendServerConfig(
     public val workerProbePort: Int = DefaultWorkerProbePort,
     public val turnDrainTimeoutMs: Long = DefaultTurnDrainTimeoutMs,
     public val smtpConfigPath: String? = null,
-    /** Single production capability gate for Phase 2 unified compaction & switch writes (default off). */
-    public val enableUnifiedCompactionAndSwitchFormat: Boolean = UnifiedCompactionAndSwitchFormatGate.DEFAULT_ENABLED,
 ) {
     init {
         if (role != CloudBackendRole.All) {

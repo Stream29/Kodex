@@ -393,7 +393,6 @@ internal class CloudBackendAssembly(
             activeOwner = database::activeAgentOwner,
             admission = executionAdmission,
             clock = clock,
-            writeNewFormat = config.enableUnifiedCompactionAndSwitchFormat,
         ) else null
         val runtimeFactory = execution?.let { llm ->
             val writer = checkNotNull(turnStreaming)

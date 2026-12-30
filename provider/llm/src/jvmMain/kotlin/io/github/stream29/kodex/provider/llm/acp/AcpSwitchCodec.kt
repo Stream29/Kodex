@@ -64,10 +64,6 @@ internal fun AgentRunnerSettings.Acp.recoverableOptions(): Map<String, String> =
     frozenDefaultModel?.let { putIfAbsent("model", it) }
 }
 
-internal fun CompactionRetainedItem.isLegacyAcpLeaf(): Boolean =
-    this is StableUserMessage || this is StableAskUserEvent || this is StableScheduleEvent ||
-        this is IndexEvent.NoSteer.ProgressNote || this is IndexEvent.NoSteer.SubagentCreated
-
 internal fun acpRemoteContextFingerprint(text: String): String {
     val normalized = if (text.isBlank()) "" else text
     val digest = MessageDigest.getInstance("SHA-256").digest(normalized.encodeToByteArray())
@@ -377,16 +373,14 @@ internal data class AcpCompactionPlan(
 )
 
 /**
- * Pure R6 C3 planner for manual/auto ACP compaction on a single [AcpWindowReduction].
+ * Pure planner for manual/auto ACP compaction on a single [AcpWindowReduction].
  * Blocks lossy cuts when sampling evidence blocks compaction, no positive coordinate/prefix exists,
- * active work is uncertain/pending, or legacy encoding (`writeWindowState == false`) cannot
- * preserve the active suffix without loss.
+ * or active work is uncertain/pending.
  */
 internal fun planAcpCompaction(
     reduction: AcpWindowReduction,
     headIndex: Long,
     acpState: CompactionAcpState? = null,
-    writeWindowState: Boolean = false,
     commandId: String? = null,
     allowUnclosedInbound: Boolean = false,
 ): AcpCompactionPlan {
@@ -422,11 +416,6 @@ internal fun planAcpCompaction(
     if (split.closed.isEmpty() && split.active.isNotEmpty()) {
         throw IllegalStateException("Cannot compact ACP window: all work items remain active.")
     }
-    if (!writeWindowState && split.active.isNotEmpty()) {
-        throw IllegalStateException(
-            "Cannot write legacy ACP compaction while active suffix items remain (window_state writing is disabled).",
-        )
-    }
     val lastInboundInClosed = split.closed.indexOfLast { it is StableUserMessage }.takeIf { it >= 0 }
     val hasInboundInActive = split.active.any { it is StableUserMessage }
     val latestInbound = when {
@@ -441,25 +430,18 @@ internal fun planAcpCompaction(
         closed = split.closed,
         latestInbound = latestInbound,
     )
-    val retainedForWrite = if (writeWindowState) {
-        selected.retainedItems
-    } else {
-        selected.retainedItems.filter { it.isLegacyAcpLeaf() }
-    }
+    val retainedForWrite = selected.retainedItems
     val windowForSummary = buildList<AgentCommit> {
         reduction.checkpoint?.commit?.let { add(it) }
         addAll(split.closed)
     }
     val summary = AcpSwitchCodec.summaryCheckpoint(windowForSummary, retainedForWrite)
-    val windowState = if (writeWindowState) {
-        val anchor = selected.anchor
-        CompactionWindowState(
-            v = 1,
-            anchor = anchor,
-            groups = split.groups,
-            acp = acpState,
-        )
-    } else null
+    val windowState = CompactionWindowState(
+        v = 1,
+        anchor = selected.anchor,
+        groups = split.groups,
+        acp = acpState,
+    )
     val checkpoint: CompactionPoint = if (split.active.isEmpty()) {
         CompactionPoint.Summary(
             summary = summary.summary,
@@ -499,7 +481,6 @@ internal suspend fun KodexAgentStorage.acpSummaryAt(
     return planAcpCompaction(
         reduction = reduction,
         headIndex = head,
-        writeWindowState = false,
         allowUnclosedInbound = allowUnclosedInbound,
     ).checkpoint as CompactionPoint.Summary
 }

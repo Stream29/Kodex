@@ -65,15 +65,9 @@ val responsesLlmProviderCompactionFallbackTest by testSuite {
             return request.cost(protocol)
         }
         val cost = projectedCost()
-        // Phase-1 gate: writeNewFormat=false must not drop active Inbound Pending group metadata.
-        assertNull(window.select(current, pointer, null, HandoffCause.Rejected, null))
-
-        // Phase-2 R6 invariants: each rejection strictly reduces cost while keeping active work and group metadata intact.
-        val phase2Window = ResponsesWindow(
-            settings, config, protocol, "", emptyList(), storage.agentId, epoch.value, writeNewFormat = true,
-        )
+        // R6 invariants: each rejection strictly reduces cost while keeping active work and group metadata intact.
         val firstPoint = assertIs<CompactionPoint.Pruned>(
-            phase2Window.select(current, pointer, null, HandoffCause.Rejected, null),
+            window.select(current, pointer, null, HandoffCause.Rejected, null),
         )
         assertEquals(listOf(pointer, previous, user, tool, progress), firstPoint.items)
         val firstGroup = CompactionGroup(1, 2, CompactionRole.Inbound, CompactionDelivery.Pending)
@@ -83,12 +77,11 @@ val responsesLlmProviderCompactionFallbackTest by testSuite {
         assertEquals(listOf(false, true, false, false), current.work.map { it.inbound })
         assertTrue(current.work.none { it.delivered })
         assertEquals(listOf(firstGroup), current.groups)
-        assertNull(window.select(current, pointer, null, HandoffCause.Rejected, null))
         val firstCost = projectedCost()
         assertTrue(firstCost < cost)
 
         val secondPoint = assertIs<CompactionPoint.Pruned>(
-            phase2Window.select(current, pointer, null, HandoffCause.Rejected, null),
+            window.select(current, pointer, null, HandoffCause.Rejected, null),
         )
         assertEquals(listOf(pointer, user, tool, progress), secondPoint.items)
         val secondGroup = CompactionGroup(0, 1, CompactionRole.Inbound, CompactionDelivery.Pending)
@@ -100,7 +93,7 @@ val responsesLlmProviderCompactionFallbackTest by testSuite {
         assertEquals(listOf(secondGroup), current.groups)
         assertTrue(projectedCost() < firstCost)
 
-        assertNull(phase2Window.select(current, pointer, null, HandoffCause.Rejected, null))
+        assertNull(window.select(current, pointer, null, HandoffCause.Rejected, null))
     }
 
     test("primary failure distinguishes unchanged frontier, lost receipt and control failures") {

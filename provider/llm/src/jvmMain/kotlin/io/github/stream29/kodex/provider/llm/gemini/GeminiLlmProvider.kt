@@ -38,13 +38,12 @@ internal class GeminiLlmProvider(
     private val resolveTarget: suspend (String) -> GeminiExecutionTarget?,
     toolSpecs: List<ToolSpec>,
     private val clock: Clock = Clock.System,
-    writeNewFormat: Boolean = false,
 ) : LlmProtocol {
     private val client = GeminiInteractionsClient()
     private val tools = toolSpecs.mapNotNull(::geminiTool)
     private val toolNames = tools.mapNotNull { it.geminiString("name") }.toSet()
 
-    private val recovery = GeminiRecovery(resolveTarget, tools, writeNewFormat = writeNewFormat)
+    private val recovery = GeminiRecovery(resolveTarget, tools)
     override val replay: SwitchCodec = recovery.replay
 
     private data class GeminiPendingAttempt(

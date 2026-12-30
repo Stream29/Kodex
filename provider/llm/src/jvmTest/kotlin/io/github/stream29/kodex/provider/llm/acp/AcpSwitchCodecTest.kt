@@ -157,7 +157,7 @@ class AcpSwitchCodecTest {
         val activeReduction = reduceAcpWindow(ModelWindow(activeCp, emptyList()), throughIndex = 15L)
         assertFalse(activeReduction.activeWorkClosed)
         assertFailsWith<IllegalStateException>("unclosed-active") {
-            planAcpCompaction(activeReduction, headIndex = 15L, writeWindowState = false, allowUnclosedInbound = true)
+            planAcpCompaction(activeReduction, headIndex = 15L, allowUnclosedInbound = true)
         }
 
         for (case in listOf("conflict", "epoch", "expected", "equal", "backward", "missing")) {

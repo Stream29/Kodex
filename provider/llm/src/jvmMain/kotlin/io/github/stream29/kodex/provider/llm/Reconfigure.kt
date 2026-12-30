@@ -69,7 +69,6 @@ internal suspend fun LlmProtocol.reconfigure(
     resume: Boolean,
     commandId: String,
     revalidateTarget: (suspend () -> Unit)? = null,
-    writeNewFormat: Boolean = false,
     decision: SwitchDecision? = null,
 ): SwitchLlmResult {
     val storage = host.storage
@@ -171,24 +170,12 @@ internal suspend fun LlmProtocol.reconfigure(
                     throw SwitchTargetUnsupportedException(
                         "Cross-binding switch checkpoint cannot carry private content.",
                     )
-                writtenCheckpoint != null ->
-                    if (writeNewFormat && windowHasUnmaskedPrivate) {
-                        maxHistoryPosition(
-                            baseInvalidThrough,
-                            maxHistoryPosition(frozen.handoffThrough, selected.boundary),
-                        )
-                    } else {
-                        baseInvalidThrough
-                    }
                 !windowHasUnmaskedPrivate -> baseInvalidThrough
-                writeNewFormat ->
+                else ->
                     maxHistoryPosition(
                         baseInvalidThrough,
                         maxHistoryPosition(frozen.handoffThrough, selected.boundary),
                     )
-                else -> throw SwitchTargetUnsupportedException(
-                    "Cross-binding switch has unmasked private content while new-format privateInvalidThrough writes are disabled.",
-                )
             }
             val nextBase = if (compacted) target.nextContextWindow() else target
             val next = if (nextBase.privateInvalidThrough != effectiveInvalidThrough) {

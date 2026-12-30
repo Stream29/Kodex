@@ -44,8 +44,8 @@ val geminiLlmProviderCompactionFallbackTest by testSuite {
     fun geminiSteps(scope: String = "scope") =
         StableGeminiModelSteps(scope = scope, steps = emptyList(), callIds = emptyList(), readableMessageCount = 0)
 
-    test("single-window compaction splits only proven delivered history and respects legacy format gate") {
-        suspend fun runCase(writeNewFormat: Boolean, drift: Boolean) {
+    test("single-window compaction splits only proven delivered history and preserves active group state") {
+        suspend fun runCase(drift: Boolean) {
             val settings = testGeminiSettings()
             val storage = InMemoryKodexAgentStorage(settings, agentId = AgentId(602))
             val previousInput = testUserMessage("previous input")
@@ -65,18 +65,13 @@ val geminiLlmProviderCompactionFallbackTest by testSuite {
             val head = storage.currentHead().headIndex
             val modelWindow = storage.modelWindowAt(TimelineHead(frontier.revertClock, head), GeminiWindowTypes)
             val before = assertNotNull(safeProjection(modelWindow.geminiWindowRows(storage.agentId, frontier.revertClock), null))
-            val window = recoveryWindow(owner, settings, modelWindow, writeNewFormat = writeNewFormat, budget = 1L)
+            val window = recoveryWindow(owner, settings, modelWindow, budget = 1L)
             window.rejected(before)
             assertFailsWith<IllegalStateException> { window.checkRetry(before) }
             val extra = if (drift) {
                 val index = note("next", "control:next")
                 storage.getFirstCommitsIn(index..index).single()
             } else null
-            if (!writeNewFormat) {
-                assertFalse(window.forced(frontier, settings))
-                assertEquals(frontier, storage.currentMainTrackFrontier())
-                return
-            }
             assertTrue(window.forced(frontier, settings))
             val afterWindow = storage.modelWindowAt(
                 TimelineHead(frontier.revertClock, storage.currentHead().headIndex),
@@ -109,7 +104,7 @@ val geminiLlmProviderCompactionFallbackTest by testSuite {
             assertEquals(0, inner.retainedItems.count { it == unanswered })
             // Second rejection retreats optional retained history while keeping every active item intact.
             val nextWindow = recoveryWindow(
-                owner, settings, afterWindow, writeNewFormat = true,
+                owner, settings, afterWindow,
                 budget = after.sumOf { it.toString().length }.let { (it + 2) / 3 } - 1L,
             )
             nextWindow.rejected(after)
@@ -129,9 +124,8 @@ val geminiLlmProviderCompactionFallbackTest by testSuite {
             )
             nextWindow.checkRetry(secondAfter)
         }
-        runCase(writeNewFormat = false, drift = false)
-        runCase(writeNewFormat = true, drift = false)
-        runCase(writeNewFormat = true, drift = true)
+        runCase(drift = false)
+        runCase(drift = true)
     }
 
     test("unproven stored dispatch never marks prior input delivered and opaque Native replays portably") {
@@ -188,7 +182,7 @@ val geminiLlmProviderCompactionFallbackTest by testSuite {
                 baseModels = listOf(model),
                 catalogIdentity = Any(),
             )
-            val recovery = GeminiRecovery({ target }, emptyList(), writeNewFormat = false)
+            val recovery = GeminiRecovery({ target }, emptyList())
             return assertNotNull(recovery.replay.prepare(settings, settings, frozen).preparedPlanOrNull())
         }
         val plan = preparePlan(fitModel)
@@ -200,12 +194,12 @@ val geminiLlmProviderCompactionFallbackTest by testSuite {
         val overKind = assertIs<SwitchWindowKind.FreshWindow>(overPlan.kind)
         val overPoint = assertIs<CompactionPoint.Pruned>(overPlan.checkpoint)
         assertEquals(overPoint, overKind.checkpoint)
-        assertNull(overPoint.windowState)
+        assertEquals(CompactionWindowState(v = 1, anchor = null, groups = emptyList()), overPoint.windowState)
         assertEquals(listOf<AgentCommit>(deliveredTool), overPoint.items.drop(1))
         val overInner = assertIs<CompactionPoint.Handoff>(overPoint.items.first())
         assertEquals(listOf<CompactionRetainedItem>(kept), overInner.retainedItems)
         // Without a prior step in the window, store=true cannot prove delivery of deliveredTool; active work stays protected.
-        val window = recoveryWindow(owner, settings, modelWindow, writeNewFormat = true, budget = 1L)
+        val window = recoveryWindow(owner, settings, modelWindow, budget = 1L)
         assertTrue(window.forced(frontier, settings))
         val point = assertIs<CompactionPoint.Pruned>(
             storage.groupAt(storage.currentMainTrackFrontier().mainTrackIndex).filterIsInstance<CompactionPoint>().single(),
@@ -226,7 +220,7 @@ val geminiLlmProviderCompactionFallbackTest by testSuite {
         val head = storage.currentHead().headIndex
         val modelWindow = storage.modelWindowAt(TimelineHead(frontier.revertClock, head), GeminiWindowTypes)
         assertTrue(modelWindow.samplingEvidence().blocksCompaction)
-        val window = recoveryWindow(owner, settings, modelWindow, writeNewFormat = true, budget = 1L)
+        val window = recoveryWindow(owner, settings, modelWindow, budget = 1L)
         assertFailsWith<IllegalStateException> { window.primary(CompactionTrigger.Manual) }
         assertFalse(window.preCompact(frontier))
         assertFalse(window.forced(frontier, settings))
@@ -237,7 +231,7 @@ val geminiLlmProviderCompactionFallbackTest by testSuite {
             baseModels = listOf(ModelInfo(slug = (settings.runner as AgentRunnerSettings.Gemini).providerConfig.value.model, displayName = "model", contextWindow = 100L)),
             catalogIdentity = Any(),
         )
-        val recovery = GeminiRecovery({ target }, emptyList(), writeNewFormat = true)
+        val recovery = GeminiRecovery({ target }, emptyList())
         val activeRows = modelWindow.suffix.filter { it.commit.commitType in CommitType.IndexCommitTypes + CommitType.WorkCommitTypes }
         val frozen = FrozenSwitchWindow(
             storage, frontier, head, modelWindow.suffix.last().position, activeRows, null, emptyList(), testPrefix(), true, modelWindow,
@@ -291,7 +285,6 @@ private suspend fun recoveryWindow(
     owner: TestTurnOwner,
     settings: KodexAgentSettings,
     modelWindow: ModelWindow,
-    writeNewFormat: Boolean = false,
     budget: Long? = 1L,
     contextWindow: Long = 4096L,
 ): GeminiRecoveryWindow {
@@ -301,7 +294,7 @@ private suspend fun recoveryWindow(
         baseModels = listOf(ModelInfo(slug = config.model, displayName = "model", contextWindow = contextWindow)),
         catalogIdentity = Any(),
     )
-    val recovery = GeminiRecovery({ target }, emptyList(), writeNewFormat = writeNewFormat)
+    val recovery = GeminiRecovery({ target }, emptyList())
     val host = owner.modelRequest()
     val context = RequestContext("", JsonObject(emptyMap()), emptyList(), budget)
     return GeminiRecoveryWindow(recovery, host).apply {

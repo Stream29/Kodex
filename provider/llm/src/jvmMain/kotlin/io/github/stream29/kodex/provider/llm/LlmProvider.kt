@@ -36,7 +36,6 @@ public actual fun createLlmProvider(
     admission: ExecutionAdmission,
     clock: Clock,
     activeOwner: suspend (AgentId) -> UserContext?,
-    writeNewFormat: Boolean,
 ): LlmProvider = BackendLlmProvider(
     client = client,
     providerResolver = providerResolver,
@@ -48,7 +47,6 @@ public actual fun createLlmProvider(
     injectKodexSystemPrompt = injectKodexSystemPrompt,
     admission = admission,
     clock = clock,
-    writeNewFormat = writeNewFormat,
 )
 
 private class BackendLlmProvider(
@@ -62,7 +60,6 @@ private class BackendLlmProvider(
     private val injectKodexSystemPrompt: Boolean,
     override val admission: ExecutionAdmission,
     private val clock: Clock,
-    private val writeNewFormat: Boolean = UnifiedCompactionAndSwitchFormatGate.DEFAULT_ENABLED,
 ) : LlmProvider {
     override suspend fun retire(agentId: AgentId) {
         acpCalls.requestTermination(agentId)
@@ -76,9 +73,9 @@ private class BackendLlmProvider(
         remote: RemoteToolWrites,
     ): LlmTurn = object : LlmTurn {
         private val responses = lazy {
-            ResponsesLlmProvider(client, specs, providerResolver, clock, writeNewFormat = writeNewFormat)
+            ResponsesLlmProvider(client, specs, providerResolver, clock)
         }
-        private val gemini by lazy { GeminiLlmProvider(geminiProviderResolver, specs, clock, writeNewFormat = writeNewFormat) }
+        private val gemini by lazy { GeminiLlmProvider(geminiProviderResolver, specs, clock) }
         private val acp by lazy {
             AcpLlmProvider(
                 agentId = agentId,
@@ -87,7 +84,6 @@ private class BackendLlmProvider(
                 callClient = acpCalls,
                 activeOwner = activeOwner,
                 injectKodexSystemPrompt = injectKodexSystemPrompt,
-                writeWindowState = writeNewFormat,
             )
         }
 
@@ -210,7 +206,6 @@ private class BackendLlmProvider(
             val result = protocol(target).reconfigure(
                 ModelRequest(writes, control, remote), frontier, source, target, prefixSource,
                 frozenPending, settled, resume, commandId, revalidateTarget,
-                writeNewFormat = writeNewFormat,
                 decision = decision,
             )
             if (result is SwitchLlmResult.Applied && result.commitIndex > frontier.mainTrackIndex) reset()

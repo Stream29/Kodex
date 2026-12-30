@@ -146,8 +146,15 @@ val switchLlmLocalWindowFallbackTest by testSuite(compartment = { TestCompartmen
         val handoff = assertIs<CompactionPoint.Handoff>(
             assertNotNull(window.select(evidence, CompactionPoint.Handoff(through.commitIndex, through.partIndex), null, HandoffCause.Manual, null)),
         )
-        assertEquals(CompactionPoint.Handoff(through.commitIndex, through.partIndex, listOf(user1, progress, nativeRetained)), handoff)
-        assertNull(handoff.windowState)
+        assertEquals(
+            CompactionPoint.Handoff(
+                through.commitIndex,
+                through.partIndex,
+                listOf(user1, nativeRetained, ToolIntentTitle("read_media"), assistant),
+                windowState = CompactionWindowState(v = 1, anchor = null, groups = emptyList()),
+            ),
+            handoff,
+        )
     }
 
     test("ResponsesWindow.select returns null when nothing shrinks, soft compaction has no limit, or active work is unreplayable") {
@@ -304,8 +311,16 @@ val switchLlmLocalWindowFallbackTest by testSuite(compartment = { TestCompartmen
         assertIs<SwitchProgressability.Progressable>(deliveredPlan.progressability)
         val freshHandoff = assertIs<CompactionPoint.Handoff>(deliveredPlan.checkpoint)
         assertEquals(freshHandoff, deliveredKind.checkpoint)
-        assertEquals(CompactionPoint.Handoff(deliveredThrough.commitIndex, deliveredThrough.partIndex, listOf(user)), freshHandoff)
-        assertNull(freshHandoff.windowState)
+        // Oversized fresh assistant forces two-generation eviction of older user before itself, leaving a fitting Handoff.
+        assertEquals(
+            CompactionPoint.Handoff(
+                deliveredThrough.commitIndex,
+                deliveredThrough.partIndex,
+                emptyList(),
+                windowState = CompactionWindowState(v = 1, anchor = null, groups = emptyList()),
+            ),
+            freshHandoff,
+        )
         val deliveredCommits = deliveredPrepared.switchCommits(
             source = settings,
             target = settings,
@@ -456,7 +471,7 @@ val switchLlmLocalWindowFallbackTest by testSuite(compartment = { TestCompartmen
         }
     }
 
-    test("ResponsesWindow keeps legacy Native portable, respects privateInvalidThrough, protects active groups, and keeps legacy five leaves") {
+    test("ResponsesWindow keeps legacy Native portable, respects privateInvalidThrough, preserves active groups, and retains ToolIntentTitle") {
         val model = OpenAiModelId("gpt-5")
         val settings = codexSettings(privateInvalidThrough = HistoryPosition(2L, 0))
         val config = LlmConfig.Codex("codex", model, ReasoningEffort.Medium, null)
@@ -509,26 +524,36 @@ val switchLlmLocalWindowFallbackTest by testSuite(compartment = { TestCompartmen
         assertTrue(dsProjected.input.any { it is ResponseItem.Message && it.role == MessageRole.User })
 
         val pointer = CompactionPoint.Handoff(5L, 0)
-        val blockedState = evidence.copy(windowState = CompactionWindowState(v = 1))
-        assertNull(window.select(blockedState, pointer, null, HandoffCause.Rejected, null))
+        val existingState = evidence.copy(windowState = CompactionWindowState(v = 1))
+        val replacedState = assertIs<CompactionPoint.Handoff>(
+            assertNotNull(window.select(existingState, pointer, null, HandoffCause.Rejected, null)),
+        )
+        assertEquals(listOf<CompactionRetainedItem>(user, title), replacedState.retainedItems)
+        assertEquals(CompactionWindowState(v = 1, anchor = null, groups = emptyList()), replacedState.windowState)
         val blockedAmbiguous = evidence.copy(ambiguous = true)
         assertNull(window.select(blockedAmbiguous, pointer, null, HandoffCause.Rejected, null))
-        val blockedGroup = evidence.copy(
+        val activeGroup = CompactionGroup(0, 1, CompactionRole.Inbound, CompactionDelivery.Pending)
+        val withActiveGroup = evidence.copy(
             work = listOf(ReplaySlot(user, origin = HistoryPosition(3L, 0), inbound = true)),
-            groups = listOf(CompactionGroup(0, 1, CompactionRole.Inbound, CompactionDelivery.Pending)),
+            groups = listOf(activeGroup),
         )
-        assertNull(window.select(blockedGroup, pointer, null, HandoffCause.Rejected, null))
+        val prunedGroup = assertIs<CompactionPoint.Pruned>(
+            assertNotNull(window.select(withActiveGroup, pointer, null, HandoffCause.Rejected, null)),
+        )
+        assertEquals(listOf<AgentCommit>(user), prunedGroup.items.drop(1))
+        assertEquals(CompactionWindowState(v = 1, anchor = null, groups = listOf(activeGroup)), prunedGroup.windowState)
         assertNull(window.select(evidence, pointer, null, HandoffCause.Rejected, null, blocksCompaction = true))
 
-        val legacyLeafWindow = evidence.copy(
+        val newFormatLeafWindow = evidence.copy(
             history = listOf(testUserMessage("history ".repeat(100)), title),
             artifact = null,
             work = listOf(ReplaySlot(user, origin = HistoryPosition(3L, 0), delivered = true, inbound = true)),
         )
-        val selected = assertNotNull(window.select(legacyLeafWindow, pointer, null, HandoffCause.Manual, null))
+        val selected = assertNotNull(window.select(newFormatLeafWindow, pointer, null, HandoffCause.Manual, null))
         val handoff = assertIs<CompactionPoint.Handoff>(selected)
-        assertNull(handoff.windowState)
-        assertTrue(handoff.retainedItems.none { it is ToolIntentTitle })
+        assertEquals(CompactionWindowState(v = 1, anchor = 0, groups = emptyList()), handoff.windowState)
+        // Shrinking retreats lower-priority ToolIntentTitle and older history while preserving the fresh inbound anchor.
+        assertEquals(listOf<CompactionRetainedItem>(user), handoff.retainedItems)
 
         val nonShrinking = evidence.copy(
             history = listOf(user, title),

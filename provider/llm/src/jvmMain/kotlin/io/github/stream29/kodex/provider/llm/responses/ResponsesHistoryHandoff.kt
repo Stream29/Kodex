@@ -66,7 +66,6 @@ internal suspend fun ModelRequest.replaceResponsesWindow(
     allowImages: Boolean = true,
     allowSuffixOpaque: Boolean = false,
     privateBindingGeneration: String? = null,
-    writeNewFormat: Boolean = false,
     onRefused: ((HandoffRefusal) -> Unit)? = null,
 ): Long? {
     val revertClock = frontier.revertClock
@@ -94,12 +93,6 @@ internal suspend fun ModelRequest.replaceResponsesWindow(
             onRefused?.invoke(HandoffRefusal.BlockedBySampling)
             return null
         }
-        if (cause == HandoffCause.Cipher && !writeNewFormat) {
-            onRefused?.invoke(
-                HandoffRefusal("Cannot compact: cipher recovery requires new checkpoint format writes, which are disabled."),
-            )
-            return null
-        }
         val effectiveInvalidThrough = if (cause == HandoffCause.Cipher) {
             maxHistoryPosition(settings.privateInvalidThrough, through)
         } else {
@@ -115,7 +108,6 @@ internal suspend fun ModelRequest.replaceResponsesWindow(
             epoch = revertClock.value,
             checkpointPosition = modelWindow.checkpoint?.position,
             privateInvalidThrough = effectiveInvalidThrough,
-            writeNewFormat = writeNewFormat,
             allowSuffixOpaque = allowSuffixOpaque,
             privateBindingGeneration = privateBindingGeneration,
         )

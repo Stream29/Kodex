@@ -10,7 +10,7 @@ This guide covers building, deploying, migrating, and connecting clients to the 
 - Outbound-only WebSocket Environment Agent hub (`/agent/v1/connect`)
 - Authenticated kRPC frontend gateway (`/rpc/v1`)
 
-> **Candidate status:** This runbook describes an undeployed local candidate (`version.txt`: `0.21.2`, pending same-version bump before cutover; PostgreSQL schema `v32` via offline `v29 → v30 → v31 → v32` for email verification & SMTP, SQL query model `v4`). R6 new compaction window format writing (`window_state`) is not authorized or enabled (`writeWindowState = false`). No production rollout or production verification conclusions apply.
+> **Candidate status:** This runbook describes an undeployed local candidate (`version.txt`: `0.21.2`, pending same-version bump before cutover; PostgreSQL schema `v32` via offline `v29 → v30 → v31 → v32` for email verification & SMTP, SQL query model `v4`). The dual-track compaction write gate has been removed in this local candidate; all providers unconditionally write the new `window_state` format while preserving read compatibility for historical rows. No production rollout or production verification conclusions apply.
 
 ---
 

@@ -232,7 +232,6 @@ internal class ResponsesSwitchCodec(
     private val preparedTarget: KodexAgentSettings? = null,
     private val preparedBinding: ResponsesBinding? = null,
     private val preparedRequireImage: Boolean = false,
-    private val writeNewFormat: Boolean = false,
 ) : SwitchCodec {
     override suspend fun prepare(
         source: KodexAgentSettings,
@@ -299,7 +298,6 @@ internal class ResponsesSwitchCodec(
                     epoch = revertClock.value,
                     checkpointPosition = modelWindow.checkpoint?.position,
                     privateInvalidThrough = effectiveInvalidThrough,
-                    writeNewFormat = writeNewFormat,
                     allowSuffixOpaque = allowSuffixOpaque,
                     privateBindingGeneration = binding.executionTarget.privateBindingGeneration,
                 )
@@ -379,7 +377,6 @@ internal class ResponsesSwitchCodec(
             preparedTarget = target,
             preparedBinding = binding,
             preparedRequireImage = finalRequiresImage,
-            writeNewFormat = writeNewFormat,
         )
     }
 

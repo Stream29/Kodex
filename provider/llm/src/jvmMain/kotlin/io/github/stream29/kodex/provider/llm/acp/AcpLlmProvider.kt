@@ -219,7 +219,6 @@ internal class AcpLlmProvider(
     private val injectKodexSystemPrompt: Boolean = true,
     private val timeSource: TimeSource.WithComparableMarks = TimeSource.Monotonic,
     private val remoteContextRegistry: AcpRemoteContextRegistry = DefaultAcpRemoteContextRegistry,
-    private val writeWindowState: Boolean = false,
 ) : LlmProtocol {
     private val adapter = DaemonAcpCallAdapter(callClient, timeSource, remoteContextRegistry)
     private var agyAlertRetries = 0
@@ -2671,7 +2670,6 @@ internal class AcpLlmProvider(
                     reduction = reduction,
                     headIndex = atHead,
                     acpState = acpState,
-                    writeWindowState = writeWindowState,
                     commandId = host.compactionCommandId,
                 )
             }
@@ -2698,13 +2696,6 @@ internal class AcpLlmProvider(
                     revertClock = frontier.revertClock,
                     rebuildSummary = { atHead -> buildCompactPlan(atHead).checkpoint },
                 ) { batch, through -> host.commit(frontier, batch, replayThrough = through) }
-
-            fun requireSafeCursorInvalidation() {
-                val state = initialPlan.acpState ?: return
-                check(state.terminated && state.waitingForAskIds.isNullOrEmpty() && state.unconsumedResume == null) {
-                    "Cannot drop active ACP continuation state (open dispatch, pending ask handover, or unconsumed resume) without window_state."
-                }
-            }
 
             if (active == null) return commitCheckpoint(null)
             val systemPromptAppend = prefix.resolve(settings, includeWorkspaceDocs = false).renderAcp()
@@ -2740,12 +2731,6 @@ internal class AcpLlmProvider(
                         commitCheckpoint(null, invalidationReason = ExternalMissing)
                     }
                 } else if (held != null && held.nativeCompact) {
-                    if (!writeWindowState && initialPlan.acpState != null) {
-                        retireCompact = true
-                        throw IllegalStateException(
-                            "Cannot run in-place ACP /compact while window_state writing is disabled because CompactionAcpState cannot be preserved losslessly.",
-                        )
-                    }
                     currentCoroutineContext().ensureActive()
                     host.requireActiveTurn()
                     requireExpectedGeneration(client, expectedGeneration)
@@ -2793,16 +2778,9 @@ internal class AcpLlmProvider(
                     }
                 } else {
                     retireCompact = true
-                    if (!writeWindowState) {
-                        requireSafeCursorInvalidation()
-                    }
                     commitCheckpoint(
                         null,
-                        invalidationReason = if (writeWindowState) {
-                            CompactionDetachInvalidationReason
-                        } else {
-                            CompactionSummaryInvalidationReason
-                        },
+                        invalidationReason = CompactionDetachInvalidationReason,
                     )
                 }
             } catch (failure: Exception) {
@@ -2898,7 +2876,6 @@ internal class AcpLlmProvider(
                 reduction = reduction,
                 headIndex = atHead,
                 acpState = acpState,
-                writeWindowState = writeWindowState,
                 commandId = host.compactionCommandId,
             )
         }
@@ -2931,16 +2908,7 @@ internal class AcpLlmProvider(
                 rebuildSummary = { atHead -> buildCompactPlan(atHead).checkpoint },
             ) { batch, through -> host.commit(frontier, batch, replayThrough = through) }
 
-        fun canSafelyInvalidateCursor(): Boolean {
-            val state = initialPlan.acpState ?: return true
-            return writeWindowState ||
-                (state.terminated && state.waitingForAskIds.isNullOrEmpty() && state.unconsumedResume == null)
-        }
-
         suspend fun tryLocalDetachOrUnchanged(invalidationReason: String): ManualCompactionStepResult {
-            if (!canSafelyInvalidateCursor()) {
-                return ManualCompactionStepResult.Unchanged("acp_active_state_requires_window_state")
-            }
             return try {
                 ManualCompactionStepResult.Compacted(commitCheckpoint(null, invalidationReason = invalidationReason))
             } catch (failure: IllegalStateException) {
@@ -2950,7 +2918,7 @@ internal class AcpLlmProvider(
         }
 
         if (host.interruptedPending || active == null) {
-            val reason = if (writeWindowState && active != null) {
+            val reason = if (active != null) {
                 CompactionDetachInvalidationReason
             } else {
                 CompactionSummaryInvalidationReason
@@ -3014,10 +2982,6 @@ internal class AcpLlmProvider(
                 }
             }
             if (held != null && held.nativeCompact) {
-                if (!writeWindowState && initialPlan.acpState != null) {
-                    retireCompact = true
-                    return tryLocalDetachOrUnchanged(CompactionSummaryInvalidationReason)
-                }
                 currentCoroutineContext().ensureActive()
                 host.requireActiveTurn()
                 requireExpectedGeneration(client, expectedGeneration)
@@ -3059,13 +3023,7 @@ internal class AcpLlmProvider(
                 )
             }
             retireCompact = true
-            return tryLocalDetachOrUnchanged(
-                if (writeWindowState) {
-                    CompactionDetachInvalidationReason
-                } else {
-                    CompactionSummaryInvalidationReason
-                },
-            )
+            return tryLocalDetachOrUnchanged(CompactionDetachInvalidationReason)
         } catch (failure: Exception) {
             retireCompact = true
             if (!host.checkpointCommitEntered &&
