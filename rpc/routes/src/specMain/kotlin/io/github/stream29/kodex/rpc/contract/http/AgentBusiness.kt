@@ -12,6 +12,8 @@ import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.rpc.models.AgentControlStopRequest
 import io.github.stream29.kodex.rpc.models.AgentSnapshotQuery
 import io.github.stream29.kodex.rpc.models.AgentSnapshotResult
+import io.github.stream29.kodex.rpc.models.CompactResult
+import io.github.stream29.kodex.rpc.models.CompactResultQuery
 import io.github.stream29.kodex.rpc.models.SessionArchiveReceipt
 import io.github.stream29.kodex.rpc.models.SessionSpawnRequest
 import io.github.stream29.kodex.rpc.models.SessionSpawnResult
@@ -64,6 +66,13 @@ public interface AgentBusiness {
     public suspend fun resume(agentId: AgentId, request: TurnControlRequests.AtRevertClock): TurnControlAccepted
     /** See [submit] for the HTTP 202 matching-`commandId` admission guarantee and `Unconfirmed` failure semantics. */
     public suspend fun compact(agentId: AgentId, request: TurnControlRequests.Compact): TurnControlAccepted
+    /**
+     * Read-only lookup for a manual [compact] outcome bound to `(agentId, request.commandId, request.targetRevertClock)`.
+     * Never dispatches or retries control commands. Implementations must fail with `BusinessCallFailure.Unconfirmed`
+     * on the same route if the response `commandId` differs, or if both requested and returned `targetRevertClock`
+     * are non-null and differ.
+     */
+    public suspend fun compactResult(agentId: AgentId, request: CompactResultQuery): CompactResult
     /** See [submit] for the HTTP 202 matching-`commandId` admission guarantee and `Unconfirmed` failure semantics. */
     public suspend fun switchLlm(agentId: AgentId, request: TurnControlRequests.SwitchLlm): TurnControlAccepted
     /**

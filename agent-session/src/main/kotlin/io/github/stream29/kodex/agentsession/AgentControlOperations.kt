@@ -19,7 +19,9 @@ import io.github.stream29.kodex.agentstate.contract.canResume
 import io.github.stream29.kodex.agentstate.contract.getStateAndPendingAt
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionPoint
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Snapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
@@ -32,6 +34,8 @@ import io.github.stream29.kodex.agentstorage.contract.CommitGroupPageDirection
 import io.github.stream29.kodex.agentstorage.contract.DeferredProgressNote
 import io.github.stream29.kodex.agentstorage.contract.InvalidHistoryBoundaryException
 import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
+import io.github.stream29.kodex.agentstorage.contract.ManualCompactionOutcome
+import io.github.stream29.kodex.agentstorage.contract.ManualCompactionReceipt
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
 import io.github.stream29.kodex.agentstorage.contract.TimelineHead
@@ -72,6 +76,9 @@ import io.github.stream29.kodex.rpc.models.AgentSnapshotQuery
 import io.github.stream29.kodex.rpc.models.AgentSnapshotResult
 import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
 import io.github.stream29.kodex.rpc.models.AgentStateValue
+import io.github.stream29.kodex.rpc.models.CompactResult
+import io.github.stream29.kodex.rpc.models.CompactResultQuery
+import io.github.stream29.kodex.rpc.models.CompactResultStatus
 import io.github.stream29.kodex.rpc.models.Metadata
 import io.github.stream29.kodex.rpc.models.StreamingContentFrame
 import io.github.stream29.kodex.rpc.models.StreamingCursor
@@ -534,6 +541,91 @@ public class AgentControlOperations(
     public suspend fun compact(agentId: AgentId, request: TurnControlRequests.Compact): TurnControlAccepted =
         accept(agentId, TurnControl.Compact(request.commandId, request.targetRevertClock, request.resume))
 
+    /** CLI-only entry: binds once to the target's current revert clock under owner authorization. */
+    public suspend fun compactAtCurrentClock(
+        agentId: AgentId,
+        commandId: String,
+        resume: Boolean?,
+    ): TurnControlAccepted = access.asOwner(agentId, AgentAction.Control) {
+        val revertClock = sessions.currentRevertClock(agentId) ?: throw AgentNotFound()
+        val control = TurnControl.Compact(commandId, revertClock, resume)
+        toAccepted(control, admit(agentId, control).admission)
+    }
+
+    /**
+     * Read-only outcome lookup for a manual `compact` command (`A71`).
+     *
+     * Checks the authoritative narrow receipt first (survives `revertTo`, not copied by fork),
+     * then native `source_event_id`-bound legacy checkpoints/rejections (never sourceless scans,
+     * which cannot distinguish fork-copied history after a revert past the fork boundary).
+     * Reads the control queue outside the storage read snapshot to avoid holding a PG transaction
+     * across Redis.
+     */
+    public suspend fun compactResult(agentId: AgentId, query: CompactResultQuery): CompactResult {
+        if (query.commandId.isBlank() || '\u0000' in query.commandId) {
+            throw AgentOperationRejected(SessionRejectionReason.INVALID_REQUEST, "commandId must not be blank or contain NUL.")
+        }
+        access.require(agentId, AgentAction.History)
+        suspend fun readDurableOutcome(): Pair<TimelineHead, CompactResult?> =
+            sessions.withAgentReadSnapshot(agentId) {
+                val head = storage.currentHead()
+                val receipt = storage.getManualCompactionReceipt(agentId, query.commandId)
+                if (receipt != null) {
+                    return@withAgentReadSnapshot head to receipt.toCompactResult(query.commandId, head.revertClock)
+                }
+                val legacy = if (query.targetRevertClock == null || head.revertClock == query.targetRevertClock) {
+                    storage.findNativeLegacyCompactResult(query, head)
+                } else {
+                    null
+                }
+                head to legacy
+            } ?: throw AgentNotFound()
+
+        val (firstHead, firstDurable) = readDurableOutcome()
+        if (firstDurable != null) return firstDurable
+
+        val matchingQueued = mapTurnControlErrors {
+            turnStore.listRawControlsWithVersion(agentId).entries.firstNotNullOfOrNull { entry ->
+                val command = (entry as? QueuedControlEntry.Valid)?.control as? TurnControl.Compact
+                command?.takeIf { it.commandId == query.commandId }
+            }
+        }
+        if (matchingQueued != null &&
+            (query.targetRevertClock == null || firstHead.revertClock == query.targetRevertClock || matchingQueued.targetRevertClock == null)
+        ) {
+            return CompactResult(
+                commandId = query.commandId,
+                targetRevertClock = query.targetRevertClock,
+                observedRevertClock = firstHead.revertClock,
+                status = CompactResultStatus.Queued,
+            )
+        }
+        // Re-check durable state after queue observation to avoid missing a commit racing queue drain.
+        val (secondHead, secondDurable) = readDurableOutcome()
+        if (secondDurable != null) return secondDurable
+        if (matchingQueued != null &&
+            (query.targetRevertClock == null || secondHead.revertClock == query.targetRevertClock || matchingQueued.targetRevertClock == null)
+        ) {
+            return CompactResult(
+                commandId = query.commandId,
+                targetRevertClock = query.targetRevertClock,
+                observedRevertClock = secondHead.revertClock,
+                status = CompactResultStatus.Queued,
+            )
+        }
+        val status = if (query.targetRevertClock != null && secondHead.revertClock != query.targetRevertClock) {
+            CompactResultStatus.Superseded
+        } else {
+            CompactResultStatus.Unknown
+        }
+        return CompactResult(
+            commandId = query.commandId,
+            targetRevertClock = query.targetRevertClock,
+            observedRevertClock = secondHead.revertClock,
+            status = status,
+        )
+    }
+
     public suspend fun switchLlm(agentId: AgentId, request: TurnControlRequests.SwitchLlm): TurnControlAccepted =
         accept(
             agentId,
@@ -858,6 +950,69 @@ public fun AgentState.toAgentStateValue(): AgentStateValue = when (this) {
     AgentState.Resuming -> AgentStateValue.Resuming
 }
 
+private fun ManualCompactionReceipt.toCompactResult(
+    requestedCommandId: String,
+    observedRevertClock: RevertClock,
+): CompactResult = when (val result = outcome) {
+    is ManualCompactionOutcome.Compacted -> CompactResult(
+        commandId = requestedCommandId,
+        targetRevertClock = targetRevertClock?.let(::RevertClock),
+        observedRevertClock = observedRevertClock,
+        status = CompactResultStatus.Compacted,
+        executedRevertClock = RevertClock(executedRevertClock),
+        resumeIntent = resumeIntent,
+        executionFollowup = executionFollowup,
+        checkpointIndex = result.checkpointIndex,
+        createdAt = createdAt,
+    )
+    is ManualCompactionOutcome.Unchanged -> CompactResult(
+        commandId = requestedCommandId,
+        targetRevertClock = targetRevertClock?.let(::RevertClock),
+        observedRevertClock = observedRevertClock,
+        status = CompactResultStatus.Unchanged,
+        executedRevertClock = RevertClock(executedRevertClock),
+        resumeIntent = resumeIntent,
+        executionFollowup = executionFollowup,
+        reason = result.reason,
+        createdAt = createdAt,
+    )
+}
+
+private suspend fun KodexAgentStorage.findNativeLegacyCompactResult(
+    query: CompactResultQuery,
+    head: TimelineHead,
+): CompactResult? {
+    // Only source_event_id proves native segment ownership: fork clears source_event_id to NULL.
+    val source = findSourceRow("control:${query.commandId}", head) ?: return null
+    return when (val commit = source.commit) {
+        is CompactionPoint -> if (commit.commandId == null || commit.commandId == query.commandId) {
+            CompactResult(
+                commandId = query.commandId,
+                targetRevertClock = query.targetRevertClock,
+                observedRevertClock = head.revertClock,
+                status = CompactResultStatus.Compacted,
+                executedRevertClock = head.revertClock,
+                checkpointIndex = source.commitIndex,
+            )
+        } else {
+            null
+        }
+        is IndexEvent.NoSteer.CompactionRejected -> if (commit.compaction.commandId == query.commandId) {
+            CompactResult(
+                commandId = query.commandId,
+                targetRevertClock = query.targetRevertClock,
+                observedRevertClock = head.revertClock,
+                status = CompactResultStatus.Rejected,
+                executedRevertClock = head.revertClock,
+                reason = commit.compaction.reason ?: commit.message,
+            )
+        } else {
+            null
+        }
+        else -> null
+    }
+}
+
 private suspend fun AgentStateAndPending.toSnapshot(
     storage: KodexAgentStorage,
     revertClock: RevertClock,
@@ -865,5 +1020,5 @@ private suspend fun AgentStateAndPending.toSnapshot(
     value = state.toAgentStateValue(),
     pending = pending,
     canResume = state.canResume,
-    canCompact = storage.canManuallyCompact(this, revertClock),
+    canCompact = storage.canManuallyCompact(this, revertClock, allowInterruptAndUnchanged = true),
 )

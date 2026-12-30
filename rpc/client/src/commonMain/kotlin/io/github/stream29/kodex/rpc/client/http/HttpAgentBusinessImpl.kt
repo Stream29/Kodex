@@ -13,6 +13,8 @@ import io.github.stream29.kodex.rpc.contract.http.BusinessRequests as B
 import io.github.stream29.kodex.rpc.contract.http.StatelessAgentRoutes as R
 import io.github.stream29.kodex.rpc.models.AgentControlStopRequest
 import io.github.stream29.kodex.rpc.models.AgentSnapshotQuery
+import io.github.stream29.kodex.rpc.models.CompactResult
+import io.github.stream29.kodex.rpc.models.CompactResultQuery
 import io.github.stream29.kodex.rpc.models.StreamingCursor
 import io.github.stream29.kodex.rpc.models.SwitchResult
 import io.github.stream29.kodex.rpc.models.SwitchResultQuery
@@ -42,6 +44,22 @@ private class HttpAgentBusinessAdapter(
         accept(R.resume, agentId, request, request.commandId)
     override suspend fun compact(agentId: AgentId, request: TurnControlRequests.Compact) =
         accept(R.compact, agentId, request, request.commandId)
+    override suspend fun compactResult(agentId: AgentId, request: CompactResultQuery): CompactResult {
+        val result = client.unary(R.compactResult, P.Agent(agentId), request)
+        if (result.commandId != request.commandId) {
+            throw BusinessCallException(
+                BusinessCallFailure.Unconfirmed, R.compactResult.id, "Returned a different command ID",
+            )
+        }
+        if (request.targetRevertClock != null && result.targetRevertClock != null &&
+            result.targetRevertClock != request.targetRevertClock
+        ) {
+            throw BusinessCallException(
+                BusinessCallFailure.Unconfirmed, R.compactResult.id, "Returned a different target revert clock",
+            )
+        }
+        return result
+    }
     override suspend fun switchLlm(agentId: AgentId, request: TurnControlRequests.SwitchLlm) =
         accept(R.switchLlm, agentId, request, request.commandId)
     override suspend fun switchResult(agentId: AgentId, request: SwitchResultQuery): SwitchResult {

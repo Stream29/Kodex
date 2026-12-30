@@ -21,18 +21,14 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmConfig
-import io.github.stream29.kodex.agentstorage.contract.compactionReceipt
+import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAtOrNull
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent
 import io.github.stream29.kodex.agentturn.contract.ExecutionWorkspace
-import io.github.stream29.kodex.agentturn.contract.QueuedControlEntry
-import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
 import io.github.stream29.kodex.agentturn.contract.TurnState
-import io.github.stream29.kodex.agentturn.contract.TurnAgentDeletedException
-import io.github.stream29.kodex.agentturn.contract.TurnNotAdmittedException
 import io.github.stream29.kodex.agentturn.contract.TurnStore
 import io.github.stream29.kodex.app.backend.persistence.McpOAuthRedirectUriResolution
 import io.github.stream29.kodex.app.backend.persistence.PostgresMcpServerStore
@@ -90,6 +86,7 @@ import io.github.stream29.kodex.rpc.models.AgentControlStopRequest
 import io.github.stream29.kodex.rpc.models.AgentSnapshotQuery
 import io.github.stream29.kodex.rpc.models.AgentStateValue
 import io.github.stream29.kodex.rpc.models.AttemptRef
+import io.github.stream29.kodex.rpc.models.CompactResultQuery
 import io.github.stream29.kodex.rpc.models.CompareAndSetTenantSettingsRequest
 import io.github.stream29.kodex.rpc.models.CompareAndSetUserSettingsRequest
 import io.github.stream29.kodex.rpc.models.DeleteEnvironmentShellRequest
@@ -342,7 +339,7 @@ internal class CloudCliBackend(
         commandId: String,
         cwd: String?,
         providerConfig: LlmConfig?,
-        resume: Boolean,
+        resume: Boolean?,
     ): TurnControlAccepted {
         val owner = database.requireAgentOwner(agentId, AgentAction.Configure)
         val storage = storage(agentId)
@@ -396,25 +393,15 @@ internal class CloudCliBackend(
     ) = agent.submit(agentId, TurnControlRequests.Submit(commandId, content, expectedInvocationId = expectedInvocationId))
     override suspend fun resumeAgent(agentId: AgentId, commandId: String) =
         agent.resume(agentId, TurnControlRequests.AtRevertClock(commandId, targetRevertClock = null))
-    override suspend fun compactAgent(agentId: AgentId, commandId: String, resume: Boolean) =
-        agent.compact(agentId, TurnControlRequests.Compact(commandId, targetRevertClock = null, resume = resume))
+    override suspend fun compactAgent(agentId: AgentId, commandId: String, resume: Boolean?) =
+        agent.compactAtCurrentClock(agentId, commandId, resume)
 
-    override suspend fun readCompactionStatus(agentId: AgentId, commandId: String): CliCompactionStatus {
-        val head = agent.getHead(agentId)
-        val storage = storage(agentId)
-        storage.compactionReceipt(commandId, head).terminal?.let { return CliCompactionStatus(it) }
-        // An absent command alone is not evidence of completion.
-        return try {
-            CliCompactionStatus(queued = turnStore.listRawControlsWithVersion(agentId).entries.any {
-                val command = (it as? QueuedControlEntry.Valid)?.control
-                command is TurnControl.Compact && command.commandId == commandId
-            })
-        } catch (failure: TurnAgentDeletedException) {
-            rejectBusiness(BusinessErrorCode.AGENT_NOT_FOUND, cause = failure)
-        } catch (failure: TurnNotAdmittedException) {
-            rejectBusiness(BusinessErrorCode.UNAVAILABLE, failure.message, cause = failure)
-        }
-    }
+    override suspend fun readCompactionStatus(
+        agentId: AgentId,
+        commandId: String,
+        targetRevertClock: RevertClock?,
+    ): CliCompactionStatus =
+        CliCompactionStatus(agent.compactResult(agentId, CompactResultQuery(commandId, targetRevertClock)))
 
     override suspend fun readAgentSwitchResult(agentId: AgentId, commandId: String): SwitchResult {
         val head = agent.getHead(agentId)

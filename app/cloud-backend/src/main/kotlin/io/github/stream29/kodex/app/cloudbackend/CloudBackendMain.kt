@@ -227,8 +227,9 @@ private class MigrateCommand : PostgresCliCommand(name = "migrate") {
             "v$PostgresSchemaVersion schema idempotently (verify-only, no automatic upgrades; run with all backends stopped). " +
             "For existing older schemas, take a consistent full backup and verify an isolated restore first, " +
             "upgrade offline sequentially by source version to v29, then run scripts/maintenance/v29-to-v30.sql, " +
-            "scripts/maintenance/v30-to-v31.py, and scripts/maintenance/v31-to-v32.sql (do not start services at " +
-            "intermediate v30 or v31) before verifying v$PostgresSchemaVersion."
+            "scripts/maintenance/v30-to-v31.py, scripts/maintenance/v31-to-v32.sql, and " +
+            "scripts/maintenance/v32-to-v33.sql (do not start services at intermediate v30, v31, or v32) " +
+            "before verifying v$PostgresSchemaVersion."
 
     override fun run() {
         val resolvedAppRole = pgAppRole?.trim()?.takeIf(String::isNotEmpty) ?: pgUser

@@ -34,6 +34,7 @@ import io.github.stream29.kodex.openai.ModelCatalogRowSource
 import io.github.stream29.kodex.openai.OpenAiResponsesProtocol
 import io.github.stream29.kodex.openai.projectCatalogModelRow
 import io.github.stream29.kodex.provider.ProviderManager
+import io.github.stream29.kodex.provider.llm.CatalogPairBasis
 import io.github.stream29.kodex.provider.llm.ExecutionAdmission
 import io.github.stream29.kodex.provider.llm.RejectedControl
 import io.github.stream29.kodex.rpc.models.DirectoryQuery
@@ -79,7 +80,100 @@ internal fun cloudExecutionAdmission(
     },
     guardDirectory = bridge::guardDirectory,
     captureCatalogBasis = providers::captureCatalogBasis,
+    captureCatalogPair = providers::captureCatalogPair,
 )
+
+private data class ResponsesCatalogPair(
+    val basis: ResponsesCatalogBasis,
+    val resolvedPrevious: LlmConfig.Responses?,
+)
+
+private suspend fun ProviderManager.captureCatalogPair(
+    previous: KodexAgentSettings,
+    target: KodexAgentSettings,
+): CatalogPairBasis? = when (val runner = target.runner) {
+    is AgentRunnerSettings.Responses -> {
+        val config = when (val recorded = runner.providerConfig) {
+            is Recorded.Current -> recorded.value
+            is Recorded.Legacy -> throw ProviderUnavailableException(
+                recorded.value.providerId,
+                "Legacy Responses configuration must be resolved before capturing catalog basis.",
+            )
+        }
+        val previousRecorded = (previous.runner as? AgentRunnerSettings.Responses)?.providerConfig
+        suspend fun resolvePair(): ResponsesCatalogPair {
+            val resolved = execution(currentUser()).resolveLlmExecutionTarget(config.providerId)?.takeIf {
+                it.providerId == config.providerId &&
+                    it.catalogIdentity != null &&
+                    it.protocol != OpenAiResponsesProtocol.Unknown &&
+                    config.matchesProtocol(it.protocol)
+            } ?: throw ProviderUnavailableException(config.providerId)
+            val row = resolved.catalogRow(config.model) ?: throw ProviderUnavailableException(
+                config.providerId,
+                "Model '${config.model.value}' is unavailable for provider '${config.providerId}'.",
+            )
+            when (admitResponsesRow(Recorded.Current(config), resolved.protocol, row, requireImage = false)) {
+                is ResponsesRowResult.Admitted -> Unit
+                is ResponsesRowResult.Rejected -> throw ProviderUnavailableException(
+                    config.providerId,
+                    "The selected model, reasoning effort, or service tier is unavailable for provider '${config.providerId}'.",
+                )
+            }
+            val proj = row.effectiveProjection(resolved.protocol)
+            val resolvedPrevious: LlmConfig.Responses? = when (previousRecorded) {
+                is Recorded.Current -> previousRecorded.value.takeIf { it.providerId == config.providerId }
+                is Recorded.Legacy -> {
+                    val legacy = previousRecorded.value
+                    if (legacy.providerId == config.providerId) {
+                        resolved.catalogRow(legacy.model)?.let { legacyRow ->
+                            (admitResponsesRow(previousRecorded, resolved.protocol, legacyRow, requireImage = false)
+                                as? ResponsesRowResult.Admitted)?.config
+                        }
+                    } else {
+                        null
+                    }
+                }
+                null -> null
+            }
+            return ResponsesCatalogPair(
+                basis = ResponsesCatalogBasis(
+                    target = resolved,
+                    rowSource = row.source,
+                    effectiveWindow = proj.effectiveContextWindow,
+                    threshold = proj.compactionThreshold,
+                ),
+                resolvedPrevious = resolvedPrevious,
+            )
+        }
+        val expected = resolvePair()
+        CatalogPairBasis(
+            resolvedPrevious = expected.resolvedPrevious,
+            revalidate = {
+                val actual = resolvePair()
+                if (actual.basis.target.providerId != expected.basis.target.providerId ||
+                    actual.basis.target.catalogIdentity !== expected.basis.target.catalogIdentity ||
+                    actual.basis.rowSource != expected.basis.rowSource ||
+                    actual.basis.target.protocol != expected.basis.target.protocol ||
+                    actual.basis.target.target != expected.basis.target.target ||
+                    actual.basis.target.privateBindingGeneration != expected.basis.target.privateBindingGeneration ||
+                    actual.basis.target.compactionMode != expected.basis.target.compactionMode ||
+                    actual.basis.effectiveWindow != expected.basis.effectiveWindow ||
+                    actual.basis.threshold != expected.basis.threshold ||
+                    actual.resolvedPrevious != expected.resolvedPrevious
+                ) {
+                    throw ProviderUnavailableException(
+                        config.providerId,
+                        "Responses binding changed. Refresh the catalog or select another model.",
+                    )
+                }
+            },
+        )
+    }
+    is AgentRunnerSettings.Gemini -> captureCatalogBasis(target)?.let { revalidator ->
+        CatalogPairBasis(resolvedPrevious = null, revalidate = revalidator)
+    }
+    is AgentRunnerSettings.Acp -> null
+}
 
 private suspend fun ProviderManager.captureCatalogBasis(settings: KodexAgentSettings): (suspend () -> Unit)? =
     when (val runner = settings.runner) {
@@ -125,6 +219,7 @@ private suspend fun ProviderManager.captureCatalogBasis(settings: KodexAgentSett
                     actual.rowSource != expected.rowSource ||
                     actual.target.protocol != expected.target.protocol ||
                     actual.target.target != expected.target.target ||
+                    actual.target.privateBindingGeneration != expected.target.privateBindingGeneration ||
                     actual.target.compactionMode != expected.target.compactionMode ||
                     actual.effectiveWindow != expected.effectiveWindow ||
                     actual.threshold != expected.threshold
@@ -169,6 +264,7 @@ private suspend fun ProviderManager.captureCatalogBasis(settings: KodexAgentSett
                 if (actual.target.providerId != expected.target.providerId ||
                     actual.target.catalogIdentity !== expected.target.catalogIdentity ||
                     actual.target.apiKey != expected.target.apiKey ||
+                    actual.target.privateBindingGeneration != expected.target.privateBindingGeneration ||
                     actual.target.store != expected.target.store ||
                     actual.rowSource != expected.rowSource ||
                     actual.effectiveWindow != expected.effectiveWindow ||

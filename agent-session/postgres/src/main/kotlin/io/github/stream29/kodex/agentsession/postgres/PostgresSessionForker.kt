@@ -8,10 +8,16 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.toFailedCommitOrNull
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionPoint
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Continuation
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.HistoryPosition
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Snapshot
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatch
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatchToolExecutionResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.decodePayloadJson
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.encodePayloadJson
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingPatch
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
@@ -39,6 +45,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 import org.jetbrains.exposed.v1.core.SortOrder
 import org.jetbrains.exposed.v1.core.and
 import org.jetbrains.exposed.v1.core.eq
+import org.jetbrains.exposed.v1.core.inList
 import org.jetbrains.exposed.v1.core.intLiteral
 import org.jetbrains.exposed.v1.core.lessEq
 import org.jetbrains.exposed.v1.core.max
@@ -52,6 +59,9 @@ private val forkTurnStateCheckTimeout = 2.seconds
 
 private const val ForkInterruptedMessage =
     "Interrupted by history fork; the forked session does not continue this call, and any external side effects were not undone and may have unknown outcome."
+
+private const val ForkPatchUnknownOutcomeMessage =
+    "UNKNOWN_OUTCOME: Patch may have been dispatched before history fork and will not be re-dispatched in the forked session. Inspect the files before proceeding."
 
 internal data class AgentForkTxOutcome(
     val targetAgent: AgentId,
@@ -190,6 +200,20 @@ internal fun JdbcTransaction.executeAgentForkInTransaction(
             ?.get(maxIdxExpr),
     ) { "Fork target $targetAgent has no copied commits." }
     val finalCommitIndex = Math.incrementExact(copiedTail)
+    val trailingCursor = AgentCommitsTable
+        .select(AgentCommitsTable.commitType, AgentCommitsTable.payload)
+        .where {
+            (AgentCommitsTable.agentId eq target) and
+                (AgentCommitsTable.commitIndex lessEq copiedTail) and
+                (AgentCommitsTable.commitType inList listOf(CommitType.Continuation.wireName, CommitType.CompactionPoint.wireName))
+        }
+        .orderBy(AgentCommitsTable.commitIndex to SortOrder.DESC, AgentCommitsTable.partIndex to SortOrder.DESC)
+        .limit(1)
+        .singleOrNull()
+    val needsAcpInvalidation = trailingCursor != null &&
+        trailingCursor[AgentCommitsTable.commitType] == CommitType.CompactionPoint.wireName &&
+        (CommitType.CompactionPoint.decodePayloadJson(trailingCursor[AgentCommitsTable.payload], OpenAiJsonCodec) as? CompactionPoint)
+            ?.windowState?.acp != null
     val decision = revertExecutionDecision(
         resume = false,
         retainedState = boundary.stateType,
@@ -198,9 +222,23 @@ internal fun JdbcTransaction.executeAgentForkInTransaction(
         hasPending = boundary.pending.isNotEmpty(),
     )
     val prefixCommits = buildList<AgentCommit> {
+        if (needsAcpInvalidation) {
+            add(Continuation.Invalid("fork"))
+        }
         if (boundary.pending.isNotEmpty()) {
             add(Snapshot.PendingTools(emptyList()))
-            boundary.pending.mapNotNullTo(this) { it.toFailedCommitOrNull(ForkInterruptedMessage) }
+            boundary.pending.mapNotNullTo(this) { record ->
+                if (record is PendingPatch) {
+                    StablePatch(
+                        record.callId,
+                        record.itemId,
+                        record.diff,
+                        StablePatchToolExecutionResult.Failure(ForkPatchUnknownOutcomeMessage),
+                    )
+                } else {
+                    record.toFailedCommitOrNull(ForkInterruptedMessage)
+                }
+            }
         }
         decision?.let(::add)
     }
@@ -208,7 +246,10 @@ internal fun JdbcTransaction.executeAgentForkInTransaction(
         targetAgent = targetAgent,
         commitIndex = finalCommitIndex,
         prefixCommits = prefixCommits,
-        freshSettings = settings.copy(name = "").withFreshHistoryIdentity(),
+        // Fork starts a new authorization domain: copied history must not authorize private replay.
+        freshSettings = settings.copy(name = "").withFreshHistoryIdentity().copy(
+            privateInvalidThrough = HistoryPosition(copiedTail, Int.MAX_VALUE),
+        ),
         timestamp = timestamp,
         currentPending = { boundary.pending },
     )

@@ -1,11 +1,14 @@
 package io.github.stream29.kodex.rpc.models
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
+import io.github.stream29.kodex.agentstorage.contract.ManualCompactionFollowup
+import io.github.stream29.kodex.agentstorage.contract.ResumeIntent
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent
 import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
 import io.github.stream29.kodex.openai.ContentItem
 import kotlinx.serialization.Serializable
+import kotlin.time.Instant
 
 /** HTTP 202: admission only. Queue disappearance without evidence does not establish a result. */
 @Serializable
@@ -31,19 +34,31 @@ public object TurnControlRequests {
     @Serializable
     public data class AtRevertClock(public val commandId: String, public val targetRevertClock: RevertClock?)
 
+    /**
+     * [resume] carries three-valued execution intent: omitted/`null` preserves current execution
+     * intent at the execution head, `true` explicitly resumes when legally supported, and `false`
+     * explicitly parks after settlement. Existing callers continue sending explicit Booleans until
+     * U6/U7/U10 enable preserve-intent semantics.
+     */
     @Serializable
     public data class Compact(
         public val commandId: String,
         public val targetRevertClock: RevertClock?,
-        public val resume: Boolean,
+        public val resume: Boolean? = null,
     )
 
+    /**
+     * [resume] carries three-valued execution intent: omitted/`null` preserves current execution
+     * intent at the execution head, `true` explicitly resumes when legally supported, and `false`
+     * explicitly parks after settlement. Existing callers continue sending explicit Booleans until
+     * U6/U7/U10 enable preserve-intent semantics.
+     */
     @Serializable
     public data class SwitchLlm(
         public val commandId: String,
         public val targetRevertClock: RevertClock?,
         public val intent: ExecutionConfigurationIntent,
-        public val resume: Boolean,
+        public val resume: Boolean? = null,
     )
 
     @Serializable
@@ -129,4 +144,37 @@ public data class SwitchResult(
     public val compacted: Boolean = false,
     public val blocked: Boolean = false,
     public val rejectionCode: String? = null,
+)
+
+/** Read-only query for the exact outcome of a manual `compact` command. */
+@Serializable
+public data class CompactResultQuery(
+    public val commandId: String,
+    public val targetRevertClock: RevertClock? = null,
+)
+
+/** Outcome classification returned by the read-only manual `compact` result query (`A71`). */
+@Serializable
+public enum class CompactResultStatus {
+    Unknown,
+    Queued,
+    Compacted,
+    Unchanged,
+    Superseded,
+    Rejected,
+}
+
+/** Public wire projection of a manual `compact` command outcome bound to its original command ID. */
+@Serializable
+public data class CompactResult(
+    public val commandId: String,
+    public val targetRevertClock: RevertClock? = null,
+    public val observedRevertClock: RevertClock,
+    public val status: CompactResultStatus,
+    public val executedRevertClock: RevertClock? = null,
+    public val resumeIntent: ResumeIntent? = null,
+    public val executionFollowup: ManualCompactionFollowup? = null,
+    public val checkpointIndex: Long? = null,
+    public val reason: String? = null,
+    public val createdAt: Instant? = null,
 )

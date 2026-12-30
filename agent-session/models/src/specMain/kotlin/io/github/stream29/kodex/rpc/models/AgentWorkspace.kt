@@ -13,7 +13,12 @@ public data class ReconfigureAgentExecutionRequest(
     public val expectedRevertClock: String? = null,
     public val targetCwd: AgentCwd,
     public val targetProviderConfig: LlmConfig,
-    public val resume: Boolean,
+    /**
+     * Three-valued execution intent: omitted/`null` preserves current execution intent at the
+     * execution head, `true` explicitly resumes when legally supported, and `false` explicitly
+     * parks after settlement without dropping unfinished work.
+     */
+    public val resume: Boolean? = null,
 )
 
 @Serializable

@@ -9,6 +9,8 @@ import io.github.stream29.kodex.backend.http.BusinessControlAcceptedStatus
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.BusinessErrorCode.*
 import io.github.stream29.kodex.rpc.models.AgentControlStopRequest
+import io.github.stream29.kodex.rpc.models.CompactResult
+import io.github.stream29.kodex.rpc.models.CompactResultQuery
 import io.github.stream29.kodex.rpc.models.StreamingContentFrame
 import io.github.stream29.kodex.rpc.models.StreamingCursor
 import io.github.stream29.kodex.rpc.models.SwitchResult
@@ -66,6 +68,17 @@ public object StatelessAgentRoutes {
     public val compact: BusinessHttpRoute<BusinessParameters.Agent, TurnControlRequests.Compact, TurnControlAccepted> =
         turnControl("A60", AgentBusiness::compact, "/turn/compact").accept(agentUrl, TurnControlRequests.Compact.serializer())
 
+    /** Read-only outcome lookup for a manual [compact] command; never dispatches or retries control. */
+    public val compactResult: BusinessHttpRoute<BusinessParameters.Agent, CompactResultQuery, CompactResult> =
+        agent("A71", AgentBusiness::compactResult, "/turn/compact/result", BusinessScope.HistoryWindow)
+            .post(
+                agentUrl,
+                CompactResultQuery.serializer(),
+                CompactResult.serializer(),
+                BusinessBudget.Q,
+                recovery = BusinessRecovery.RetrySameQuery,
+            )
+
     public val switchLlm: BusinessHttpRoute<BusinessParameters.Agent, TurnControlRequests.SwitchLlm, TurnControlAccepted> =
         agent("A61", AgentBusiness::switchLlm, "/execution/reconfigure", BusinessScope.AgentConfiguration, CONTROL_PAYLOAD_CONFLICT)
             .accept(agentUrl, TurnControlRequests.SwitchLlm.serializer(), BusinessBudget.WX)
@@ -93,7 +106,7 @@ public object StatelessAgentRoutes {
             .post(agentUrl, AgentControlStopRequest.serializer(), StopResult.serializer(), BusinessBudget.W)
 
     public val routes: List<BusinessHttpRoute<*, *, *>> =
-        listOf(submitAskUserAnswer, switchResult, stop) + subscriptions + controls
+        listOf(submitAskUserAnswer, compactResult, switchResult, stop) + subscriptions + controls
 }
 
 private fun agent(
