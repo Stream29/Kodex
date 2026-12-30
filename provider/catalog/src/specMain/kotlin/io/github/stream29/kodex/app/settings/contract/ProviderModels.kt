@@ -243,44 +243,57 @@ public val ProviderCatalogEntry.catalogRows: List<CatalogModelRow>
 public val ProviderCatalogEntry.models: List<ModelInfo>
     get() = catalogRows.map { it.model }
 
-/** Exact effective row lookup (remote first, then effective extra IDs), optionally applying [ProviderSummary.modelOverrides]. */
+/** Exact effective non-disabled row lookup (remote first, then effective extra IDs) with [ProviderSummary.modelOverrides] applied once. */
 public fun ProviderCatalogEntry.exactCatalogRow(
     model: OpenAiModelId,
-    applyOverrides: Boolean = false,
 ): CatalogModelRow? {
     if (!isLlmCatalogConnected) return null
-    val rules = if (applyOverrides) provider.modelOverrides else emptyList()
     return exactCatalogModelOrNull(
-        remoteModels, effectiveExtraModelIds, model, provider.protocol.responsesProtocol, extraModelMetadata, rules,
+        remoteModels,
+        effectiveExtraModelIds,
+        model,
+        provider.protocol.responsesProtocol,
+        extraModelMetadata,
+        provider.modelOverrides,
     )
 }
 
 /** Resolves [model] strictly against exact effective rows (never fabricating 272k or prefix matches for admission). */
 public fun ProviderCatalogEntry.resolveModel(model: OpenAiModelId): ModelInfo =
-    exactCatalogRow(model, applyOverrides = true)?.model ?: ModelInfo(model, model.value)
+    exactCatalogRow(model)?.model ?: ModelInfo(model, model.value)
 
 /** Returns the exact effective model with overrides applied, or `null` if [model] is not eligible in this snapshot. */
 public fun ProviderCatalogEntry.effectiveModelOrNull(model: OpenAiModelId): ModelInfo? =
-    exactCatalogRow(model, applyOverrides = true)?.model
+    exactCatalogRow(model)?.model
 
 public expect fun ProviderCatalogEntry.availableReasoningEfforts(model: OpenAiModelId): List<ReasoningEffort.Known>
 public expect fun ProviderCatalogEntry.availableServiceTiers(model: OpenAiModelId): List<ServiceTier>
 
-/** One exact base row and its protocol capabilities. Gemini always permits server-default thinking. */
+/**
+ * One exact effective row and its protocol capabilities. Gemini always permits server-default
+ * thinking unless the row is disabled. [serverDefaultHint] preserves the unoverridden Gemini
+ * remote metadata default without being rewritten by user defaults or clears.
+ */
 public class ProviderModelPickerRow internal constructor(
     internal val provider: ProviderSummary,
     public val row: CatalogModelRow,
     public val efforts: List<ReasoningEffort.Known>,
     public val tiers: List<ServiceTier>,
+    public val serverDefaultHint: ReasoningEffort? = null,
 ) {
     public val selectable: Boolean
-        get() = provider.protocol == ProviderProtocol.GeminiInteractions || efforts.isNotEmpty()
+        get() = !row.disabled && (provider.protocol == ProviderProtocol.GeminiInteractions || efforts.isNotEmpty())
 }
 
-/** Preserves [baseCatalogRows] order, including unselectable rows needed for runtime labels. */
+/** Preserves [catalogRows] order, including disabled or unselectable rows needed for runtime labels. */
 public expect fun ProviderCatalogEntry.modelPickerRows(): List<ProviderModelPickerRow>
 
-/** Runtime hint: the exact new-session Responses choice's effort, or Gemini's remote metadata default. */
+/**
+ * Runtime hint: the effective new-session Responses default effort, or Gemini's effective
+ * default effort (rule override when in range, or remote base default when unoverridden).
+ * Never grants effort candidates; see [ProviderModelPickerRow.serverDefaultHint] for the
+ * unoverridden Gemini remote default.
+ */
 public expect val ProviderModelPickerRow.defaultEffort: ReasoningEffort?
 
 /**
@@ -363,7 +376,7 @@ public expect fun admitGeminiRow(
 ): GeminiRowResult
 
 /**
- * Evaluates static admission for [config] against this snapshot using `exactCatalogRow(applyOverrides = true)`.
+ * Evaluates static admission for [config] against this snapshot using `exactCatalogRow`.
  * ACP selections are not cloud catalog members and return [LlmBlockReason.ProtocolMismatch].
  */
 public expect fun ProviderCatalogEntry.admit(config: LlmConfig): LlmAdmission<LlmConfig.Structured>

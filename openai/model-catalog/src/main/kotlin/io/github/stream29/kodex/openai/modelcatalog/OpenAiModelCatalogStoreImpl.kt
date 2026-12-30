@@ -11,7 +11,9 @@ import io.github.stream29.kodex.openai.ModelCatalogStatus
 import io.github.stream29.kodex.openai.ModelInfo
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.OpenAiResponsesProtocol
+import io.github.stream29.kodex.openai.canEnrichReasoningEfforts
 import io.github.stream29.kodex.openai.client.GoogleModelCatalogClient
+import io.github.stream29.kodex.openai.client.GoogleModelCatalogFetchResult
 import io.github.stream29.kodex.openai.client.ModelsDevCatalogClient
 import io.github.stream29.kodex.openai.client.contract.OpenAiClient
 import io.github.stream29.kodex.openai.client.contract.OpenAiModelCatalogFetchResult
@@ -73,8 +75,10 @@ internal class OpenAiModelCatalogStoreImpl(
         val protocol: OpenAiResponsesProtocol?,
         val models: List<ModelInfo> = emptyList(),
         val raw: OpenAiModelCatalogFetchResult.Success? = null,
+        val thinkingDisabledIds: Set<OpenAiModelId> = emptySet(),
         val remoteMetadata: Map<OpenAiModelId, ExtraModelMetadata> = emptyMap(),
         val effectiveExtras: List<OpenAiModelId>? = null,
+        val extraOnlineMetadata: Map<OpenAiModelId, ExtraModelMetadata> = emptyMap(),
         val extraMetadata: Map<OpenAiModelId, ExtraModelMetadata> = emptyMap(),
     ) {
         fun toStatus(): ModelCatalogStatus = ModelCatalogStatus(
@@ -94,6 +98,7 @@ internal class OpenAiModelCatalogStoreImpl(
         var job: Job? = null,
         var retiredResult: ModelCatalogRefreshResult? = null,
         var incoming: OpenAiModelCatalogFetchResult.Success? = null,
+        var incomingThinkingDisabled: Set<OpenAiModelId> = emptySet(),
         var referenceIds: Set<OpenAiModelId>? = null,
     )
 
@@ -415,14 +420,26 @@ internal class OpenAiModelCatalogStoreImpl(
         pendingExtras += wanted - previousConfig.effectiveExtras(basis).orEmpty().toSet()
         if (!tokenChanged) pendingExtras.removeAll(inFlight?.referenceIds.orEmpty())
         if (modeChanged) {
-            pendingRemote = enabled && basis?.needsReference() == true &&
+            pendingRemote = enabled && state.protocol != OpenAiResponsesProtocol.Unknown &&
+                basis?.needsRemoteReference() == true &&
                 (inFlight?.incoming == null || inFlight.referenceIds.isNullOrEmpty())
         }
         val effective = extras.orEmpty().toSet()
+        val retainedOnline = if (enabled) {
+            state.extraOnlineMetadata.filterKeys { it in effective }
+        } else {
+            emptyMap()
+        }
+        val publishedExtras = if (enabled) {
+            buildPublishedExtraMetadata(extras, retainedOnline, state.thinkingDisabledIds)
+        } else {
+            emptyMap()
+        }
         val updated = state.copy(
             autoRefresh = enabled,
             effectiveExtras = extras,
-            extraMetadata = state.extraMetadata.filterKeys { it in effective },
+            extraOnlineMetadata = retainedOnline,
+            extraMetadata = publishedExtras,
             remoteMetadata = if (enabled) state.remoteMetadata else emptyMap(),
             models = when {
                 !enabled -> emptyList()
@@ -541,14 +558,25 @@ internal class OpenAiModelCatalogStoreImpl(
     private suspend fun runFetch(fetch: ActiveFetch, startedMark: ComparableTimeMark) {
         val google = fetch.config.google
         val budget = refreshBudget - startedMark.elapsedNow()
-        val result: OpenAiModelCatalogFetchResult = withTimeoutOrNull(budget) {
-            if (google == null) client.fetchModelCatalog(target = checkNotNull(fetch.config.target))
-            else googleClient.value.fetch(google.apiKey)
+        val googleResult: GoogleModelCatalogFetchResult? = if (google != null) {
+            withTimeoutOrNull(budget) { googleClient.value.fetch(google.apiKey) }
+        } else {
+            null
+        }
+        val result: OpenAiModelCatalogFetchResult = if (google == null) {
+            withTimeoutOrNull(budget) { client.fetchModelCatalog(target = checkNotNull(fetch.config.target)) }
+        } else {
+            googleResult?.fetchResult
         } ?: OpenAiModelCatalogFetchResult.TransportFailure(timedOut = true)
 
         val finishedMark = timeSource.markNow()
         val finishedWall = wallClock()
         val primary = result as? OpenAiModelCatalogFetchResult.Success
+        val primaryThinkingDisabled = if (primary != null) {
+            googleResult?.thinkingDisabledIds.orEmpty()
+        } else {
+            emptySet()
+        }
         val protocol = fetch.config.target?.protocol
         val wanted = withStateLock { effects ->
             if (closed || !scope.isActive || fetch.generation != generation || activeFetch !== fetch) return@withStateLock null
@@ -561,26 +589,25 @@ internal class OpenAiModelCatalogStoreImpl(
                     retryAfterWall = finishedWall + duration
                 }
             }
+            val basisRaw = primary ?: state.raw
             fetch.incoming = primary
-            val extras = currentProviderConfig.effectiveExtras(primary ?: state.raw)
-            val ids = buildSet<OpenAiModelId> {
-                if (extras != null && protocol != OpenAiResponsesProtocol.Unknown &&
-                    (extras.isNotEmpty() || primary?.needsReference() == true)
-                ) {
-                    addAll(extras)
-                    primary?.response?.models?.forEach { row ->
-                        if (row.resolvedContextWindow() == null || row.maxOutputTokens == null ||
-                            row.slug in primary.enrichableEffortModelIds
-                        ) add(row.slug)
-                    }
-                }
+            fetch.incomingThinkingDisabled = if (primary != null) {
+                primaryThinkingDisabled
+            } else {
+                state.thinkingDisabledIds
+            }
+            val extras = currentProviderConfig.effectiveExtras(basisRaw)
+            val ids = when {
+                extras == null || protocol == OpenAiResponsesProtocol.Unknown -> emptySet()
+                primary != null -> primary.referenceWantedIds(extras)
+                else -> extras.toSet()
             }
             pendingExtras.clear()
             pendingRemote = false
             fetch.referenceIds = ids
             ids
         } ?: return
-        val reference = fetchReference(protocol, wanted, startedMark)
+        val reference = fetchReference(wanted, startedMark)
         currentCoroutineContext().ensureActive()
         val elapsedMs = startedMark.elapsedNow().inWholeMilliseconds
         withStateLock { effects ->
@@ -595,14 +622,28 @@ internal class OpenAiModelCatalogStoreImpl(
             if (reference == null || reference.values.any { it == null }) {
                 effects.log { logger.warn { "Model reference unavailable for some or all requested rows" } }
             }
-            val effective = currentProviderConfig.effectiveExtras(primary ?: state.raw)
-            pendingExtras.retainAll(effective.orEmpty().toSet())
-            val extraMetadata = buildMap<OpenAiModelId, ExtraModelMetadata> {
-                for (id in effective.orEmpty()) {
-                    adoptedReference(id, wanted, reference, state.extraMetadata)?.let { put(id, it) }
-                }
+            val basisRaw = primary ?: state.raw
+            val basisThinkingDisabled = if (primary != null) {
+                primaryThinkingDisabled
+            } else {
+                state.thinkingDisabledIds
             }
-            val baseState = state.copy(effectiveExtras = effective, extraMetadata = extraMetadata)
+            val effective = currentProviderConfig.effectiveExtras(basisRaw)
+            pendingExtras.retainAll(effective.orEmpty().toSet())
+            val extraOnline = adoptExtraOnlineMetadata(
+                effective = effective,
+                protocol = protocol,
+                wanted = wanted,
+                reference = reference,
+                previous = state.extraOnlineMetadata,
+                thinkingDisabledIds = basisThinkingDisabled,
+            )
+            val extraMetadata = buildPublishedExtraMetadata(effective, extraOnline, basisThinkingDisabled)
+            val baseState = state.copy(
+                effectiveExtras = effective,
+                extraOnlineMetadata = extraOnline,
+                extraMetadata = extraMetadata,
+            )
             val providerId = currentProviderConfig.providerId
             val service = if (google == null) "OpenAI" else "Google"
 
@@ -648,6 +689,7 @@ internal class OpenAiModelCatalogStoreImpl(
                             models = published,
                             source = ModelCatalogSource.Remote,
                             raw = result,
+                            thinkingDisabledIds = primaryThinkingDisabled,
                             remoteMetadata = contributions,
                             lastSucceededAt = finishedWall,
                             refreshing = false,
@@ -789,7 +831,6 @@ internal class OpenAiModelCatalogStoreImpl(
     }
 
     private suspend fun fetchReference(
-        protocol: OpenAiResponsesProtocol?,
         wanted: Set<OpenAiModelId>,
         startedMark: ComparableTimeMark,
     ): Map<OpenAiModelId, ExtraModelMetadata?>? {
@@ -800,7 +841,7 @@ internal class OpenAiModelCatalogStoreImpl(
             withTimeoutOrNull(remaining) {
                 val client = referenceClient.value
                 currentCoroutineContext().ensureActive()
-                if (startedMark.elapsedNow() >= refreshBudget) null else client.fetch(protocol, wanted)
+                if (startedMark.elapsedNow() >= refreshBudget) null else client.fetch(wanted)
             }
         } catch (e: CancellationException) {
             throw e
@@ -931,13 +972,37 @@ private fun Int.isTransient(): Boolean = this == 408 || this == 429 || this in 5
 
 private fun ProviderCatalogConfig.effectiveExtras(raw: OpenAiModelCatalogFetchResult.Success?): List<OpenAiModelId>? {
     if (!autoRefresh) return null
-    if (raw == null || extraModelIds.isEmpty()) return extraModelIds
+    if (raw == null) return extraModelIds
+    if (extraModelIds.isEmpty() && allowedFilteredModelIds.isEmpty()) return emptyList()
     val occupied = raw.response.models.mapTo(hashSetOf()) { it.slug }
-    return extraModelIds.filter { it !in occupied && it !in raw.filteredOutIds }
+    val result = linkedSetOf<OpenAiModelId>()
+    for (id in extraModelIds) {
+        if (id !in occupied && id !in raw.filteredOutIds) result.add(id)
+    }
+    for (id in allowedFilteredModelIds) {
+        if (id !in occupied && id in raw.filteredOutIds) result.add(id)
+    }
+    return result.toList()
 }
 
-private fun OpenAiModelCatalogFetchResult.Success.needsReference(): Boolean =
-    enrichableEffortModelIds.isNotEmpty() || response.models.any { it.resolvedContextWindow() == null }
+private fun ModelInfo.needsReference(enrichableEffort: Boolean): Boolean =
+    resolvedContextWindow() == null ||
+        maxOutputTokens == null ||
+        canEnrichReasoningEfforts(enrichableEffort = enrichableEffort)
+
+private fun OpenAiModelCatalogFetchResult.Success.needsRemoteReference(): Boolean =
+    response.models.any { row -> row.needsReference(enrichableEffort = row.slug in enrichableEffortModelIds) }
+
+private fun OpenAiModelCatalogFetchResult.Success.referenceWantedIds(
+    effectiveExtras: List<OpenAiModelId>,
+): Set<OpenAiModelId> = buildSet {
+    addAll(effectiveExtras)
+    for (row in response.models) {
+        if (row.needsReference(enrichableEffort = row.slug in enrichableEffortModelIds)) {
+            add(row.slug)
+        }
+    }
+}
 
 private fun adoptedReference(
     id: OpenAiModelId,
@@ -947,7 +1012,58 @@ private fun adoptedReference(
 ): ExtraModelMetadata? = when {
     id !in wanted -> null
     reference == null || (id in reference && reference[id] == null) -> previous[id]
-    else -> reference[id]?.takeUnless { it.contextWindow == null && it.maxOutputTokens == null && it.supportedReasoningLevels.isEmpty() }
+    else -> reference[id]?.takeIf { it.hasOnlineFields }
+}
+
+private fun adoptExtraOnlineMetadata(
+    effective: List<OpenAiModelId>?,
+    protocol: OpenAiResponsesProtocol?,
+    wanted: Set<OpenAiModelId>,
+    reference: Map<OpenAiModelId, ExtraModelMetadata?>?,
+    previous: Map<OpenAiModelId, ExtraModelMetadata>,
+    thinkingDisabledIds: Set<OpenAiModelId>,
+): Map<OpenAiModelId, ExtraModelMetadata> {
+    if (effective.isNullOrEmpty()) return emptyMap()
+    return buildMap {
+        for (id in effective) {
+            val candidate = adoptedReference(id, wanted, reference, previous) ?: continue
+            val model = ModelInfo(id, id.value)
+            val enrichable = model.canEnrichReasoningEfforts(
+                enrichableEffort = id !in thinkingDisabledIds,
+                reference = candidate,
+            )
+            projectCatalogModel(
+                model = model,
+                protocol = protocol,
+                enrichableEffort = enrichable,
+                reference = candidate,
+            ).contribution?.takeIf { it.hasOnlineFields }?.let { put(id, it) }
+        }
+    }
+}
+
+private fun buildPublishedExtraMetadata(
+    effective: List<OpenAiModelId>?,
+    onlineMetadata: Map<OpenAiModelId, ExtraModelMetadata>,
+    thinkingDisabledIds: Set<OpenAiModelId>,
+): Map<OpenAiModelId, ExtraModelMetadata> {
+    if (effective.isNullOrEmpty()) return emptyMap()
+    return buildMap {
+        for (id in effective) {
+            val online = onlineMetadata[id]?.takeIf { it.hasOnlineFields }
+            if (id in thinkingDisabledIds) {
+                put(
+                    id,
+                    online?.copy(
+                        supportedReasoningLevels = emptyList(),
+                        effortBlocked = true,
+                    ) ?: ExtraModelMetadata(effortBlocked = true),
+                )
+            } else if (online != null) {
+                put(id, online)
+            }
+        }
+    }
 }
 
 private fun OpenAiModelCatalogFetchResult.Success.projectRemote(
@@ -960,6 +1076,6 @@ private fun OpenAiModelCatalogFetchResult.Success.projectRemote(
     val projected = projectCatalogModel(
         row, protocol, row.slug in enrichableEffortModelIds, adoptedReference(row.slug, wanted, reference, previous),
     )
-    projected.contribution?.let { contributions[row.slug] = it }
+    projected.contribution?.takeIf { it.hasOnlineFields }?.let { contributions[row.slug] = it }
     projected.model
 }

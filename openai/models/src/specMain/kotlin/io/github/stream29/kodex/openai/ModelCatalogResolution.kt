@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.openai
 
 import kotlinx.serialization.EncodeDefault
+import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
 /** Inclusive bounds for the usable fraction of a model's context window, in percent. */
@@ -15,7 +16,15 @@ public expect val OpenAiResponsesProtocol.builtInCatalog: List<ModelInfo>
 
 public expect val geminiInteractionModels: Map<OpenAiModelId, ModelInfo>
 
-/** Sparse online facts only, never the provider's own values, local defaults or overrides. */
+/**
+ * Sparse online reference facts for a catalog model, never the provider's own values, local
+ * defaults or overrides.
+ *
+ * [effortBlocked] is an optional negation flag for effective configured rows whose upstream
+ * metadata explicitly disables reasoning efforts (such as Google `thinking=false`). It defaults
+ * to `false` (omitted when serialized), cannot coexist with non-empty [supportedReasoningLevels],
+ * and must be recomputed from the current raw table rather than cached as an online contribution.
+ */
 @Serializable
 public data class ExtraModelMetadata(
     @EncodeDefault(EncodeDefault.Mode.NEVER)
@@ -24,7 +33,19 @@ public data class ExtraModelMetadata(
     public val maxOutputTokens: Long? = null,
     @EncodeDefault(EncodeDefault.Mode.NEVER)
     public val supportedReasoningLevels: List<ReasoningEffort> = emptyList(),
-)
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    public val effortBlocked: Boolean = false,
+) {
+    init {
+        require(!effortBlocked || supportedReasoningLevels.isEmpty()) {
+            "ExtraModelMetadata cannot set effortBlocked=true together with non-empty supportedReasoningLevels."
+        }
+    }
+
+    /** True when at least one online reference field is present (ignoring [effortBlocked]). */
+    public val hasOnlineFields: Boolean
+        get() = contextWindow != null || maxOutputTokens != null || supportedReasoningLevels.isNotEmpty()
+}
 
 /** An unoverridden member row and exactly the online fields used to construct it. */
 public data class CatalogModelProjection(
@@ -36,9 +57,22 @@ public data class CatalogModelProjection(
 public expect fun catalogReferenceEffort(protocol: OpenAiResponsesProtocol?, value: String): ReasoningEffort.Known?
 
 /**
+ * True when [this] model may receive online or built-in reasoning effort enrichment under
+ * [enrichableEffort] and optional [reference]. Any explicit preset list on [this] or
+ * [ExtraModelMetadata.effortBlocked] suppresses effort filling (including built-in defaults).
+ */
+public expect fun ModelInfo.canEnrichReasoningEfforts(
+    enrichableEffort: Boolean,
+    reference: ExtraModelMetadata? = null,
+): Boolean
+
+/**
  * Fill gaps in an already admitted [model]. [protocol] is null for Gemini.
  * [enrichableEffort] means the upstream omitted the list and did not disable thinking.
- * An explicit list, even empty, is final. The reference never supplies membership.
+ * An explicit list, even empty, or [ExtraModelMetadata.effortBlocked] blocks both online and
+ * built-in effort filling. The reference never supplies membership, defaults, tiers, modalities,
+ * or API support. [CatalogModelProjection.contribution] reports only adopted online fields
+ * (`effortBlocked` is always `false`).
  */
 public expect fun projectCatalogModel(
     model: ModelInfo,
@@ -60,13 +94,6 @@ public expect fun ModelInfo.availableReasoningEfforts(protocol: OpenAiResponsesP
 
 public expect fun ModelInfo.availableServiceTiers(protocol: OpenAiResponsesProtocol): List<ServiceTier>
 
-/** Exact identity for both capability and budget checks. */
-public expect fun exactModelOrNull(
-    baseModels: List<ModelInfo>,
-    model: OpenAiModelId,
-    rules: List<ProviderModelOverrideRule> = emptyList(),
-): ModelInfo?
-
 /** Provenance of an effective catalog row derived for one provider snapshot. */
 public enum class ModelCatalogRowSource {
     Remote,
@@ -77,6 +104,8 @@ public enum class ModelCatalogRowSource {
 public data class CatalogModelRow(
     public val model: ModelInfo,
     public val source: ModelCatalogRowSource,
+    public val disabled: Boolean = false,
+    public val projection: EffectiveModelProjection? = null,
 )
 
 /** Configured OpenAI rows also permit Medium; configured DeepSeek rows permit all six encodable levels. */
@@ -139,15 +168,77 @@ public expect fun enumerateCatalogModels(
     rules: List<ProviderModelOverrideRule> = emptyList(),
 ): List<CatalogModelRow>
 
+/** Member-level override action on an exact model selector. */
+@Serializable
+public enum class ModelOverrideMemberAction(public val wireName: String) {
+    @SerialName("disable")
+    Disable("disable"),
+
+    @SerialName("allow")
+    Allow("allow"),
+}
+
+/** Fields that may be explicitly cleared by [ProviderModelOverrideRule.clear]. */
+@Serializable
+public enum class ModelOverrideClearableField(public val wireName: String) {
+    @SerialName("contextWindow")
+    ContextWindow("contextWindow"),
+
+    @SerialName("effectiveContextWindowPercent")
+    EffectiveContextWindowPercent("effectiveContextWindowPercent"),
+
+    @SerialName("autoCompactionTokenLimit")
+    AutoCompactionTokenLimit("autoCompactionTokenLimit"),
+
+    @SerialName("maxOutputTokens")
+    MaxOutputTokens("maxOutputTokens"),
+
+    @SerialName("defaultEffort")
+    DefaultEffort("defaultEffort"),
+
+    @SerialName("inputModalities")
+    InputModalities("inputModalities"),
+
+    @SerialName("supportedInApi")
+    SupportedInApi("supportedInApi"),
+}
+
+private val CanonicalEffortWireNames: Set<String> = setOf(
+    ReasoningEffort.None.wireName,
+    ReasoningEffort.Minimal.wireName,
+    ReasoningEffort.Low.wireName,
+    ReasoningEffort.Medium.wireName,
+    ReasoningEffort.High.wireName,
+    ReasoningEffort.XHigh.wireName,
+    ReasoningEffort.Max.wireName,
+    ReasoningEffort.Auto.wireName,
+)
+
+private val CanonicalServiceTierWireNames: Set<String> =
+    ServiceTier.entries.mapTo(linkedSetOf()) { it.requestValue }
+
+private val CanonicalInputModalities: Set<String> = setOf("text", "image")
+
 /**
- * Provider-scoped metadata override rule matched against model slugs using a
- * case-sensitive, full-string anchored pure `*` wildcard glob.
+ * Provider-scoped override rule matched against model slugs using a case-sensitive,
+ * full-string anchored selector (pure `*` glob across `/` when [literal] is false,
+ * exact full-string match when [literal] is true).
  *
- * Rules transform metadata only and never insert models into a catalog.
+ * Uniqueness is keyed by `(pattern, literal)`. Default values of new fields are omitted
+ * from serialized JSON; legacy nullable fields keep their original encoding behavior.
  *
- * @property contextWindow Window in tokens, or null to leave it unchanged.
- * @property effectiveContextWindowPercent Usable percentage, or null to leave it unchanged.
- * @property autoCompactionTokenLimit Compaction limit in tokens, or null to leave it unchanged.
+ * @property contextWindow Window in tokens, or null to leave unchanged.
+ * @property effectiveContextWindowPercent Usable percentage (1..100), or null to leave unchanged.
+ * @property autoCompactionTokenLimit Compaction limit in tokens, or null to leave unchanged.
+ * @property literal When true, [pattern] must contain `*` and matches literally without wildcards.
+ * @property maxOutputTokens Output token metadata in tokens, or null to leave unchanged.
+ * @property efforts Ordered canonical effort wire names replacing the list wholesale (empty allowed).
+ * @property defaultEffort Single canonical effort wire name replacing the declared default.
+ * @property tiers Ordered canonical service tier wire names replacing special tiers wholesale (empty allowed).
+ * @property inputModalities Ordered input modalities (`text`/`image`) replacing modalities wholesale (empty allowed).
+ * @property supportedInApi Explicit API support flag override (CodexApi only).
+ * @property member Member-level action (`disable`, or `allow` on Gemini only); requires an exact selector.
+ * @property clear Non-empty, duplicate-free list of clearable fields; cannot assign and clear the same field.
  */
 @Serializable
 public data class ProviderModelOverrideRule(
@@ -155,16 +246,51 @@ public data class ProviderModelOverrideRule(
     public val contextWindow: Long? = null,
     public val effectiveContextWindowPercent: Long? = null,
     public val autoCompactionTokenLimit: Long? = null,
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    public val literal: Boolean = false,
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    public val maxOutputTokens: Long? = null,
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    public val efforts: List<String>? = null,
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    public val defaultEffort: String? = null,
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    public val tiers: List<String>? = null,
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    public val inputModalities: List<String>? = null,
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    public val supportedInApi: Boolean? = null,
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    public val member: ModelOverrideMemberAction? = null,
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    public val clear: List<ModelOverrideClearableField>? = null,
 ) {
+    /** True when this selector matches only one exact model ID string. */
+    public val isExactSelector: Boolean
+        get() = literal || '*' !in pattern
+
+    /** True when this rule declares at least one assignment, member action, or clear field. */
+    public val hasAction: Boolean
+        get() = contextWindow != null ||
+            effectiveContextWindowPercent != null ||
+            autoCompactionTokenLimit != null ||
+            maxOutputTokens != null ||
+            efforts != null ||
+            defaultEffort != null ||
+            tiers != null ||
+            inputModalities != null ||
+            supportedInApi != null ||
+            member != null ||
+            clear != null
+
     init {
         require(pattern.isNotBlank() && pattern == pattern.trim()) {
             "ProviderModelOverrideRule pattern must not be blank or have leading/trailing whitespace."
         }
-        require(
-            contextWindow != null ||
-                effectiveContextWindowPercent != null ||
-                autoCompactionTokenLimit != null,
-        ) {
+        require(!literal || '*' in pattern) {
+            "ProviderModelOverrideRule literal may only be true when pattern contains '*'."
+        }
+        require(hasAction) {
             "ProviderModelOverrideRule must override at least one field."
         }
         require(contextWindow == null || contextWindow > 0L) {
@@ -179,6 +305,73 @@ public data class ProviderModelOverrideRule(
         }
         require(autoCompactionTokenLimit == null || autoCompactionTokenLimit > 0L) {
             "ProviderModelOverrideRule autoCompactionTokenLimit must be positive."
+        }
+        require(maxOutputTokens == null || maxOutputTokens > 0L) {
+            "ProviderModelOverrideRule maxOutputTokens must be positive."
+        }
+        efforts?.let { list ->
+            val seen = hashSetOf<String>()
+            for (value in list) {
+                require(value in CanonicalEffortWireNames) {
+                    "ProviderModelOverrideRule contains unknown reasoning effort '$value'."
+                }
+                require(seen.add(value)) {
+                    "ProviderModelOverrideRule efforts contains duplicate value '$value'."
+                }
+            }
+        }
+        defaultEffort?.let { value ->
+            require(value in CanonicalEffortWireNames) {
+                "ProviderModelOverrideRule contains unknown defaultEffort '$value'."
+            }
+        }
+        tiers?.let { list ->
+            val seen = hashSetOf<String>()
+            for (value in list) {
+                require(value in CanonicalServiceTierWireNames) {
+                    "ProviderModelOverrideRule contains unknown service tier '$value'."
+                }
+                require(seen.add(value)) {
+                    "ProviderModelOverrideRule tiers contains duplicate value '$value'."
+                }
+            }
+        }
+        inputModalities?.let { list ->
+            val seen = hashSetOf<String>()
+            for (value in list) {
+                require(value in CanonicalInputModalities) {
+                    "ProviderModelOverrideRule contains unknown input modality '$value'."
+                }
+                require(seen.add(value)) {
+                    "ProviderModelOverrideRule inputModalities contains duplicate value '$value'."
+                }
+            }
+        }
+        require(member == null || isExactSelector) {
+            "ProviderModelOverrideRule member requires an exact selector (no '*' or literal=true)."
+        }
+        clear?.let { list ->
+            require(list.isNotEmpty()) {
+                "ProviderModelOverrideRule clear must not be empty."
+            }
+            val seen = hashSetOf<ModelOverrideClearableField>()
+            for (field in list) {
+                require(seen.add(field)) {
+                    "ProviderModelOverrideRule clear contains duplicate field '${field.wireName}'."
+                }
+                val assigned = when (field) {
+                    ModelOverrideClearableField.ContextWindow -> contextWindow != null
+                    ModelOverrideClearableField.EffectiveContextWindowPercent -> effectiveContextWindowPercent != null
+                    ModelOverrideClearableField.AutoCompactionTokenLimit -> autoCompactionTokenLimit != null
+                    ModelOverrideClearableField.MaxOutputTokens -> maxOutputTokens != null
+                    ModelOverrideClearableField.DefaultEffort -> defaultEffort != null
+                    ModelOverrideClearableField.InputModalities -> inputModalities != null
+                    ModelOverrideClearableField.SupportedInApi -> supportedInApi != null
+                }
+                require(!assigned) {
+                    "ProviderModelOverrideRule cannot both assign and clear '${field.wireName}'."
+                }
+            }
         }
     }
 }
@@ -223,6 +416,9 @@ public enum class ModelOverrideWarning {
 
     /** The usable effective context window is smaller than the resolved auto-compaction limit. */
     UsableWindowBelowAutoLimit,
+
+    /** The declared default reasoning effort is not present in the final candidate effort list. */
+    DefaultEffortOutOfRange,
 }
 
 /**
@@ -243,25 +439,64 @@ public data class EffectiveModelProjection(
     public val effectiveContextWindow: Long?,
     public val compaction: CompactionBudget,
     public val warnings: Set<ModelOverrideWarning>,
+    public val source: ModelCatalogRowSource = ModelCatalogRowSource.Remote,
+    public val maxOutputTokens: Long? = effective.maxOutputTokens,
+    public val maxOutputTokensSource: ModelFieldSource = ModelFieldSource.Base,
+    public val efforts: List<ReasoningEffort.Known> = effective.availableReasoningEfforts(),
+    public val effortsSource: ModelFieldSource = ModelFieldSource.Base,
+    public val defaultEffort: ReasoningEffort.Known? =
+        (effective.defaultReasoningLevel as? ReasoningEffort.Known)?.takeIf { it in efforts },
+    public val declaredDefaultEffort: ReasoningEffort.Known? =
+        effective.defaultReasoningLevel as? ReasoningEffort.Known,
+    public val defaultEffortSource: ModelFieldSource = ModelFieldSource.Base,
+    public val tiers: List<ServiceTier> = effective.availableServiceTiers(),
+    public val tiersSource: ModelFieldSource = ModelFieldSource.Base,
+    public val inputModalities: List<String>? = effective.inputModalities,
+    public val inputModalitiesSource: ModelFieldSource = ModelFieldSource.Base,
+    public val supportedInApi: Boolean? = effective.supportedInApi,
+    public val supportedInApiSource: ModelFieldSource = ModelFieldSource.Base,
+    public val memberAction: ModelOverrideMemberAction? = null,
+    public val memberSource: ModelFieldSource = ModelFieldSource.Base,
+    public val disabled: Boolean = false,
+    public val apiSupported: Boolean = true,
+    public val supportsTextInput: Boolean = true,
+    public val supportsImageInput: Boolean = true,
+    public val responsesEligible: Boolean = true,
+    public val clearedFields: Set<ModelOverrideClearableField> = emptySet(),
+    public val effortBlocked: Boolean = false,
+    private val baseEfforts: List<ReasoningEffort.Known> = efforts,
+    private val baseDefaultEffort: ReasoningEffort.Known? = declaredDefaultEffort,
+    private val baseTiers: List<ServiceTier> = tiers,
+    private val baseInputModalities: List<String>? = base.inputModalities,
+    private val baseSupportedInApi: Boolean? = base.supportedInApi,
 ) {
     public val compactionThreshold: Long? get() = compaction.threshold
 
-    /** True when at least one matching override rule changed effective metadata or thresholds. */
+    /** True when at least one matching override rule changed effective metadata, thresholds, capabilities, or membership. */
     public val hasOverrideChange: Boolean
         get() = matchedRuleIndices.isNotEmpty() && (
             effective.resolvedContextWindow() != base.resolvedContextWindow() ||
                 effective.effectiveContextWindowPercent != base.effectiveContextWindowPercent ||
                 effective.autoCompactionTokenLimit != base.autoCompactionTokenLimit ||
                 effective.effectiveContextWindow() != base.effectiveContextWindow() ||
-                compactionThreshold != base.compactionThreshold()
+                compactionThreshold != base.compactionThreshold() ||
+                maxOutputTokens != base.maxOutputTokens ||
+                efforts != baseEfforts ||
+                declaredDefaultEffort != baseDefaultEffort ||
+                tiers != baseTiers ||
+                inputModalities != baseInputModalities ||
+                supportedInApi != baseSupportedInApi ||
+                disabled ||
+                (memberAction == ModelOverrideMemberAction.Allow && source == ModelCatalogRowSource.Configured)
             )
 }
 
 /**
- * Matches [modelId] against a case-sensitive, full-string anchored `*` wildcard [pattern].
- * Each `*` matches zero or more arbitrary characters, including `/`.
+ * Matches [modelId] against a case-sensitive, full-string anchored selector.
+ * When [literal] is true, [pattern] is matched verbatim; otherwise each `*` matches
+ * zero or more arbitrary characters, including `/`.
  */
-public expect fun matchesModelPattern(pattern: String, modelId: String): Boolean
+public expect fun matchesModelPattern(pattern: String, modelId: String, literal: Boolean = false): Boolean
 
 /** Validates extra model IDs: rejects blank/untrimmed, duplicates, and wildcard `*`. */
 public expect fun validateExtraModelIds(extraModelIds: List<OpenAiModelId>)
@@ -269,17 +504,18 @@ public expect fun validateExtraModelIds(extraModelIds: List<OpenAiModelId>)
 /** Validates Gemini Interactions extra model IDs: single-segment exact request IDs without whitespace or control chars. */
 public expect fun validateGeminiExtraModelIds(extraModelIds: List<OpenAiModelId>)
 
-/** Validates model override rules: rejects duplicate patterns (per-rule invariants are checked in `init`). */
+/** Validates model override rules: rejects duplicate `(pattern, literal)` selectors (per-rule invariants are checked in `init`). */
 public expect fun validateModelOverrideRules(rules: List<ProviderModelOverrideRule>)
 
 /**
- * Applies [rules] in order to [model]. Later matching rules override earlier rules per field.
- * Does not modify [ModelInfo.maxContextWindow].
+ * Validates model override rules against [protocol] (`null` denotes Gemini Interactions),
+ * checking selector uniqueness, canonical per-protocol effort sets, capability/clear
+ * restrictions, `member=allow` exclusivity, and Gemini single-segment member selectors.
  */
-public expect fun applyModelOverrides(
+public expect fun validateModelOverrideRulesForProtocol(
     rules: List<ProviderModelOverrideRule>,
-    model: ModelInfo,
-): ModelInfo
+    protocol: OpenAiResponsesProtocol?,
+)
 
 /**
  * Projects [baseModel] with [rules] applied, returning field-level provenance and
@@ -288,6 +524,18 @@ public expect fun applyModelOverrides(
 public expect fun projectEffectiveModel(
     baseModel: ModelInfo,
     rules: List<ProviderModelOverrideRule>,
+): EffectiveModelProjection
+
+/**
+ * Projects an unoverridden [baseModel] under [source] and [protocol] (`null` denotes Gemini)
+ * by deriving baseline policy candidates first and folding [rules] once.
+ */
+public expect fun projectCatalogModelRow(
+    baseModel: ModelInfo,
+    source: ModelCatalogRowSource,
+    protocol: OpenAiResponsesProtocol?,
+    rules: List<ProviderModelOverrideRule>,
+    effortBlocked: Boolean = false,
 ): EffectiveModelProjection
 
 /**

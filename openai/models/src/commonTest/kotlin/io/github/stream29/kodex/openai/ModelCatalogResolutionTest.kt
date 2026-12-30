@@ -46,36 +46,44 @@ val modelCatalogResolutionTest by testSuite {
     }
 
     test("published equals exact resolution and overrides never grant membership") {
-        val baseCatalog = enumerateCatalogModels(
-            remoteModels = listOf(
-                ModelInfo(slug = OpenAiModelId("gpt-6-sol"), displayName = "GPT-6-Sol", contextWindow = 272_000L, maxContextWindow = 872_000L),
-                ModelInfo(slug = OpenAiModelId("gpt-6.2-sol"), displayName = "GPT-6.2-Sol", contextWindow = 500_000L, maxContextWindow = 872_000L),
-            ),
-            effectiveExtraModelIds = listOf(OpenAiModelId("custom-local")),
-            protocol = OpenAiResponsesProtocol.CodexApi,
-            extraModelMetadata = emptyMap(),
-        ).map { it.model }
+        val remoteModels = listOf(
+            ModelInfo(slug = OpenAiModelId("gpt-6-sol"), displayName = "GPT-6-Sol", contextWindow = 272_000L, maxContextWindow = 872_000L),
+            ModelInfo(slug = OpenAiModelId("gpt-6.2-sol"), displayName = "GPT-6.2-Sol", contextWindow = 500_000L, maxContextWindow = 872_000L),
+        )
+        val extraModelIds = listOf(OpenAiModelId("custom-local"))
+        val protocol = OpenAiResponsesProtocol.CodexApi
         val rules = listOf(
             ProviderModelOverrideRule(pattern = "gpt-6*", contextWindow = 300_000L, effectiveContextWindowPercent = 92L),
             ProviderModelOverrideRule(pattern = "gpt-6-sol", contextWindow = 128_000L, autoCompactionTokenLimit = 100_000L),
             ProviderModelOverrideRule(pattern = "custom-*", contextWindow = 64_000L),
         )
 
-        val publishedBySlug = baseCatalog.associate { it.slug to applyModelOverrides(rules, it) }
-        for (base in baseCatalog) {
-            assertEquals(publishedBySlug[base.slug], exactModelOrNull(baseCatalog, base.slug, rules))
+        val publishedBySlug = enumerateCatalogModels(
+            remoteModels = remoteModels,
+            effectiveExtraModelIds = extraModelIds,
+            protocol = protocol,
+            extraModelMetadata = emptyMap(),
+            rules = rules,
+        ).associate { it.model.slug to it.model }
+        for (slug in publishedBySlug.keys) {
+            assertEquals(
+                publishedBySlug[slug],
+                exactCatalogModelOrNull(remoteModels, extraModelIds, slug, protocol, emptyMap(), rules)?.model,
+            )
         }
 
         // Later rule overrides earlier matching rule per field without erasing unspecified fields
-        val exactSol = checkNotNull(exactModelOrNull(baseCatalog, OpenAiModelId("gpt-6-sol"), rules))
+        val exactSol = checkNotNull(
+            exactCatalogModelOrNull(remoteModels, extraModelIds, OpenAiModelId("gpt-6-sol"), protocol, emptyMap(), rules),
+        ).model
         assertEquals(128_000L, exactSol.contextWindow)
         assertEquals(872_000L, exactSol.maxContextWindow) // maxContextWindow is never rewritten
         assertEquals(128_000L, exactSol.resolvedContextWindow())
         assertEquals(92L, exactSol.effectiveContextWindowPercent)
         assertEquals(100_000L, exactSol.autoCompactionTokenLimit)
 
-        assertNull(exactModelOrNull(baseCatalog, OpenAiModelId("gpt-6-sol-preview"), rules))
-        assertNull(exactModelOrNull(baseCatalog, OpenAiModelId("custom-unlisted"), rules))
+        assertNull(exactCatalogModelOrNull(remoteModels, extraModelIds, OpenAiModelId("gpt-6-sol-preview"), protocol, emptyMap(), rules))
+        assertNull(exactCatalogModelOrNull(remoteModels, extraModelIds, OpenAiModelId("custom-unlisted"), protocol, emptyMap(), rules))
     }
 
     test("threshold uses the smallest known bound without changing hard capacity") {
@@ -312,7 +320,7 @@ val modelCatalogResolutionTest by testSuite {
                 testModelInfo("gpt-6.3-astra", contextWindow = 500_000L),
             ),
         )
-        assertNull(exactModelOrNull(fallbackCatalog, OpenAiModelId("acme/gpt-5.5")))
+        assertNull(exactCatalogModelOrNull(fallbackCatalog, null, OpenAiModelId("acme/gpt-5.5"), null, emptyMap()))
         assertEquals(2, fallbackCatalog.readCount)
 
         val exactAtFirstCatalog = CountingModelList(
@@ -322,7 +330,7 @@ val modelCatalogResolutionTest by testSuite {
                 testModelInfo("gpt-6.3-astra", contextWindow = 500_000L),
             ),
         )
-        val exactAtFirstResolved = exactModelOrNull(exactAtFirstCatalog, OpenAiModelId("acme/gpt-5.5"))
+        val exactAtFirstResolved = exactCatalogModelOrNull(exactAtFirstCatalog, null, OpenAiModelId("acme/gpt-5.5"), null, emptyMap())?.model
         assertEquals(400_000L, exactAtFirstResolved?.contextWindow)
         assertEquals(1, exactAtFirstCatalog.readCount)
 
@@ -334,12 +342,12 @@ val modelCatalogResolutionTest by testSuite {
                 testModelInfo("gpt-6.3-astra", contextWindow = 500_000L),
             ),
         )
-        val exactAtThirdResolved = exactModelOrNull(exactAtThirdCatalog, OpenAiModelId("acme/gpt-5.5"))
+        val exactAtThirdResolved = exactCatalogModelOrNull(exactAtThirdCatalog, null, OpenAiModelId("acme/gpt-5.5"), null, emptyMap())?.model
         assertEquals(400_000L, exactAtThirdResolved?.contextWindow)
         assertEquals(3, exactAtThirdCatalog.readCount)
 
         val emptyCatalog = CountingModelList(emptyList())
-        assertNull(exactModelOrNull(emptyCatalog, OpenAiModelId("acme/gpt-5.5")))
+        assertNull(exactCatalogModelOrNull(emptyCatalog, null, OpenAiModelId("acme/gpt-5.5"), null, emptyMap()))
         assertEquals(0, emptyCatalog.readCount)
     }
 
@@ -355,7 +363,7 @@ val modelCatalogResolutionTest by testSuite {
             ProviderModelOverrideRule(pattern = "acme/*", effectiveContextWindowPercent = 90L),
             ProviderModelOverrideRule(pattern = "acme/gpt-5.5", autoCompactionTokenLimit = 80_000L),
         )
-        val exactResolved = checkNotNull(exactModelOrNull(exactDupCatalog, OpenAiModelId("acme/gpt-5.5"), exactRules))
+        val exactResolved = checkNotNull(exactCatalogModelOrNull(exactDupCatalog, null, OpenAiModelId("acme/gpt-5.5"), null, emptyMap(), exactRules)).model
         assertEquals(1, exactDupCatalog.readCount)
         assertEquals("first-exact", exactResolved.displayName)
         assertEquals(111_000L, exactResolved.contextWindow)
@@ -434,21 +442,27 @@ val modelCatalogResolutionTest by testSuite {
             testModelInfo("gpt-5.5", contextWindow = 128_000L),
             testModelInfo("gpt-6.3-astra", contextWindow = 500_000L),
         )
-        assertNull(exactModelOrNull(admissionCatalog, OpenAiModelId("acme/gpt-5.5")))
+        assertNull(exactCatalogModelOrNull(admissionCatalog, null, OpenAiModelId("acme/gpt-5.5"), null, emptyMap()))
         assertNull(
-            exactModelOrNull(
+            exactCatalogModelOrNull(
                 admissionCatalog,
+                null,
                 OpenAiModelId("acme/gpt-5.5"),
+                null,
+                emptyMap(),
                 listOf(ProviderModelOverrideRule(pattern = "acme/*", contextWindow = 300_000L)),
             ),
         )
-        assertEquals(128_000L, exactModelOrNull(admissionCatalog, OpenAiModelId("gpt-5.5"))?.contextWindow)
+        assertEquals(
+            128_000L,
+            exactCatalogModelOrNull(admissionCatalog, null, OpenAiModelId("gpt-5.5"), null, emptyMap())?.model?.contextWindow,
+        )
     }
 
-    test("applyModelOverrides and projectEffectiveModel preserve identity on miss and agree on overlapping multi-rule overrides") {
+    test("exactCatalogModelOrNull and projectEffectiveModel preserve identity on miss and agree on overlapping multi-rule overrides") {
         val base = testModelInfo("gpt-6-sol", contextWindow = 272_000L, maxContextWindow = 872_000L)
 
-        val emptyApplied = applyModelOverrides(emptyList(), base)
+        val emptyApplied = checkNotNull(exactCatalogModelOrNull(listOf(base), null, base.slug, null, emptyMap(), emptyList())).model
         val emptyProjected = projectEffectiveModel(base, emptyList())
         assertSame(base, emptyApplied)
         assertSame(base, emptyProjected.effective)
@@ -458,7 +472,7 @@ val modelCatalogResolutionTest by testSuite {
             ProviderModelOverrideRule(pattern = "claude-*", contextWindow = 200_000L),
             ProviderModelOverrideRule(pattern = "gpt-5*", effectiveContextWindowPercent = 85L),
         )
-        val unmatchedApplied = applyModelOverrides(nonMatchingRules, base)
+        val unmatchedApplied = checkNotNull(exactCatalogModelOrNull(listOf(base), null, base.slug, null, emptyMap(), nonMatchingRules)).model
         val unmatchedProjected = projectEffectiveModel(base, nonMatchingRules)
         assertSame(base, unmatchedApplied)
         assertSame(base, unmatchedProjected.effective)
@@ -467,7 +481,7 @@ val modelCatalogResolutionTest by testSuite {
         val partialRules = listOf(
             ProviderModelOverrideRule(pattern = "gpt-6*", contextWindow = 320_000L),
         )
-        val partialApplied = applyModelOverrides(partialRules, base)
+        val partialApplied = checkNotNull(exactCatalogModelOrNull(listOf(base), null, base.slug, null, emptyMap(), partialRules)).model
         val partialProjected = projectEffectiveModel(base, partialRules)
         assertEquals(partialApplied, partialProjected.effective)
         assertEquals(listOf(0), partialProjected.matchedRuleIndices)
@@ -496,7 +510,7 @@ val modelCatalogResolutionTest by testSuite {
                 effectiveContextWindowPercent = 88L,
             ),
         )
-        val applied = applyModelOverrides(overlappingRules, base)
+        val applied = checkNotNull(exactCatalogModelOrNull(listOf(base), null, base.slug, null, emptyMap(), overlappingRules)).model
         val projected = projectEffectiveModel(base, overlappingRules)
         assertEquals(applied, projected.effective)
         assertEquals(listOf(0, 2, 3), projected.matchedRuleIndices)

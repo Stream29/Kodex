@@ -44,6 +44,7 @@ internal class GeminiRecovery(
             it.providerId == config.providerId && it.apiKey.isNotBlank() && it.catalogIdentity != null
         } ?: return null
         val row = target.catalogRow(config.model) ?: return null
+        val proj = row.effectiveProjection()
         val admitted = when (val result = admitGeminiRow(config, row)) {
             is GeminiRowResult.Admitted -> result.config
             is GeminiRowResult.Rejected -> return null
@@ -52,8 +53,8 @@ internal class GeminiRecovery(
             config = admitted,
             target = target,
             rowSource = row.source,
-            effectiveWindow = row.model.effectiveContextWindow()?.takeIf { it > 0L },
-            threshold = row.model.compactionThreshold(),
+            effectiveWindow = proj.effectiveContextWindow,
+            threshold = proj.compactionThreshold,
         )
     }
 
@@ -65,6 +66,7 @@ internal class GeminiRecovery(
             ?: throw ProviderUnavailableException(config.providerId)
         val row = target.catalogRow(config.model)
             ?: throw ProviderUnavailableException(config.providerId, "Gemini model unavailable. Refresh the catalog or select another model.")
+        val proj = row.effectiveProjection()
         val admitted = when (val result = admitGeminiRow(config, row)) {
             is GeminiRowResult.Admitted -> result.config
             is GeminiRowResult.Rejected -> when (result.reason) {
@@ -76,8 +78,8 @@ internal class GeminiRecovery(
             config = admitted,
             target = target,
             rowSource = row.source,
-            effectiveWindow = row.model.effectiveContextWindow()?.takeIf { it > 0L },
-            threshold = row.model.compactionThreshold(),
+            effectiveWindow = proj.effectiveContextWindow,
+            threshold = proj.compactionThreshold,
         )
     }
 
@@ -243,6 +245,9 @@ internal class GeminiPreparedSwitchCodec(
 
     override fun preparedPlanOrNull(): SwitchWindowPlan = preparedPlan
 }
+
+private fun CatalogModelRow.effectiveProjection(): EffectiveModelProjection =
+    projection ?: projectCatalogModelRow(model, source, null, emptyList())
 
 internal class Binding(
     val config: LlmConfig.Gemini,

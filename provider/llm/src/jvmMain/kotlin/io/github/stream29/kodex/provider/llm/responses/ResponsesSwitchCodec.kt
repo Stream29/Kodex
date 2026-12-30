@@ -71,22 +71,28 @@ internal class ResponsesBinding(
     }
 }
 
+private fun CatalogModelRow.effectiveProjection(protocol: OpenAiResponsesProtocol): EffectiveModelProjection =
+    projection ?: projectCatalogModelRow(model, source, protocol, emptyList())
+
 private fun responsesRowErrorDetail(
     recorded: Recorded<LlmConfig.Responses, FixedLegacyResponses>,
     protocol: OpenAiResponsesProtocol,
     reason: ResponsesRowFailure,
     row: CatalogModelRow,
+    proj: EffectiveModelProjection,
     requireImage: Boolean,
 ): String {
     val providerId = recorded.providerId
     val model = recorded.model
     return when (reason) {
         ResponsesRowFailure.RowIneligible -> when {
-            !row.model.isApiSupported(protocol, row.source) ->
+            row.disabled || proj.disabled ->
+                "Model '${model.value}' is disabled for provider '$providerId'."
+            !proj.apiSupported ->
                 "Model '${model.value}' is not supported in the API for provider '$providerId'."
-            !row.model.supportsTextInput(row.source) ->
+            !proj.supportsTextInput ->
                 "Model '${model.value}' does not support text input for provider '$providerId'."
-            requireImage && !row.model.supportsImageInput(row.source) ->
+            requireImage && !proj.supportsImageInput ->
                 "Model '${model.value}' does not support image input for provider '$providerId'."
             else ->
                 "Model '${model.value}' is not eligible for Responses execution on provider '$providerId'."
@@ -127,6 +133,7 @@ internal fun tryResolveResponsesBinding(
     } ?: return null
     val protocol = target.protocol
     val row = target.catalogRow(recorded.model) ?: return null
+    val proj = row.effectiveProjection(protocol)
     val config = when (val result = admitResponsesRow(recorded, protocol, row, requireImage = requireImage)) {
         is ResponsesRowResult.Admitted -> result.config
         is ResponsesRowResult.Rejected -> return null
@@ -136,9 +143,9 @@ internal fun tryResolveResponsesBinding(
         recordedConfig = recorded,
         executionTarget = target,
         rowSource = row.source,
-        effectiveWindow = row.model.effectiveContextWindow()?.takeIf { it > 0L },
-        threshold = row.model.compactionThreshold(),
-        supportsImage = row.model.supportsImageInput(row.source),
+        effectiveWindow = proj.effectiveContextWindow,
+        threshold = proj.compactionThreshold,
+        supportsImage = proj.supportsImageInput,
     )
 }
 
@@ -160,11 +167,12 @@ internal fun resolveResponsesBinding(
         providerId,
         "Model '${model.value}' is unavailable for provider '$providerId'. Refresh the catalog or select another model.",
     )
+    val proj = row.effectiveProjection(protocol)
     val config = when (val result = admitResponsesRow(recorded, protocol, row, requireImage = requireImage)) {
         is ResponsesRowResult.Admitted -> result.config
         is ResponsesRowResult.Rejected -> throw ProviderUnavailableException(
             providerId,
-            responsesRowErrorDetail(recorded, protocol, result.reason, row, requireImage),
+            responsesRowErrorDetail(recorded, protocol, result.reason, row, proj, requireImage),
         )
     }
     return ResponsesBinding(
@@ -172,9 +180,9 @@ internal fun resolveResponsesBinding(
         recordedConfig = recorded,
         executionTarget = target,
         rowSource = row.source,
-        effectiveWindow = row.model.effectiveContextWindow()?.takeIf { it > 0L },
-        threshold = row.model.compactionThreshold(),
-        supportsImage = row.model.supportsImageInput(row.source),
+        effectiveWindow = proj.effectiveContextWindow,
+        threshold = proj.compactionThreshold,
+        supportsImage = proj.supportsImageInput,
     )
 }
 

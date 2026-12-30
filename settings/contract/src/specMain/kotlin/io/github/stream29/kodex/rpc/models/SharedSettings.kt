@@ -269,3 +269,11 @@ public data class UserNotificationHook(
     public val command: String,
     public val enabled: Boolean,
 )
+
+/**
+ * Lowercase hex SHA-256 of the hook's mutable fields (name, environmentId, command, enabled)
+ * using decimal UTF-16 unit counts (`<len>:<raw>`) followed by `'1'` or `'0'`, strictly UTF-8
+ * encoded without trimming. Identity fields (hookId, kind) are matched separately.
+ * @throws CharacterCodingException if any field contains a lone surrogate.
+ */
+public expect fun UserNotificationHook.contentSha256(): String

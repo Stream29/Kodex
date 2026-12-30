@@ -33,17 +33,17 @@ val modelCatalogWireTest by testSuite {
         }
     }
 
-    test("reference windows prefer input only in the OpenAI partition") {
+    test("reference windows prefer input over context by exact model name") {
         val id = OpenAiModelId("a")
-        val models = """{"models":{"a":{"limit":{"input":922000,"context":1050000}}}}"""
-        val body = """{"openai":$models,"deepseek":$models,"google":$models}"""
-        fun window(protocol: OpenAiResponsesProtocol?) = JsonReader(StringReader(body)).use {
-            readModelsDev(it, protocol, setOf(id))[id]?.contextWindow
+        val withInput = """{"models":{"a":{"limit":{"input":922000,"context":1050000}}}}"""
+        val contextOnly = """{"models":{"a":{"limit":{"context":1050000}}}}"""
+        fun window(models: String) = JsonReader(
+            StringReader("""{"openai":$models,"deepseek":$models,"google":$models}"""),
+        ).use {
+            readModelsDev(it, setOf(id))[id]?.contextWindow
         }
-        assertEquals(922_000L, window(OpenAiResponsesProtocol.CodexApi))
-        assertEquals(922_000L, window(OpenAiResponsesProtocol.ChatGptOAuth))
-        assertEquals(1_050_000L, window(OpenAiResponsesProtocol.DeepSeekResponses))
-        assertEquals(1_050_000L, window(null))
+        assertEquals(922_000L, window(withInput))
+        assertEquals(1_050_000L, window(contextOnly))
     }
 
     test("decodeModelCatalogSuccessBody supports Codex models and OpenAI list data while rejecting invalid payloads") {

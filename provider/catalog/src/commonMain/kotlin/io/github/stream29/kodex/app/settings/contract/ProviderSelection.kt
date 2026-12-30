@@ -6,22 +6,21 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Recorded
 import io.github.stream29.kodex.cli.sessiontitle.DefaultSessionTitleModel
 import io.github.stream29.kodex.identity.ResourceOwner
 import io.github.stream29.kodex.openai.CatalogModelRow
+import io.github.stream29.kodex.openai.EffectiveModelProjection
 import io.github.stream29.kodex.openai.ModelCatalogRowSource
 import io.github.stream29.kodex.openai.ModelCatalogSource
-import io.github.stream29.kodex.openai.ModelInfo
+import io.github.stream29.kodex.openai.ModelFieldSource
+import io.github.stream29.kodex.openai.ModelOverrideClearableField
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.OpenAiResponsesProtocol
 import io.github.stream29.kodex.openai.ProviderModelOverrideRule
 import io.github.stream29.kodex.openai.ReasoningEffort
 import io.github.stream29.kodex.openai.ServiceTier
-import io.github.stream29.kodex.openai.availableReasoningEfforts
-import io.github.stream29.kodex.openai.availableServiceTiers
-import io.github.stream29.kodex.openai.isResponsesEligible
 import io.github.stream29.kodex.openai.normalizeEffort
-import io.github.stream29.kodex.openai.supportsImageInput
+import io.github.stream29.kodex.openai.projectCatalogModelRow
 import io.github.stream29.kodex.openai.validateExtraModelIds
 import io.github.stream29.kodex.openai.validateGeminiExtraModelIds
-import io.github.stream29.kodex.openai.validateModelOverrideRules
+import io.github.stream29.kodex.openai.validateModelOverrideRulesForProtocol
 
 private data class ResponsesRecommendationDefaults(
     val model: OpenAiModelId,
@@ -61,6 +60,16 @@ private fun ProviderCatalogEntry.discoveryOutcome(): LlmAdmission<Nothing> {
 private fun ProviderCatalogEntry.missingOrParameterOutcome(reason: LlmBlockReason): LlmAdmission<Nothing> =
     if (catalogStatus.source == ModelCatalogSource.BuiltIn) discoveryOutcome() else LlmAdmission.Blocked(reason)
 
+private fun ProviderCatalogEntry.hasBaseRow(model: OpenAiModelId): Boolean =
+    remoteModels.any { it.slug == model } || effectiveExtraModelIds?.contains(model) == true
+
+private fun ProviderCatalogEntry.missingOrDisabledOutcome(model: OpenAiModelId): LlmAdmission<Nothing> =
+    if (hasBaseRow(model)) LlmAdmission.Blocked(LlmBlockReason.RowIneligible)
+    else missingOrParameterOutcome(LlmBlockReason.ModelMissing)
+
+private fun CatalogModelRow.resolvedProjection(protocol: OpenAiResponsesProtocol?): EffectiveModelProjection =
+    projection ?: projectCatalogModelRow(model, source, protocol, emptyList())
+
 private fun ProviderCatalogEntry.admitProviderHeader(providerId: String): LlmAdmission.Blocked? = when {
     provider.id != providerId -> LlmAdmission.Blocked(LlmBlockReason.ProviderUnavailable)
     ProviderCapability.Llm !in provider.capabilities -> LlmAdmission.Blocked(LlmBlockReason.LlmDisabled)
@@ -97,19 +106,18 @@ public actual fun ProviderProtocol.validateConfiguration(
     if (strategy is ProviderCompactionStrategy.LocalSummary) {
         require(strategy.summaryModel?.value?.isBlank() != true) { "Legacy summary model must not be blank." }
     }
-    validateModelOverrideRules(modelOverrides)
+    validateModelOverrideRulesForProtocol(modelOverrides, responsesProtocol)
 }
 
 public actual fun ProviderCatalogEntry.availableReasoningEfforts(model: OpenAiModelId): List<ReasoningEffort.Known> {
     if (!isLlmCatalogConnected) return emptyList()
     val row = exactCatalogRow(model) ?: return emptyList()
+    val proj = row.resolvedProjection(provider.protocol.responsesProtocol)
+    if (row.disabled || proj.disabled) return emptyList()
     return if (provider.protocol == ProviderProtocol.GeminiInteractions) {
-        row.model.availableReasoningEfforts()
+        proj.efforts
     } else {
-        provider.protocol.responsesProtocol?.let { protocol ->
-            if (!row.model.isResponsesEligible(protocol, row.source)) emptyList()
-            else row.model.availableReasoningEfforts(protocol, row.source)
-        }.orEmpty()
+        if (!proj.responsesEligible) emptyList() else proj.efforts
     }
 }
 
@@ -117,37 +125,57 @@ public actual fun ProviderCatalogEntry.availableServiceTiers(model: OpenAiModelI
     if (!isLlmCatalogConnected) return emptyList()
     val protocol = provider.protocol.responsesProtocol ?: return emptyList()
     val row = exactCatalogRow(model) ?: return emptyList()
-    if (!row.model.isResponsesEligible(protocol, row.source)) return emptyList()
-    return row.model.availableServiceTiers(protocol, row.source)
+    val proj = row.resolvedProjection(protocol)
+    if (row.disabled || proj.disabled || !proj.responsesEligible) return emptyList()
+    return proj.tiers
 }
 
 public actual fun ProviderCatalogEntry.modelPickerRows(): List<ProviderModelPickerRow> =
-    baseCatalogRows.map { provider.pickerRow(it) }
+    catalogRows.map { provider.pickerRow(it) }
 
 private fun ProviderSummary.pickerRow(row: CatalogModelRow): ProviderModelPickerRow {
+    val proj = row.resolvedProjection(protocol.responsesProtocol)
     if (protocol == ProviderProtocol.GeminiInteractions) {
-        return ProviderModelPickerRow(this, row, row.model.availableReasoningEfforts(), emptyList())
+        val efforts = if (row.disabled || proj.disabled) emptyList() else proj.efforts
+        val serverDefaultHint = if (row.source == ModelCatalogRowSource.Remote) {
+            proj.base.defaultReasoningLevel
+        } else null
+        return ProviderModelPickerRow(this, row, efforts, emptyList(), serverDefaultHint)
     }
-    val responses = checkNotNull(protocol.responsesProtocol)
-    if (!row.model.isResponsesEligible(responses, row.source)) {
+    if (row.disabled || proj.disabled || !proj.responsesEligible) {
         return ProviderModelPickerRow(this, row, emptyList(), emptyList())
     }
-    return ProviderModelPickerRow(
-        this, row,
-        row.model.availableReasoningEfforts(responses, row.source),
-        row.model.availableServiceTiers(responses, row.source),
-    )
+    return ProviderModelPickerRow(this, row, proj.efforts, proj.tiers)
+}
+
+private fun ProviderModelPickerRow.explicitUserDefaultEffort(): ReasoningEffort.Known? {
+    val proj = row.resolvedProjection(provider.protocol.responsesProtocol)
+    if (row.disabled || proj.disabled) return null
+    if (proj.defaultEffortSource !is ModelFieldSource.Rule) return null
+    if (ModelOverrideClearableField.DefaultEffort in proj.clearedFields) return null
+    return proj.defaultEffort
 }
 
 public actual val ProviderModelPickerRow.defaultEffort: ReasoningEffort?
     get() = if (provider.protocol == ProviderProtocol.GeminiInteractions) {
-        if (row.source == ModelCatalogRowSource.Remote) row.model.defaultReasoningLevel else null
+        val proj = row.resolvedProjection(null)
+        when {
+            row.disabled || proj.disabled -> null
+            proj.defaultEffortSource is ModelFieldSource.Rule -> proj.defaultEffort
+            row.source == ModelCatalogRowSource.Remote -> proj.defaultEffort
+            else -> null
+        }
     } else {
         defaultResponsesEffort(forTitle = false)
     }
 
 private fun ProviderModelPickerRow.defaultResponsesEffort(forTitle: Boolean): ReasoningEffort.Known? {
     val protocol = provider.protocol.responsesProtocol ?: return null
+    val proj = row.resolvedProjection(protocol)
+    if (row.disabled || proj.disabled || !proj.responsesEligible) return null
+    if (proj.defaultEffortSource is ModelFieldSource.Rule) {
+        return proj.defaultEffort
+    }
     val deepSeek = provider.protocol == ProviderProtocol.DeepSeekResponses
     val defaults = responsesDefaults(forTitle)
     val requested = when (row.source) {
@@ -156,7 +184,7 @@ private fun ProviderModelPickerRow.defaultResponsesEffort(forTitle: Boolean): Re
             val productDefault = defaults.effort.takeIf {
                 !deepSeek && row.model.slug == defaults.model && it in efforts
             }
-            productDefault ?: row.model.defaultReasoningLevel ?: if (deepSeek) null else efforts.singleOrNull()
+            productDefault ?: proj.effective.defaultReasoningLevel ?: if (deepSeek) null else efforts.singleOrNull()
         }
     }
     return requested?.let(protocol::normalizeEffort)
@@ -188,13 +216,12 @@ public actual fun admitResponsesRow(
     row: CatalogModelRow,
     requireImage: Boolean,
 ): ResponsesRowResult {
-    if (!row.model.isResponsesEligible(protocol, row.source, requireImage = requireImage) ||
-        (requireImage && !row.model.supportsImageInput(row.source))
-    ) {
+    val proj = row.resolvedProjection(protocol)
+    if (row.disabled || proj.disabled || !proj.responsesEligible || (requireImage && !proj.supportsImageInput)) {
         return ResponsesRowResult.Rejected(ResponsesRowFailure.RowIneligible)
     }
-    val efforts = row.model.availableReasoningEfforts(protocol, row.source)
-    val tiers = row.model.availableServiceTiers(protocol, row.source)
+    val efforts = proj.efforts
+    val tiers = proj.tiers
     return when (recorded) {
         is Recorded.Current -> when (val value = recorded.value) {
             is LlmConfig.Codex -> when {
@@ -238,12 +265,17 @@ public actual fun admitResponsesRow(
 public actual fun admitGeminiRow(
     config: LlmConfig.Gemini,
     row: CatalogModelRow,
-): GeminiRowResult =
-    if (config.thinkingLevel == null || config.thinkingLevel in row.model.availableReasoningEfforts()) {
+): GeminiRowResult {
+    val proj = row.resolvedProjection(null)
+    if (row.disabled || proj.disabled) {
+        return GeminiRowResult.Rejected(GeminiRowFailure.ThinkingLevelUnsupported)
+    }
+    return if (config.thinkingLevel == null || config.thinkingLevel in proj.efforts) {
         GeminiRowResult.Admitted(config)
     } else {
         GeminiRowResult.Rejected(GeminiRowFailure.ThinkingLevelUnsupported)
     }
+}
 
 public actual fun ProviderCatalogEntry.admit(config: LlmConfig): LlmAdmission<LlmConfig.Structured> {
     val structured = config as? LlmConfig.Structured
@@ -254,8 +286,8 @@ public actual fun ProviderCatalogEntry.admit(config: LlmConfig): LlmAdmission<Ll
             if (provider.protocol != ProviderProtocol.GeminiInteractions) {
                 return LlmAdmission.Blocked(LlmBlockReason.ProtocolMismatch)
             }
-            val row = exactCatalogRow(structured.model, applyOverrides = true)
-                ?: return missingOrParameterOutcome(LlmBlockReason.ModelMissing)
+            val row = exactCatalogRow(structured.model)
+                ?: return missingOrDisabledOutcome(structured.model)
             when (val result = admitGeminiRow(structured, row)) {
                 is GeminiRowResult.Admitted -> LlmAdmission.Ready(result.config, row)
                 is GeminiRowResult.Rejected -> missingOrParameterOutcome(LlmBlockReason.ParameterUnsupported)
@@ -266,8 +298,8 @@ public actual fun ProviderCatalogEntry.admit(config: LlmConfig): LlmAdmission<Ll
                 return LlmAdmission.Blocked(LlmBlockReason.ProtocolMismatch)
             }
             val protocol = checkNotNull(provider.protocol.responsesProtocol)
-            val row = exactCatalogRow(structured.model, applyOverrides = true)
-                ?: return missingOrParameterOutcome(LlmBlockReason.ModelMissing)
+            val row = exactCatalogRow(structured.model)
+                ?: return missingOrDisabledOutcome(structured.model)
             when (val result = admitResponsesRow(Recorded.Current(structured), protocol, row, requireImage = false)) {
                 is ResponsesRowResult.Admitted -> LlmAdmission.Ready(result.config, row)
                 is ResponsesRowResult.Rejected -> when (result.reason) {
@@ -288,8 +320,8 @@ public actual fun ProviderCatalogEntry.admit(config: LlmConfig): LlmAdmission<Ll
             if (structured.effort == ReasoningEffort.None || structured.effort == ReasoningEffort.Auto) {
                 return LlmAdmission.Blocked(LlmBlockReason.ParameterUnsupported)
             }
-            val row = exactCatalogRow(structured.model, applyOverrides = true)
-                ?: return missingOrParameterOutcome(LlmBlockReason.ModelMissing)
+            val row = exactCatalogRow(structured.model)
+                ?: return missingOrDisabledOutcome(structured.model)
             when (
                 val result = admitResponsesRow(
                     Recorded.Current(structured),
@@ -326,26 +358,27 @@ public actual fun ProviderCatalogEntry.accepts(config: LlmConfig): Boolean =
 
 public actual fun ProviderCatalogEntry.recommend(forTitle: Boolean): LlmConfig.Structured? {
     if (!isLlmCatalogConnected) return null
+    val remoteRows = modelPickerRows().filter {
+        it.row.source == ModelCatalogRowSource.Remote && it.selectable
+    }
     if (provider.protocol == ProviderProtocol.GeminiInteractions) {
-        // Automatic Gemini recommendation accepts remote Hydrogen only; configured Hydrogen never satisfies it.
-        val row = remoteModels.firstOrNull { it.slug == GeminiDefaultModel } ?: return null
-        return LlmConfig.Gemini(provider.id, row.slug, thinkingLevel = null)
+        // Automatic Gemini recommendation accepts eligible remote Hydrogen only; configured Hydrogen never satisfies it.
+        val hydrogen = remoteRows.firstOrNull { it.row.model.slug == GeminiDefaultModel } ?: return null
+        return LlmConfig.Gemini(provider.id, hydrogen.row.model.slug, thinkingLevel = hydrogen.explicitUserDefaultEffort())
     }
     val preferred = if (provider.protocol == ProviderProtocol.DeepSeekResponses) {
         DeepSeekRecommendedModel
     } else {
         responsesDefaults(forTitle).model
     }
-    fun selectRemote(model: ModelInfo): LlmConfig.Responses? {
-        val picker = provider.pickerRow(CatalogModelRow(model, ModelCatalogRowSource.Remote))
+    fun selectRemote(picker: ProviderModelPickerRow): LlmConfig.Responses? {
         val effort = picker.defaultResponsesEffort(forTitle) ?: return null
         return picker.buildResponsesConfig(effort, tier = null)
     }
-    val remote = remoteModels.distinctBy { it.slug }
-    remote.firstOrNull { it.slug == preferred }
-        ?.let { selectRemote(it) }
+    remoteRows.firstOrNull { it.row.model.slug == preferred }
+        ?.let(::selectRemote)
         ?.let { return it }
-    return remote.firstNotNullOfOrNull { selectRemote(it) }
+    return remoteRows.firstNotNullOfOrNull(::selectRemote)
 }
 
 public actual fun ProviderCatalogEntry.admitLegacyResponses(
@@ -370,8 +403,8 @@ public actual fun ProviderCatalogEntry.admitLegacyResponses(
             return LlmAdmission.Blocked(LlmBlockReason.ParameterUnsupported)
         }
     }
-    val row = exactCatalogRow(model, applyOverrides = true)
-        ?: return missingOrParameterOutcome(LlmBlockReason.ModelMissing)
+    val row = exactCatalogRow(model)
+        ?: return missingOrDisabledOutcome(model)
     if (effort != null) {
         val legacy = FixedLegacyResponses(providerId, model, effort, tier)
         return when (val result = admitResponsesRow(Recorded.Legacy(legacy), protocol, row, requireImage = false)) {
@@ -388,7 +421,8 @@ public actual fun ProviderCatalogEntry.admitLegacyResponses(
         }
     }
     val picker = provider.pickerRow(row)
-    if (!row.model.isResponsesEligible(protocol, row.source)) {
+    val proj = row.resolvedProjection(protocol)
+    if (row.disabled || proj.disabled || !proj.responsesEligible) {
         return LlmAdmission.Blocked(LlmBlockReason.RowIneligible)
     }
     val resolvedEffort = picker.defaultResponsesEffort(forTitle)

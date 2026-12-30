@@ -13,6 +13,7 @@ import io.github.stream29.kodex.openai.ServiceTier
 import io.github.stream29.kodex.rpc.models.SettingChoice.Default
 import io.github.stream29.kodex.rpc.models.SettingChoice.Set
 import io.github.stream29.kodex.rpc.models.SettingChoice.Unset
+import org.kotlincrypto.hash.sha2.SHA256
 
 public actual infix fun <T> SettingChoice<T>.overrideOr(fallback: SettingChoice<T>): SettingChoice<T> =
     if (this == Default) fallback else this
@@ -155,4 +156,14 @@ private inline fun composeContextDirs(
     val result = tenantDirs.mapTo(linkedSetOf(), key)
     for (dir in rejectedTenantDirs) result.remove(key(dir))
     return customDirs.mapTo(result, key).toList()
+}
+
+public actual fun UserNotificationHook.contentSha256(): String {
+    val canonical = buildString {
+        append(name.length).append(':').append(name)
+        append(environmentId.length).append(':').append(environmentId)
+        append(command.length).append(':').append(command)
+        append(if (enabled) '1' else '0')
+    }
+    return SHA256().digest(canonical.encodeToByteArray(throwOnInvalidSequence = true)).toHexString()
 }

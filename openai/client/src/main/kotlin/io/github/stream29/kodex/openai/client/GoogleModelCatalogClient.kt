@@ -100,13 +100,36 @@ internal class CatalogBody(private val context: CoroutineContext) {
     }
 }
 
+/**
+ * Outcome of a complete Google `/models` enumeration.
+ * Preserves [fetchResult] alongside per-name `thinking = false` facts for surviving rows
+ * (including names excluded into `filteredOutIds`) so `member: allow` can distinguish
+ * an explicitly negated effective generation name from another name or an unnegated filtered name.
+ */
+public data class GoogleModelCatalogFetchResult(
+    public val fetchResult: OpenAiModelCatalogFetchResult,
+    /**
+     * Exact effective generation names whose surviving (non-redirected) rows reported
+     * `thinking = false`, including names present only in `filteredOutIds`.
+     * Resource-segment names redirected by `baseModelId` never inherit another name's negation.
+     * Always empty unless [fetchResult] is [OpenAiModelCatalogFetchResult.Success].
+     */
+    public val thinkingDisabledIds: Set<OpenAiModelId> = emptySet(),
+) {
+    init {
+        require(fetchResult is OpenAiModelCatalogFetchResult.Success || thinkingDisabledIds.isEmpty()) {
+            "thinkingDisabledIds is only valid for successful Google catalog fetches"
+        }
+    }
+}
+
 /** Dedicated to one catalog owner. The store bounds the entire enumeration, not individual pages. */
 public class GoogleModelCatalogClient : AutoCloseable {
     private val http = CatalogHttp()
 
     override fun close(): Unit = http.close()
 
-    public suspend fun fetch(apiKey: String): OpenAiModelCatalogFetchResult {
+    public suspend fun fetch(apiKey: String): GoogleModelCatalogFetchResult {
         val context = currentCoroutineContext()
         val listing = Listing(context)
         try {
@@ -127,7 +150,7 @@ public class GoogleModelCatalogClient : AutoCloseable {
                         listing.consume(it)
                         null
                     }
-                }?.let { return it }
+                }?.let { return GoogleModelCatalogFetchResult(it) }
             } while (listing.next != null)
             context.ensureActive()
             return listing.result()
@@ -138,10 +161,12 @@ public class GoogleModelCatalogClient : AutoCloseable {
             val reason = when (e) {
                 is InvalidPage -> e.reason
                 is MalformedJsonException, is CharacterCodingException, is EOFException, is IllegalStateException -> "invalid_json"
-                else -> return OpenAiModelCatalogFetchResult.TransportFailure(timedOut = e is InterruptedIOException)
+                else -> return GoogleModelCatalogFetchResult(
+                    OpenAiModelCatalogFetchResult.TransportFailure(timedOut = e is InterruptedIOException),
+                )
             }
             logger.warn { "Google model catalog decode failed: reason=$reason" }
-            return OpenAiModelCatalogFetchResult.DecodeFailure
+            return GoogleModelCatalogFetchResult(OpenAiModelCatalogFetchResult.DecodeFailure)
         }
     }
 
@@ -250,10 +275,10 @@ private class Listing(private val context: CoroutineContext) {
         rows.add(Row(segment, base, generates, displayName, thinkingDisabled))
     }
 
-    fun result(): OpenAiModelCatalogFetchResult.Success {
+    fun result(): GoogleModelCatalogFetchResult {
         val matches = linkedMapOf<OpenAiModelId, String?>()
         val excluded = hashSetOf<OpenAiModelId>()
-        val noThinking = hashSetOf<OpenAiModelId>()
+        val noThinking = linkedSetOf<OpenAiModelId>()
         val allSeenNames = hashSetOf<OpenAiModelId>()
         for (row in rows) {
             context.ensureActive()
@@ -277,10 +302,13 @@ private class Listing(private val context: CoroutineContext) {
             ModelInfo(id, label ?: geminiInteractionModels[id]?.displayName ?: id.value)
         }
         val filteredOut = allSeenNames.filterTo(LinkedHashSet()) { it !in matches }
-        return OpenAiModelCatalogFetchResult.Success(
-            ModelsResponse(candidates),
-            filteredOutIds = filteredOut,
-            enrichableEffortModelIds = matches.keys - noThinking,
+        return GoogleModelCatalogFetchResult(
+            fetchResult = OpenAiModelCatalogFetchResult.Success(
+                ModelsResponse(candidates),
+                filteredOutIds = filteredOut,
+                enrichableEffortModelIds = matches.keys - noThinking,
+            ),
+            thinkingDisabledIds = noThinking,
         )
     }
 

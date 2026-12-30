@@ -26,11 +26,14 @@ import io.github.stream29.kodex.identity.isVisibleTo
 import io.github.stream29.kodex.openai.ModelCatalogSource
 import io.github.stream29.kodex.openai.ModelCatalogRefreshOutcome
 import io.github.stream29.kodex.openai.ModelCatalogStatus
+import io.github.stream29.kodex.openai.ModelOverrideMemberAction
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.OpenAiResponsesProtocol
 import io.github.stream29.kodex.openai.OpenAiResult
 import io.github.stream29.kodex.openai.OpenAiSubscriptionTokens
+import io.github.stream29.kodex.openai.ProviderModelOverrideRule
 import io.github.stream29.kodex.openai.ProviderTarget
+import io.github.stream29.kodex.openai.validateModelOverrideRulesForProtocol
 import io.github.stream29.kodex.openai.accountusage.CodexAccountUsageStore
 import io.github.stream29.kodex.openai.accountusage.ownedCodexAccountUsageStore
 import io.github.stream29.kodex.openai.accountusage.sameCodexUsageAccount
@@ -605,8 +608,12 @@ public class ProviderManager(
                 if (record.protocol == ProviderProtocol.GeminiInteractions) {
                     val key = record.apiKey
                     if (ProviderCapability.Llm in record.capabilities && !key.isNullOrBlank() && record.geminiStore != null) {
+                        val allowedFilteredModelIds = extractGeminiAllowedFilteredModelIds(record.modelOverrides)
                         catalogConfigs += ProviderCatalogConfig.gemini(
-                            record.id, key, record.extraModelIds,
+                            providerId = record.id,
+                            apiKey = key,
+                            extraModelIds = record.extraModelIds,
+                            allowedFilteredModelIds = allowedFilteredModelIds,
                         )
                     }
                     continue
@@ -931,6 +938,17 @@ public class ProviderManager(
             }
         }
         throw IllegalStateException("Could not allocate a unique label for the new OAuth provider.")
+    }
+
+    private fun extractGeminiAllowedFilteredModelIds(
+        rules: List<ProviderModelOverrideRule>,
+    ): List<OpenAiModelId> {
+        validateModelOverrideRulesForProtocol(rules, protocol = null)
+        return rules.asSequence()
+            .filter { it.member == ModelOverrideMemberAction.Allow }
+            .map { OpenAiModelId(it.pattern) }
+            .distinct()
+            .toList()
     }
 
     private fun unwrapMutation(result: ProviderMutationResult, identifier: String): StoredProvider = when (result) {

@@ -38,6 +38,7 @@ public data class ProviderCatalogConfig private constructor(
     internal val google: GoogleConnection?,
     internal val autoRefresh: Boolean = true,
     internal val extraModelIds: List<OpenAiModelId> = emptyList(),
+    internal val allowedFilteredModelIds: List<OpenAiModelId> = emptyList(),
 ) {
     public constructor(
         providerId: String,
@@ -57,17 +58,30 @@ public data class ProviderCatalogConfig private constructor(
             providerId: String,
             apiKey: String,
             extraModelIds: List<OpenAiModelId> = emptyList(),
+            allowedFilteredModelIds: List<OpenAiModelId> = emptyList(),
         ): ProviderCatalogConfig {
             require(apiKey.isNotBlank())
             return ProviderCatalogConfig(
-                providerId, null, GoogleConnection(apiKey), extraModelIds = extraModelIds.toList(),
+                providerId = providerId,
+                target = null,
+                google = GoogleConnection(apiKey),
+                extraModelIds = extraModelIds.toList(),
+                allowedFilteredModelIds = allowedFilteredModelIds.toList(),
             )
         }
     }
 
     init {
         require(providerId.isNotBlank()) { "ProviderCatalogConfig providerId must not be blank." }
-        if (google == null) validateExtraModelIds(extraModelIds) else validateGeminiExtraModelIds(extraModelIds)
+        if (google == null) {
+            validateExtraModelIds(extraModelIds)
+            require(allowedFilteredModelIds.isEmpty()) {
+                "Only Gemini catalogs may specify allowedFilteredModelIds."
+            }
+        } else {
+            validateGeminiExtraModelIds(extraModelIds)
+            validateGeminiAllowedModelIds(allowedFilteredModelIds)
+        }
     }
 }
 
@@ -372,6 +386,25 @@ public class MultiProviderModelCatalogManager(
     private fun closeEntry(entry: ManagedEntry) {
         entry.observerJob?.cancel()
         entry.store.close()
+    }
+}
+
+private fun validateGeminiAllowedModelIds(allowedModelIds: List<OpenAiModelId>) {
+    val seen = hashSetOf<String>()
+    for (id in allowedModelIds) {
+        val raw = id.value
+        require(raw.isNotBlank() && raw == raw.trim()) {
+            "Gemini allowed model ID must not be blank or have leading/trailing whitespace: '$raw'."
+        }
+        require(!raw.startsWith("models/") && '/' !in raw) {
+            "Gemini allowed model ID must be a single-segment exact model slug without 'models/' or '/': '$raw'."
+        }
+        require(raw.none { it.isWhitespace() || it.isISOControl() }) {
+            "Gemini allowed model ID must not contain whitespace or control characters: '$raw'."
+        }
+        require(seen.add(raw)) {
+            "Duplicate Gemini allowed model ID: '$raw'."
+        }
     }
 }
 
