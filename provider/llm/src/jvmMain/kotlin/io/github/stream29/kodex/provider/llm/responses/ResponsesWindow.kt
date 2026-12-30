@@ -22,6 +22,8 @@ internal suspend fun ModelRequest.commitRemoteResponsesWindow(
     blocksCompaction: Boolean = false,
     through: HistoryPosition? = null,
     onRefused: ((HandoffRefusal) -> Unit)? = null,
+    wrapCheckpoint: ((CompactionPoint.Native) -> CompactionPoint)? = null,
+    rebuild: (suspend (Long, CompactionPoint.Native) -> List<AgentCommit>?)? = null,
 ): Long? {
     requireActiveTurn()
     if (blocksCompaction) {
@@ -34,7 +36,7 @@ internal suspend fun ModelRequest.commitRemoteResponsesWindow(
     } else {
         null
     }
-    val checkpoint = try {
+    val nativeCheckpoint = try {
         compact()
     } catch (cancelled: CancellationException) {
         throw cancelled
@@ -43,11 +45,17 @@ internal suspend fun ModelRequest.commitRemoteResponsesWindow(
         val invalidThrough = frozenThrough ?: throw failure
         return recoverCipher(invalidThrough)
     }
+    val initialCheckpoint = wrapCheckpoint?.invoke(nativeCheckpoint) ?: nativeCheckpoint
     val windowRequiresImage = window.containsImageCommitInput()
-    return storage.commitRetainedView(listOfNotNull(
-        checkpoint, settings.nextContextWindow(),
-        Resume().takeIf { purpose != RemoteCompactionPurpose.Manual },
-    ), headIndex, frontier.revertClock) { batch, head ->
+    return storage.commitRetainedView(
+        commits = listOfNotNull(
+            initialCheckpoint,
+            settings.nextContextWindow(),
+        ),
+        through = headIndex,
+        revertClock = frontier.revertClock,
+        rebuild = rebuild?.let { cb -> { newHead -> cb(newHead, nativeCheckpoint) } },
+    ) { batch, head ->
         requireActiveTurn()
         beforeCommit(windowRequiresImage || batch.containsImageCommitInput())
         commit(frontier, batch, replayThrough = head)
@@ -138,6 +146,11 @@ private class WorkSegments(slots: List<ReplaySlot>, deepSeekTarget: LlmConfig.De
     }
 }
 
+internal fun responsesToolRanges(
+    slots: List<ReplaySlot>,
+    deepSeekTarget: LlmConfig.DeepSeek? = null,
+): List<IntRange> = WorkSegments(slots, deepSeekTarget).tools
+
 private fun sanitizeReasoning(item: StableReasoning): StableReasoning =
     item.copy(item = item.item.copy(encryptedContent = null))
 
@@ -167,35 +180,58 @@ internal class ResponsesWindow(
         else -> null
     }
 
+    internal fun currentPrivateBinding(): CompactionPrivateBinding? {
+        if (!writeNewFormat || !protocol.policy.nativeCompaction) return null
+        val generation = privateBindingGeneration?.takeIf(String::isNotBlank) ?: return null
+        return CompactionPrivateBinding(
+            protocol = protocol.name,
+            providerId = config.providerId,
+            model = config.model.value,
+            cwd = settings.cwd,
+            generation = generation,
+            agentId = agent,
+            revertClock = epoch,
+        )
+    }
+
+    private fun authorizationTarget(invalidThrough: HistoryPosition?): PrivateAuthorizationTarget =
+        PrivateAuthorizationTarget(
+            protocol = protocol.name,
+            providerId = config.providerId,
+            model = config.model.value,
+            cwd = settings.cwd,
+            generation = privateBindingGeneration,
+            agentId = agent,
+            revertClock = epoch,
+            protocolAllowsNative = protocol.policy.nativeCompaction,
+            invalidThrough = invalidThrough,
+        )
+
     private fun pointPrivateTrusted(
         windowState: CompactionWindowState?,
         invalidThrough: HistoryPosition?,
-    ): Boolean {
-        if (!protocol.policy.nativeCompaction) return false
-        val generation = privateBindingGeneration ?: return false
-        val binding = windowState?.privateBinding ?: return false
-        if (invalidThrough != null && (checkpointPosition == null || checkpointPosition <= invalidThrough)) {
-            return false
-        }
-        return binding.protocol == protocol.name &&
-            binding.providerId == config.providerId &&
-            binding.model == config.model.value &&
-            binding.cwd == settings.cwd &&
-            binding.generation == generation
-    }
+    ): Boolean = isPrivateContentReusable(
+        target = authorizationTarget(invalidThrough),
+        provenance = windowState?.privateBinding,
+        originPosition = checkpointPosition,
+    )
 
     private fun slotPrivateTrusted(
         slot: ReplaySlot,
         windowState: CompactionWindowState?,
         invalidThrough: HistoryPosition?,
     ): Boolean {
-        if (!protocol.policy.nativeCompaction) return false
-        val origin = slot.origin
-        return if (origin == null) {
-            pointPrivateTrusted(windowState, invalidThrough)
-        } else {
-            allowSuffixOpaque && (invalidThrough == null || origin > invalidThrough)
+        val origin = slot.origin ?: return pointPrivateTrusted(windowState, invalidThrough)
+        if (slot.privateBinding != null) {
+            return isPrivateContentReusable(
+                target = authorizationTarget(invalidThrough),
+                provenance = slot.privateBinding,
+                originPosition = origin,
+            )
         }
+        return protocol.policy.nativeCompaction &&
+            allowSuffixOpaque &&
+            (invalidThrough == null || origin > invalidThrough)
     }
 
     private fun hasMaskedPrivateContent(
@@ -212,7 +248,7 @@ internal class ResponsesWindow(
         }
     }
 
-    private fun sanitizeSlot(
+    internal fun sanitizeSlot(
         slot: ReplaySlot,
         windowState: CompactionWindowState?,
         invalidThrough: HistoryPosition?,
@@ -498,12 +534,15 @@ internal class ResponsesWindow(
         }
 
         fun buildCandidate(current: CompactionPrefix): Pair<CompactionPoint, ResponsesEvidence> {
+            val hasTrustedActivePrivate = activeSlots.any { slot ->
+                slot.item is StableReasoning && hasNonEmptyEncryptedContent(slot.item)
+            }
             val state = if (writeNewFormat) {
                 CompactionWindowState(
                     v = 1,
                     anchor = current.anchor,
                     groups = split.groups,
-                    privateBinding = null,
+                    privateBinding = if (hasTrustedActivePrivate) currentPrivateBinding() else null,
                     acp = null,
                 )
             } else {

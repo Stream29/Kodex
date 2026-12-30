@@ -232,6 +232,7 @@ internal class ResponsesSwitchCodec(
     private val preparedTarget: KodexAgentSettings? = null,
     private val preparedBinding: ResponsesBinding? = null,
     private val preparedRequireImage: Boolean = false,
+    private val writeNewFormat: Boolean = false,
 ) : SwitchCodec {
     override suspend fun prepare(
         source: KodexAgentSettings,
@@ -253,13 +254,8 @@ internal class ResponsesSwitchCodec(
         if (!resolvedProtocol.policy.supports(targetRunner, tools)) {
             throw SwitchTargetUnsupportedException("Unsupported DeepSeek request options or tools.")
         }
-        val sourceConfig = ((source.runner as? AgentRunnerSettings.Responses)?.providerConfig as? Recorded.Current)?.value
         val allowSuffixOpaque = resolvedProtocol.policy.nativeCompaction &&
-            sourceConfig is LlmConfig.Codex &&
-            targetConfig is LlmConfig.Codex &&
-            sourceConfig.providerId == targetConfig.providerId &&
-            sourceConfig.model == targetConfig.model &&
-            source.cwd == target.cwd
+            isPrivateBindingCompatible(source, target)
         val effectiveInvalidThrough = maxHistoryPosition(source.privateInvalidThrough, target.privateInvalidThrough)
         val revertClock = frozen.frontier.revertClock
         val agent = frozen.storage.agentId
@@ -283,16 +279,14 @@ internal class ResponsesSwitchCodec(
 
         val (plan, finalRequiresImage) = when {
             !prefixAvailable -> SwitchWindowPlan(
-                mode = SwitchWindowMode.ReplaceWindow,
+                kind = SwitchWindowKind.ReplayWindow,
                 boundary = boundary,
-                checkpoint = null,
-                progressEvidence = SwitchProgressEvidence.Unknown("Workspace prefix is temporarily unavailable."),
+                progressability = SwitchProgressability.Unknown("Workspace prefix is temporarily unavailable."),
             ) to false
             evidence.ambiguous -> SwitchWindowPlan(
-                mode = SwitchWindowMode.ReplaceWindow,
+                kind = SwitchWindowKind.ReplayWindow,
                 boundary = boundary,
-                checkpoint = null,
-                progressEvidence = SwitchProgressEvidence.Unknown("Previous checkpoint boundary is ambiguous."),
+                progressability = SwitchProgressability.Unknown("Previous checkpoint boundary is ambiguous."),
             ) to false
             else -> {
                 val replay = ResponsesWindow(
@@ -305,9 +299,9 @@ internal class ResponsesSwitchCodec(
                     epoch = revertClock.value,
                     checkpointPosition = modelWindow.checkpoint?.position,
                     privateInvalidThrough = effectiveInvalidThrough,
-                    writeNewFormat = false,
+                    writeNewFormat = writeNewFormat,
                     allowSuffixOpaque = allowSuffixOpaque,
-                    privateBindingGeneration = null,
+                    privateBindingGeneration = binding.executionTarget.privateBindingGeneration,
                 )
                 val fastInput = try {
                     replay.project(evidence)
@@ -317,22 +311,21 @@ internal class ResponsesSwitchCodec(
                 }
                 val fastRequiresImage = fastInput?.containsImageInput() == true || evidence.containsImageInput()
                 val fastCost = fastInput?.cost(resolvedProtocol)
+                // Tiers 2 & 3 share the same projection: never rewrite a checkpoint just to mask private content.
                 // Switches never re-cut on soft thresholds; replay when full projection fits hard capacity.
                 val fastFits = fastInput != null &&
                     (allowImages || !fastRequiresImage) &&
                     (capacity == null || (fastCost != null && fastCost <= capacity))
                 when {
                     fastFits -> SwitchWindowPlan(
-                        mode = SwitchWindowMode.ReplayWindow,
+                        kind = SwitchWindowKind.ReplayWindow,
                         boundary = boundary,
-                        checkpoint = null,
-                        progressEvidence = SwitchProgressEvidence.Progressable("Full window replay passed strict checks."),
+                        progressability = SwitchProgressability.Progressable("Full window replay passed strict checks."),
                     ) to fastRequiresImage
                     sampling.blocksCompaction -> SwitchWindowPlan(
-                        mode = SwitchWindowMode.ReplaceWindow,
+                        kind = SwitchWindowKind.ReplayWindow,
                         boundary = boundary,
-                        checkpoint = null,
-                        progressEvidence = SwitchProgressEvidence.Blocked(
+                        progressability = SwitchProgressability.Blocked(
                             "Unconfirmed dispatch or active retry budget blocks checkpoint replacement.",
                         ),
                     ) to false
@@ -353,19 +346,17 @@ internal class ResponsesSwitchCodec(
                         }
                         if (chosen == null) {
                             SwitchWindowPlan(
-                                mode = SwitchWindowMode.ReplaceWindow,
+                                kind = SwitchWindowKind.ReplayWindow,
                                 boundary = boundary,
-                                checkpoint = null,
-                                progressEvidence = SwitchProgressEvidence.Blocked(
+                                progressability = SwitchProgressability.Blocked(
                                     "No legal checkpoint preserves active work within target constraints.",
                                 ),
                             ) to false
                         } else {
                             SwitchWindowPlan(
-                                mode = SwitchWindowMode.ReplaceWindow,
+                                kind = SwitchWindowKind.FreshWindow(chosen),
                                 boundary = boundary,
-                                checkpoint = chosen,
-                                progressEvidence = SwitchProgressEvidence.Progressable(
+                                progressability = SwitchProgressability.Progressable(
                                     "Local checkpoint preserved active work within target constraints.",
                                 ),
                             ) to chosen.containsImageInput()
@@ -388,6 +379,7 @@ internal class ResponsesSwitchCodec(
             preparedTarget = target,
             preparedBinding = binding,
             preparedRequireImage = finalRequiresImage,
+            writeNewFormat = writeNewFormat,
         )
     }
 
@@ -422,7 +414,7 @@ internal class ResponsesSwitchCodec(
     ): Boolean = false
 
     override fun canReplay(window: List<AgentCommit>, target: KodexAgentSettings): Boolean {
-        if (prepared) return checkNotNull(preparedPlan).mode == SwitchWindowMode.ReplayWindow
+        if (prepared) return checkNotNull(preparedPlan).kind is SwitchWindowKind.ReplayWindow
         val runner = target.runner as? AgentRunnerSettings.Responses ?: return false
         val config = (runner.providerConfig as? Recorded.Current)?.value ?: return false
         if (window.hasUnreplayableRecord(allowOpaquePrivateHistory = false)) return false

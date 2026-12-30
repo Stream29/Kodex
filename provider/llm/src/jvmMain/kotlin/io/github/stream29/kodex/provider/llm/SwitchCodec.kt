@@ -64,66 +64,87 @@ internal fun SwitchCodec.switchPlan(
     continuation: Continuation?,
     retainedItems: List<CompactionRetainedItem> = emptyList(),
     continuationValidAfterSettlement: Boolean = true,
+    unchanged: Boolean = false,
 ): SwitchWindowPlan {
+    if (unchanged) return SwitchWindowPlan(
+        kind = SwitchWindowKind.Unchanged,
+        boundary = through,
+        progressability = SwitchProgressability.Progressable("Normalized user configuration unchanged."),
+    )
     preparedPlanOrNull()?.let { return it }
     val reuse = continuation != null && continuationValidAfterSettlement &&
         canReuseContinuation(source, continuation, target)
     if (reuse) return SwitchWindowPlan(
-        mode = SwitchWindowMode.ReuseContinuation,
+        kind = SwitchWindowKind.ReuseContinuation,
         boundary = through,
-        progressEvidence = SwitchProgressEvidence.Progressable("Continuation cursor reused."),
+        progressability = SwitchProgressability.Progressable("Continuation cursor reused."),
     )
     if (canReplay(window, target)) return SwitchWindowPlan(
-        mode = SwitchWindowMode.ReplayWindow,
+        kind = SwitchWindowKind.ReplayWindow,
         boundary = through,
-        progressEvidence = SwitchProgressEvidence.Progressable("Window replay passed codec checks."),
+        progressability = SwitchProgressability.Progressable("Window replay passed codec checks."),
     )
     val checkpoint = replacement(window, through, target, retainedItems)
-    return SwitchWindowPlan(
-        mode = SwitchWindowMode.ReplaceWindow,
-        boundary = through,
-        checkpoint = checkpoint,
-        progressEvidence = if (checkpoint == null) {
-            SwitchProgressEvidence.Blocked("Incompatible window cannot be replaced without a prepared checkpoint.")
-        } else {
-            SwitchProgressEvidence.Unknown("Unprepared replacement checkpoint was not verified for progressability.")
-        },
-    )
+    return if (checkpoint != null) {
+        SwitchWindowPlan(
+            kind = SwitchWindowKind.FreshWindow(checkpoint),
+            boundary = through,
+            progressability = SwitchProgressability.Unknown(
+                "Unprepared replacement checkpoint was not verified for progressability.",
+            ),
+        )
+    } else {
+        SwitchWindowPlan(
+            kind = SwitchWindowKind.ReplayWindow,
+            boundary = through,
+            progressability = SwitchProgressability.Blocked(
+                "Incompatible window cannot be replaced without a prepared checkpoint.",
+            ),
+        )
+    }
 }
 
-internal enum class SwitchWindowMode {
-    ReuseContinuation,
-    ReplayWindow,
-    ReplaceWindow,
+/** Orthogonal window transition outcome. [FreshWindow] always carries a real checkpoint. */
+internal sealed interface SwitchWindowKind {
+    public data object Unchanged : SwitchWindowKind
+    public data object ReuseContinuation : SwitchWindowKind
+    public data object ReplayWindow : SwitchWindowKind
+    public data class FreshWindow(public val checkpoint: CompactionPoint) : SwitchWindowKind
 }
 
-internal sealed interface SwitchProgressEvidence {
+/** Orthogonal progressability outcome independent from whether configuration/window changes land locally. */
+internal sealed interface SwitchProgressability {
     /** A legal first request exists for the known goal (zero-step or verified finite read-back). */
-    public data class Progressable(public val detail: String) : SwitchProgressEvidence
-
-    /** Evidence (goal, prefix, history expansion, or capability) is insufficient to prove progressability. */
-    public data class Unknown(public val gap: String) : SwitchProgressEvidence
+    public data class Progressable(public val detail: String) : SwitchProgressability
 
     /** No evaluated legal request can satisfy the target constraints or dispatch requirements. */
-    public data class Blocked(public val gap: String) : SwitchProgressEvidence
+    public data class Blocked(public val reason: String) : SwitchProgressability
+
+    /** Evidence (goal, prefix, history expansion, or capability) is insufficient to prove progressability. */
+    public data class Unknown(public val reason: String) : SwitchProgressability
 }
 
 internal data class SwitchWindowPlan(
-    public val mode: SwitchWindowMode,
+    public val kind: SwitchWindowKind,
     public val boundary: HistoryPosition,
-    public val checkpoint: CompactionPoint? = null,
-    public val progressEvidence: SwitchProgressEvidence = SwitchProgressEvidence.Unknown("Progressability not evaluated."),
+    public val progressability: SwitchProgressability = SwitchProgressability.Unknown("Progressability not evaluated."),
 ) {
+    val checkpoint: CompactionPoint? get() = (kind as? SwitchWindowKind.FreshWindow)?.checkpoint
+    val reusesContinuation: Boolean get() = kind is SwitchWindowKind.ReuseContinuation
+    val isUnchanged: Boolean get() = kind is SwitchWindowKind.Unchanged
+    val isBlocked: Boolean get() = progressability is SwitchProgressability.Blocked
+
     fun buildCommits(
         target: KodexAgentSettings,
         continuation: Continuation?,
         resume: Boolean,
     ): List<AgentCommit> {
-        val reuse = mode == SwitchWindowMode.ReuseContinuation
+        if (kind is SwitchWindowKind.Unchanged) return emptyList()
+        val reuse = kind is SwitchWindowKind.ReuseContinuation
         return buildList {
             add(target)
             if (!reuse) {
-                if (mode == SwitchWindowMode.ReplaceWindow) checkpoint?.let(::add)
+                checkpoint?.let(::add)
                 if (continuation != null) {
                     add(Continuation.Invalid(SwitchLlmInvalidationReason, (continuation as? Continuation.Acp)?.lastDispatchedCommitIndex))
                 }
@@ -133,12 +154,11 @@ internal data class SwitchWindowPlan(
     }
 
     fun withInvalidatedContinuation(boundary: HistoryPosition = this.boundary): SwitchWindowPlan =
-        if (mode != SwitchWindowMode.ReuseContinuation) this
+        if (kind !is SwitchWindowKind.ReuseContinuation) this
         else copy(
-            mode = SwitchWindowMode.ReplaceWindow,
+            kind = SwitchWindowKind.ReplayWindow,
             boundary = boundary,
-            checkpoint = null,
-            progressEvidence = SwitchProgressEvidence.Unknown(
+            progressability = SwitchProgressability.Unknown(
                 "Continuation invalidated before write; cold-start replay required.",
             ),
         )
@@ -163,7 +183,7 @@ internal fun SwitchCodec.switchCommits(
     val plan = switchPlan(source, target, window, through, continuation, retainedItems, continuationValidAfterSettlement)
     return SwitchCommitPlan(
         commits = plan.buildCommits(target, continuation, resume),
-        continuationReused = plan.mode == SwitchWindowMode.ReuseContinuation,
+        continuationReused = plan.reusesContinuation,
     )
 }
 

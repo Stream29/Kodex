@@ -41,6 +41,7 @@ internal data class ReplaySlot(
     val inbound: Boolean = false,
     val generation: Long? = null,
     val group: ReplayToolGroup? = null,
+    val privateBinding: CompactionPrivateBinding? = null,
 )
 
 /**
@@ -221,6 +222,12 @@ internal fun ModelWindow.responsesSlots(
             add(ReplaySlot(item, origin = null, delivered = delivered, inbound = inbound, generation = generation, group = toolGroup))
         }
 
+        val responsePrivateBindings: Map<Long, CompactionPrivateBinding> = buildMap {
+            for (row in suffix) {
+                val binding = (row.commit as? LlmRequestMeta.Response)?.privateBinding ?: continue
+                put(row.commitIndex, binding)
+            }
+        }
         var generation: Long? = null
         val starts = modelGroups.sorted()
         var cursor = 0
@@ -240,6 +247,7 @@ internal fun ModelWindow.responsesSlots(
                     inbound = item is StableUserMessage && row.commitIndex !in generated,
                     generation = owner,
                     group = if (tool) owners[owner] else null,
+                    privateBinding = if (item is StableReasoning) responsePrivateBindings[row.commitIndex] else null,
                 ),
             )
         }
@@ -342,6 +350,11 @@ private fun buildSuffixGroups(work: List<ReplaySlot>, startIndex: Int): List<Com
 
 private fun PendingToolCall.canTransitionTo(next: PendingToolCall): Boolean = when {
     this == next -> true
+    this is PendingPatch && next is PendingPatch ->
+        callId == next.callId && itemId == next.itemId && diff == next.diff && (
+            (dispatchState == PatchDispatchState.NotDispatched && next.dispatchState is PatchDispatchState.MayHaveRun) ||
+                (dispatchState is PatchDispatchState.MayHaveRun && next.dispatchState == PatchDispatchState.NotDispatched)
+            )
     this !is PendingSpawnTerminal -> false
     next is PendingSpawnTerminal -> terminalId == null && next.terminalId != null &&
         next.copy(terminalId = null, dispatchTicket = null) == this

@@ -231,7 +231,7 @@ internal suspend fun KodexAgentStorage.commitRetainedView(
     commits: List<AgentCommit>,
     through: Long,
     revertClock: RevertClock,
-    rebuild: (suspend (Long) -> List<AgentCommit>)? = null,
+    rebuild: (suspend (Long) -> List<AgentCommit>?)? = null,
     write: suspend (List<AgentCommit>, Long) -> Long,
 ): Long {
     var head = through
@@ -246,7 +246,7 @@ internal suspend fun KodexAgentStorage.commitRetainedView(
             ) throw failure
             head = failure.actualHeadIndex?.takeIf { it > head } ?: throw failure
             if (rebuild != null) {
-                batch = rebuild(head)
+                batch = rebuild(head) ?: throw failure
                 continue
             }
             // Legacy Native has no rebuild callback. Preserve the exact remote input

@@ -222,9 +222,9 @@ val switchLlmLocalWindowFallbackTest by testSuite(compartment = { TestCompartmen
             continuation = null,
             retainedItems = essential,
         )
-        assertEquals(SwitchWindowMode.ReplaceWindow, unpreparedNoResumePlan.mode)
+        assertEquals(SwitchWindowKind.ReplayWindow, unpreparedNoResumePlan.kind)
         assertNull(unpreparedNoResumePlan.checkpoint)
-        assertIs<SwitchProgressEvidence.Blocked>(unpreparedNoResumePlan.progressEvidence)
+        assertIs<SwitchProgressability.Blocked>(unpreparedNoResumePlan.progressability)
         val unpreparedNoResume = rejectToolCodec.switchCommits(
             source = settings,
             target = settings,
@@ -246,9 +246,9 @@ val switchLlmLocalWindowFallbackTest by testSuite(compartment = { TestCompartmen
             continuation = null,
             retainedItems = essential,
         )
-        assertEquals(SwitchWindowMode.ReplaceWindow, unpreparedResumePlan.mode)
+        assertEquals(SwitchWindowKind.ReplayWindow, unpreparedResumePlan.kind)
         assertNull(unpreparedResumePlan.checkpoint)
-        assertIs<SwitchProgressEvidence.Blocked>(unpreparedResumePlan.progressEvidence)
+        assertIs<SwitchProgressability.Blocked>(unpreparedResumePlan.progressability)
         val unpreparedResume = baseCodec.switchCommits(
             source = settings,
             target = settings,
@@ -300,9 +300,10 @@ val switchLlmLocalWindowFallbackTest by testSuite(compartment = { TestCompartmen
             ),
         )
         val deliveredPlan = assertNotNull(deliveredPrepared.preparedPlanOrNull())
-        assertEquals(SwitchWindowMode.ReplaceWindow, deliveredPlan.mode)
-        assertIs<SwitchProgressEvidence.Progressable>(deliveredPlan.progressEvidence)
+        val deliveredKind = assertIs<SwitchWindowKind.FreshWindow>(deliveredPlan.kind)
+        assertIs<SwitchProgressability.Progressable>(deliveredPlan.progressability)
         val freshHandoff = assertIs<CompactionPoint.Handoff>(deliveredPlan.checkpoint)
+        assertEquals(freshHandoff, deliveredKind.checkpoint)
         assertEquals(CompactionPoint.Handoff(deliveredThrough.commitIndex, deliveredThrough.partIndex, listOf(user)), freshHandoff)
         assertNull(freshHandoff.windowState)
         val deliveredCommits = deliveredPrepared.switchCommits(
@@ -340,9 +341,9 @@ val switchLlmLocalWindowFallbackTest by testSuite(compartment = { TestCompartmen
             ),
         )
         val undeliveredPlan = assertNotNull(undeliveredPrepared.preparedPlanOrNull())
-        assertEquals(SwitchWindowMode.ReplaceWindow, undeliveredPlan.mode)
+        assertEquals(SwitchWindowKind.ReplayWindow, undeliveredPlan.kind)
         assertNull(undeliveredPlan.checkpoint)
-        assertIs<SwitchProgressEvidence.Blocked>(undeliveredPlan.progressEvidence)
+        assertIs<SwitchProgressability.Blocked>(undeliveredPlan.progressability)
         val undeliveredCommits = undeliveredPrepared.switchCommits(
             source = settings,
             target = settings,
@@ -577,7 +578,7 @@ val switchLlmLocalWindowFallbackTest by testSuite(compartment = { TestCompartmen
         // Cost exceeds soft threshold (50) yet stays within effectiveWindow (9_500): must replay without cutting.
         val prepared = codec.prepare(source, source, frozen)
         val plan = assertNotNull(prepared.preparedPlanOrNull())
-        assertEquals(SwitchWindowMode.ReplayWindow, plan.mode)
+        assertEquals(SwitchWindowKind.ReplayWindow, plan.kind)
         assertNull(plan.checkpoint)
 
         // Pure-text target with active image work: switch stays legal, writes no empty Handoff, and reports Blocked.
@@ -600,9 +601,9 @@ val switchLlmLocalWindowFallbackTest by testSuite(compartment = { TestCompartmen
             agentId = AgentId(10),
         )
         val blockedPlan = assertNotNull(textOnlyCodec.prepare(source, source, imgFrozen).preparedPlanOrNull())
-        assertEquals(SwitchWindowMode.ReplaceWindow, blockedPlan.mode)
+        assertEquals(SwitchWindowKind.ReplayWindow, blockedPlan.kind)
         assertNull(blockedPlan.checkpoint)
-        assertIs<SwitchProgressEvidence.Blocked>(blockedPlan.progressEvidence)
+        assertIs<SwitchProgressability.Blocked>(blockedPlan.progressability)
     }
 
     test("CompactionPoint.Handoff keeps backward-compatible JSON encoding and round-trips retained items") {

@@ -192,13 +192,14 @@ val geminiLlmProviderCompactionFallbackTest by testSuite {
             return assertNotNull(recovery.replay.prepare(settings, settings, frozen).preparedPlanOrNull())
         }
         val plan = preparePlan(fitModel)
-        assertEquals(SwitchWindowMode.ReplayWindow, plan.mode)
+        assertEquals(SwitchWindowKind.ReplayWindow, plan.kind)
         assertNull(plan.checkpoint)
         val overModel = fitModel.copy(contextWindow = fitWindow - 1L)
         assertEquals(fullCost - 1L, overModel.effectiveContextWindow())
         val overPlan = preparePlan(overModel)
-        assertEquals(SwitchWindowMode.ReplaceWindow, overPlan.mode)
+        val overKind = assertIs<SwitchWindowKind.FreshWindow>(overPlan.kind)
         val overPoint = assertIs<CompactionPoint.Pruned>(overPlan.checkpoint)
+        assertEquals(overPoint, overKind.checkpoint)
         assertNull(overPoint.windowState)
         assertEquals(listOf<AgentCommit>(deliveredTool), overPoint.items.drop(1))
         val overInner = assertIs<CompactionPoint.Handoff>(overPoint.items.first())
@@ -242,9 +243,9 @@ val geminiLlmProviderCompactionFallbackTest by testSuite {
             storage, frontier, head, modelWindow.suffix.last().position, activeRows, null, emptyList(), testPrefix(), true, modelWindow,
         )
         val plan = assertNotNull(recovery.replay.prepare(settings, settings, frozen).preparedPlanOrNull())
-        assertEquals(SwitchWindowMode.ReplaceWindow, plan.mode)
+        assertEquals(SwitchWindowKind.ReplayWindow, plan.kind)
         assertNull(plan.checkpoint)
-        assertIs<SwitchProgressEvidence.Blocked>(plan.progressEvidence)
+        assertIs<SwitchProgressability.Blocked>(plan.progressability)
     }
 
     test("pre-checkpoint Final rows never leak into current-window reduction") {

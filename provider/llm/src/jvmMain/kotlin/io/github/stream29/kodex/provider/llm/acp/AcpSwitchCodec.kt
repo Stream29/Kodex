@@ -38,8 +38,8 @@ import io.github.stream29.kodex.openai.MessagePhase
 import io.github.stream29.kodex.openai.jsoncodec.OpenAiJsonCodec
 import io.github.stream29.kodex.provider.llm.FrozenSwitchWindow
 import io.github.stream29.kodex.provider.llm.SwitchCodec
-import io.github.stream29.kodex.provider.llm.SwitchProgressEvidence
-import io.github.stream29.kodex.provider.llm.SwitchWindowMode
+import io.github.stream29.kodex.provider.llm.SwitchProgressability
+import io.github.stream29.kodex.provider.llm.SwitchWindowKind
 import io.github.stream29.kodex.provider.llm.SwitchWindowPlan
 import io.github.stream29.kodex.provider.llm.checkpointItem
 import io.github.stream29.kodex.provider.llm.collectRetainedItems
@@ -370,7 +370,7 @@ private fun AgentCommit.isAcpCompactionWorkCommit(): Boolean = when (this) {
 }
 
 internal data class AcpCompactionPlan(
-    val checkpoint: CompactionPoint.Summary,
+    val checkpoint: CompactionPoint,
     val headIndex: Long,
     val hasActiveSuffix: Boolean,
     val acpState: CompactionAcpState?,
@@ -460,12 +460,25 @@ internal fun planAcpCompaction(
             acp = acpState,
         )
     } else null
-    val checkpoint = CompactionPoint.Summary(
-        summary = summary.summary,
-        retainedItems = retainedForWrite,
-        commandId = commandId,
-        windowState = windowState,
-    )
+    val checkpoint: CompactionPoint = if (split.active.isEmpty()) {
+        CompactionPoint.Summary(
+            summary = summary.summary,
+            retainedItems = retainedForWrite,
+            commandId = commandId,
+            windowState = windowState,
+        )
+    } else {
+        val inner = CompactionPoint.Summary(
+            summary = summary.summary,
+            retainedItems = retainedForWrite,
+            commandId = commandId,
+            windowState = null,
+        )
+        CompactionPoint.Pruned(
+            items = listOf(inner) + split.active,
+            windowState = windowState,
+        )
+    }
     return AcpCompactionPlan(
         checkpoint = checkpoint,
         headIndex = headIndex,
@@ -488,15 +501,15 @@ internal suspend fun KodexAgentStorage.acpSummaryAt(
         headIndex = head,
         writeWindowState = false,
         allowUnclosedInbound = allowUnclosedInbound,
-    ).checkpoint
+    ).checkpoint as CompactionPoint.Summary
 }
 
 internal suspend fun KodexAgentStorage.commitAcpSummary(
-    initial: CompactionPoint.Summary,
+    initial: CompactionPoint,
     tail: List<AgentCommit>,
     through: Long,
     revertClock: RevertClock,
-    rebuildSummary: (suspend (Long) -> CompactionPoint.Summary)? = null,
+    rebuildSummary: (suspend (Long) -> CompactionPoint)? = null,
     write: suspend (List<AgentCommit>, Long) -> Long,
 ): Long = commitRetainedView(
     listOf(initial) + tail,
@@ -523,24 +536,22 @@ internal object AcpSwitchCodec : SwitchCodec {
             canReuseContinuation(source, continuation, target)
         val plan = if (reusable) {
             SwitchWindowPlan(
-                mode = SwitchWindowMode.ReuseContinuation,
+                kind = SwitchWindowKind.ReuseContinuation,
                 boundary = frozen.handoffThrough,
-                checkpoint = null,
-                progressEvidence = if (blocksCompaction) {
-                    SwitchProgressEvidence.Unknown("Unconfirmed dispatch or active retry present; reusing matching ACP binding without checkpoint.")
+                progressability = if (blocksCompaction) {
+                    SwitchProgressability.Unknown("Unconfirmed dispatch or active retry present; reusing matching ACP binding without checkpoint.")
                 } else {
-                    SwitchProgressEvidence.Progressable("Matching ACP binding and recoverable option key set.")
+                    SwitchProgressability.Progressable("Matching ACP binding and recoverable option key set.")
                 },
             )
         } else {
             SwitchWindowPlan(
-                mode = SwitchWindowMode.ReplaceWindow,
+                kind = SwitchWindowKind.ReplayWindow,
                 boundary = frozen.handoffThrough,
-                checkpoint = null,
-                progressEvidence = if (blocksCompaction) {
-                    SwitchProgressEvidence.Blocked("Unconfirmed dispatch or active retry blocks compaction; switching configuration without checkpoint.")
+                progressability = if (blocksCompaction) {
+                    SwitchProgressability.Blocked("Unconfirmed dispatch or active retry blocks compaction; switching configuration without checkpoint.")
                 } else {
-                    SwitchProgressEvidence.Unknown("Cold start will reduce the latest window without writing a checkpoint.")
+                    SwitchProgressability.Unknown("Cold start will reduce the latest window without writing a checkpoint.")
                 },
             )
         }

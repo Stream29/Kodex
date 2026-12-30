@@ -14,6 +14,17 @@ import io.github.stream29.kodex.openai.OpenAiResponsesProtocol
 import io.github.stream29.kodex.openai.client.contract.OpenAiClient
 import kotlin.time.Clock
 
+/**
+ * Single unified Phase 1 / Phase 2 write gate for R6 single-window checkpoints, D5
+ * `window_state`, Responses/Gemini `privateBinding` & `privateInvalidThrough`, and ACP
+ * `window_state`. Keep [DEFAULT_ENABLED] `false` for Phase 1 closed-state delivery; flip this
+ * single constant (or explicitly pass `writeNewFormat = true`) only after Phase 2 release gates
+ * and fallback compatibility are confirmed.
+ */
+public object UnifiedCompactionAndSwitchFormatGate {
+    public const val DEFAULT_ENABLED: Boolean = false
+}
+
 /** Creates the stateless LLM provider delegating ACP calls to Daemon via [acpCalls]. */
 public expect fun createLlmProvider(
     configService: AcpClientConfigService,
@@ -26,6 +37,7 @@ public expect fun createLlmProvider(
     admission: ExecutionAdmission,
     clock: Clock,
     activeOwner: suspend (AgentId) -> UserContext?,
+    writeNewFormat: Boolean = UnifiedCompactionAndSwitchFormatGate.DEFAULT_ENABLED,
 ): LlmProvider
 
 /** Preserve the store's exact snapshot, including an authoritative empty catalog. */

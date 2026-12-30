@@ -15,8 +15,8 @@ import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.MessagePhase
 import io.github.stream29.kodex.openai.jsoncodec.OpenAiJsonCodec
 import io.github.stream29.kodex.provider.llm.FrozenSwitchWindow
-import io.github.stream29.kodex.provider.llm.SwitchProgressEvidence
-import io.github.stream29.kodex.provider.llm.SwitchWindowMode
+import io.github.stream29.kodex.provider.llm.SwitchProgressability
+import io.github.stream29.kodex.provider.llm.SwitchWindowKind
 import io.github.stream29.kodex.provider.llm.commitRetainedView
 import io.github.stream29.kodex.provider.llm.switchCommits
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputAnswer
@@ -284,9 +284,9 @@ class AcpSwitchCodecTest {
         )
         val prepared = AcpSwitchCodec.prepare(source, acpSettings(overrides = mapOf("a" to "z")), frozen)
         val preparedPlan = prepared.preparedPlanOrNull()
-        assertEquals(SwitchWindowMode.ReplaceWindow, preparedPlan?.mode)
+        assertEquals(SwitchWindowKind.ReplayWindow, preparedPlan?.kind)
         assertNull(preparedPlan?.checkpoint)
-        assertIs<SwitchProgressEvidence.Blocked>(preparedPlan?.progressEvidence)
+        assertIs<SwitchProgressability.Blocked>(preparedPlan?.progressability)
     }
 
     @Test

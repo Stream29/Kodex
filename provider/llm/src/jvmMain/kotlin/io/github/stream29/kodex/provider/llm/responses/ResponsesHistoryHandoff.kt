@@ -88,7 +88,7 @@ internal suspend fun ModelRequest.replaceResponsesWindow(
             TimelineHead(revertClock, head),
             ResponsesWindowTypes + samplingEvidenceTypes,
         )
-        val evidence = modelWindow.responsesSlots()
+        val evidence = modelWindow.responsesSlots(settledPendingCommits)
         val sampling = modelWindow.samplingEvidence()
         if (sampling.blocksCompaction) {
             onRefused?.invoke(HandoffRefusal.BlockedBySampling)
@@ -144,7 +144,7 @@ internal suspend fun ModelRequest.replaceResponsesWindow(
                 advanced
             }
         }
-        val batch = listOfNotNull(selected, next, Resume().takeIf { automatic })
+        val batch = listOfNotNull(selected, next)
         val writeRequiresImage = (modelWindow.checkpoint?.commit?.containsImageInput() == true) ||
             modelWindow.suffix.containsImageRowInput() ||
             evidence.containsImageInput() ||

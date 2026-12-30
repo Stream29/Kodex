@@ -3,6 +3,7 @@ package io.github.stream29.kodex.provider.llm
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwaitIntent
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingInvalidToolCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingInvalidToolInvocation
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PatchDispatchState
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingPatch
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingReadMedia
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTerminal
@@ -93,6 +94,7 @@ private fun ResponseItem.CustomToolCall.toPendingToolEvent(): PendingToolCall =
                 callId = callId,
                 itemId = id,
                 diff = input.parsePatch(),
+                dispatchState = PatchDispatchState.NotDispatched,
             )
         } catch (failure: IllegalArgumentException) {
             PendingInvalidToolCall(

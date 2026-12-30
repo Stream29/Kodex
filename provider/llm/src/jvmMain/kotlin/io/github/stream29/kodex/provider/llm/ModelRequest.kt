@@ -24,7 +24,35 @@ internal interface LlmProtocol {
         host: ModelRequest,
         turn: ProviderTurn,
         prefix: AgentContextPrefixSource,
-    ): RequestFinish
+    ): RequestFinish = when (val outcome = requestLlmStep(host, turn, prefix, continuation = null)) {
+        is SamplingOutcome.Finished -> outcome.response.finish
+        is SamplingOutcome.Yield -> if (outcome.attempted) RequestFinish.Continue else RequestFinish.Deferred
+    }
+
+    suspend fun requestLlmStep(
+        host: ModelRequest,
+        turn: ProviderTurn,
+        prefix: AgentContextPrefixSource,
+        continuation: SamplingContinuation? = null,
+    ): SamplingOutcome
+
+    suspend fun requestLlmStep(
+        host: ModelRequest,
+        turn: ProviderTurn,
+        prefix: AgentContextPrefixSource,
+        continuation: SamplingContinuation?,
+        budget: AutoMaintenanceBudget?,
+    ): SamplingOutcome = requestLlmStep(host, turn, prefix, continuation)
+
+    suspend fun maintainContext(
+        host: ModelRequest,
+        prefix: AgentContextPrefixSource,
+        point: AutoMaintenancePoint,
+        budget: AutoMaintenanceBudget,
+        incomingEvents: List<AgentCommit.Steerable> = emptyList(),
+    ): AutoMaintenanceOutcome = AutoMaintenanceOutcome.NoOp
+
+    suspend fun abandonSampling(host: ModelRequest, continuation: SamplingContinuation) {}
 
     suspend fun compact(
         host: ModelRequest,
@@ -33,6 +61,16 @@ internal interface LlmProtocol {
         reason: CompactionReason,
         phase: CompactionPhase,
     ): Long
+
+    suspend fun compactManual(
+        host: ModelRequest,
+        prefix: AgentContextPrefixSource,
+    ): ManualCompactionStepResult = ManualCompactionStepResult.Compacted(
+        compact(
+            host, prefix,
+            CompactionTrigger.Manual, CompactionReason.UserRequested, CompactionPhase.StandaloneTurn,
+        ),
+    )
 }
 
 internal fun KodexAgentSettings.nextContextWindow(): KodexAgentSettings = copy(
@@ -47,10 +85,14 @@ internal class ModelRequest(
     remote: RemoteToolWrites,
     val compactionCommandId: String? = null,
     private val checkpoint: CheckpointCommit? = null,
+    val interruptedPending: Boolean = false,
+    val settledPendingCommits: List<AgentCommit.CompletedTool> = emptyList(),
 ) : RequestWrites by writes, RequestControl by control, RemoteToolWrites by remote {
     private data class Confirmation(val position: MainTrackFrontier, val drafts: List<PendingToolDraft>)
 
     private var confirmation: Confirmation? = null
+    var checkpointCommitEntered: Boolean = false
+        private set
 
     override suspend fun commit(
         expected: MainTrackFrontier,
@@ -58,6 +100,7 @@ internal class ModelRequest(
         replayThrough: Long?,
         expectedPending: List<PendingRecord>?,
     ): Long = if (checkpoint != null && compactionCommandId != null && commits.any { it is CompactionPoint }) {
+        checkpointCommitEntered = true
         checkpoint(expected, commits, replayThrough, expectedPending)
     } else {
         writes.commit(expected, commits, replayThrough, expectedPending)
@@ -124,6 +167,23 @@ private class ConfirmedToolBatch(
             require(if (original.terminalId == null) {
                 original.copy(terminalId = updatedPending.terminalId, dispatchTicket = updatedPending.dispatchTicket) == updatedPending
             } else original == updatedPending)
+            remaining[original.callId] = updatedPending
+        }
+    }
+
+    override fun confirmPatchTransition(original: PendingPatch, updatedPending: PendingPatch) {
+        synchronized(remaining) {
+            require(remaining[original.callId] == original)
+            require(
+                original.itemId == updatedPending.itemId &&
+                    original.diff == updatedPending.diff &&
+                    (
+                        (original.dispatchState == PatchDispatchState.NotDispatched &&
+                            updatedPending.dispatchState is PatchDispatchState.MayHaveRun) ||
+                            (original.dispatchState is PatchDispatchState.MayHaveRun &&
+                                updatedPending.dispatchState == PatchDispatchState.NotDispatched)
+                        ),
+            ) { "Invalid PendingPatch dispatch-state transition for ${original.callId}." }
             remaining[original.callId] = updatedPending
         }
     }

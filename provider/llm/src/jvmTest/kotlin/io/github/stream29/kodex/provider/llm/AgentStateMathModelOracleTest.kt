@@ -94,10 +94,10 @@ val agentStateMathModelOracleTest by testSuite(compartment = { TestCompartment.C
 
         // 1. Valid continuation reuse wins without calling replacement or writing Invalid/CompactionPoint.
         val reusePlan = reuseCodec.switchPlan(settings, settings, listOf(unsupported), through, cursor)
-        assertEquals(SwitchWindowMode.ReuseContinuation, reusePlan.mode)
+        assertEquals(SwitchWindowKind.ReuseContinuation, reusePlan.kind)
         assertEquals(through, reusePlan.boundary)
         assertNull(reusePlan.checkpoint)
-        assertIs<SwitchProgressEvidence.Progressable>(reusePlan.progressEvidence)
+        assertIs<SwitchProgressability.Progressable>(reusePlan.progressability)
         assertEquals(
             SwitchCommitPlan(listOf(settings, Resume()), continuationReused = true),
             reuseCodec.switchCommits(settings, settings, listOf(unsupported), through, cursor, true),
@@ -112,10 +112,10 @@ val agentStateMathModelOracleTest by testSuite(compartment = { TestCompartment.C
         val settledPlan = reuseCodec.switchPlan(
             settings, settings, listOf(unsupported), through, acpCursor, continuationValidAfterSettlement = false,
         )
-        assertEquals(SwitchWindowMode.ReplaceWindow, settledPlan.mode)
+        assertEquals(SwitchWindowKind.FreshWindow(explicitHandoff), settledPlan.kind)
         assertEquals(through, settledPlan.boundary)
         assertEquals(explicitHandoff, settledPlan.checkpoint)
-        assertIs<SwitchProgressEvidence.Unknown>(settledPlan.progressEvidence)
+        assertIs<SwitchProgressability.Unknown>(settledPlan.progressability)
         assertEquals(1, reuseReplacementCalls)
         assertEquals(
             SwitchCommitPlan(listOf(settings, explicitHandoff, Continuation.Invalid("switch_llm", 7L)), continuationReused = false),
@@ -126,10 +126,10 @@ val agentStateMathModelOracleTest by testSuite(compartment = { TestCompartment.C
 
         // 2. Full replay wins over replacement without cutting a checkpoint.
         val replayPlan = replacementCodec.switchPlan(settings, settings, listOf(message), through, cursor)
-        assertEquals(SwitchWindowMode.ReplayWindow, replayPlan.mode)
+        assertEquals(SwitchWindowKind.ReplayWindow, replayPlan.kind)
         assertEquals(through, replayPlan.boundary)
         assertNull(replayPlan.checkpoint)
-        assertIs<SwitchProgressEvidence.Progressable>(replayPlan.progressEvidence)
+        assertIs<SwitchProgressability.Progressable>(replayPlan.progressability)
         assertEquals(
             SwitchCommitPlan(listOf(settings, Continuation.Invalid("switch_llm"), Resume()), continuationReused = false),
             replacementCodec.switchCommits(settings, settings, listOf(message), through, cursor, true),
@@ -138,20 +138,20 @@ val agentStateMathModelOracleTest by testSuite(compartment = { TestCompartment.C
 
         // 3. R6 default codec never synthesizes Repaired, Pruned (stripping active/completed tools), or empty Handoff.
         val cases = listOf(
-            listOf(message) to SwitchWindowMode.ReplayWindow,
-            listOf(message, secret) to SwitchWindowMode.ReplaceWindow,
-            listOf(message, progress, pair) to SwitchWindowMode.ReplaceWindow,
-            listOf(unsupported) to SwitchWindowMode.ReplaceWindow,
+            listOf(message) to true,
+            listOf(message, secret) to false,
+            listOf(message, progress, pair) to false,
+            listOf(unsupported) to false,
         )
-        for ((window, expectedMode) in cases) {
+        for ((window, expectedProgressable) in cases) {
             val plan = defaultCodec.switchPlan(settings, settings, window, through, null)
-            assertEquals(expectedMode, plan.mode)
+            assertEquals(SwitchWindowKind.ReplayWindow, plan.kind)
             assertEquals(through, plan.boundary)
             assertNull(plan.checkpoint)
-            if (expectedMode == SwitchWindowMode.ReplayWindow) {
-                assertIs<SwitchProgressEvidence.Progressable>(plan.progressEvidence)
+            if (expectedProgressable) {
+                assertIs<SwitchProgressability.Progressable>(plan.progressability)
             } else {
-                assertIs<SwitchProgressEvidence.Blocked>(plan.progressEvidence)
+                assertIs<SwitchProgressability.Blocked>(plan.progressability)
             }
             val withoutCursor = defaultCodec.switchCommits(settings, settings, window, through, null, false)
             assertEquals(SwitchCommitPlan(listOf(settings), continuationReused = false), withoutCursor)
@@ -162,12 +162,12 @@ val agentStateMathModelOracleTest by testSuite(compartment = { TestCompartment.C
             )
         }
 
-        // 4. Only an explicit replacement checkpoint emits ReplaceWindow(checkpoint) with a single lifecycle decision.
+        // 4. Only an explicit replacement checkpoint emits FreshWindow(checkpoint) with a single lifecycle decision.
         val replacePlan = replacementCodec.switchPlan(settings, settings, listOf(unsupported), through, cursor)
-        assertEquals(SwitchWindowMode.ReplaceWindow, replacePlan.mode)
+        assertEquals(SwitchWindowKind.FreshWindow(explicitHandoff), replacePlan.kind)
         assertEquals(through, replacePlan.boundary)
         assertEquals(explicitHandoff, replacePlan.checkpoint)
-        assertIs<SwitchProgressEvidence.Unknown>(replacePlan.progressEvidence)
+        assertIs<SwitchProgressability.Unknown>(replacePlan.progressability)
         assertEquals(1, replacementCalls)
         assertEquals(
             SwitchCommitPlan(listOf(settings, explicitHandoff, Continuation.Invalid("switch_llm")), continuationReused = false),

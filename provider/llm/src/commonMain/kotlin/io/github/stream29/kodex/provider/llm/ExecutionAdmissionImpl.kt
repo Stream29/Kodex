@@ -13,6 +13,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Recorded
 import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent
 import io.github.stream29.kodex.agentturn.contract.workspaceOrNull
 import io.github.stream29.kodex.openai.ReasoningEffort
+import kotlinx.coroutines.CancellationException
 
 public actual class ExecutionAdmission actual constructor(
     private val resolveResponses: suspend (Recorded<LlmConfig.Responses, FixedLegacyResponses>) -> LlmConfig.Responses?,
@@ -20,6 +21,7 @@ public actual class ExecutionAdmission actual constructor(
     private val acpDefaultModel: suspend (clientId: String, environmentId: String) -> String?,
     private val guardDirectory: suspend (previous: AgentCwd, target: AgentCwd) -> Pair<AgentCwd, () -> Unit>,
     private val captureCatalogBasis: (suspend (KodexAgentSettings) -> (suspend () -> Unit)?)?,
+    private val captureCatalogPair: (suspend (previous: KodexAgentSettings, target: KodexAgentSettings) -> CatalogPairBasis?)?,
 ) {
     /** Pure eligibility only. The owner must bind its frontier before calling resolve. */
     public actual fun canDrain(previous: KodexAgentSettings, intent: ExecutionConfigurationIntent): Boolean {
@@ -135,25 +137,32 @@ public actual class ExecutionAdmission actual constructor(
             }
         }
         val preliminary = previous.copy(cwd = cwd, runner = next)
+        var pairBasis: CatalogPairBasis? = null
         val catalogRevalidate: (suspend () -> Unit)? = when (next) {
             is AgentRunnerSettings.Responses -> {
                 val code = if (responses == null) SwitchLlmRejection.TargetUnavailable.name else SwitchLlmRejection.Unsupported.name
                 val config = checkNotNull(resolvedResponsesConfig)
-                captureCatalogBasis?.let { capture ->
-                    try {
-                        capture(preliminary)
-                    } catch (failure: ProviderUnavailableException) {
-                        val detail = failure.message?.takeIf(String::isNotBlank)
-                            ?: "Provider '${config.providerId}' is unavailable."
-                        throw RejectedControl(code, detail, failure, unavailable = true)
+                try {
+                    if (captureCatalogPair != null) {
+                        captureCatalogPair.invoke(previous, preliminary)?.also { pairBasis = it }?.revalidate
+                    } else {
+                        captureCatalogBasis?.invoke(preliminary)
                     }
+                } catch (failure: ProviderUnavailableException) {
+                    val detail = failure.message?.takeIf(String::isNotBlank)
+                        ?: "Provider '${config.providerId}' is unavailable."
+                    throw RejectedControl(code, detail, failure, unavailable = true)
                 }
             }
             is AgentRunnerSettings.Gemini -> {
                 val config = next.providerConfig.value
-                if (captureCatalogBasis != null) {
+                if (captureCatalogPair != null || captureCatalogBasis != null) {
                     try {
-                        captureCatalogBasis.invoke(preliminary)
+                        if (captureCatalogPair != null) {
+                            captureCatalogPair.invoke(previous, preliminary)?.revalidate
+                        } else {
+                            captureCatalogBasis?.invoke(preliminary)
+                        }
                     } catch (failure: ProviderUnavailableException) {
                         val detail = failure.message?.takeIf(String::isNotBlank)
                             ?: "Gemini provider '${config.providerId}' is unavailable."
@@ -167,6 +176,24 @@ public actual class ExecutionAdmission actual constructor(
                 }
             }
             is AgentRunnerSettings.Acp -> null
+        }
+        val oldResolvedResponses: LlmConfig.Responses? = when (val recorded = responses?.providerConfig) {
+            null -> null
+            is Recorded.Current -> recorded.value
+            is Recorded.Legacy -> {
+                if (captureCatalogPair != null) {
+                    pairBasis?.resolvedPrevious
+                } else {
+                    try {
+                        resolveLegacyForEquivalence(recorded)
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        // An unresolvable legacy source must never block an independently valid target.
+                        null
+                    }
+                }
+            }
         }
         val clientDefault = if (next is AgentRunnerSettings.Acp) {
             acpDefaultModel(next.providerConfig.value.clientConfigId, cwd.environmentId)
@@ -204,12 +231,24 @@ public actual class ExecutionAdmission actual constructor(
                             }
                         }
                     }
-                    val old = responses?.currentResponsesConfigOrNull()
-                    val same = responses?.takeIf {
-                        target == previous.cwd && old != null && old.sameFamily(expected) &&
-                            old.providerId == expected.providerId
+                    val preservedBase = if (
+                        responses != null &&
+                        intent is ExecutionConfigurationIntent.Target &&
+                        oldResolvedResponses != null &&
+                        oldResolvedResponses.sameFamily(expected) &&
+                        oldResolvedResponses.providerId == expected.providerId &&
+                        oldResolvedResponses.model == expected.model
+                    ) {
+                        responses.copy(providerConfig = Recorded.Current(expected))
+                    } else {
+                        next
                     }
-                    next.copy(installationId = same?.installationId, sessionId = same?.sessionId)
+                    val same = responses?.takeIf {
+                        target == previous.cwd && oldResolvedResponses != null &&
+                            oldResolvedResponses.sameFamily(expected) &&
+                            oldResolvedResponses.providerId == expected.providerId
+                    }
+                    preservedBase.copy(installationId = same?.installationId, sessionId = same?.sessionId)
                 }
                 is AgentRunnerSettings.Acp -> {
                     val config = next.providerConfig.value
@@ -243,9 +282,23 @@ public actual class ExecutionAdmission actual constructor(
                 }
             }
             val settings = previous.copy(cwd = target, runner = runner)
+            val unchanged = if (
+                responses != null &&
+                runner is AgentRunnerSettings.Responses &&
+                target == previous.cwd
+            ) {
+                val expected = checkNotNull(resolvedResponsesConfig)
+                oldResolvedResponses != null &&
+                    oldResolvedResponses == expected &&
+                    runner.copy(providerConfig = Recorded.Current(expected)) ==
+                    responses.copy(providerConfig = Recorded.Current(oldResolvedResponses))
+            } else {
+                settings.copy(pausedThrough = null, privateInvalidThrough = null) ==
+                    previous.copy(pausedThrough = null, privateInvalidThrough = null)
+            }
             return AdmittedTarget(
                 settings = settings,
-                unchanged = settings == previous,
+                unchanged = unchanged,
                 releaseGuard = guard?.second,
                 revalidateCatalog = catalogRevalidate,
             )
@@ -311,6 +364,19 @@ public actual class ExecutionAdmission actual constructor(
                 )
             }
             resolved
+        }
+    }
+
+    private suspend fun resolveLegacyForEquivalence(
+        recorded: Recorded.Legacy<FixedLegacyResponses>,
+    ): LlmConfig.Responses? {
+        val legacy = recorded.value
+        val resolved = resolveResponses(recorded) ?: return null
+        return resolved.takeIf {
+            it.providerId == legacy.providerId &&
+                it.model == legacy.model &&
+                (legacy.effort !is ReasoningEffort.Known || it.effort == legacy.effort) &&
+                legacy.tier == (it as? LlmConfig.Codex)?.tier
         }
     }
 }

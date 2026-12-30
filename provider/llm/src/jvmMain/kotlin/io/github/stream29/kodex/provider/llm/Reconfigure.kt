@@ -44,27 +44,6 @@ private fun ModelWindow.activeRows(): List<IndexedAgentCommit> {
     return if (head == null) body else listOf(head) + body
 }
 
-private fun privateBindingCompatible(
-    source: KodexAgentSettings,
-    target: KodexAgentSettings,
-): Boolean {
-    val sourceConfig = ((source.runner as? AgentRunnerSettings.Responses)?.providerConfig as? Recorded.Current)?.value
-    val targetConfig = ((target.runner as? AgentRunnerSettings.Responses)?.providerConfig as? Recorded.Current)?.value
-    return sourceConfig is LlmConfig.Codex &&
-        targetConfig is LlmConfig.Codex &&
-        sourceConfig.providerId == targetConfig.providerId &&
-        sourceConfig.model == targetConfig.model &&
-        source.cwd == target.cwd
-}
-
-private fun AgentCommit.containsPrivateContent(): Boolean = when (this) {
-    is CompactionPoint.Native -> true
-    is CompactionPoint.Pruned -> items.any { it.containsPrivateContent() }
-    is CompactionPoint.Repaired -> items.any { it.containsPrivateContent() }
-    is StableReasoning -> !item.encryptedContent.isNullOrEmpty()
-    else -> false
-}
-
 private fun ModelWindow.hasUnmaskedPrivateContent(invalidThrough: HistoryPosition?): Boolean {
     val checkpointRow = checkpoint
     if (checkpointRow != null &&
@@ -170,8 +149,8 @@ internal suspend fun LlmProtocol.reconfigure(
         )
         val windowPlan = if (rawWindowPlan.checkpoint != null && sampling.blocksCompaction) {
             rawWindowPlan.copy(
-                checkpoint = null,
-                progressEvidence = SwitchProgressEvidence.Blocked(
+                kind = SwitchWindowKind.ReplayWindow,
+                progressability = SwitchProgressability.Blocked(
                     "Unconfirmed dispatch or active retry budget blocks checkpoint replacement.",
                 ),
             )
@@ -179,13 +158,13 @@ internal suspend fun LlmProtocol.reconfigure(
             rawWindowPlan
         }
         val baseInvalidThrough = maxHistoryPosition(source.privateInvalidThrough, target.privateInvalidThrough)
-        val bindingCompatible = privateBindingCompatible(source, target)
+        val bindingCompatible = isPrivateBindingCompatible(source, target)
         val windowHasUnmaskedPrivate = modelWindow.hasUnmaskedPrivateContent(baseInvalidThrough)
 
         fun buildBatch(selected: SwitchWindowPlan): Pair<KodexAgentSettings, List<AgentCommit>> {
             val planCommits = selected.buildCommits(target, active, resume)
             val compacted = planCommits.any { it is CompactionPoint }
-            val writtenCheckpoint = selected.checkpoint.takeIf { selected.mode == SwitchWindowMode.ReplaceWindow }
+            val writtenCheckpoint = selected.checkpoint
             val effectiveInvalidThrough = when {
                 bindingCompatible -> baseInvalidThrough
                 writtenCheckpoint != null && writtenCheckpoint.containsPrivateContent() ->
@@ -224,7 +203,7 @@ internal suspend fun LlmProtocol.reconfigure(
                 }
                 add(next)
                 if (decision != null) {
-                    add(decision.copy(blocked = selected.progressEvidence is SwitchProgressEvidence.Blocked).asEvidence())
+                    add(decision.copy(blocked = selected.isBlocked).asEvidence())
                 }
                 addAll(planCommits.drop(1))
             }
@@ -249,7 +228,7 @@ internal suspend fun LlmProtocol.reconfigure(
             report: (AcpConfigCommit) -> Unit,
         ): SwitchLlmResult.Applied {
             val compacted = batch.any { it is CompactionPoint }
-            val continuationReused = selected.mode == SwitchWindowMode.ReuseContinuation
+            val continuationReused = selected.reusesContinuation
             report(AcpConfigCommit.NotCommitted)
             beforeWrite()
             return withContext(NonCancellable) {
@@ -295,7 +274,7 @@ internal suspend fun LlmProtocol.reconfigure(
             }
         }
         try {
-            withReconfiguredOptions(source, next, active, windowPlan.mode == SwitchWindowMode.ReuseContinuation, ::checkedBeforeWrite) { report ->
+            withReconfiguredOptions(source, next, active, windowPlan.reusesContinuation, ::checkedBeforeWrite) { report ->
                 enteredCommit = true
                 commit(windowPlan, commits, report)
             }

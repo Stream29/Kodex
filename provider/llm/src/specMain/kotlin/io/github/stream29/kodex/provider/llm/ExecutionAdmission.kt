@@ -25,6 +25,14 @@ public class AdmittedTarget(
     public val revalidateCatalog: (suspend () -> Unit)? = null,
 )
 
+/** Single-snapshot catalog evidence for admitting a target and optionally resolving a legacy source. */
+public class CatalogPairBasis(
+    /** Normalized previous Responses configuration resolved from the same catalog snapshot, when resolvable. */
+    public val resolvedPrevious: LlmConfig.Responses? = null,
+    /** Revalidates that the captured catalog snapshot and equivalence basis have not drifted. */
+    public val revalidate: suspend () -> Unit,
+)
+
 /** Read-only admission. Resolve again when the owner consumes the intent. */
 public expect class ExecutionAdmission(
     resolveResponses: suspend (Recorded<LlmConfig.Responses, FixedLegacyResponses>) -> LlmConfig.Responses?,
@@ -32,6 +40,7 @@ public expect class ExecutionAdmission(
     acpDefaultModel: suspend (clientId: String, environmentId: String) -> String?,
     guardDirectory: suspend (previous: AgentCwd, target: AgentCwd) -> Pair<AgentCwd, () -> Unit>,
     captureCatalogBasis: (suspend (KodexAgentSettings) -> (suspend () -> Unit)?)? = null,
+    captureCatalogPair: (suspend (previous: KodexAgentSettings, target: KodexAgentSettings) -> CatalogPairBasis?)? = null,
 ) {
     public fun canDrain(previous: KodexAgentSettings, intent: ExecutionConfigurationIntent): Boolean
     public fun isUnchangedForSampling(previous: KodexAgentSettings, intent: ExecutionConfigurationIntent): Boolean

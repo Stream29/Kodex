@@ -41,20 +41,25 @@ internal suspend fun KodexAgentStorage.contentHeadAt(frontier: MainTrackFrontier
  * Responses and Gemini share one primary attempt per request and verify lost receipts.
  * Responses handles history handoff separately; only Gemini uses staged forced recovery.
  */
-internal class LocalCompactionFallback {
-    var usingHistoryHandoff: Boolean = false
+internal class LocalCompactionFallback(
+    private val budget: AutoMaintenanceBudget? = null,
+) {
+    var usingHistoryHandoff: Boolean = budget?.usingHistoryHandoff ?: false
         private set
-    var handoffWrites: Int = 0
+    var handoffWrites: Int = budget?.handoffWrites ?: 0
         private set
 
     suspend fun historyHandoff(write: suspend () -> Long?): Long? {
         usingHistoryHandoff = true
         primaryCompactionAttempted = true
+        budget?.usingHistoryHandoff = true
+        budget?.primaryCompactionAttempted = true
         val index = write() ?: return null
         handoffWrites++
+        budget?.handoffWrites = handoffWrites
         return index
     }
-    private var primaryCompactionAttempted: Boolean = false
+    private var primaryCompactionAttempted: Boolean = budget?.primaryCompactionAttempted ?: false
     private var stage: LocalCompactionFallbackStage = LocalCompactionFallbackStage.None
 
     suspend fun tryPreCompaction(
@@ -66,6 +71,7 @@ internal class LocalCompactionFallback {
     ): Boolean {
         if (primaryCompactionAttempted) return onUnavailable()
         primaryCompactionAttempted = true
+        budget?.primaryCompactionAttempted = true
         val committed = try {
             primaryCompact()
         } catch (failure: Exception) {

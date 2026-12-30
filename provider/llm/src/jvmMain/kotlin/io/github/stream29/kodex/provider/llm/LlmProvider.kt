@@ -36,6 +36,7 @@ public actual fun createLlmProvider(
     admission: ExecutionAdmission,
     clock: Clock,
     activeOwner: suspend (AgentId) -> UserContext?,
+    writeNewFormat: Boolean,
 ): LlmProvider = BackendLlmProvider(
     client = client,
     providerResolver = providerResolver,
@@ -47,6 +48,7 @@ public actual fun createLlmProvider(
     injectKodexSystemPrompt = injectKodexSystemPrompt,
     admission = admission,
     clock = clock,
+    writeNewFormat = writeNewFormat,
 )
 
 private class BackendLlmProvider(
@@ -60,6 +62,7 @@ private class BackendLlmProvider(
     private val injectKodexSystemPrompt: Boolean,
     override val admission: ExecutionAdmission,
     private val clock: Clock,
+    private val writeNewFormat: Boolean = UnifiedCompactionAndSwitchFormatGate.DEFAULT_ENABLED,
 ) : LlmProvider {
     override suspend fun retire(agentId: AgentId) {
         acpCalls.requestTermination(agentId)
@@ -73,9 +76,9 @@ private class BackendLlmProvider(
         remote: RemoteToolWrites,
     ): LlmTurn = object : LlmTurn {
         private val responses = lazy {
-            ResponsesLlmProvider(client, specs, providerResolver, clock)
+            ResponsesLlmProvider(client, specs, providerResolver, clock, writeNewFormat = writeNewFormat)
         }
-        private val gemini by lazy { GeminiLlmProvider(geminiProviderResolver, specs, clock) }
+        private val gemini by lazy { GeminiLlmProvider(geminiProviderResolver, specs, clock, writeNewFormat = writeNewFormat) }
         private val acp by lazy {
             AcpLlmProvider(
                 agentId = agentId,
@@ -84,6 +87,7 @@ private class BackendLlmProvider(
                 callClient = acpCalls,
                 activeOwner = activeOwner,
                 injectKodexSystemPrompt = injectKodexSystemPrompt,
+                writeWindowState = writeNewFormat,
             )
         }
 
@@ -101,12 +105,64 @@ private class BackendLlmProvider(
             turn: ProviderTurn,
             prefix: AgentContextPrefixSource,
             workspacePrefix: AgentContextPrefixSource,
-        ): ModelResponse {
+        ): ModelResponse = when (val outcome = requestLlmStep(settings, turn, prefix, workspacePrefix, continuation = null)) {
+            is SamplingOutcome.Finished -> outcome.response
+            is SamplingOutcome.Yield -> ModelResponse(
+                if (outcome.attempted) io.github.stream29.kodex.agentstate.contract.RequestFinish.Continue
+                else io.github.stream29.kodex.agentstate.contract.RequestFinish.Deferred,
+                null,
+            )
+        }
+
+        override suspend fun requestLlmStep(
+            settings: KodexAgentSettings,
+            turn: ProviderTurn,
+            prefix: AgentContextPrefixSource,
+            workspacePrefix: AgentContextPrefixSource,
+            continuation: SamplingContinuation?,
+        ): SamplingOutcome = requestLlmStep(settings, turn, prefix, workspacePrefix, continuation, budget = null)
+
+        override suspend fun requestLlmStep(
+            settings: KodexAgentSettings,
+            turn: ProviderTurn,
+            prefix: AgentContextPrefixSource,
+            workspacePrefix: AgentContextPrefixSource,
+            continuation: SamplingContinuation?,
+            budget: AutoMaintenanceBudget?,
+        ): SamplingOutcome {
             val request = ModelRequest(writes, control, remote)
             val before = request.currentFrontier()
             val source = if (settings.runner is AgentRunnerSettings.Acp) prefix else workspacePrefix
-            val finish = protocol(settings).requestLlm(request, turn, source)
-            return ModelResponse(finish, request.confirmedBatch(before, finish))
+            return when (val outcome = protocol(settings).requestLlmStep(request, turn, source, continuation, budget)) {
+                is SamplingOutcome.Finished -> {
+                    val finish = outcome.response.finish
+                    SamplingOutcome.Finished(ModelResponse(finish, request.confirmedBatch(before, finish)))
+                }
+                is SamplingOutcome.Yield -> outcome
+            }
+        }
+
+        override suspend fun maintainContext(
+            settings: KodexAgentSettings,
+            prefix: AgentContextPrefixSource,
+            workspacePrefix: AgentContextPrefixSource,
+            point: AutoMaintenancePoint,
+            budget: AutoMaintenanceBudget,
+            incomingEvents: List<AgentCommit.Steerable>,
+        ): AutoMaintenanceOutcome {
+            val source = if (settings.runner is AgentRunnerSettings.Acp) prefix else workspacePrefix
+            return protocol(settings).maintainContext(
+                ModelRequest(writes, control, remote),
+                source,
+                point,
+                budget,
+                incomingEvents,
+            )
+        }
+
+        override suspend fun abandonSampling(continuation: SamplingContinuation) {
+            val request = ModelRequest(writes, control, remote)
+            if (responses.isInitialized()) responses.value.abandonSampling(request, continuation)
         }
 
         override suspend fun compact(
@@ -117,6 +173,26 @@ private class BackendLlmProvider(
         ): Long = protocol(settings).compact(
             ModelRequest(writes, control, remote, commandId, checkpoint), prefix,
             CompactionTrigger.Manual, CompactionReason.UserRequested, CompactionPhase.StandaloneTurn,
+        )
+
+        override suspend fun compactManual(
+            settings: KodexAgentSettings,
+            prefix: AgentContextPrefixSource,
+            commandId: String,
+            checkpoint: CheckpointCommit,
+            interruptedPending: Boolean,
+            settledPendingCommits: List<AgentCommit.CompletedTool>,
+        ): ManualCompactionStepResult = protocol(settings).compactManual(
+            ModelRequest(
+                writes = writes,
+                control = control,
+                remote = remote,
+                compactionCommandId = commandId,
+                checkpoint = checkpoint,
+                interruptedPending = interruptedPending,
+                settledPendingCommits = settledPendingCommits,
+            ),
+            prefix,
         )
 
         override suspend fun reconfigure(
@@ -133,7 +209,9 @@ private class BackendLlmProvider(
         ): SwitchLlmResult {
             val result = protocol(target).reconfigure(
                 ModelRequest(writes, control, remote), frontier, source, target, prefixSource,
-                frozenPending, settled, resume, commandId, revalidateTarget, decision = decision,
+                frozenPending, settled, resume, commandId, revalidateTarget,
+                writeNewFormat = writeNewFormat,
+                decision = decision,
             )
             if (result is SwitchLlmResult.Applied && result.commitIndex > frontier.mainTrackIndex) reset()
             return result
