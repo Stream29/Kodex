@@ -13,6 +13,7 @@ import io.github.stream29.kodex.app.settings.contract.GeminiRowResult
 import io.github.stream29.kodex.app.settings.contract.admitGeminiRow
 import io.github.stream29.kodex.openai.*
 import io.github.stream29.kodex.provider.llm.*
+import io.github.stream29.kodex.provider.llm.acp.hasOpenAcpDispatch
 import io.github.stream29.kodex.provider.llm.responses.ReplaySlot
 import io.github.stream29.kodex.provider.llm.responses.ResponsesEvidence
 import io.github.stream29.kodex.provider.llm.responses.ResponsesWindowTypes
@@ -106,9 +107,10 @@ internal class GeminiRecovery(
     suspend fun compactManual(host: ModelRequest, prefix: AgentContextPrefixSource): ManualCompactionStepResult {
         host.requireActiveTurn()
         val frontier = host.currentFrontier()
-        val settings = host.storage.geminiSettings(frontier)
+        if (frontier.mainTrackIndex <= 0L) return ManualCompactionStepResult.Unchanged("empty_history")
         val head = host.storage.contentHeadAt(frontier)
         if (head <= 0L) return ManualCompactionStepResult.Unchanged("empty_history")
+        val settings = host.storage.geminiSettings(frontier)
         val window = host.storage.modelWindowAt(TimelineHead(frontier.revertClock, head), GeminiWindowTypes)
         if (window.samplingEvidence().blocksCompaction) {
             return ManualCompactionStepResult.Unchanged("blocked_by_sampling")
@@ -172,25 +174,26 @@ internal class GeminiRecovery(
         }
         val softLimit = context.budget
         val hardLimit = binding.effectiveWindow
-        if (softLimit == null && hardLimit == null) return AutoMaintenanceOutcome.NoOp
         val rows = window.geminiWindowRows(host.storage.agentId, frontier.revertClock)
-        val scope = context.scope(host.storage, frontier, settings, binding.target)
-        val full = safeProjection(rows, scope) ?: return AutoMaintenanceOutcome.NoOp
+        val scope = context.scope(host.storage, frontier, settings, binding, window)
+        val full = safeProjection(rows, scope)
         val incomingCost = if (incomingEvents.isNotEmpty()) {
             incomingEvents.sumOf { (it.encodePayloadJson().length.toLong() + 2L) / 3L }
         } else 0L
-        val totalCost = context.cost(full) + incomingCost
-        val overSoft = softLimit != null && totalCost >= softLimit
-        val overHard = hardLimit != null && totalCost > hardLimit
+        val totalCost = full?.let { context.cost(it) + incomingCost }
+        val rejected = budget.rejectedCosts[binding.costDomain]
+        val overSoft = softLimit != null && totalCost != null && totalCost >= softLimit
+        val overHard = totalCost == null || (hardLimit != null && totalCost > hardLimit) ||
+            (rejected != null && totalCost >= rejected)
         if (!overSoft && !overHard) return AutoMaintenanceOutcome.NoOp
         val key =
             "${frontier.revertClock.value}:$head:${window.checkpoint?.position}:${point.name}:" +
-                "${binding.target.providerId}:${binding.config.model.value}:$softLimit:$hardLimit:$incomingCost"
+                "${binding.costDomain}:$softLimit:$hardLimit:$incomingCost:$rejected"
         if (budget.lastNoImprovementKey == key) return AutoMaintenanceOutcome.NoOp
         val recoveryWindow = GeminiRecoveryWindow(this, host, budget).apply {
             prepare(frontier, settings, binding, context, head, window)
         }
-        return if (recoveryWindow.preCompact(frontier)) {
+        return if (recoveryWindow.preCompact(frontier, incomingCost)) {
             AutoMaintenanceOutcome.Compacted
         } else {
             budget.lastNoImprovementKey = key
@@ -217,62 +220,31 @@ internal class GeminiRecovery(
                 null
             }
             val boundary = frozen.handoffThrough
-            if (context == null) {
-                val plan = SwitchWindowPlan(
-                    kind = SwitchWindowKind.ReplayWindow,
-                    boundary = boundary,
-                    progressability = SwitchProgressability.Unknown("Gemini workspace context is unavailable."),
-                )
-                return GeminiPreparedSwitchCodec(this@GeminiRecovery, target, binding, plan, cursor = null)
-            }
             val storage = frozen.storage
             val revertClock = frozen.frontier.revertClock
             val modelWindow = frozen.window
-            val evidence = modelWindow.responsesSlots(frozen.settled)
-            if (evidence.ambiguous) {
-                val plan = SwitchWindowPlan(
-                    kind = SwitchWindowKind.ReplayWindow,
-                    boundary = boundary,
-                    progressability = SwitchProgressability.Unknown("Previous checkpoint boundary is ambiguous."),
-                )
-                return GeminiPreparedSwitchCodec(this@GeminiRecovery, target, binding, plan, cursor = null)
-            }
-            val scope = context.scope(storage, frozen.frontier, target, binding.target)
+            val costContext = context ?: RequestContext(target.instructions, JsonObject(emptyMap()), tools, binding.threshold)
+            val scope = costContext.scope(storage, frozen.frontier, target, binding, modelWindow, source.privateInvalidThrough)
             val rows = modelWindow.geminiWindowRows(storage.agentId, revertClock, frozen.settled)
-            val full = safeProjection(rows, scope)
+            val full = if (context != null) safeProjection(rows, scope) else null
             // Switches never re-cut on soft thresholds; evaluate against effective hard capacity E.
             val hardLimit = binding.effectiveWindow
             val previous = (source.runner as? AgentRunnerSettings.Gemini)?.providerConfig?.value
             val cursor = if (binding.target.store && previous != null && previous.providerId == binding.config.providerId &&
                 previous.model == binding.config.model && source.cwd == target.cwd && full != null
             ) geminiCursor(frozen.continuation, scope, rows) else null
-            val fullFits = full != null && context.fits(full, hardLimit)
-            val reusable = fullFits && cursor != null &&
-                safeProjection(rows, scope, cursor.first)?.let { context.fits(it, hardLimit) } == true
-            val sampling = modelWindow.samplingEvidence()
-            val plan = when {
-                reusable -> SwitchWindowPlan(
-                    kind = SwitchWindowKind.ReuseContinuation,
-                    boundary = boundary,
-                    progressability = SwitchProgressability.Progressable("Gemini continuation verified within capacity."),
-                )
-                fullFits -> SwitchWindowPlan(
-                    kind = SwitchWindowKind.ReplayWindow,
-                    boundary = boundary,
-                    progressability = SwitchProgressability.Progressable("Gemini full window replay fits capacity."),
-                )
-                sampling.blocksCompaction -> SwitchWindowPlan(
-                    kind = SwitchWindowKind.ReplayWindow,
-                    boundary = boundary,
-                    progressability = SwitchProgressability.Blocked(
-                        "Unconfirmed dispatch or active retry budget blocks checkpoint replacement.",
-                    ),
-                )
+            val fullFits = full != null && costContext.fits(full, hardLimit)
+            val reusable = fullFits && cursor != null && costContext.fits(cursor.input, hardLimit)
+            val kind = when {
+                reusable -> SwitchWindowKind.ReuseContinuation
+                fullFits -> SwitchWindowKind.ReplayWindow
+                modelWindow.samplingEvidence().blocksCompaction || modelWindow.hasOpenAcpDispatch(source) ->
+                    throw SwitchContextUnavailable("Cannot replace a Gemini window with an unresolved dispatch or retry.")
                 else -> {
                     val candidate = selectGeminiCheckpoint(
-                        evidence = evidence,
+                        evidence = modelWindow.responsesSlots(frozen.settled),
                         pointer = pureHandoffCheckpoint(boundary),
-                        context = context,
+                        context = costContext,
                         agentId = storage.agentId,
                         revertClock = revertClock,
                         currentInput = full,
@@ -280,23 +252,12 @@ internal class GeminiRecovery(
                         softLimit = null,
                         rejectedCost = null,
                         mode = GeminiSelectionMode.Forced,
-                    )
-                    if (candidate != null) {
-                        SwitchWindowPlan(
-                            kind = SwitchWindowKind.FreshWindow(candidate),
-                            boundary = boundary,
-                            progressability = SwitchProgressability.Progressable("Gemini replacement window fits capacity."),
-                        )
-                    } else {
-                        SwitchWindowPlan(
-                            kind = SwitchWindowKind.ReplayWindow,
-                            boundary = boundary,
-                            progressability = SwitchProgressability.Blocked(GeminiRecoveryBudgetMessage),
-                        )
-                    }
+                    ) ?: throw SwitchContextUnavailable(GeminiRecoveryBudgetMessage)
+                    SwitchWindowKind.FreshWindow(candidate)
                 }
             }
-            return GeminiPreparedSwitchCodec(this@GeminiRecovery, target, binding, plan, cursor?.second.takeIf { reusable })
+            val plan = SwitchWindowPlan(kind, boundary)
+            return GeminiPreparedSwitchCodec(this@GeminiRecovery, target, binding, plan, cursor?.cursor.takeIf { reusable })
         }
     }
 
@@ -344,9 +305,14 @@ internal class Binding(
     val effectiveWindow: Long?,
     val threshold: Long?,
 ) {
+    val costDomain = MaintenanceCostDomain(
+        "gemini", target.providerId, target.privateBindingGeneration, config.model.value, "gemini-chars",
+    )
+
     fun requireSame(actual: Binding) {
         if (actual.config != config ||
             actual.target.providerId != target.providerId ||
+            actual.target.privateBindingGeneration != target.privateBindingGeneration ||
             actual.target.catalogIdentity !== target.catalogIdentity ||
             actual.target.apiKey != target.apiKey ||
             actual.target.store != target.store ||
@@ -371,17 +337,47 @@ internal data class RequestContext(
 
     fun fits(input: List<JsonObject>, limit: Long? = budget): Boolean = limit == null || cost(input) <= limit
 
-    fun scope(storage: KodexAgentStorage, frontier: MainTrackFrontier, settings: KodexAgentSettings, target: GeminiExecutionTarget): String =
-        geminiDigest(sequenceOf(
+    fun scope(
+        storage: KodexAgentStorage,
+        frontier: MainTrackFrontier,
+        settings: KodexAgentSettings,
+        binding: Binding,
+        window: ModelWindow,
+        previousInvalidThrough: HistoryPosition? = null,
+    ): GeminiReplayScope {
+        val target = binding.target
+        // Settings disappear from the readable projection. Fence the entire preceding segment first,
+        // including A → B → A with the same credentials. Thinking level is not a binding change.
+        val discontinuity = window.suffix.lastOrNull { row ->
+            val prior = row.commit as? KodexAgentSettings ?: return@lastOrNull false
+            val config = (prior.runner as? AgentRunnerSettings.Gemini)?.providerConfig?.value
+            config == null || prior.cwd != settings.cwd || config.providerId != target.providerId || config.model != binding.config.model
+        }?.position
+        val digest = geminiDigest(sequenceOf(
             "https://generativelanguage.googleapis.com/v1beta/interactions",
             storage.agentId?.value?.toString().orEmpty(), settings.threadId, frontier.revertClock.value.toString(),
             settings.windowId, settings.windowNumber.toString(), settings.cwd.environmentId, settings.cwd.path,
             target.providerId, geminiDigest(sequenceOf(target.apiKey)), target.store.toString(),
-            (settings.runner as AgentRunnerSettings.Gemini).providerConfig.value.model.value,
+            target.privateBindingGeneration.orEmpty(), binding.config.model.value,
             system, "{}", // Preserve the original scope slot; effort is per interaction.
             JsonArray(tools).toString(),
             GeminiHistoryProjectionVersion,
         ))
+        return GeminiReplayScope(
+            digest,
+            listOfNotNull(discontinuity, settings.privateInvalidThrough, previousInvalidThrough).maxOrNull(),
+            storage.agentId != null && !target.privateBindingGeneration.isNullOrBlank(),
+        )
+    }
+}
+
+internal class GeminiReplayScope(
+    val digest: String,
+    private val invalidThrough: HistoryPosition?,
+    val bound: Boolean,
+) {
+    fun allows(recorded: String, position: HistoryPosition): Boolean =
+        bound && recorded == digest && (invalidThrough == null || position > invalidThrough)
 }
 
 private val GeminiCompactionLogger = KotlinLogging.logger {}
@@ -487,28 +483,38 @@ private fun selectGeminiCheckpoint(
     rejectedCost: Long?,
     mode: GeminiSelectionMode,
 ): CompactionPoint? {
-    if (evidence.ambiguous) return null
-
     val pointerPosition = HistoryPosition(pointer.throughCommitIndex, pointer.throughPartIndex)
     val currentCost = currentInput?.let(context::cost)
-    val needsRepair = currentInput == null
-    if (mode == GeminiSelectionMode.Soft && !needsRepair) {
-        if (softLimit == null && capacity == null) return null
-        if (softLimit != null && currentCost != null && currentCost <= softLimit &&
-            (capacity == null || currentCost <= capacity)
-        ) return null
+    val needsRepair = currentCost == null || (capacity != null && currentCost > capacity) ||
+        (rejectedCost != null && currentCost >= rejectedCost)
+    if (mode == GeminiSelectionMode.Soft && !needsRepair &&
+        (softLimit == null || currentCost == null || currentCost < softLimit)
+    ) return null
+
+    fun lastResort(): CompactionPoint.Handoff? {
+        if (!needsRepair) return null
+        val input = projectCheckpointForGemini(pointer, pointerPosition, agentId, revertClock) ?: return null
+        val cost = context.cost(input)
+        return pointer.takeIf { (capacity == null || cost < capacity) && (rejectedCost == null || cost < rejectedCost) }
     }
 
+    if (evidence.ambiguous) return lastResort()
     val split = evidence.split(geminiWorkSpans(evidence.work))
-    val activeItems = split.active
-    if (activeItems.any { it is UnknownWork || it is CompactionPoint }) return null
-
-    val activeOnlyPoint = if (activeItems.isEmpty()) {
-        CompactionPoint.Handoff(pointer.throughCommitIndex, pointer.throughPartIndex)
-    } else {
-        CompactionPoint.Pruned(listOf(CompactionPoint.Handoff(pointer.throughCommitIndex, pointer.throughPartIndex)) + activeItems)
+    // Preserve group offsets: even a ciphertext-only reasoning record still occupies its slot.
+    val activeItems = split.active.map { item ->
+        when (item) {
+            is StableReasoning -> item.copy(item = item.item.copy(encryptedContent = null))
+            is UnknownWork, is CompactionPoint -> return lastResort()
+            else -> item
+        }
     }
-    if (projectCheckpointForGemini(activeOnlyPoint, pointerPosition, agentId, revertClock) == null) return null
+
+    if (activeItems.isNotEmpty()) {
+        val minimum = CompactionPoint.Pruned(listOf(pointer) + activeItems)
+        val input = projectCheckpointForGemini(minimum, pointerPosition, agentId, revertClock) ?: return lastResort()
+        val cost = context.cost(input)
+        if (capacity != null && cost >= capacity || rejectedCost != null && cost >= rejectedCost) return lastResort()
+    }
 
     var prefix = evidence.prefix(split)
     val unsupported = mutableSetOf<Int>()
@@ -546,29 +552,29 @@ private fun selectGeminiCheckpoint(
         val candidate = buildCandidate(prefix)
         val input = projectCheckpointForGemini(candidate, pointerPosition, agentId, revertClock)
         if (input == null) {
-            prefix = prefix.retreat(1L) ?: return null
+            prefix = prefix.retreat(1L) ?: return lastResort()
             continue
         }
         val size = context.cost(input)
-        val overCapacity = capacity != null && size > capacity
-        val overSoft = mode == GeminiSelectionMode.Soft && softLimit != null && size >= softLimit
+        val overCapacity = capacity != null && size >= capacity
+        val overSoft = !needsRepair && mode == GeminiSelectionMode.Soft && softLimit != null && size >= softLimit
         val notSmallerThanRejected = rejectedCost != null && size >= rejectedCost
         val noShrink = !needsRepair && currentCost != null && size >= currentCost
         if (!overCapacity && !overSoft && !notSmallerThanRejected && !noShrink) {
             return candidate
         }
         val tokensToDrop = when {
-            overCapacity && capacity != null -> (size - capacity).coerceAtLeast(1L)
+            overCapacity && capacity != null -> size - capacity + 1L
             overSoft && softLimit != null -> (size - softLimit + 1L).coerceAtLeast(1L)
             notSmallerThanRejected && rejectedCost != null -> (size - rejectedCost + 1L).coerceAtLeast(1L)
             noShrink && currentCost != null -> (size - currentCost + 1L).coerceAtLeast(1L)
             else -> 1L
         }
-        prefix = prefix.retreat(tokensToDrop) ?: return null
+        prefix = prefix.retreat(tokensToDrop) ?: return lastResort()
     }
 }
 
-internal fun safeProjection(rows: List<IndexedAgentCommit>, scope: String?, after: HistoryPosition? = null): List<JsonObject>? =
+internal fun safeProjection(rows: List<IndexedAgentCommit>, scope: GeminiReplayScope?, after: HistoryPosition? = null): List<JsonObject>? =
     try {
         projectGeminiHistory(rows, scope, after)
     } catch (_: ReplayProjectionFailure) {
@@ -615,10 +621,12 @@ internal fun ModelWindow.geminiWindowRows(
 }
 
 /** Resolves and verifies an active Gemini continuation strictly within this [ModelWindow]. */
+internal class GeminiCursorInput(val cursor: Continuation.Gemini, val input: List<JsonObject>)
+
 internal fun ModelWindow.geminiCursor(
-    scope: String,
+    scope: GeminiReplayScope,
     rows: List<IndexedAgentCommit>,
-): Pair<HistoryPosition, Continuation.Gemini>? {
+): GeminiCursorInput? {
     val candidate = suffix.lastOrNull { it.commit is Continuation }?.let { row ->
         row.activeContinuationAfter(checkpoint?.position)?.let { active ->
             IndexedContinuation(row.commitIndex, row.partIndex, active)
@@ -629,18 +637,21 @@ internal fun ModelWindow.geminiCursor(
 
 private fun geminiCursor(
     candidate: IndexedContinuation<Continuation>?,
-    scope: String,
+    scope: GeminiReplayScope,
     rows: List<IndexedAgentCommit>,
-): Pair<HistoryPosition, Continuation.Gemini>? {
+): GeminiCursorInput? {
     val row = candidate ?: return null
     val cursor = row.cursor as? Continuation.Gemini ?: return null
-    if (cursor.scope != scope || cursor.interactionId.isBlank()) return null
     val position = HistoryPosition(row.commitIndex, row.partIndex)
+    if (!scope.allows(cursor.scope, position) || cursor.interactionId.isBlank()) return null
     val covered = rows.filter { it.position <= position }
-    if (covered.none { it.commitIndex == row.commitIndex && (it.commit as? StableGeminiModelSteps)?.scope == scope } ||
+    val origin = covered.singleOrNull { it.commitIndex == row.commitIndex && it.commit is StableGeminiModelSteps }
+        ?: return null
+    if (!scope.allows((origin.commit as StableGeminiModelSteps).scope, origin.position) ||
         geminiHistoryDigest(covered.map { it.commit }) != cursor.historyDigest
     ) return null
-    return position to cursor
+    // Projection validates round completeness and wire compatibility before exposing the ID.
+    return GeminiCursorInput(cursor, safeProjection(rows, scope, position) ?: return null)
 }
 
 internal fun geminiHistoryDigest(commits: List<AgentCommit>): String = geminiDigest(commits.asSequence().map {
@@ -680,8 +691,9 @@ internal class GeminiRecoveryWindow(
     private lateinit var frontier: MainTrackFrontier
     private lateinit var window: ModelWindow
     private var through = 0L
-    private var rejectedCost: Long? = budget?.lastRejectedCost
-    private var lastNoCandidateKey: Pair<Long, Long?>? = null
+    private var localRejectedCost: Long? = null
+    private val rejectedCost: Long? get() = budget?.rejectedCosts?.get(prepared.costDomain) ?: localRejectedCost
+    private var writes = budget?.handoffWrites ?: 0
 
     fun prepare(
         frontier: MainTrackFrontier,
@@ -692,10 +704,8 @@ internal class GeminiRecoveryWindow(
         window: ModelWindow,
     ) {
         if (::prepared.isInitialized) {
-            if (this.prepared.effectiveWindow != binding.effectiveWindow ||
-                this.prepared.threshold != binding.threshold ||
-                this.context != context
-            ) {
+            prepared.requireSame(binding)
+            if (this.context != context) {
                 throw ProviderUnavailableException(binding.config.providerId, "Gemini request context changed before recovery.")
             }
         } else prepared = binding
@@ -707,21 +717,21 @@ internal class GeminiRecoveryWindow(
     }
 
     fun rejected(full: List<JsonObject>) {
-        rejectedCost = minOf(rejectedCost ?: Long.MAX_VALUE, context.cost(full))
-        budget?.lastRejectedCost = rejectedCost
+        val ceiling = minOf(rejectedCost ?: Long.MAX_VALUE, context.cost(full))
+        localRejectedCost = ceiling
+        budget?.rejectedCosts?.set(prepared.costDomain, ceiling)
     }
 
-    // Strict descent from the last rejection excludes every earlier attempt as well.
-    private fun smaller(input: List<JsonObject>) = rejectedCost?.let { context.cost(input) < it } ?: true
+    fun sendable(input: List<JsonObject>): Boolean =
+        context.fits(input, prepared.effectiveWindow) && rejectedCost?.let { context.cost(input) < it } != false
 
     fun checkRetry(full: List<JsonObject>) {
-        check(smaller(full)) { "Gemini recovery did not reduce the rejected input. No request was resent." }
+        check(sendable(full)) { GeminiRecoveryBudgetMessage }
     }
 
-    suspend fun preCompact(frontier: MainTrackFrontier): Boolean {
+    suspend fun preCompact(frontier: MainTrackFrontier, incomingCost: Long = 0L): Boolean {
         check(frontier == this.frontier)
-        if (window.samplingEvidence().blocksCompaction) return false
-        return fallback.tryPreCompaction(host, frontier, { primary(CompactionTrigger.Auto) }, ::primaryFailure)
+        return maintain(GeminiSelectionMode.Soft, incomingCost)
     }
 
     suspend fun forced(frontier: MainTrackFrontier, settings: KodexAgentSettings, window: ModelWindow? = null): Boolean {
@@ -732,13 +742,26 @@ internal class GeminiRecoveryWindow(
             this.frontier = frontier
             through = frontier.mainTrackIndex
         }
-        if (window != null) this.window = window
-        if (this.window.samplingEvidence().blocksCompaction) return false
-        return fallback.recoverForced(
-            host, frontier,
-            primaryCompact = { primary(CompactionTrigger.Auto) }, onPrimaryFailure = ::primaryFailure,
-            writeRecovery = ::writeRecovery,
+        if (window != null) {
+            this.window = window
+            through = maxOf(through, window.suffix.lastOrNull()?.commitIndex ?: through)
+        }
+        return maintain(GeminiSelectionMode.Forced)
+    }
+
+    private suspend fun maintain(mode: GeminiSelectionMode, incomingCost: Long = 0L): Boolean {
+        if (writes >= 2 || window.samplingEvidence().blocksCompaction) return false
+        var index: Long? = null
+        suspend fun attempt(): Long? = write(mode, incomingCost).also { index = it }
+        val changed = fallback.tryPreCompaction(
+            host, frontier, ::attempt, ::primaryFailure,
+            onUnavailable = { attempt() != null },
         )
+        if (!changed) return false
+        writes++
+        budget?.handoffWrites = writes
+        budget?.lastHandoffIndex = index ?: host.currentFrontier().mainTrackIndex
+        return true
     }
 
     private fun primaryFailure(failure: Exception) {
@@ -746,43 +769,33 @@ internal class GeminiRecoveryWindow(
         GeminiCompactionLogger.debug { "No smaller fitting Gemini checkpoint for agent ${host.storage.agentId}." }
     }
 
-    suspend fun primary(trigger: CompactionTrigger): Long = write(null, trigger) ?: throw NoGeminiCheckpoint()
+    suspend fun primary(trigger: CompactionTrigger): Long =
+        write(if (trigger == CompactionTrigger.Manual) GeminiSelectionMode.Manual else GeminiSelectionMode.Soft)
+            ?: throw NoGeminiCheckpoint()
 
     suspend fun manual(): Long? = try {
-        write(null, CompactionTrigger.Manual)
+        write(GeminiSelectionMode.Manual)
     } catch (_: NoGeminiCheckpoint) {
         null
     }
 
-    private suspend fun writeRecovery(stage: LocalCompactionFallbackStage): Boolean =
-        write(stage, CompactionTrigger.Auto) != null
-
-    private suspend fun write(stage: LocalCompactionFallbackStage?, trigger: CompactionTrigger): Long? {
-        if (stage == LocalCompactionFallbackStage.None) error("Missing fallback stage")
-        if (stage == LocalCompactionFallbackStage.PureHandoff && lastNoCandidateKey == (through to rejectedCost)) {
-            return null
-        }
+    private suspend fun write(mode: GeminiSelectionMode, incomingCost: Long = 0L): Long? {
         val storage = host.storage
         val revertClock = frontier.revertClock
         val next = settings.nextContextWindow()
-        val mode = when {
-            stage != null -> GeminiSelectionMode.Forced
-            trigger == CompactionTrigger.Manual -> GeminiSelectionMode.Manual
-            else -> GeminiSelectionMode.Soft
-        }
-        val softLimit = context.budget.takeIf { mode == GeminiSelectionMode.Soft }
-        val scope = context.scope(storage, frontier, settings, prepared.target)
+        // A queued steer is not in the frozen window. Reserve room without treating it as delivered.
+        val softLimit = context.budget?.minus(incomingCost).takeIf { mode == GeminiSelectionMode.Soft }
         suspend fun batch(head: Long): List<AgentCommit>? {
             if (head <= 0L) return null
             val modelWindow = storage.modelWindowAt(TimelineHead(revertClock, head), GeminiWindowTypes)
             if (modelWindow.samplingEvidence().blocksCompaction) return null
-            val position = modelWindow.suffix.lastOrNull()?.position
-                ?: modelWindow.checkpoint?.position
-                ?: return null
+            val position = if (host.settledPendingCommits.isNotEmpty()) {
+                HistoryPosition(head + 1L, host.settledPendingCommits.size)
+            } else storage.getCommitsIn(head..head, expectedRevertClock = revertClock).last().position
             val evidence = modelWindow.responsesSlots(host.settledPendingCommits)
             val currentInput = safeProjection(
                 modelWindow.geminiWindowRows(storage.agentId, revertClock, host.settledPendingCommits),
-                scope,
+                context.scope(storage, frontier, settings, prepared, modelWindow),
             )
             val point = selectGeminiCheckpoint(
                 evidence = evidence,
@@ -795,17 +808,11 @@ internal class GeminiRecoveryWindow(
                 softLimit = softLimit,
                 rejectedCost = rejectedCost,
                 mode = mode,
-            )
-            if (point == null) {
-                if (stage == LocalCompactionFallbackStage.PrunedWithHandoff) {
-                    lastNoCandidateKey = head to rejectedCost
-                }
-                return null
-            }
+            ) ?: return null
             return listOfNotNull(
                 point,
                 next,
-                Continuation.Invalid(if (stage == null) "gemini_compaction" else "compaction_fallback"),
+                Continuation.Invalid(if (mode == GeminiSelectionMode.Forced) "compaction_fallback" else "gemini_compaction"),
             )
         }
         val initial = batch(through) ?: return null
@@ -820,7 +827,7 @@ internal class GeminiRecoveryWindow(
                 batch(head) ?: throw NoGeminiCheckpoint()
             }, write = ::commit)
         } catch (failure: NoGeminiCheckpoint) {
-            if (stage != null) null else throw failure
+            if (mode == GeminiSelectionMode.Forced) null else throw failure
         }
     }
 }

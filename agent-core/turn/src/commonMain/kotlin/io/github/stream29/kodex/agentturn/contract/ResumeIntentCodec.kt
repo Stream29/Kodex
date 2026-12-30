@@ -1,5 +1,7 @@
 package io.github.stream29.kodex.agentturn.contract
 
+import org.kotlincrypto.hash.sha2.SHA256
+
 public actual fun Boolean?.toResumeIntent(): ResumeIntent = when (this) {
     null -> ResumeIntent.Preserve
     true -> ResumeIntent.Resume
@@ -16,4 +18,5 @@ public actual fun TurnControl.Compact.resumeIntent(): ResumeIntent = resume.toRe
 
 public actual fun TurnControl.ReconfigureExecution.resumeIntent(): ResumeIntent = resume.toResumeIntent()
 
-public actual fun TurnControl.Compact.compactIdentity(): String = canonicalIdentityDigest()
+public actual fun TurnControl.Compact.compactIdentity(): String =
+    SHA256().digest(canonicalIdentity().encodeToByteArray()).toHexString()

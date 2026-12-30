@@ -170,6 +170,11 @@ private class DeepSeekProjectionWriter(
                 val notice = commit.userEvent()
                 if (leading || outputs.isNotEmpty()) annotations += out.size to notice else out.add(notice)
             }
+            is StableAcpToolCall -> {
+                // An external result is a portable assistant fact, not a local call to issue.
+                closeSegment()
+                out.addAll(commit.toResponseHistoryItems())
+            }
             is AgentCommit.CompletedTool -> {
                 val id = commit.callId ?: reject("Hosted tools cannot be replayed by DeepSeek.")
                 val items = commit.toResponseHistoryItems()

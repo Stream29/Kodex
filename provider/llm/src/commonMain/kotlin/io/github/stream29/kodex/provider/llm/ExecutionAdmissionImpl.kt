@@ -50,8 +50,8 @@ public actual class ExecutionAdmission actual constructor(
         }
     }
 
-    /** Used by sampling only when local state alone proves equality without catalog or daemon normalization. */
-    public actual fun isUnchangedForSampling(previous: KodexAgentSettings, intent: ExecutionConfigurationIntent): Boolean {
+    /** No directory guard or refresh here. A legacy identity needs the currently visible row. */
+    public actual suspend fun isUnchangedForSampling(previous: KodexAgentSettings, intent: ExecutionConfigurationIntent): Boolean {
         val cwdUnchanged = try {
             previous.targetCwd(intent) == previous.cwd
         } catch (_: RejectedControl) {
@@ -59,10 +59,19 @@ public actual class ExecutionAdmission actual constructor(
         }
         if (!cwdUnchanged) return false
         val current = previous.runner
+        if (current is AgentRunnerSettings.Responses) {
+            val config = when (val recorded = current.providerConfig) {
+                is Recorded.Current -> recorded.value
+                is Recorded.Legacy -> legacyOrNull(recorded) ?: return false
+            }
+            return when (intent) {
+                is ExecutionConfigurationIntent.Target -> config == intent.config
+                is ExecutionConfigurationIntent.ResponsesPreferences -> intent.applyTo(current) == current
+                is ExecutionConfigurationIntent.Workspace -> true
+            }
+        }
         return when (intent) {
             is ExecutionConfigurationIntent.Target -> when (current) {
-                is AgentRunnerSettings.Responses ->
-                    current.currentResponsesConfigOrNull() == intent.config
                 is AgentRunnerSettings.Gemini ->
                     current.providerConfig.value == intent.config
                 is AgentRunnerSettings.Acp -> {
@@ -72,17 +81,15 @@ public actual class ExecutionAdmission actual constructor(
                         current.providerConfig.value == config &&
                         ("model" !in config.overrides || current.frozenDefaultModel == null)
                 }
+                else -> false
             }
-            is ExecutionConfigurationIntent.ResponsesPreferences ->
-                current is AgentRunnerSettings.Responses &&
-                    current.providerConfig is Recorded.Current &&
-                    intent.applyTo(current) == current
+            is ExecutionConfigurationIntent.ResponsesPreferences -> false
             is ExecutionConfigurationIntent.Workspace -> when (current) {
-                is AgentRunnerSettings.Responses -> current.providerConfig is Recorded.Current
                 is AgentRunnerSettings.Gemini -> true
                 is AgentRunnerSettings.Acp ->
                     current.providerConfig.value.overrides.keys.none(String::isBlank) &&
                         ("model" !in current.providerConfig.value.overrides || current.frozenDefaultModel == null)
+                else -> false
             }
         }
     }
@@ -92,22 +99,13 @@ public actual class ExecutionAdmission actual constructor(
         val cwd = previous.targetCwd(intent)
         val responses = current as? AgentRunnerSettings.Responses
         val acp = current as? AgentRunnerSettings.Acp
-        var responsesRevalidationInput: Recorded<LlmConfig.Responses, FixedLegacyResponses>? = null
         var resolvedResponsesConfig: LlmConfig.Responses? = null
         val next: AgentRunnerSettings = when (intent) {
             is ExecutionConfigurationIntent.Target -> when (val config = intent.config) {
                 is LlmConfig.Responses -> {
-                    responsesRevalidationInput = Recorded.Current(config)
                     val resolved = resolveCurrentResponses(config, enteringFromOtherRunner = responses == null)
                     resolvedResponsesConfig = resolved
-                    val old = responses?.currentResponsesConfigOrNull()
-                    if (old != null && old.sameFamily(resolved) &&
-                        old.providerId == resolved.providerId && old.model == resolved.model
-                    ) {
-                        responses.copy(providerConfig = Recorded.Current(resolved))
-                    } else {
-                        AgentRunnerSettings.Responses(Recorded.Current(resolved))
-                    }
+                    AgentRunnerSettings.Responses(Recorded.Current(resolved))
                 }
                 is LlmConfig.Gemini -> AgentRunnerSettings.Gemini(Recorded.Current(config))
                 is LlmConfig.Acp -> {
@@ -119,14 +117,12 @@ public actual class ExecutionAdmission actual constructor(
             }
             is ExecutionConfigurationIntent.ResponsesPreferences -> {
                 val currentResponses = responses ?: invalid()
-                responsesRevalidationInput = currentResponses.providerConfig
                 val resolved = resolveStoredResponses(currentResponses.providerConfig)
                 resolvedResponsesConfig = resolved
                 intent.applyTo(currentResponses).copy(providerConfig = Recorded.Current(resolved))
             }
             is ExecutionConfigurationIntent.Workspace -> when (current) {
                 is AgentRunnerSettings.Responses -> {
-                    responsesRevalidationInput = current.providerConfig
                     val resolved = resolveStoredResponses(current.providerConfig)
                     resolvedResponsesConfig = resolved
                     current.copy(providerConfig = Recorded.Current(resolved))
@@ -184,53 +180,59 @@ public actual class ExecutionAdmission actual constructor(
                 if (captureCatalogPair != null) {
                     pairBasis?.resolvedPrevious
                 } else {
-                    try {
-                        resolveLegacyForEquivalence(recorded)
-                    } catch (cancelled: CancellationException) {
-                        throw cancelled
-                    } catch (_: Exception) {
-                        // An unresolvable legacy source must never block an independently valid target.
-                        null
-                    }
+                    legacyOrNull(recorded)
                 }
             }
         }
+        if (next is AgentRunnerSettings.Responses && intent !is ExecutionConfigurationIntent.Target &&
+            oldResolvedResponses != resolvedResponsesConfig
+        ) sourceDrift()
         val clientDefault = if (next is AgentRunnerSettings.Acp) {
             acpDefaultModel(next.providerConfig.value.clientConfigId, cwd.environmentId)
         } else null
+        val revalidate: suspend () -> Unit = when (next) {
+            is AgentRunnerSettings.Responses -> {
+                val expected = checkNotNull(resolvedResponsesConfig)
+                val legacy = responses?.providerConfig as? Recorded.Legacy
+                suspend {
+                    if (catalogRevalidate != null) catalogRevalidate()
+                    else resolveCurrentResponses(expected, enteringFromOtherRunner = responses == null)
+                    if (captureCatalogPair == null && legacy != null && legacyOrNull(legacy) != oldResolvedResponses) {
+                        sourceDrift()
+                    }
+                }
+            }
+            is AgentRunnerSettings.Gemini -> catalogRevalidate ?: suspend {
+                val config = next.providerConfig.value
+                if (resolveGemini(config) != config) rejectGeminiUnavailable(config)
+            }
+            is AgentRunnerSettings.Acp -> {
+                val config = next.providerConfig.value
+                val usesDefault = "model" !in config.overrides &&
+                    (acp == null || acp.providerConfig.value.clientConfigId != config.clientConfigId ||
+                        "model" in acp.providerConfig.value.overrides)
+                suspend {
+                    val observed = acpDefaultModel(config.clientConfigId, cwd.environmentId)
+                    if (usesDefault && observed != clientDefault) sourceDrift()
+                }
+            }
+        }
         val guard = if (cwd != previous.cwd) guardDirectory(previous.cwd, cwd) else null
         try {
             val target = guard?.first ?: cwd
+            if (guard != null) {
+                try {
+                    revalidate()
+                } catch (failure: ProviderUnavailableException) {
+                    val code = if (next is AgentRunnerSettings.Responses && responses == null) {
+                        SwitchLlmRejection.TargetUnavailable
+                    } else SwitchLlmRejection.Unsupported
+                    throw RejectedControl(code.name, failure.message ?: "Target unavailable.", failure, unavailable = true)
+                }
+            }
             val runner = when (next) {
                 is AgentRunnerSettings.Responses -> {
                     val expected = checkNotNull(resolvedResponsesConfig)
-                    if (guard != null) {
-                        if (catalogRevalidate != null) {
-                            try {
-                                catalogRevalidate()
-                            } catch (failure: ProviderUnavailableException) {
-                                val code = if (responses == null) {
-                                    SwitchLlmRejection.TargetUnavailable.name
-                                } else {
-                                    SwitchLlmRejection.Unsupported.name
-                                }
-                                val detail = failure.message?.takeIf(String::isNotBlank)
-                                    ?: "Provider '${expected.providerId}' is unavailable."
-                                throw RejectedControl(code, detail, failure, unavailable = true)
-                            }
-                        } else {
-                            val rechecked = resolveResponses(checkNotNull(responsesRevalidationInput))
-                            if (rechecked != expected) {
-                                val detail = "Provider '${expected.providerId}' catalog changed during workspace validation."
-                                throw RejectedControl(
-                                    SwitchLlmRejection.Unsupported.name,
-                                    detail,
-                                    ProviderUnavailableException(expected.providerId, detail),
-                                    unavailable = true,
-                                )
-                            }
-                        }
-                    }
                     val preservedBase = if (
                         responses != null &&
                         intent is ExecutionConfigurationIntent.Target &&
@@ -262,24 +264,7 @@ public actual class ExecutionAdmission actual constructor(
                         },
                     )
                 }
-                is AgentRunnerSettings.Gemini -> {
-                    // The catalog may have changed while directory validation was suspended.
-                    if (guard != null) {
-                        val config = next.providerConfig.value
-                        if (catalogRevalidate != null) {
-                            try {
-                                catalogRevalidate()
-                            } catch (failure: ProviderUnavailableException) {
-                                val detail = failure.message?.takeIf(String::isNotBlank)
-                                    ?: "Gemini provider '${config.providerId}' is unavailable."
-                                throw RejectedControl(SwitchLlmRejection.Unsupported.name, detail, failure, unavailable = true)
-                            }
-                        } else if (resolveGemini(config) != config) {
-                            rejectGeminiUnavailable(config)
-                        }
-                    }
-                    next
-                }
+                is AgentRunnerSettings.Gemini -> next
             }
             val settings = previous.copy(cwd = target, runner = runner)
             val unchanged = if (
@@ -297,10 +282,11 @@ public actual class ExecutionAdmission actual constructor(
                     previous.copy(pausedThrough = null, privateInvalidThrough = null)
             }
             return AdmittedTarget(
-                settings = settings,
+                settings = if (unchanged) previous else settings,
                 unchanged = unchanged,
                 releaseGuard = guard?.second,
-                revalidateCatalog = catalogRevalidate,
+                revalidateCatalog = revalidate,
+                resolvedPrevious = oldResolvedResponses,
             )
         } catch (failure: Throwable) {
             guard?.second?.invoke()
@@ -367,25 +353,20 @@ public actual class ExecutionAdmission actual constructor(
         }
     }
 
-    private suspend fun resolveLegacyForEquivalence(
+    private suspend fun legacyOrNull(
         recorded: Recorded.Legacy<FixedLegacyResponses>,
-    ): LlmConfig.Responses? {
-        val legacy = recorded.value
-        val resolved = resolveResponses(recorded) ?: return null
-        return resolved.takeIf {
-            it.providerId == legacy.providerId &&
-                it.model == legacy.model &&
-                (legacy.effort !is ReasoningEffort.Known || it.effort == legacy.effort) &&
-                legacy.tier == (it as? LlmConfig.Codex)?.tier
-        }
+    ): LlmConfig.Responses? = try {
+        resolveStoredResponses(recorded)
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (_: Exception) {
+        // Unresolved is not equivalent, but an independent target can still be admitted.
+        null
     }
 }
 
-private fun AgentRunnerSettings.Responses.currentResponsesConfigOrNull(): LlmConfig.Responses? =
-    when (val recorded = providerConfig) {
-        is Recorded.Current -> recorded.value
-        is Recorded.Legacy -> null
-    }
+private fun sourceDrift(): Nothing =
+    throw RejectedControl(SwitchLlmRejection.FrontierChanged.name, "The previous execution binding changed during admission.")
 
 private fun LlmConfig.Responses.sameFamily(other: LlmConfig.Responses): Boolean =
     when (this) {

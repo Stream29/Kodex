@@ -13,14 +13,11 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
 import io.github.stream29.kodex.agentstorage.contract.*
 import io.github.stream29.kodex.agentstorage.contract.ext.IndexedContinuation
 import io.github.stream29.kodex.agentstorage.contract.ext.ModelWindow
-import io.github.stream29.kodex.agentstorage.contract.ext.latestActiveContinuationWithIndex
 import io.github.stream29.kodex.agentstorage.contract.ext.matchesSwitchGroup
 import io.github.stream29.kodex.agentstorage.contract.ext.modelWindowAt
-import io.github.stream29.kodex.agentturn.contract.SwitchDecision
-import io.github.stream29.kodex.agentturn.contract.SwitchDecisionStatus
-import io.github.stream29.kodex.agentturn.contract.asEvidence
 import io.github.stream29.kodex.provider.llm.acp.AcpConfigCommit
 import io.github.stream29.kodex.provider.llm.acp.AcpLlmProvider
+import io.github.stream29.kodex.provider.llm.acp.hasOpenAcpDispatch
 import io.github.stream29.kodex.provider.llm.responses.ResponsesWindowTypes
 import io.github.stream29.kodex.provider.llm.responses.SwitchTargetUnsupportedException
 import io.github.stream29.kodex.provider.llm.responses.maxHistoryPosition
@@ -69,7 +66,8 @@ internal suspend fun LlmProtocol.reconfigure(
     resume: Boolean,
     commandId: String,
     revalidateTarget: (suspend () -> Unit)? = null,
-    decision: SwitchDecision? = null,
+    resolvedPrevious: LlmConfig.Responses? = null,
+    replayThrough: Long? = null,
 ): SwitchLlmResult {
     val storage = host.storage
     val revertClock = frontier.revertClock
@@ -80,43 +78,17 @@ internal suspend fun LlmProtocol.reconfigure(
         )
     }
     require(settled.size == frozenPending.size)
-    if (decision != null) {
-        require(storage.agentId == decision.agentId) {
-            "SwitchDecision.agentId (${decision.agentId.value}) does not match storage agentId (${storage.agentId?.value})."
-        }
-        require(decision.revertClock == revertClock) {
-            "SwitchDecision.revertClock (${decision.revertClock.value}) does not match frontier (${revertClock.value})."
-        }
-        require(decision.commandId == commandId) {
-            "SwitchDecision.commandId (${decision.commandId}) does not match commandId ($commandId)."
-        }
-        require(decision.status == SwitchDecisionStatus.Applied) {
-            "SwitchDecision.status must be Applied when changing settings, got ${decision.status}."
-        }
-    }
     return try {
         host.requireActiveTurn()
         val head = storage.currentHead()
         if (head.revertClock != revertClock) throw RevertClockMismatchException(revertClock, head.revertClock)
-        val upper = head.headIndex
-        if (upper < index || storage.getStateAndPendingAt(revertClock, index).pending != frozenPending) {
+        val upper = replayThrough ?: head.headIndex
+        if (head.headIndex != upper || upper < index || storage.getStateAndPendingAt(revertClock, index).pending != frozenPending) {
             return SwitchLlmResult.Rejected(SwitchLlmRejection.FrontierChanged, "Execution position changed before switch.")
         }
-        if (decision != null) {
-            val effectiveSettingsIndex = if (index > 0L) {
-                storage.getLastCommitsIn(1L..index, setOf(CommitType.SnapshotLlmSettings), 1, revertClock)
-                    .lastOrNull()?.commitIndex
-            } else {
-                null
-            }
-            require(effectiveSettingsIndex == decision.settingsIndex) {
-                "SwitchDecision.settingsIndex (${decision.settingsIndex}) does not match effective settings index ($effectiveSettingsIndex)."
-            }
-        }
         val modelWindow = storage.modelWindowAt(TimelineHead(revertClock, upper), SwitchWindowTypes)
-        val sampling = modelWindow.samplingEvidence()
-        val through = modelWindow.suffix.lastOrNull()?.position
-            ?: checkNotNull(modelWindow.checkpoint) { "Missing commits at upper bound $upper." }.position
+        val blocksReplacement = modelWindow.samplingEvidence().blocksCompaction || modelWindow.hasOpenAcpDispatch(source)
+        val through = storage.getCommitsIn(upper..upper, expectedRevertClock = revertClock).last().position
         val cursor = modelWindow.suffix.lastOrNull { it.commit is Continuation }?.let { row ->
             row.activeContinuationAfter(modelWindow.checkpoint?.position)?.let { activeCursor ->
                 IndexedContinuation(row.commitIndex, row.partIndex, activeCursor)
@@ -124,40 +96,38 @@ internal suspend fun LlmProtocol.reconfigure(
         }
         val active = cursor?.cursor
         val rows = modelWindow.activeRows()
-        val frozen = FrozenSwitchWindow(
+        fun freeze(continuation: IndexedContinuation<Continuation>?) = FrozenSwitchWindow(
             storage = storage,
             frontier = frontier,
             replayThrough = upper,
             through = through,
             rows = rows,
-            continuation = cursor,
+            continuation = continuation,
             settled = settled,
             prefixSource = prefixSource,
             resume = resume,
             window = modelWindow,
+            resolvedPrevious = resolvedPrevious,
         )
+        val frozen = freeze(cursor)
         revalidateTarget?.invoke()
-        val codec = replay.prepare(source, target, frozen)
-        val rawWindowPlan = codec.switchPlan(
+        var codec = replay.prepare(source, target, frozen)
+        fun plan(continuation: Continuation?) = codec.switchPlan(
             source = source,
             target = target,
             window = rows.map { it.commit } + settled,
             through = frozen.handoffThrough,
-            continuation = active,
+            continuation = continuation,
             continuationValidAfterSettlement = !(active is Continuation.Acp && settled.isNotEmpty()),
         )
-        val windowPlan = if (rawWindowPlan.checkpoint != null && sampling.blocksCompaction) {
-            rawWindowPlan.copy(
-                kind = SwitchWindowKind.ReplayWindow,
-                progressability = SwitchProgressability.Blocked(
-                    "Unconfirmed dispatch or active retry budget blocks checkpoint replacement.",
-                ),
+        val windowPlan = plan(active)
+        if (windowPlan.checkpoint != null && blocksReplacement) {
+            return SwitchLlmResult.Rejected(
+                SwitchLlmRejection.InvalidState, "An unconfirmed dispatch or active retry prevents replacing the window.",
             )
-        } else {
-            rawWindowPlan
         }
         val baseInvalidThrough = maxHistoryPosition(source.privateInvalidThrough, target.privateInvalidThrough)
-        val bindingCompatible = isPrivateBindingCompatible(source, target)
+        val bindingCompatible = isPrivateBindingCompatible(source, target, resolvedPrevious)
         val windowHasUnmaskedPrivate = modelWindow.hasUnmaskedPrivateContent(baseInvalidThrough)
 
         fun buildBatch(selected: SwitchWindowPlan): Pair<KodexAgentSettings, List<AgentCommit>> {
@@ -189,9 +159,6 @@ internal suspend fun LlmProtocol.reconfigure(
                     addAll(settled)
                 }
                 add(next)
-                if (decision != null) {
-                    add(decision.copy(blocked = selected.isBlocked).asEvidence())
-                }
                 addAll(planCommits.drop(1))
             }
             return next to batch
@@ -200,8 +167,8 @@ internal suspend fun LlmProtocol.reconfigure(
         val (next, commits) = buildBatch(windowPlan)
 
         suspend fun beforeWrite() {
-            revalidateTarget?.invoke()
             codec.revalidate()
+            revalidateTarget?.invoke()
             host.requireActiveTurn()
             val actual = host.currentFrontier()
             if (actual.revertClock != revertClock) throw RevertClockMismatchException(revertClock, actual.revertClock)
@@ -221,7 +188,7 @@ internal suspend fun LlmProtocol.reconfigure(
             return withContext(NonCancellable) {
                 report(AcpConfigCommit.Unknown)
                 val written = try {
-                    host.commit(frontier, batch, replayThrough = upper, expectedPending = frozenPending.takeIf { it.isNotEmpty() })
+                    host.commit(frontier, batch, replayThrough = upper, expectedPending = frozenPending)
                 } catch (failure: Throwable) {
                     if (failure is MainTrackFrontierMismatchException || failure is RevertClockMismatchException ||
                         failure is PendingRecordMismatchException
@@ -229,20 +196,30 @@ internal suspend fun LlmProtocol.reconfigure(
                         if (!failure.isProviderWriteOwnershipLost()) report(AcpConfigCommit.NotCommitted)
                         throw failure
                     }
-                    val receipt = try {
-                        storage.switchReceipt(commandId, frontier, upper, batch)
+                    // Only reconcile this exact append. Never infer a prior command's
+                    // result from current settings or reconstruct it on redelivery.
+                    val confirmed = try {
+                        val indexAfter = upper + 1L
+                        val actual = storage.currentMainTrackFrontier()
+                        if (actual == frontier.copy(mainTrackIndex = indexAfter)) {
+                            val group = storage.getCommitsIn(indexAfter..indexAfter, expectedRevertClock = revertClock)
+                            indexAfter.takeIf {
+                                group.indices.all { i -> group[i].partIndex == i } &&
+                                    storage.matchesSwitchGroup(upper, revertClock, active, batch, group.map { row -> row.commit })
+                            }
+                        } else null
                     } catch (readFailure: Throwable) {
                         if (readFailure !is Exception || readFailure.isProviderWriteOwnershipLost()) throw readFailure
                         if (readFailure !== failure) failure.addSuppressed(readFailure)
                         null
                     }
-                    if (receipt != null) report(AcpConfigCommit.Committed)
+                    if (confirmed != null) report(AcpConfigCommit.Committed)
                     if (failure.isProviderWriteOwnershipLost() || failure !is Exception) throw failure
-                    if (receipt == null) throw RecoverableTurnInterruptionException(
+                    if (confirmed == null) throw RecoverableTurnInterruptionException(
                         "Execution switch $commandId has no confirmed receipt; retaining the command.", failure,
                     )
                     host.requireActiveTurn()
-                    receipt
+                    confirmed
                 }
                 report(AcpConfigCommit.Committed)
                 SwitchLlmResult.Applied(written, compacted, continuationReused)
@@ -274,8 +251,14 @@ internal suspend fun LlmProtocol.reconfigure(
                 failure is ProviderUnavailableException ||
                 failure is SwitchTargetUnsupportedException
             ) throw failure
-            // Live bridge reconciliation failed before writing: retire reuse and commit cold-start invalidation.
-            val fallbackPlan = windowPlan.withInvalidatedContinuation(frozen.handoffThrough)
+            if (blocksReplacement) {
+                return SwitchLlmResult.Rejected(SwitchLlmRejection.InvalidState, "Cannot abandon an unconfirmed ACP dispatch.")
+            }
+            // Recheck cold-start fit without the failed live cursor. Still invalidate
+            // the original cursor in the same group as the verified replacement.
+            codec = replay.prepare(source, target, freeze(null))
+            val fallbackPlan = plan(null)
+            check(!fallbackPlan.reusesContinuation)
             val (_, fallbackCommits) = buildBatch(fallbackPlan)
             commit(fallbackPlan, fallbackCommits) {}
         }
@@ -291,26 +274,4 @@ internal suspend fun LlmProtocol.reconfigure(
     } catch (failure: SwitchTargetUnsupportedException) {
         SwitchLlmResult.Rejected(SwitchLlmRejection.Unsupported, failure.message)
     }
-}
-
-/** Only the settings part carries the command source. A matching payload elsewhere is not a receipt. */
-private suspend fun KodexAgentStorage.switchReceipt(
-    commandId: String,
-    frontier: MainTrackFrontier,
-    replayThrough: Long,
-    commits: List<AgentCommit>,
-): Long? {
-    val head = currentHead()
-    if (head.revertClock != frontier.revertClock) throw RevertClockMismatchException(frontier.revertClock, head.revertClock)
-    val source = findSourceRow("control:$commandId", head) ?: return null
-    val index = source.commitIndex
-    val settings = commits.indexOfFirst { it is KodexAgentSettings }
-    if (index <= replayThrough || source.partIndex != settings || source.commit != commits[settings]) return null
-    val group = getCommitsIn(index..index, expectedRevertClock = frontier.revertClock)
-    if (group.indices.any { group[it].commitIndex != index || group[it].partIndex != it }) return null
-    val before = index - 1
-    val cursor = latestActiveContinuationWithIndex(frontier.revertClock.value, before)?.cursor
-    if (!matchesSwitchGroup(before, frontier.revertClock, cursor, commits, group.map { it.commit })) return null
-    val actual = currentMainTrackFrontier()
-    return index.takeIf { actual == frontier.copy(mainTrackIndex = index) }
 }

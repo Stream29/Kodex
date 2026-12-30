@@ -103,6 +103,7 @@ import io.github.stream29.kodex.agentstorage.contract.FailureBatchReceipt
 import io.github.stream29.kodex.agentstorage.contract.InvalidHistoryBoundaryException
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontierMismatchException
+import io.github.stream29.kodex.agentstorage.contract.PendingRecordMismatchException
 import io.github.stream29.kodex.agentstorage.contract.MutableKodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
@@ -113,8 +114,6 @@ import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAtOrNull
 import io.github.stream29.kodex.agentturn.contract.RawControlsSnapshot
 import io.github.stream29.kodex.agentturn.contract.QueuedControlEntry
-import io.github.stream29.kodex.agentturn.contract.SwitchDecision
-import io.github.stream29.kodex.agentturn.contract.SwitchDecisionStatus
 import io.github.stream29.kodex.agentturn.contract.TurnCancellingException
 import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.agentturn.contract.TurnControlJson
@@ -126,10 +125,8 @@ import io.github.stream29.kodex.agentturn.contract.TurnReleasePhase
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.agentturn.contract.TurnStopReason
 import io.github.stream29.kodex.agentturn.contract.TurnWorkBoundary
-import io.github.stream29.kodex.agentturn.contract.asEvidence
 import io.github.stream29.kodex.agentturn.contract.resumeIntent
 import io.github.stream29.kodex.agentturn.contract.settlementMessage
-import io.github.stream29.kodex.agentturn.contract.switchIdentity
 import io.github.stream29.kodex.agentturn.contract.TurnStore
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventOutput
 import io.github.stream29.kodex.tool.spawnterminal.BoundTerminalRecoveryResult
@@ -217,46 +214,10 @@ private val SafeSwitchRejectionCodes: Set<String> = setOf(
 private fun safeSwitchRejectionCode(code: String?): String =
     code?.takeIf { it in SafeSwitchRejectionCodes } ?: SwitchLlmRejection.Unsupported.name
 
-private fun SwitchDecision.matchesCommand(
-    agentId: AgentId,
-    clock: RevertClock,
-    command: TurnControl.ReconfigureExecution,
-): Boolean =
-    this.agentId == agentId &&
-        this.revertClock == clock &&
-        this.commandId == command.commandId &&
-        this.identity == command.switchIdentity()
-
-private sealed interface ReconfigureOutcome {
-    data object Retry : ReconfigureOutcome
-    data class Handled(val receipt: ReconfigureReceipt) : ReconfigureOutcome
+private suspend fun AdmittedTarget.revalidate() {
+    revalidateCatalog?.invoke()
+    (releaseGuard as? RevalidatingDirectoryGuard)?.revalidate()
 }
-
-private fun malformedReconfigureException(
-    command: TurnControl.ReconfigureExecution,
-    receipt: ReconfigureReceipt,
-    cause: Throwable? = null,
-): RecoverableTurnInterruptionException = RecoverableTurnInterruptionException(
-    buildString {
-        append("Malformed switch receipt for ")
-        append(command.commandId)
-        append(" at ")
-        append(receipt.source.position)
-        receipt.diagnostic?.let {
-            append(": ")
-            append(it)
-        }
-        append("; retaining the command.")
-    },
-    cause,
-)
-
-private data class ReconfigureCompletion(
-    val acknowledge: Boolean,
-    val clearDispatchTools: Boolean = false,
-    val settledWork: Boolean = false,
-    val returnFromTurn: Boolean = false,
-)
 
 private data class SteerOutcome(
     val acknowledge: Boolean = true,
@@ -621,47 +582,6 @@ internal class TurnRunner(
                                 if (!parked ||
                                     command.targetRevertClock != null && command.targetRevertClock != preFrontier.revertClock
                                 ) break
-                                val existing = recoveryOperation {
-                                    storage.reconfigureReceipt(command, preFrontier.revertClock)
-                                }
-                                if (existing != null) {
-                                    if (existing.outcome == ReconfigureReceiptOutcome.Malformed) {
-                                        throw malformedReconfigureException(command, existing)
-                                    }
-                                    if (existing.outcome == ReconfigureReceiptOutcome.Conflict) break
-                                    val existingDecision = existing.decision
-                                    if (existing.change != null ||
-                                        existingDecision == null ||
-                                        !existingDecision.matchesCommand(agentId, preFrontier.revertClock, command) ||
-                                        existingDecision.status == SwitchDecisionStatus.Applied
-                                    ) break
-                                    if (!draining) {
-                                        val marked = initial.copy(geminiDrainFrontier = preFrontier)
-                                        if (!store.transitionTurnState(agentId, initial, marked)) {
-                                            val current = store.getTurnState(agentId) as? TurnState.Active
-                                            if (current?.leaseId == leaseId && current.phase is TurnPhase.Cancelling) {
-                                                throw TurnStopRequested()
-                                            }
-                                            throw TurnOwnershipLost(leaseId)
-                                        }
-                                        initial = marked
-                                    }
-                                    val verified = store.getTurnState(agentId) as? TurnState.Active
-                                    if (verified?.leaseId != leaseId) throw TurnOwnershipLost(leaseId)
-                                    if (verified.phase is TurnPhase.Cancelling) throw TurnStopRequested()
-                                    republishRecoveredHead()
-                                    val ackOutcome = ackSwitchDecisionReceipt(
-                                        entry, snapshot.version, command, preFrontier.revertClock, existing,
-                                    )
-                                    if (existingDecision.status == SwitchDecisionStatus.Rejected &&
-                                        ackOutcome == ExactAckOutcome.ConfirmedRemoved
-                                    ) {
-                                        val safeCode = safeSwitchRejectionCode(existingDecision.rejectionCode)
-                                        publishRejectionBestEffort(command, safeCode, safeCode)
-                                    }
-                                    fastPathHandled = true
-                                    continue
-                                }
                                 if (preFrontier.mainTrackIndex == 0L) break
                                 val settingsRow = recoveryOperation {
                                     storage.getLastCommitsIn(
@@ -672,7 +592,6 @@ internal class TurnRunner(
                                     ).lastOrNull()
                                 }
                                 val previous = settingsRow?.commit as? KodexAgentSettings ?: break
-                                val settingsIndex = settingsRow.commitIndex
                                 if (!admission.canDrain(previous, command.intent)) break
                                 // Bind the proof before validation can suspend, never to a command ID that ACK removes.
                                 if (!draining) {
@@ -691,54 +610,29 @@ internal class TurnRunner(
                                         val needsPauseOrResume = when (command.resume) {
                                             true -> prePosition.state is AgentState.Completed ||
                                                 prePosition.state is AgentState.AwaitPending ||
-                                                previous.pausedThrough != null
+                                                prePaused
                                             false -> prePosition.state.canRequestLlm && !prePaused
                                             null -> false
                                         }
                                         if (needsPauseOrResume) break
+                                        target.revalidate()
+                                        if (storage.currentMainTrackFrontier() != preFrontier) continue
                                     } finally {
                                         target.releaseGuard?.invoke()
                                     }
                                     null
                                 } catch (rejected: RejectedControl) {
                                     if (rejected.code == SwitchLlmRejection.FrontierChanged.name) continue
-                                    if (!rejected.unavailable) break
-                                    rejected
+                                    safeSwitchRejectionCode(rejected.code)
+                                } catch (_: ProviderUnavailableException) {
+                                    SwitchLlmRejection.TargetUnavailable.name
                                 }
                                 if (storage.currentMainTrackFrontier() != preFrontier) continue
                                 val verified = store.getTurnState(agentId) as? TurnState.Active
                                 if (verified?.leaseId != leaseId) throw TurnOwnershipLost(leaseId)
                                 if (verified.phase is TurnPhase.Cancelling) throw TurnStopRequested()
-                                val decision = if (rejection != null) {
-                                    SwitchDecision(
-                                        agentId = agentId,
-                                        revertClock = preFrontier.revertClock,
-                                        commandId = command.commandId,
-                                        identity = command.switchIdentity(),
-                                        settingsIndex = settingsIndex,
-                                        status = SwitchDecisionStatus.Rejected,
-                                        rejectionCode = safeSwitchRejectionCode(rejection.code),
-                                    )
-                                } else {
-                                    SwitchDecision(
-                                        agentId = agentId,
-                                        revertClock = preFrontier.revertClock,
-                                        commandId = command.commandId,
-                                        identity = command.switchIdentity(),
-                                        settingsIndex = settingsIndex,
-                                        status = SwitchDecisionStatus.Unchanged,
-                                    )
-                                }
-                                val persisted = persistPreTurnSwitchDecision(preFrontier, command, decision) ?: continue
-                                val ackOutcome = ackSwitchDecisionReceipt(
-                                    entry, snapshot.version, command, preFrontier.revertClock, persisted,
-                                )
-                                if (decision.status == SwitchDecisionStatus.Rejected &&
-                                    ackOutcome == ExactAckOutcome.ConfirmedRemoved
-                                ) {
-                                    val safeCode = checkNotNull(decision.rejectionCode)
-                                    publishRejectionBestEffort(command, safeCode, safeCode)
-                                }
+                                if (rejection != null) publishRejection(command, rejection, rejection)
+                                controls.ackExact(entry, snapshot.version, refreshOnSuccess = false) {}
                                 fastPathHandled = true
                                 continue
                             }
@@ -1335,151 +1229,17 @@ internal class TurnRunner(
             (executionReconfigureHooks as? AcpRetirementSource)?.captureRetirement(agentId)
                 ?: AcpRetirement { dependencies.llm.retire(agentId) }
 
-        private suspend fun persistPreTurnSwitchDecision(
-            preFrontier: MainTrackFrontier,
-            command: TurnControl.ReconfigureExecution,
-            decision: SwitchDecision,
-        ): ReconfigureReceipt? {
-            val revertClock = preFrontier.revertClock
-            val writeFailure: Exception? = try {
-                if (storage.currentMainTrackFrontier() != preFrontier) return null
-                val live = store.getTurnState(agentId) as? TurnState.Active
-                if (live?.leaseId != leaseId) throw TurnOwnershipLost(leaseId)
-                if (live.phase is TurnPhase.Cancelling) throw TurnStopRequested()
-                storage.commitIfAt(
-                    revertClock = revertClock,
-                    turnClock = preFrontier.turnClock,
-                    mainTrackIndex = preFrontier.mainTrackIndex,
-                    commits = listOf(decision.asEvidence()),
-                    timestamp = dependencies.clock.now(),
-                    expectedLeaseId = null,
-                    sourceEventIds = mapOf(0 to "control:${command.commandId}"),
-                )
-                null
-            } catch (failure: MainTrackFrontierMismatchException) {
-                if (failure.isProviderWriteOwnershipLost()) throw failure
-                return null
-            } catch (failure: Exception) {
-                if (failure is CancellationException || failure is TurnInvalidException ||
-                    failure is TurnCancellingException || failure is RecoverableTurnInterruptionException ||
-                    failure.isProviderWriteOwnershipLost()
-                ) throw failure
-                failure
-            }
-            val persisted = try {
-                recoveryOperation { storage.reconfigureReceipt(command, revertClock) }
-            } catch (readFailure: Exception) {
-                if (writeFailure != null && readFailure !== writeFailure) writeFailure.addSuppressed(readFailure)
-                if (readFailure is CancellationException || readFailure is TurnInvalidException ||
-                    readFailure is TurnCancellingException || readFailure is RecoverableTurnInterruptionException ||
-                    readFailure.isProviderWriteOwnershipLost()
-                ) throw readFailure
-                throw RecoverableTurnInterruptionException(
-                    "Switch decision ${command.commandId} could not be confirmed; retaining the command.",
-                    writeFailure ?: readFailure,
-                )
-            }
-            if (persisted?.outcome == ReconfigureReceiptOutcome.Malformed) {
-                throw malformedReconfigureException(command, persisted, writeFailure)
-            }
-            if (persisted == null || persisted.outcome != ReconfigureReceiptOutcome.Confirmed ||
-                persisted.change != null || persisted.decision != decision
-            ) {
-                throw RecoverableTurnInterruptionException(
-                    "Switch decision ${command.commandId} has no matching receipt; retaining the command.",
-                    writeFailure,
-                )
-            }
-            republishRecoveredHead()
-            return persisted
-        }
-
-        private suspend fun persistInTurnSwitchDecision(
-            frontier: MainTrackFrontier,
-            command: TurnControl.ReconfigureExecution,
-            decision: SwitchDecision,
-        ): ReconfigureOutcome {
-            val revertClock = frontier.revertClock
-            val writeFailure: Exception? = try {
-                host.commitSwitchDecision(frontier, decision)
-                null
-            } catch (failure: MainTrackFrontierMismatchException) {
-                if (failure.isProviderWriteOwnershipLost()) throw failure
-                return ReconfigureOutcome.Retry
-            } catch (failure: Exception) {
-                if (failure is CancellationException || failure is TurnInvalidException ||
-                    failure is TurnCancellingException || failure is RecoverableTurnInterruptionException ||
-                    failure.isProviderWriteOwnershipLost()
-                ) throw failure
-                failure
-            }
-            val persisted = try {
-                recoveryOperation { storage.reconfigureReceipt(command, revertClock) }
-            } catch (readFailure: Exception) {
-                if (writeFailure != null && readFailure !== writeFailure) writeFailure.addSuppressed(readFailure)
-                if (readFailure is CancellationException || readFailure is TurnInvalidException ||
-                    readFailure is TurnCancellingException || readFailure is RecoverableTurnInterruptionException ||
-                    readFailure.isProviderWriteOwnershipLost()
-                ) throw readFailure
-                throw RecoverableTurnInterruptionException(
-                    "Switch decision ${command.commandId} could not be confirmed; retaining the command.",
-                    writeFailure ?: readFailure,
-                )
-            }
-            if (persisted == null) {
-                throw RecoverableTurnInterruptionException(
-                    "Switch decision ${command.commandId} has no confirmed receipt; retaining the command.",
-                    writeFailure,
-                )
-            }
-            if (persisted.outcome == ReconfigureReceiptOutcome.Malformed) {
-                throw malformedReconfigureException(command, persisted, writeFailure)
-            }
-            if (writeFailure == null && (persisted.outcome != ReconfigureReceiptOutcome.Confirmed ||
-                    persisted.change != null || persisted.decision != decision)
-            ) {
-                throw RecoverableTurnInterruptionException(
-                    "Switch decision ${command.commandId} did not match read-back receipt; retaining the command.",
-                )
-            }
-            return ReconfigureOutcome.Handled(persisted)
-        }
-
-        private suspend fun ackSwitchDecisionReceipt(
-            entry: QueuedControlEntry.Valid,
-            version: Long,
-            command: TurnControl.ReconfigureExecution,
-            revertClock: RevertClock,
-            receipt: ReconfigureReceipt,
-        ): ExactAckOutcome = try {
-            controls.ackExact(entry, version) {
-                recoveryOperation {
-                    val current = storage.reconfigureReceipt(command, revertClock)
-                    if (current?.outcome == ReconfigureReceiptOutcome.Malformed) {
-                        throw malformedReconfigureException(command, current)
-                    }
-                    check(current == receipt) {
-                        "Execution switch decision receipt changed before ACK: ${command.commandId}."
-                    }
-                }
-            }
-        } catch (e: Exception) {
-            if (e is CancellationException || e is TurnInvalidException ||
-                e is TurnCancellingException || e is RecoverableTurnInterruptionException ||
-                e.isProviderWriteOwnershipLost()
-            ) throw e
-            throw RecoverableTurnInterruptionException(
-                "Could not confirm removal of switch control ${command.commandId}; retaining for recovery.",
-                e,
-            )
-        }
-
+        // An intent may be resolved again after a crash before ACK. Only the effective
+        // state is durable; a relative workspace is relative to that state on each delivery.
         private suspend fun reconfigure(
             command: TurnControl.ReconfigureExecution,
             frontier: MainTrackFrontier,
-        ): ReconfigureOutcome {
+        ): Boolean {
             val revertClock = frontier.revertClock
-            suspend fun isFrontierCurrent(): Boolean {
+            fun retry(): Nothing = throw RejectedControl(
+                SwitchLlmRejection.FrontierChanged.name, "Execution position changed during reconfiguration.",
+            )
+            suspend fun requireFrontier() {
                 val actual = host.currentFrontier()
                 if (actual.revertClock != revertClock) {
                     throw RevertClockMismatchException(revertClock, actual.revertClock)
@@ -1488,30 +1248,11 @@ internal class TurnRunner(
                     if (actual.turnClock != frontier.turnClock) {
                         throw MainTrackFrontierMismatchException(frontier.turnClock, frontier.mainTrackIndex, actual)
                     }
-                    return false
+                    retry()
                 }
-                return true
-            }
-            storage.reconfigureReceipt(command, revertClock)?.let { existing ->
-                if (existing.outcome == ReconfigureReceiptOutcome.Malformed) {
-                    throw malformedReconfigureException(command, existing)
-                }
-                return ReconfigureOutcome.Handled(existing)
             }
             if (frontier.mainTrackIndex == 0L) {
-                return persistInTurnSwitchDecision(
-                    frontier = frontier,
-                    command = command,
-                    decision = SwitchDecision(
-                        agentId = agentId,
-                        revertClock = revertClock,
-                        commandId = command.commandId,
-                        identity = command.switchIdentity(),
-                        settingsIndex = 0L,
-                        status = SwitchDecisionStatus.Rejected,
-                        rejectionCode = "PRECONDITION_FAILED",
-                    ),
-                )
+                throw RejectedControl("PRECONDITION_FAILED", "Agent has no execution configuration.")
             }
             val settingsRow = recoveryOperation {
                 storage.getLastCommitsIn(
@@ -1523,47 +1264,16 @@ internal class TurnRunner(
             }
             val previous = settingsRow?.commit as? KodexAgentSettings
                 ?: error("No settings at ${frontier.mainTrackIndex}.")
-            val settingsIndex = settingsRow.commitIndex
             val position = recoveryOperation {
                 storage.getStateAndPendingAt(revertClock, frontier.mainTrackIndex)
             }
             val previousWasPaused = isResumePausedAt(position.stateCommit?.commitIndex, previous.pausedThrough)
             val frozenPending = position.pending
             if (frozenPending.any { it !is PendingAwaitRecord }) {
-                return persistInTurnSwitchDecision(
-                    frontier = frontier,
-                    command = command,
-                    decision = SwitchDecision(
-                        agentId = agentId,
-                        revertClock = revertClock,
-                        commandId = command.commandId,
-                        identity = command.switchIdentity(),
-                        settingsIndex = settingsIndex,
-                        status = SwitchDecisionStatus.Rejected,
-                        rejectionCode = SwitchLlmRejection.InvalidState.name,
-                    ),
-                )
-            }
-            val target = try {
-                admission.resolve(previous, command.intent)
-            } catch (rejected: RejectedControl) {
-                if (rejected.code == SwitchLlmRejection.FrontierChanged.name) return ReconfigureOutcome.Retry
-                if (!isFrontierCurrent()) return ReconfigureOutcome.Retry
-                return persistInTurnSwitchDecision(
-                    frontier = frontier,
-                    command = command,
-                    decision = SwitchDecision(
-                        agentId = agentId,
-                        revertClock = revertClock,
-                        commandId = command.commandId,
-                        identity = command.switchIdentity(),
-                        settingsIndex = settingsIndex,
-                        status = SwitchDecisionStatus.Rejected,
-                        rejectionCode = safeSwitchRejectionCode(rejected.code),
-                    ),
-                )
+                throw RejectedControl(SwitchLlmRejection.InvalidState.name, "Ordinary tools are pending.")
             }
             val settled = mutableListOf<AgentCommit.CompletedTool>()
+            val disable = mutableListOf<ScriptRunRef>()
             var hasDeliveredAwait = false
             suspend fun reviewedOutcomes(): Map<String, EventOutcome> =
                 if (storage is DynamicEventAgentStorage && frozenPending.isNotEmpty()) {
@@ -1571,167 +1281,32 @@ internal class TurnRunner(
                 } else emptyMap()
 
             var reviewed = emptyMap<String, EventOutcome>()
-            var targetUnchanged = false
-            var effectiveTargetSettings = target.settings
-            var effectiveResume = when (command.resume) {
-                true -> true
-                false -> false
-                null -> when (val state = position.state) {
-                    is AgentState.AwaitPending -> state.hasImmediateOutcome
-                    else -> state.canRequestLlm && !previousWasPaused
-                }
+            val retirement = if (previous.runner is AgentRunnerSettings.Acp) captureRetirement() else null
+            val target = admission.resolve(previous, command.intent)
+            val effectiveResume: Boolean
+            val applied: KodexAgentSettings
+            val reused: Boolean
+            suspend fun revalidate() {
+                if (settled.isNotEmpty() && reviewedOutcomes() != reviewed) retry()
+                target.revalidate()
+                requireFrontier()
             }
-            val result = try {
-                if (!isFrontierCurrent()) return ReconfigureOutcome.Retry
-                if (target.unchanged) {
-                    // Revalidate both catalog and directory evidence before releasing the guard on Unchanged.
-                    try {
-                        target.revalidateCatalog?.invoke()
-                        (target.releaseGuard as? RevalidatingDirectoryGuard)?.revalidate()
-                    } catch (drift: Exception) {
-                        if (drift is CancellationException) throw drift
-                        if (drift is ProviderUnavailableException || drift is RejectedControl) {
-                            return ReconfigureOutcome.Retry
-                        }
-                        throw drift
-                    }
-                    targetUnchanged = true
-                    null
-                } else {
+            try {
+                requireFrontier()
+                val needsPause = command.resume == false && position.state.canRequestLlm && !previousWasPaused
+                val needsResume = command.resume == true &&
+                    (position.state is AgentState.Completed || position.state is AgentState.AwaitPending || previousWasPaused)
+                if (target.unchanged && !needsPause && !needsResume) {
+                    revalidate()
+                    return false
+                }
+                if (frozenPending.isNotEmpty()) {
                     val prefetched = prefetchSpawnTerminalsForReconfigure(
                         frozenPending.filterIsInstance<PendingSpawnTerminalAwait>(),
                     )
-                    if (frozenPending.isNotEmpty()) {
-                        val exits = if (prefetched.isEmpty()) {
-                            emptyMap()
-                        } else {
-                            val merged = recoveryOperation { controls.refresh() }.terminalExits(revertClock).toMutableMap()
-                            val missing = prefetched.values
-                                .filter { it.ref !in merged && !it.snapshot.isFinalExit }
-                                .mapTo(mutableSetOf()) { it.ref }
-                            if (storage is DynamicEventAgentStorage && missing.isNotEmpty()) {
-                                for ((ref, fact) in recoveryOperation { storage.readTerminalExits(missing) }) {
-                                    fact.terminalExit()?.takeIf { it.terminalId == ref }?.let { merged[ref] = it }
-                                }
-                            }
-                            merged
-                        }
-                        // Check after all terminal I/O, including cache hits and queued exit notifications.
-                        reviewed = reviewedOutcomes()
-                        val now = dependencies.clock.now()
-                        for (record in frozenPending) {
-                            when (record) {
-                                is PendingAwait -> {
-                                    val outcome = if (storage is DynamicEventAgentStorage) {
-                                        reviewed[record.callId]
-                                    } else record.localOutcome()
-                                    if (outcome is EventOutcome.Occurred || outcome is EventOutcome.TimedOut) {
-                                        hasDeliveredAwait = true
-                                    }
-                                    settled += StableAwait(
-                                        callId = record.callId,
-                                        itemId = record.itemId,
-                                        arguments = record.arguments,
-                                        result = StableAwaitEventResult.Output(outcome.awaitOutput(now)),
-                                    )
-                                }
-                                is PendingSpawnTerminalAwait -> {
-                                    val denied = reviewed[record.callId] as? EventOutcome.Retired
-                                    if (denied != null) {
-                                        settled += record.retired(denied)
-                                    } else {
-                                        val completed = resolveSpawnTerminalSettlementForReconfigure(
-                                            record = record,
-                                            observation = prefetched.getValue(record),
-                                            exit = exits[record.terminalId],
-                                        )
-                                        if (exits[record.terminalId] != null ||
-                                            (completed.result as? StableSpawnTerminalResult.Output)?.value.isFinalExit
-                                        ) {
-                                            hasDeliveredAwait = true
-                                        }
-                                        settled += completed
-                                    }
-                                }
-                                else -> error("Unexpected non-await pending record.")
-                            }
-                        }
-                    }
-                    effectiveResume = when (command.resume) {
-                        true -> true
-                        false -> false
-                        null -> when (val state = position.state) {
-                            is AgentState.AwaitPending -> state.hasImmediateOutcome || hasDeliveredAwait
-                            else -> state.canRequestLlm && !previousWasPaused
-                        }
-                    }
-                    val upperHead = recoveryOperation { storage.currentHead() }
-                    if (upperHead.revertClock != revertClock) {
-                        throw RevertClockMismatchException(revertClock, upperHead.revertClock)
-                    }
-                    val plannedIndex = maxOf(upperHead.headIndex, frontier.mainTrackIndex) + 1L
-                    effectiveTargetSettings = when {
-                        effectiveResume && target.settings.pausedThrough != null ->
-                            target.settings.copy(pausedThrough = null)
-                        !effectiveResume && (position.state.canRequestLlm || frozenPending.isNotEmpty()) ->
-                            target.settings.copy(pausedThrough = plannedIndex)
-                        else -> target.settings
-                    }
-                    val appliedDecision = SwitchDecision(
-                        agentId = agentId,
-                        revertClock = revertClock,
-                        commandId = command.commandId,
-                        identity = command.switchIdentity(),
-                        settingsIndex = settingsIndex,
-                        status = SwitchDecisionStatus.Applied,
-                    )
-                    host.withControlSource(command.commandId, { it is KodexAgentSettings }) {
-                        llm.reconfigure(
-                            frontier, previous, effectiveTargetSettings, turnPrefix, frozenPending, settled,
-                            effectiveResume,
-                            command.commandId,
-                            revalidateTarget = {
-                                target.revalidateCatalog?.invoke()
-                                (target.releaseGuard as? RevalidatingDirectoryGuard)?.revalidate()
-                                if (reviewedOutcomes() != reviewed) {
-                                    throw RecoverableTurnInterruptionException("Await access changed during reconfiguration.")
-                                }
-                            },
-                            decision = appliedDecision,
-                        )
-                    }
-                }
-            } finally {
-                target.releaseGuard?.invoke()
-            }
-            if (targetUnchanged) {
-                if (!isFrontierCurrent()) return ReconfigureOutcome.Retry
-                val needsPause = command.resume == false &&
-                    position.state.canRequestLlm && !previousWasPaused
-                val needsResume = command.resume == true &&
-                    (position.state is AgentState.Completed || position.state is AgentState.AwaitPending || previous.pausedThrough != null)
-                if (!needsPause && !needsResume) {
-                    return persistInTurnSwitchDecision(
-                        frontier = frontier,
-                        command = command,
-                        decision = SwitchDecision(
-                            agentId = agentId,
-                            revertClock = revertClock,
-                            commandId = command.commandId,
-                            identity = command.switchIdentity(),
-                            settingsIndex = settingsIndex,
-                            status = SwitchDecisionStatus.Unchanged,
-                        ),
-                    )
-                }
-                val head = recoveryOperation { storage.currentHead() }
-                if (head.revertClock != revertClock) throw RevertClockMismatchException(revertClock, head.revertClock)
-                val upper = head.headIndex
-                val prefetched = if (needsResume && frozenPending.isNotEmpty()) {
-                    prefetchSpawnTerminalsForReconfigure(frozenPending.filterIsInstance<PendingSpawnTerminalAwait>())
-                } else emptyMap()
-                if (needsResume && frozenPending.isNotEmpty()) {
-                    val exits = if (prefetched.isEmpty()) emptyMap() else {
+                    val exits = if (prefetched.isEmpty()) {
+                        emptyMap()
+                    } else {
                         val merged = recoveryOperation { controls.refresh() }.terminalExits(revertClock).toMutableMap()
                         val missing = prefetched.values
                             .filter { it.ref !in merged && !it.snapshot.isFinalExit }
@@ -1743,12 +1318,18 @@ internal class TurnRunner(
                         }
                         merged
                     }
+                    // Check after all terminal I/O, including cache hits and queued exit notifications.
                     reviewed = reviewedOutcomes()
                     val now = dependencies.clock.now()
                     for (record in frozenPending) {
                         when (record) {
                             is PendingAwait -> {
-                                val outcome = if (storage is DynamicEventAgentStorage) reviewed[record.callId] else record.localOutcome()
+                                val outcome = if (storage is DynamicEventAgentStorage) {
+                                    reviewed[record.callId]
+                                } else record.localOutcome()
+                                if (outcome is EventOutcome.Occurred || outcome is EventOutcome.TimedOut) {
+                                    hasDeliveredAwait = true
+                                }
                                 settled += StableAwait(
                                     callId = record.callId,
                                     itemId = record.itemId,
@@ -1758,211 +1339,100 @@ internal class TurnRunner(
                             }
                             is PendingSpawnTerminalAwait -> {
                                 val denied = reviewed[record.callId] as? EventOutcome.Retired
-                                settled += if (denied != null) record.retired(denied) else {
-                                    resolveSpawnTerminalSettlementForReconfigure(
+                                if (denied != null) {
+                                    settled += record.retired(denied)
+                                } else {
+                                    val completed = resolveSpawnTerminalSettlementForReconfigure(
                                         record = record,
                                         observation = prefetched.getValue(record),
                                         exit = exits[record.terminalId],
                                     )
+                                    if (exits[record.terminalId] != null ||
+                                        (completed.result as? StableSpawnTerminalResult.Output)?.value.isFinalExit
+                                    ) {
+                                        hasDeliveredAwait = true
+                                    } else if (!record.arguments.notifyOnExit) {
+                                        disable += record.terminalId
+                                    }
+                                    settled += completed
                                 }
                             }
                             else -> error("Unexpected non-await pending record.")
                         }
                     }
-                    if (reviewedOutcomes() != reviewed) {
-                        throw RecoverableTurnInterruptionException("Await access changed during reconfiguration.")
+                }
+                effectiveResume = when (command.resume) {
+                    true -> settled.isNotEmpty() || position.state.canResume(ResumeReason.UserRequest)
+                    false -> false
+                    null -> when (val state = position.state) {
+                        is AgentState.AwaitPending -> state.hasImmediateOutcome || hasDeliveredAwait
+                        else -> state.canRequestLlm && !previousWasPaused
                     }
                 }
-                val appliedSettings = if (needsPause) {
-                    previous.copy(pausedThrough = maxOf(upper, frontier.mainTrackIndex) + 1L)
+                val head = recoveryOperation { storage.currentHead() }
+                if (head.revertClock != revertClock) throw RevertClockMismatchException(revertClock, head.revertClock)
+                val upper = head.headIndex
+                check(upper < Long.MAX_VALUE) { "Agent storage index is exhausted." }
+                val base = if (target.unchanged) previous else target.settings
+                applied = when {
+                    effectiveResume -> base.copy(pausedThrough = null)
+                    position.state.canRequestLlm || settled.isNotEmpty() -> base.copy(pausedThrough = upper + 1L)
+                    else -> base
+                }
+                if (target.unchanged) {
+                    val batch = buildList<AgentCommit> {
+                        if (settled.isNotEmpty()) {
+                            add(Snapshot.PendingTools(emptyList()))
+                            addAll(settled)
+                        }
+                        add(applied)
+                        if (needsResume) add(Resume(ResumeReason.UserRequest))
+                    }
+                    revalidate()
+                    host.commit(frontier, batch, replayThrough = upper, expectedPending = frozenPending)
+                    reused = true
                 } else {
-                    previous.copy(pausedThrough = null)
-                }
-                val appliedDecision = SwitchDecision(
-                    agentId = agentId,
-                    revertClock = revertClock,
-                    commandId = command.commandId,
-                    identity = command.switchIdentity(),
-                    settingsIndex = settingsIndex,
-                    status = SwitchDecisionStatus.Applied,
-                )
-                val unchangedBatch = buildList<AgentCommit> {
-                    if (needsResume && frozenPending.isNotEmpty()) {
-                        add(Snapshot.PendingTools(emptyList()))
-                        addAll(settled)
-                    }
-                    add(appliedSettings)
-                    add(appliedDecision.asEvidence())
-                    if (needsResume) add(Resume(ResumeReason.UserRequest))
-                }
-                try {
-                    host.withControlSource(command.commandId, { it is KodexAgentSettings }) {
-                        host.commit(
-                            frontier,
-                            unchangedBatch,
-                            replayThrough = upper,
-                            expectedPending = frozenPending.takeIf { needsResume && it.isNotEmpty() },
-                        )
-                    }
-                } catch (failure: MainTrackFrontierMismatchException) {
-                    if (failure.isProviderWriteOwnershipLost()) throw failure
-                    return ReconfigureOutcome.Retry
-                }
-                val receipt = storage.reconfigureReceipt(command, revertClock, appliedSettings)
-                    ?: throw RecoverableTurnInterruptionException(
-                        "Missing settings receipt for unchanged-target switch ${command.commandId}.",
+                    val result = llm.reconfigure(
+                        frontier, previous, applied, turnPrefix, frozenPending, settled, effectiveResume,
+                        command.commandId, revalidateTarget = ::revalidate,
+                        resolvedPrevious = target.resolvedPrevious, replayThrough = upper,
                     )
-                if (receipt.outcome == ReconfigureReceiptOutcome.Malformed) {
-                    throw malformedReconfigureException(command, receipt)
+                    reused = when (result) {
+                        is SwitchLlmResult.Rejected -> {
+                            requireFrontier()
+                            throw RejectedControl(result.reason.name, result.detail ?: result.reason.name)
+                        }
+                        is SwitchLlmResult.Applied -> result.continuationReused
+                    }
                 }
-                return ReconfigureOutcome.Handled(receipt)
-            }
-            val receipt = storage.reconfigureReceipt(command, revertClock, effectiveTargetSettings)
-            if (receipt?.outcome == ReconfigureReceiptOutcome.Malformed) {
-                throw malformedReconfigureException(command, receipt)
-            }
-            if (result is SwitchLlmResult.Rejected) {
-                if (receipt != null) return ReconfigureOutcome.Handled(receipt)
-                if (result.reason == SwitchLlmRejection.FrontierChanged) return ReconfigureOutcome.Retry
-                if (!isFrontierCurrent()) return ReconfigureOutcome.Retry
-                return persistInTurnSwitchDecision(
-                    frontier = frontier,
-                    command = command,
-                    decision = SwitchDecision(
-                        agentId = agentId,
-                        revertClock = revertClock,
-                        commandId = command.commandId,
-                        identity = command.switchIdentity(),
-                        settingsIndex = settingsIndex,
-                        status = SwitchDecisionStatus.Rejected,
-                        rejectionCode = safeSwitchRejectionCode(result.reason.name),
-                    ),
-                )
-            }
-            check(result is SwitchLlmResult.Applied && receipt != null) { "Missing settings receipt for ${command.commandId}." }
-            if (receipt.outcome == ReconfigureReceiptOutcome.Conflict) return ReconfigureOutcome.Handled(receipt)
-            val change = checkNotNull(receipt.change) {
-                "Confirmed reconfigure receipt for ${command.commandId} at ${receipt.source.position} is missing change."
-            }
-            val persistedDecision = receipt.decision
-            check(result.commitIndex > frontier.mainTrackIndex && receipt.source.commitIndex == result.commitIndex &&
-                change.previous == previous && change.compacted == result.compacted && change.reused == result.continuationReused &&
-                receipt.group.filterIsInstance<AgentCommit.CompletedTool>() == settled &&
-                persistedDecision != null &&
-                persistedDecision.matchesCommand(agentId, revertClock, command) &&
-                persistedDecision.settingsIndex == settingsIndex &&
-                persistedDecision.status == SwitchDecisionStatus.Applied &&
-                persistedDecision.rejectionCode == null) {
-                "Execution switch ${command.commandId} does not match the submitted group."
-            }
-            return ReconfigureOutcome.Handled(receipt)
-        }
-
-        private suspend fun completeReconfigureExecution(
-            entry: QueuedControlEntry.Valid,
-            controlsVersion: Long,
-            command: TurnControl.ReconfigureExecution,
-            frontier: MainTrackFrontier,
-            receipt: ReconfigureReceipt,
-            retirement: AcpRetirement?,
-        ): ReconfigureCompletion {
-            if (receipt.outcome == ReconfigureReceiptOutcome.Malformed) {
-                throw malformedReconfigureException(command, receipt)
-            }
-            if (receipt.outcome == ReconfigureReceiptOutcome.Conflict) {
-                report(
-                    command,
-                    "SOURCE_CONFLICT",
-                    "Command ID belongs to a different operation at ${receipt.source.position}.",
-                )
-                return ReconfigureCompletion(acknowledge = true)
-            }
-            val decision = receipt.decision
-            if (decision != null && decision.status != SwitchDecisionStatus.Applied) {
-                republishRecoveredHead()
-                val ackOutcome = ackSwitchDecisionReceipt(
-                    entry, controlsVersion, command, frontier.revertClock, receipt,
-                )
-                if (decision.status == SwitchDecisionStatus.Rejected &&
-                    ackOutcome == ExactAckOutcome.ConfirmedRemoved
-                ) {
-                    val safeCode = safeSwitchRejectionCode(decision.rejectionCode)
-                    publishRejectionBestEffort(command, safeCode, safeCode)
-                }
-                return ReconfigureCompletion(acknowledge = false)
-            }
-            val change = checkNotNull(receipt.change) {
-                "Confirmed reconfigure receipt for ${command.commandId} at ${receipt.source.position} is missing change."
+            } catch (failure: MainTrackFrontierMismatchException) {
+                if (failure.isProviderWriteOwnershipLost()) throw failure
+                retry()
+            } catch (_: PendingRecordMismatchException) {
+                retry()
+            } catch (failure: ProviderUnavailableException) {
+                throw RejectedControl(SwitchLlmRejection.TargetUnavailable.name, "Provider unavailable.", failure)
+            } finally {
+                target.releaseGuard?.invoke()
             }
             isolatedControls = false
-            var clearDispatchTools = false
-            var settledWork = false
             withContext(NonCancellable) {
                 host.requireActiveTurn()
-                val head = storage.currentHead()
-                if (head.revertClock != frontier.revertClock) {
-                    throw RevertClockMismatchException(frontier.revertClock, head.revertClock)
-                }
-                check(head.headIndex >= receipt.source.commitIndex)
-                if (receipt.source.commitIndex >= frontier.mainTrackIndex) {
-                    disableTerminalNotificationsBestEffort(change.disable)
+                disableTerminalNotificationsBestEffort(disable)
+                if (!target.unchanged) {
                     try {
-                        executionReconfigureHooks.onReconfigured(agentId, change.previous, change.applied, change.reused)
+                        executionReconfigureHooks.onReconfigured(agentId, previous, applied, reused)
                     } finally {
-                        if (change.previous.runner is AgentRunnerSettings.Acp && !change.reused) retirement?.retire()
-                    }
-                    val resumed = receipt.group.any { it is Resume }
-                    val pausedByThisCommit = change.applied.pausedThrough == receipt.source.commitIndex
-                    if (change.previous.cwd != change.applied.cwd || !resumed || pausedByThisCommit) {
-                        release.parked = true
-                        release.wakeEvenIfIdle = resumed && !pausedByThisCommit
-                    }
-                    clearDispatchTools = true
-                    if (receipt.source.partIndex > 0) settledWork = true
-                }
-                store.publishHead(agentId, head)
-            }
-            return ReconfigureCompletion(
-                acknowledge = true,
-                clearDispatchTools = clearDispatchTools,
-                settledWork = settledWork,
-                returnFromTurn = release.parked,
-            )
-        }
-
-        private suspend fun ackUnavailableReconfigureRejection(
-            entry: QueuedControlEntry.Valid,
-            controlsVersion: Long,
-            command: TurnControl.ReconfigureExecution,
-            revertClock: RevertClock,
-            rejection: RejectedControl,
-        ) {
-            val ackOutcome = try {
-                controls.ackExact(entry, controlsVersion) {
-                    recoveryOperation {
-                        val current = storage.reconfigureReceipt(command, revertClock)
-                        if (current?.outcome == ReconfigureReceiptOutcome.Malformed) {
-                            throw malformedReconfigureException(command, current)
-                        }
-                        check(current == null) {
-                            "Execution switch receipt appeared before ACK: ${command.commandId}."
-                        }
+                        if (!reused) retirement?.retire()
                     }
                 }
-            } catch (e: Exception) {
-                if (e is CancellationException || e is TurnInvalidException ||
-                    e is TurnCancellingException || e is RecoverableTurnInterruptionException ||
-                    e.isProviderWriteOwnershipLost()
-                ) throw e
-                throw RecoverableTurnInterruptionException(
-                    "Could not confirm removal of rejected control ${command.commandId}; retaining for recovery.",
-                    e,
-                )
+                if (previous.cwd != applied.cwd || !effectiveResume) {
+                    release.parked = true
+                    release.wakeEvenIfIdle = effectiveResume
+                }
+                republishRecoveredHead()
             }
-            if (ackOutcome == ExactAckOutcome.ConfirmedRemoved) {
-                val safeCode = safeSwitchRejectionCode(rejection.code)
-                publishRejectionBestEffort(command, safeCode, safeCode)
-            }
+            return true
         }
 
         private suspend fun acknowledgeHandledControl(
@@ -1971,7 +1441,6 @@ internal class TurnRunner(
             revertClock: RevertClock,
             command: TurnControl,
             committedResumeSource: String?,
-            switchReceipt: ReconfigureReceipt?,
         ) {
             if (committedResumeSource != null) {
                 ackSource(entry, controlsVersion, revertClock, committedResumeSource)
@@ -1979,19 +1448,7 @@ internal class TurnRunner(
                 controls.ackExact(
                     entry, controlsVersion,
                     refreshOnSuccess = command !is TurnControl.ProgressNote,
-                ) {
-                    if (command is TurnControl.ReconfigureExecution) recoveryOperation {
-                        val current = storage.reconfigureReceipt(
-                            command, revertClock, switchReceipt?.change?.applied,
-                        )
-                        if (current?.outcome == ReconfigureReceiptOutcome.Malformed) {
-                            throw malformedReconfigureException(command, current)
-                        }
-                        check(current == switchReceipt) {
-                            "Execution switch receipt changed before ACK: ${command.commandId}."
-                        }
-                    }
-                }
+                ) {}
             }
         }
 
@@ -2647,9 +2104,7 @@ internal class TurnRunner(
                         failure is RevertClockMismatchException ||
                         failure is TurnStoreException
                     ) throw failure
-                    val sanitized = failure.message?.replace("\u0000", "")?.trim()?.takeIf { it.isNotEmpty() }
-                        ?: "no_safe_improvement"
-                    ManualCompactionStepResult.Unchanged(sanitized)
+                    ManualCompactionStepResult.Unchanged("no_safe_improvement")
                 }
 
                 val finalResult = when (stepOutcome) {
@@ -3080,7 +2535,6 @@ internal class TurnRunner(
                     }
                     observation?.command(command, command is TurnControl.Resume && command.interruptedAtIndex != null)
                     var reverted = false
-                    var switchReceipt: ReconfigureReceipt? = null
                     var committedResumeSource: String? = null
                     var acknowledge = true
                     try {
@@ -3148,23 +2602,12 @@ internal class TurnRunner(
                                 continue
                             }
                             is TurnControl.ReconfigureExecution -> {
-                                val retirement = (executionReconfigureHooks as? AcpRetirementSource)?.captureRetirement(agentId)
-                                val outcome = reconfigure(command, frontier)
-                                if (outcome is ReconfigureOutcome.Retry) {
-                                    acknowledge = false
-                                    continue
+                                if (reconfigure(command, frontier)) {
+                                    lastFinalMaintainedKey = null
+                                    dispatchTools = null
+                                    if (position.pending.isNotEmpty()) obligation = ContinuationObligation.SettledWork
+                                    if (release.parked) return
                                 }
-                                val receipt = (outcome as ReconfigureOutcome.Handled).receipt
-                                switchReceipt = receipt
-                                val completion = completeReconfigureExecution(
-                                    entry, snapshot.version, command, frontier, receipt, retirement,
-                                )
-                                autoOriginKey = "switch:${command.commandId}"
-                                lastFinalMaintainedKey = null
-                                acknowledge = completion.acknowledge
-                                if (completion.clearDispatchTools) dispatchTools = null
-                                if (completion.settledWork) obligation = ContinuationObligation.SettledWork
-                                if (completion.returnFromTurn) return
                                 continue
                             }
                             is TurnControl.ProgressNote -> {
@@ -3184,7 +2627,15 @@ internal class TurnRunner(
                         }
                     } catch (rejection: RejectedControl) {
                         acknowledge = false
-                        if (switchReceipt != null) throw rejection
+                        if (command is TurnControl.ReconfigureExecution) {
+                            if (rejection.code == SwitchLlmRejection.FrontierChanged.name ||
+                                host.currentFrontier() != frontier
+                            ) continue
+                            val code = safeSwitchRejectionCode(rejection.code)
+                            publishRejection(command, code, code)
+                            acknowledge = true
+                            continue
+                        }
                         val message = rejection.displayMessage()
                         if (command is TurnControl.Steer || command is TurnControl.Resume && rejection.code != "PRECONDITION_FAILED") {
                             val confirmed = failActiveTurn(
@@ -3196,25 +2647,19 @@ internal class TurnRunner(
                             else if (confirmed != null) ackSource(entry, snapshot.version, frontier.revertClock, confirmed)
                             return
                         }
-                        if (command !is TurnControl.ReconfigureExecution && !rejection.unavailable) isolatedControls = false
-                        if (command is TurnControl.ReconfigureExecution && rejection.unavailable) {
-                            ackUnavailableReconfigureRejection(
-                                entry, snapshot.version, command, frontier.revertClock, rejection,
-                            )
-                            continue
-                        }
+                        if (!rejection.unavailable) isolatedControls = false
                         report(command, rejection.code, message, rejection)
                         acknowledge = true
                         continue
                     } catch (conflict: DuplicateSourceEventException) {
                         acknowledge = false
-                        if (switchReceipt != null) throw conflict
+                        if (command is TurnControl.ReconfigureExecution) throw conflict
                         val rejection = RejectedControl(
                             "SOURCE_CONFLICT",
                             conflict.message?.takeIf { it.isNotBlank() } ?: "Command ID already belongs to another control.",
                             conflict,
                         )
-                        if (command !is TurnControl.ReconfigureExecution) isolatedControls = false
+                        isolatedControls = false
                         report(command, rejection.code, rejection.displayMessage(), rejection)
                         acknowledge = true
                         continue
@@ -3232,7 +2677,7 @@ internal class TurnRunner(
                     } finally {
                         if (acknowledge && !reverted) {
                             acknowledgeHandledControl(
-                                entry, snapshot.version, frontier.revertClock, command, committedResumeSource, switchReceipt,
+                                entry, snapshot.version, frontier.revertClock, command, committedResumeSource,
                             )
                         }
                     }
@@ -3731,25 +3176,6 @@ internal class TurnRunner(
             return listOfNotNull(detail, causeMessage).joinToString(" ").ifBlank { failureMessage() }
         }
 
-        private suspend fun publishRejectionBestEffort(command: TurnControl, code: String, message: String) {
-            val kind = TurnControlJson.encodeToJsonElement(TurnControl.serializer(), command).jsonObject
-                .getValue("type").jsonPrimitive.content
-            try {
-                store.publishTurnError(agentId, TurnError(command.commandId, kind, code, message))
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: TurnInvalidException) {
-                throw e
-            } catch (e: TurnCancellingException) {
-                throw e
-            } catch (e: Exception) {
-                if (e.isProviderWriteOwnershipLost()) throw e
-                logger.warn(e) {
-                    "Failed to publish live turn error after acknowledging rejected control ${command.commandId} ($code) on agent $agentId."
-                }
-            }
-        }
-
         private suspend fun publishRejection(command: TurnControl, code: String, message: String) {
             val kind = TurnControlJson.encodeToJsonElement(TurnControl.serializer(), command).jsonObject
                 .getValue("type").jsonPrimitive.content
@@ -3765,9 +3191,6 @@ internal class TurnRunner(
                 throw e
             } catch (e: Exception) {
                 if (e.isProviderWriteOwnershipLost()) throw e
-                if (command is TurnControl.ReconfigureExecution) throw RecoverableTurnInterruptionException(
-                    "Could not publish rejection for ${command.commandId}; retaining command.", e,
-                )
                 logger.warn(e) {
                     "Failed to publish live turn error for rejected control ${command.commandId} ($code) on agent $agentId."
                 }

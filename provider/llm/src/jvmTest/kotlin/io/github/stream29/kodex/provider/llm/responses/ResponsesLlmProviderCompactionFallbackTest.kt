@@ -9,7 +9,6 @@ import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
 import io.github.stream29.kodex.agentturn.contract.TurnCancellingException
 import io.github.stream29.kodex.agentturn.contract.TurnInvalidException
 import io.github.stream29.kodex.openai.*
-import io.github.stream29.kodex.openai.client.contract.RemoteCompactionPurpose
 import io.github.stream29.kodex.provider.llm.*
 import kotlinx.coroutines.CancellationException
 import kotlin.test.*
@@ -108,39 +107,44 @@ val responsesLlmProviderCompactionFallbackTest by testSuite {
         val point = CompactionPoint.Native(encryptedContent = "native")
         val head = storage.currentHead().headIndex
         suspend fun remote(
-            purpose: RemoteCompactionPurpose,
             failure: Exception,
-            allowCipherRecovery: Boolean = true,
+            sent: List<ResponseItem> = emptyList(),
             blocksCompaction: Boolean = false,
+            recover: suspend (HistoryPosition, Exception) -> Long? = { _, _ -> fail("unexpected cipher recovery") },
         ): Long? =
-            host.commitRemoteResponsesWindow(frontier, settings, head, purpose, listOf(point, user), allowCipherRecovery,
-                compact = { throw failure }, recoverCipher = { fail("unexpected cipher recovery") },
+            host.commitRemoteResponsesWindow(frontier, settings, head, sentInput = { sent },
+                compact = { throw failure }, recoverCipher = recover,
                 blocksCompaction = blocksCompaction)
         assertSame(rejected, assertFails {
-            remote(RemoteCompactionPurpose.Manual, rejected)
+            remote(rejected)
         })
-        assertNull(remote(RemoteCompactionPurpose.AutoSoft, IllegalStateException("must not run"), blocksCompaction = true))
+        assertNull(remote(IllegalStateException("must not run"), blocksCompaction = true))
         val cipherRejected = ResponsesAttemptFailure(
             OpenAiFailureDiagnostic(OpenAiFailureTermination.HttpError, 400, errorCode = "invalid_encrypted_content"),
         )
         assertSame(cipherRejected, assertFails {
-            remote(RemoteCompactionPurpose.Manual, cipherRejected, allowCipherRecovery = false)
+            remote(cipherRejected)
         })
+        for (sent in listOf(ResponseItem.Reasoning(encryptedContent = "cipher"), ResponseItem.Compaction(encryptedContent = "opaque"))) {
+            assertEquals(head, remote(cipherRejected, listOf(sent)) { through, cause ->
+                assertSame(cipherRejected, cause)
+                assertEquals(HistoryPosition(head, 0), through)
+                through.commitIndex
+            })
+        }
         assertTrue(storage.getCommitsIn(1L..storage.currentHead().headIndex).none { it.commit is CompactionPoint })
-        suspend fun attempt(purpose: RemoteCompactionPurpose, failure: Exception): Boolean =
+        suspend fun attempt(failure: Exception): Boolean =
             LocalCompactionFallback().tryPreCompaction(host, frontier, {
-                checkNotNull(remote(purpose, failure))
+                checkNotNull(remote(failure))
             }, {})
-        assertFalse(attempt(RemoteCompactionPurpose.AutoSoft, rejected))
+        assertFalse(attempt(rejected))
         assertEquals(frontier, storage.currentMainTrackFrontier())
-        for (purpose in listOf(RemoteCompactionPurpose.AutoSoft, RemoteCompactionPurpose.AutoForced)) {
-            for (failure in listOf(
-                CancellationException("cancelled"), TurnInvalidException("evicted"), TurnCancellingException("cancelling"),
-                MainTrackFrontierMismatchException(TurnClock(1), 1L, MainTrackFrontier(RevertClock(0), TurnClock(2), 2L)),
-                RevertClockMismatchException(RevertClock(0), RevertClock(1)),
-            )) {
-                assertSame(failure, assertFails { attempt(purpose, failure) })
-            }
+        for (failure in listOf(
+            CancellationException("cancelled"), TurnInvalidException("evicted"), TurnCancellingException("cancelling"),
+            MainTrackFrontierMismatchException(TurnClock(1), 1L, MainTrackFrontier(RevertClock(0), TurnClock(2), 2L)),
+            RevertClockMismatchException(RevertClock(0), RevertClock(1)),
+        )) {
+            assertSame(failure, assertFails { attempt(failure) })
         }
         val fallback = LocalCompactionFallback()
         assertTrue(fallback.tryPreCompaction(host, frontier, {

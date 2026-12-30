@@ -14,6 +14,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AwaitTimeoutAnchor
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ArchivedLog
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AssistantMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionPoint
@@ -46,7 +47,6 @@ import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
 import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent.Target
 import io.github.stream29.kodex.agentturn.contract.QueuedControlEntry
 import io.github.stream29.kodex.agentturn.contract.RawControlsSnapshot
-import io.github.stream29.kodex.agentturn.contract.SwitchDecision
 import io.github.stream29.kodex.agentturn.contract.TurnAlreadyActiveException
 import io.github.stream29.kodex.agentturn.contract.TurnCancellingException
 import io.github.stream29.kodex.agentturn.contract.TurnControl
@@ -467,7 +467,8 @@ val turnRunnerSafepointStateMachineTest by testSuite {
                     resume: Boolean,
                     commandId: String,
                     revalidateTarget: (suspend () -> Unit)?,
-                    decision: SwitchDecision,
+                    resolvedPrevious: LlmConfig.Responses?,
+                    replayThrough: Long?,
                 ): SwitchLlmResult = error("Unexpected reconfigure.")
 
                 override fun reset() = Unit
@@ -1344,6 +1345,7 @@ private class TurnRunnerSut(
         val sources = mutableSetOf<String>()
         val commits = storage.getCommitsIn(1L..Long.MAX_VALUE).mapNotNull {
             when (val commit = it.commit) {
+                is ArchivedLog.SwitchEvidence -> error("A control appended an archive-only log.")
                 is StableSpawnTerminal -> "terminal:${commit.callId}"
                 is IndexEvent.NoSteer.ProgressNote -> {
                     sources += "control:${commit.message}"

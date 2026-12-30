@@ -125,7 +125,6 @@ internal class ResponsesLlmProvider(
         var evidence: SamplingEvidence? = null,
         var prepared: ResponsesBinding? = null,
         val compactionFallback: LocalCompactionFallback = LocalCompactionFallback(budget),
-        var invalidEncryptedHealed: Boolean = budget.cipherRecoveryAttempted,
         var recoveredMissingWsContinuation: Boolean = false,
         var everAttempted: Boolean = false,
         var sentAnyAttempt: Boolean = false,
@@ -251,7 +250,7 @@ internal class ResponsesLlmProvider(
         val binding = tryResolveResponsesBinding(
             settings,
             providerResolver?.invoke(runner.providerConfig.providerId),
-            requireImage = originalRequiresImage,
+            requireImage = false,
         ) ?: return AutoMaintenanceOutcome.NoOp
         val renderedPrefix = try {
             prefix.resolve(settings).renderBuiltIn()
@@ -263,17 +262,9 @@ internal class ResponsesLlmProvider(
             return AutoMaintenanceOutcome.NoOp
         }
         val limit = binding.threshold
-        val capacity = binding.effectiveWindow
+        val capacity = binding.ceiling(budget)
+        val handoffLimit = binding.handoffLimit(budget)
         val canAutoCompact = binding.compactionMode != ResponsesCompactionMode.Disabled
-        if ((!canAutoCompact || limit == null) && capacity == null) return AutoMaintenanceOutcome.NoOp
-        val allowSuffixOpaque = modelWindow.allowsSuffixOpaque(
-            settingsEntry = settingsEntry,
-            settings = settings,
-            binding = binding,
-            invalidThrough = settings.privateInvalidThrough,
-            agentId = storage.agentId,
-            revertClock = frontier.revertClock.value,
-        )
         val incomingCost = if (incomingEvents.isNotEmpty()) {
             estimateResponsesSuffixTokens(incomingEvents, binding.protocol, storage.agentId, frontier.revertClock.value)
         } else 0L
@@ -289,9 +280,15 @@ internal class ResponsesLlmProvider(
             epoch = frontier.revertClock.value,
             checkpointPosition = modelWindow.checkpoint?.position,
             privateInvalidThrough = settings.privateInvalidThrough,
-            allowSuffixOpaque = allowSuffixOpaque,
             privateBindingGeneration = binding.executionTarget.privateBindingGeneration,
         )
+        val projectedCost = try {
+            replay.project(modelWindow.responsesSlots()).cost(binding.protocol)
+        } catch (failure: ReplayProjectionFailure) {
+            if (failure.position < 0) throw failure
+            null
+        }
+        val unreadable = projectedCost == null || originalRequiresImage && !binding.supportsImage
         val baseUsage = try {
             val estimate = modelWindow.estimatedContextTokens(
                 frontier = frontier,
@@ -307,21 +304,21 @@ internal class ResponsesLlmProvider(
                     instructions = responsesRequestInstructions(settings, renderedPrefix),
                 )
             }?.totalTokens
-            estimate ?: replay.project(modelWindow.responsesSlots()).cost(binding.protocol)
+            estimate ?: projectedCost ?: 0L
         } catch (failure: ReplayProjectionFailure) {
             if (failure.position < 0) throw failure
-            return AutoMaintenanceOutcome.NoOp
+            projectedCost ?: 0L
         }
-        val effectiveUsage = baseUsage + incomingCost
+        val effectiveUsage = baseUsage.coerceAtMost(Long.MAX_VALUE - incomingCost) + incomingCost
         val overSoft = canAutoCompact && limit != null && effectiveUsage >= limit
-        val overHard = capacity != null && effectiveUsage > capacity
+        val overHard = unreadable || capacity != null &&
+            (effectiveUsage > capacity || (projectedCost ?: 0L) > capacity - incomingCost)
         if (!overSoft && !overHard) return AutoMaintenanceOutcome.NoOp
         val noImprovementKey =
             "${frontier.revertClock.value}:$headIndex:${modelWindow.checkpoint?.position}:${point.name}:" +
-                "${binding.providerId}:${binding.config.model.value}:${binding.compactionMode}:$limit:$capacity:$incomingCost"
+                "${binding.costDomain}:${binding.compactionMode}:$limit:$capacity:$incomingCost"
         if (budget.lastNoImprovementKey == noImprovementKey) return AutoMaintenanceOutcome.NoOp
         val fallback = LocalCompactionFallback(budget)
-        val turnSession = sessionFor(binding.protocol, binding.executionTarget.catalogIdentity)
         suspend fun runLocal(): Long? = fallback.historyHandoff {
             host.replaceResponsesWindow(
                 frontier = frontier,
@@ -331,24 +328,24 @@ internal class ResponsesLlmProvider(
                 prefix = renderedPrefix,
                 tools = toolSpecs,
                 limit = limit.takeIf { canAutoCompact },
-                cause = HandoffCause.Soft,
+                cause = when {
+                    unreadable -> HandoffCause.Unreadable
+                    binding.costDomain in budget.rejectedCosts && overHard -> HandoffCause.Rejected
+                    else -> HandoffCause.Soft
+                },
                 automatic = true,
                 writes = fallback.handoffWrites,
-                capacity = capacity,
+                capacity = handoffLimit?.let { if (incomingCost in 1L until it) it - incomingCost else it },
                 beforeCommit = { writeRequiresImage ->
-                    revalidate(settings, binding, BindingEntry.MaintenanceCheck, requireImage = originalRequiresImage || writeRequiresImage)
+                    revalidate(settings, binding, BindingEntry.MaintenanceCheck, requireImage = writeRequiresImage)
                 },
                 allowImages = binding.supportsImage,
-                allowSuffixOpaque = allowSuffixOpaque,
                 privateBindingGeneration = binding.executionTarget.privateBindingGeneration,
             )
         }
         val changed = when {
-            point == AutoMaintenancePoint.BeforeConsumeSteer ->
-                !fallback.usingHistoryHandoff && runLocal() != null
-            binding.compactionMode == ResponsesCompactionMode.Disabled ->
-                overHard && runLocal() != null
-            binding.compactionMode is ResponsesCompactionMode.LocalSummary ->
+            overHard -> runLocal() != null
+            point == AutoMaintenancePoint.BeforeConsumeSteer || binding.compactionMode is ResponsesCompactionMode.LocalSummary ->
                 !fallback.usingHistoryHandoff && runLocal() != null
             else -> fallback.tryPreCompaction(
                 host = host,
@@ -370,12 +367,9 @@ internal class ResponsesLlmProvider(
                         cause = HandoffCause.Soft,
                         fallback = fallback,
                         initialRequiresImage = originalRequiresImage,
-                        allowEncryptedCompactionSelfHeal = !(turnSession?.hasHealedEncryptedCompaction() ?: false) &&
-                            !budget.cipherRecoveryAttempted,
-                        onHealedEncryptedCompaction = {
-                            turnSession?.markHealedEncryptedCompaction()
-                            budget.cipherRecoveryAttempted = true
-                        },
+                        handoffCapacity = handoffLimit,
+                        allowEncryptedCompactionSelfHeal = !budget.cipherRecoveryAttempted,
+                        onHealedEncryptedCompaction = { budget.cipherRecoveryAttempted = true },
                         frozenHeadIndex = headIndex,
                         frozenWindow = modelWindow,
                     )
@@ -385,7 +379,7 @@ internal class ResponsesLlmProvider(
                         "Automatic maintenance failed at ${point.name} (agent=${storage.agentId}, provider=${binding.providerId})."
                     }
                 },
-                onUnavailable = { overHard && runLocal() != null },
+                onUnavailable = { !fallback.usingHistoryHandoff && runLocal() != null },
             )
         }
         return if (changed) {
@@ -475,22 +469,17 @@ internal class ResponsesLlmProvider(
                 state.retries = maxOf(state.retries, initialRetries)
                 state.assessedRecovery = true
             }
-            val windowCommits = buildList {
-                modelWindow.checkpoint?.let { add(it.commit) }
-                for (row in modelWindow.suffix) add(row.commit)
-            }
             val windowRequiresImage = modelWindow.checkpoint?.commit?.containsImageInput() == true ||
                 modelWindow.suffix.containsImageRowInput()
             val binding = state.prepared?.also {
-                revalidate(state.settings, it, BindingEntry.SamplingCheck, requireImage = windowRequiresImage)
+                revalidate(state.settings, it, BindingEntry.SamplingCheck, requireImage = false)
             }
-                ?: preemptable { resolveInitialBinding(state.settings, requireImage = windowRequiresImage) }.also { state.prepared = it }
+                ?: preemptable { resolveInitialBinding(state.settings, requireImage = false) }.also { state.prepared = it }
             val target = binding.executionTarget
             val config = binding.config
             val protocol = binding.protocol
             val turnSession = sessionFor(protocol, target.catalogIdentity)
             val limit = binding.threshold
-            val capacity = binding.effectiveWindow
             val canAutoCompact = binding.compactionMode != ResponsesCompactionMode.Disabled
             val renderedPrefix = preemptable {
                 currentCoroutineContext().ensureActive()
@@ -506,7 +495,7 @@ internal class ResponsesLlmProvider(
                         state.frontier.turnClock, state.frontier.mainTrackIndex, currentFrontier,
                     )
                 }
-                revalidate(state.settings, binding, BindingEntry.SamplingCheck, requireImage = windowRequiresImage)
+                revalidate(state.settings, binding, BindingEntry.SamplingCheck, requireImage = false)
                 currentCoroutineContext().ensureActive()
                 host.requireActiveTurn()
                 if (isPreempted() || host.hasValidPreemptingControl()) {
@@ -533,14 +522,6 @@ internal class ResponsesLlmProvider(
                     "Cannot confirm the committed Responses window; refusing to send."
                 }
             }
-            val allowSuffixOpaque = modelWindow.allowsSuffixOpaque(
-                settingsEntry = state.settingsEntry,
-                settings = state.settings,
-                binding = binding,
-                invalidThrough = state.settings.privateInvalidThrough,
-                agentId = storage.agentId,
-                revertClock = state.frontier.revertClock.value,
-            )
             val replay = ResponsesWindow(
                 settings = state.settings,
                 config = config,
@@ -551,7 +532,6 @@ internal class ResponsesLlmProvider(
                 epoch = state.frontier.revertClock.value,
                 checkpointPosition = modelWindow.checkpoint?.position,
                 privateInvalidThrough = state.settings.privateInvalidThrough,
-                allowSuffixOpaque = allowSuffixOpaque,
                 privateBindingGeneration = binding.executionTarget.privateBindingGeneration,
             )
             val slots = modelWindow.responsesSlots()
@@ -566,13 +546,10 @@ internal class ResponsesLlmProvider(
             }
             // Selection and dispatch use the same inclusive bound on the full projection.
             // Read it again on recovery: this attempt may just have recorded a rejection.
-            fun requestCeiling(): Long? {
-                val rejected = state.budget.lastRejectedCost ?: return capacity
-                return if (capacity == null) rejected - 1L else minOf(capacity, rejected - 1L)
-            }
-            suspend fun localReplacement(cause: HandoffCause, originalRequiresImage: Boolean): Boolean {
+            fun requestCeiling(): Long? = binding.ceiling(state.budget)
+            suspend fun localReplacement(cause: HandoffCause): Boolean {
                 resetTurnSession()
-                revalidate(state.settings, binding, BindingEntry.RequestWindowCheck, requireImage = originalRequiresImage)
+                revalidate(state.settings, binding, BindingEntry.RequestWindowCheck, requireImage = false)
                 return compactionFallback.historyHandoff {
                     host.replaceResponsesWindow(
                         frontier = state.frontier,
@@ -585,32 +562,21 @@ internal class ResponsesLlmProvider(
                         cause = cause,
                         automatic = true,
                         writes = compactionFallback.handoffWrites,
-                        capacity = requestCeiling(),
+                        capacity = binding.handoffLimit(state.budget),
                         beforeCommit = { writeRequiresImage ->
                             revalidate(
                                 state.settings, binding, BindingEntry.RequestWindowCheck,
-                                requireImage = originalRequiresImage || writeRequiresImage,
+                                requireImage = writeRequiresImage,
                             )
                         },
                         allowImages = binding.supportsImage,
-                        allowSuffixOpaque = allowSuffixOpaque,
                         privateBindingGeneration = binding.executionTarget.privateBindingGeneration,
                     )
                 } != null
             }
-            suspend fun recoverFromInvalidEncryptedContent(
-                sentNativeCompaction: Boolean,
-                sentEncryptedReasoning: Boolean,
-            ): Boolean {
+            suspend fun revokeSentPrivateContent(): Boolean {
+                resetTurnSession()
                 host.requireActiveTurn()
-                if (sentNativeCompaction) {
-                    if (!windowCommits.containsNativeCompaction()) return false
-                } else if (!sentEncryptedReasoning ||
-                    !windowCommits.containsEncryptedReasoning() ||
-                    windowCommits.containsNativeCompaction()
-                ) {
-                    return false
-                }
                 val frozenThrough = if (headIndex > 0L) {
                     storage.getLastCommitsIn(
                         headIndex..headIndex,
@@ -626,8 +592,8 @@ internal class ResponsesLlmProvider(
                     initialSettingsEntry = state.settingsEntry,
                     initialSettings = state.settings,
                     targetThrough = frozenThrough,
+                    beforeWrite = { revalidate(state.settings, binding, BindingEntry.RequestWindowCheck, false) },
                 )
-                resetTurnSession()
                 state.frontier = nextFrontier
                 expectedFrontier = nextFrontier
                 state.settingsEntry = nextSettingsEntry
@@ -652,10 +618,11 @@ internal class ResponsesLlmProvider(
                     renderedPrefix = renderedPrefix,
                     cause = cause,
                     fallback = compactionFallback,
-                    handoffCapacity = requestCeiling(),
+                    handoffCapacity = binding.handoffLimit(state.budget),
                     initialRequiresImage = originalRequiresImage,
-                    allowEncryptedCompactionSelfHeal = !(turnSession?.hasHealedEncryptedCompaction() ?: false),
-                    onHealedEncryptedCompaction = { turnSession?.markHealedEncryptedCompaction() },
+                    allowEncryptedCompactionSelfHeal = !state.budget.cipherRecoveryAttempted &&
+                        !state.logicalIdHasUnknown && state.retries < MAX_RETRIES,
+                    onHealedEncryptedCompaction = { state.budget.cipherRecoveryAttempted = true },
                     onSettingsUpdated = { nextFrontier, nextSettingsEntry ->
                         state.frontier = nextFrontier
                         expectedFrontier = nextFrontier
@@ -670,24 +637,27 @@ internal class ResponsesLlmProvider(
                 refreshAfterCompaction()
                 return true
             }
-            val isPureEmptyHandoff = modelWindow.suffix.isEmpty() && modelWindow.checkpoint?.commit.let {
+            val isPureEmptyHandoff = slots.work.isEmpty() && modelWindow.checkpoint?.commit.let {
                 it is CompactionPoint.Handoff && it.retainedItems.isEmpty()
             }
             val request = try {
                 replay.project(slots)
             } catch (failure: ReplayProjectionFailure) {
-                if (failure.position < 0 || compactionFallback.handoffWrites > 0 || isPureEmptyHandoff) throw failure
-                if (!changeWindow(localReplacement(HandoffCause.Unreadable, slotsRequireImage))) throw failure
+                if (failure.position < 0 || isPureEmptyHandoff) throw failure
+                if (!changeWindow(localReplacement(HandoffCause.Unreadable))) throw failure
                 return yieldOutcome(SamplingYieldReason.WindowMaintenance)
             }
             val requestRequiresImage = slotsRequireImage || request.containsImageInput()
+            if (requestRequiresImage && !binding.supportsImage && changeWindow(localReplacement(HandoffCause.Unreadable))) {
+                return yieldOutcome(SamplingYieldReason.WindowMaintenance)
+            }
             revalidate(state.settings, binding, BindingEntry.SamplingCheck, requireImage = requestRequiresImage)
             suspend fun recoverFromContextLengthExceeded(): Boolean {
                 if (isPureEmptyHandoff || sampling.blocksCompaction) return false
                 val changed = when (binding.compactionMode) {
                     ResponsesCompactionMode.Disabled,
                     is ResponsesCompactionMode.LocalSummary,
-                    -> localReplacement(HandoffCause.Rejected, requestRequiresImage)
+                    -> localReplacement(HandoffCause.Rejected)
                     ResponsesCompactionMode.RemoteV2 -> compactionFallback.tryPreCompaction(
                         host = host,
                         frontier = state.frontier,
@@ -695,7 +665,7 @@ internal class ResponsesLlmProvider(
                         onPrimaryFailure = { failure ->
                             ResponsesCompactionLogger.warn(failure) { "Remote compaction failed; using protected history." }
                         },
-                        onUnavailable = { localReplacement(HandoffCause.Rejected, requestRequiresImage) },
+                        onUnavailable = { localReplacement(HandoffCause.Rejected) },
                     )
                 }
                 return changeWindow(changed)
@@ -703,21 +673,21 @@ internal class ResponsesLlmProvider(
             val requestCost = request.cost(protocol)
             val ceiling = requestCeiling()
             if (ceiling != null && requestCost > ceiling) {
-                val rejected = state.budget.lastRejectedCost != null
+                val rejected = binding.costDomain in state.budget.rejectedCosts
                 val cause = if (rejected) HandoffCause.Rejected else HandoffCause.Soft
                 if (!isPureEmptyHandoff && !sampling.blocksCompaction &&
-                    changeWindow(localReplacement(cause, requestRequiresImage))
+                    changeWindow(localReplacement(cause))
                 ) {
                     return yieldOutcome(SamplingYieldReason.WindowMaintenance)
                 }
-                if (rejected || isPureEmptyHandoff) {
-                    throw ProviderUnavailableException(
-                        state.providerId,
-                        if (rejected) "Responses window did not strictly shrink after context-length rejection; refusing to resend."
-                        else "Responses window still exceeds target capacity; refusing to send.",
-                    )
-                }
-                error("Responses window still exceeds target capacity; refusing to send.")
+                throw ProviderUnavailableException(
+                    state.providerId,
+                    when {
+                        sampling.blocksCompaction -> "An unresolved dispatch or retry prevents window replacement."
+                        rejected -> "The request cannot shrink below its previous rejection cost."
+                        else -> "The fixed request cannot fit the remaining context budget."
+                    },
+                )
             }
             val scopeIdentity = target.turnScopeIdentity(state.frontier, state.settings, config)
             if (confirmedUsage?.first != scopeIdentity) confirmedUsage = null
@@ -796,23 +766,12 @@ internal class ResponsesLlmProvider(
                             )
                             val summary = state.observations("Success")
                             val diagnostics = result.diagnostics(state.settings, config, summary)
+                            revalidate(state.settings, binding, BindingEntry.SamplingCheck, requestRequiresImage)
                             val meta = result.requestMeta(
                                 retries = state.retries,
                                 diagnostics = diagnostics,
-                                privateBinding = if (protocol.policy.nativeCompaction) {
-                                    binding.executionTarget.privateBindingGeneration?.takeIf(String::isNotBlank)?.let { generation ->
-                                        CompactionPrivateBinding(
-                                            protocol = protocol.name,
-                                            providerId = config.providerId,
-                                            model = config.model.value,
-                                            cwd = state.settings.cwd,
-                                            generation = generation,
-                                            agentId = storage.agentId,
-                                            revertClock = state.frontier.revertClock.value,
-                                        )
-                                    }
-                                } else {
-                                    null
+                                privateBinding = replay.currentPrivateBinding().takeIf {
+                                    stableCommits.any { it.containsPrivateContent() }
                                 },
                             )
                             val batch = stableCommits + samplingRecords(meta, diagnostics)
@@ -897,40 +856,42 @@ internal class ResponsesLlmProvider(
                     if (wrapWithDiagnostic) terminate(failure)
                     throw exception
                 }
-                val allowSpecialRecovery = !failure.diagnostic.blocksSpecialRecovery()
+                val allowSpecialRecovery = !failure.diagnostic.blocksSpecialRecovery() &&
+                    !state.logicalIdHasUnknown && sampling.unconfirmed.isEmpty()
                 if (failure.rejected) {
                     state.lastAttemptRejected = true
+                    val cipherRejected = failure.sentPrivate && failure.isInvalidEncryptedContentFailure()
+                    val revoked = if (cipherRejected) {
+                        try {
+                            revokeSentPrivateContent()
+                        } catch (error: Exception) {
+                            error.addSuppressed(failure)
+                            throw error
+                        }
+                    } else false
                     if (!state.logicalIdHasUnknown) {
                         host.commit(
                             state.frontier,
                             listOf(state.standalone(state.observations("Rejected", failure.diagnostic?.reason?.name, includeAttempts = false))),
-                            replayThrough = headIndex,
+                            replayThrough = storage.contentHeadAt(state.frontier),
                         )
                     }
-                    if (allowSpecialRecovery &&
-                        failure.diagnostic?.reason == OpenAiFailureReason.ContextLengthExceeded
+                    if (failure.diagnostic?.reason == OpenAiFailureReason.ContextLengthExceeded &&
+                        !failure.diagnostic.blocksSpecialRecovery()
                     ) {
-                        state.budget.lastRejectedCost = minOf(state.budget.lastRejectedCost ?: Long.MAX_VALUE, requestCost)
-                        if (recoverFromContextLengthExceeded()) {
+                        val costs = state.budget.rejectedCosts
+                        costs[binding.costDomain] = minOf(costs[binding.costDomain] ?: Long.MAX_VALUE, requestCost)
+                        if (allowSpecialRecovery && recoverFromContextLengthExceeded()) {
                             return yieldFailure(SamplingYieldReason.WindowMaintenance)
                         }
                     }
-                    if (allowSpecialRecovery &&
-                        !state.invalidEncryptedHealed &&
-                        state.retries < MAX_RETRIES &&
-                        failure.diagnostic.isStructuredInvalidEncryptedContent() &&
-                        (failure.sentFullNativeCompaction || failure.sentFullEncryptedReasoning)
-                    ) {
-                        if (recoverFromInvalidEncryptedContent(
-                                sentNativeCompaction = failure.sentFullNativeCompaction,
-                                sentEncryptedReasoning = failure.sentFullEncryptedReasoning,
-                            )
-                        ) {
-                            state.invalidEncryptedHealed = true
+                    if (cipherRejected) {
+                        if (revoked && allowSpecialRecovery && !state.budget.cipherRecoveryAttempted && state.retries < MAX_RETRIES) {
                             state.budget.cipherRecoveryAttempted = true
                             state.retries += 1
                             return yieldFailure(SamplingYieldReason.ProtocolRecovery)
                         }
+                        terminate(failure)
                     }
                 }
                 val missingContinuation = allowSpecialRecovery &&
@@ -1024,6 +985,7 @@ internal class ResponsesLlmProvider(
             turnId = settings.turnId,
             model = config.model.value,
             catalogIdentity = catalogIdentity?.let(::CatalogIdentityKey),
+            privateBindingGeneration = privateBindingGeneration,
         )
 
     private suspend fun sample(
@@ -1079,22 +1041,13 @@ internal class ResponsesLlmProvider(
                 ?: observedResponseId,
         )
 
-        fun sentFullInputOrNull(): List<ResponseItem>? = if (wsSession == null || requestToken == null) {
-            request.input
-        } else {
-            val dispatch = lastDispatch
-            when {
-                dispatch == null -> null
-                dispatch.requestMode != OpenAiResponsesRequestMode.Full || dispatch.usedPreviousResponseId -> null
-                dispatch.transport == OpenAiResponsesTransport.WebSocketV2 ->
-                    if (lastWireSelection === OpenAiResponsesWireSelection.Full) dispatch.fullRequest.input else null
-                dispatch.transport == OpenAiResponsesTransport.HttpSse -> dispatch.fullRequest.input
-                else -> null
-            }
-        }
-
         var beforeSendRejected = false
         var passedBeforeSend = false
+        fun sentPrivate(): Boolean {
+            if (!passedBeforeSend || beforeSendRejected || evidence.conflict) return false
+            if (wsSession == null || requestToken == null) return request.input.containsPrivateInput()
+            return lastDispatch?.sentPrivateInput(lastWireSelection) == true
+        }
         val guardedBeforeSend: suspend () -> Unit = {
             beforeSendRejected = false
             try {
@@ -1238,7 +1191,6 @@ internal class ResponsesLlmProvider(
             } else {
                 requestToken?.let { turnSession.finishWithoutBaseline(it) }
             }
-            val sentFullInput = sentFullInputOrNull()
             throw ResponsesAttemptFailure(
                 diagnostic = details,
                 exitFacts = exitFacts(details, failure is OpenAiHttpStreamException),
@@ -1249,10 +1201,7 @@ internal class ResponsesLlmProvider(
                 usedWebSocketContinuation = usedWs,
                 usedTurnState = requestTurnState != null,
                 emittedVisibleOutput = evidence.visible,
-                sentFullEncryptedReasoning = sentFullInput?.any {
-                    it is ResponseItem.Reasoning && !it.encryptedContent.isNullOrBlank()
-                } == true,
-                sentFullNativeCompaction = sentFullInput?.any { it is ResponseItem.Compaction } == true,
+                sentPrivate = sentPrivate(),
             )
         }
         if (evidence.conflict) {
@@ -1346,7 +1295,6 @@ internal class ResponsesLlmProvider(
                         diagnostic?.termination == OpenAiFailureTermination.ResponseFailed
                     else -> false
                 }
-                val sentFullInput = sentFullInputOrNull()
                 throw ResponsesAttemptFailure(
                     diagnostic = failureDiagnostic,
                     exitFacts = exitFacts(failureDiagnostic),
@@ -1356,10 +1304,7 @@ internal class ResponsesLlmProvider(
                     usedWebSocketContinuation = usedWs,
                     usedTurnState = requestTurnState != null,
                     emittedVisibleOutput = evidence.visible,
-                    sentFullEncryptedReasoning = sentFullInput?.any {
-                        it is ResponseItem.Reasoning && !it.encryptedContent.isNullOrBlank()
-                    } == true,
-                    sentFullNativeCompaction = sentFullInput?.any { it is ResponseItem.Compaction } == true,
+                    sentPrivate = sentPrivate(),
                 )
             }
         }
@@ -1391,12 +1336,11 @@ internal class ResponsesLlmProvider(
             val binding = resolveResponsesBinding(
                 settings,
                 providerResolver?.invoke(settings.responsesRunner().providerConfig.providerId),
-                requireImage = originalRequiresImage,
+                requireImage = false,
                 entry = BindingEntry.Compact,
             )
-            val turnSession = sessionFor(binding.protocol, binding.executionTarget.catalogIdentity)
             val renderedPrefix = prefix.resolve(settings).renderBuiltIn()
-            revalidate(settings, binding, BindingEntry.ManualCheck, requireImage = originalRequiresImage)
+            revalidate(settings, binding, BindingEntry.ManualCheck, requireImage = false)
             var refusal: HandoffRefusal? = null
             compactAt(
                 host = host,
@@ -1414,8 +1358,6 @@ internal class ResponsesLlmProvider(
                 cause = if (trigger == CompactionTrigger.Manual) HandoffCause.Manual else HandoffCause.Soft,
                 fallback = LocalCompactionFallback(),
                 initialRequiresImage = originalRequiresImage,
-                allowEncryptedCompactionSelfHeal = !(turnSession?.hasHealedEncryptedCompaction() ?: false),
-                onHealedEncryptedCompaction = { turnSession?.markHealedEncryptedCompaction() },
                 frozenHeadIndex = headIndex,
                 frozenWindow = modelWindow,
                 onRefused = { refusal = it },
@@ -1450,13 +1392,16 @@ internal class ResponsesLlmProvider(
             if (modelWindow.samplingEvidence().blocksCompaction) {
                 return@observeTurnWork ManualCompactionStepResult.Unchanged("blocked_by_sampling")
             }
+            if (modelWindow.checkpoint == null && modelWindow.responsesSlots(host.settledPendingCommits).work.isEmpty()) {
+                return@observeTurnWork ManualCompactionStepResult.Unchanged("empty_history")
+            }
             val originalRequiresImage = modelWindow.checkpoint?.commit?.containsImageInput() == true ||
                 modelWindow.suffix.containsImageRowInput()
             val binding = try {
                 resolveResponsesBinding(
                     settings,
                     providerResolver?.invoke(runner.providerConfig.providerId),
-                    requireImage = originalRequiresImage,
+                    requireImage = false,
                     entry = null,
                 )
             } catch (_: ProviderUnavailableException) {
@@ -1477,24 +1422,12 @@ internal class ResponsesLlmProvider(
                 failure.cause?.let { if (it.isNonSwallowableCompactionControlFailure()) throw it }
                 ""
             }
-            val onlineAllowSuffixOpaque = binding?.let {
-                modelWindow.allowsSuffixOpaque(
-                    settingsEntry = settingsEntry,
-                    settings = settings,
-                    binding = it,
-                    invalidThrough = settings.privateInvalidThrough,
-                    agentId = storage.agentId,
-                    revertClock = frontier.revertClock.value,
-                )
-            } ?: false
-
             suspend fun runLocalHandoff(
                 config: LlmConfig.Responses?,
                 protocol: OpenAiResponsesProtocol?,
                 limit: Long?,
                 capacity: Long?,
                 allowImages: Boolean,
-                allowSuffixOpaque: Boolean,
                 privateBindingGeneration: String?,
                 beforeCommit: suspend (Boolean) -> Unit,
             ): ManualCompactionStepResult {
@@ -1520,37 +1453,12 @@ internal class ResponsesLlmProvider(
                         capacity = capacity,
                         beforeCommit = beforeCommit,
                         allowImages = allowImages,
-                        allowSuffixOpaque = allowSuffixOpaque,
                         privateBindingGeneration = privateBindingGeneration,
                         onRefused = { refusal = it },
                     )
                 } catch (unavailable: ProviderUnavailableException) {
                     if (host.checkpointCommitEntered) throw unavailable
-                    if (offlineConfig == null || offlineProtocol == null) {
-                        return ManualCompactionStepResult.Unchanged("provider_unavailable")
-                    }
-                    if (!offlineProtocol.policy.supports(runner, toolSpecs)) {
-                        return ManualCompactionStepResult.Unchanged("unsupported_options_or_tools")
-                    }
-                    refusal = null
-                    host.replaceResponsesWindow(
-                        frontier = frontier,
-                        settings = settings,
-                        config = offlineConfig,
-                        protocol = offlineProtocol,
-                        prefix = renderedPrefix,
-                        tools = toolSpecs,
-                        limit = null,
-                        cause = HandoffCause.Manual,
-                        automatic = false,
-                        writes = 0,
-                        capacity = null,
-                        beforeCommit = {},
-                        allowImages = true,
-                        allowSuffixOpaque = false,
-                        privateBindingGeneration = null,
-                        onRefused = { refusal = it },
-                    )
+                    return ManualCompactionStepResult.Unchanged("binding_changed")
                 } catch (failure: ReplayProjectionFailure) {
                     if (host.checkpointCommitEntered) throw failure
                     return ManualCompactionStepResult.Unchanged(sanitizeReason(failure.message))
@@ -1568,7 +1476,6 @@ internal class ResponsesLlmProvider(
                 limit = null,
                 capacity = null,
                 allowImages = true,
-                allowSuffixOpaque = false,
                 privateBindingGeneration = null,
                 beforeCommit = {},
             )
@@ -1583,18 +1490,16 @@ internal class ResponsesLlmProvider(
                     limit = binding.threshold,
                     capacity = binding.effectiveWindow,
                     allowImages = binding.supportsImage,
-                    allowSuffixOpaque = onlineAllowSuffixOpaque,
                     privateBindingGeneration = binding.executionTarget.privateBindingGeneration,
                     beforeCommit = { writeRequiresImage ->
-                        revalidate(settings, binding, BindingEntry.ManualCheck, requireImage = originalRequiresImage || writeRequiresImage)
+                        revalidate(settings, binding, BindingEntry.ManualCheck, requireImage = writeRequiresImage)
                     },
                 )
             }
-            val turnSession = sessionFor(binding.protocol, binding.executionTarget.catalogIdentity)
             var refusal: HandoffRefusal? = null
             var nonCheckpointWriteAttempted = false
             val committed = try {
-                revalidate(settings, binding, BindingEntry.ManualCheck, requireImage = originalRequiresImage)
+                revalidate(settings, binding, BindingEntry.ManualCheck, requireImage = false)
                 compactAt(
                     host = host,
                     frontier = frontier,
@@ -1611,8 +1516,6 @@ internal class ResponsesLlmProvider(
                     cause = HandoffCause.Manual,
                     fallback = LocalCompactionFallback(),
                     initialRequiresImage = originalRequiresImage,
-                    allowEncryptedCompactionSelfHeal = !(turnSession?.hasHealedEncryptedCompaction() ?: false),
-                    onHealedEncryptedCompaction = { turnSession?.markHealedEncryptedCompaction() },
                     frozenHeadIndex = headIndex,
                     frozenWindow = modelWindow,
                     onBeforeNonCheckpointWrite = { nonCheckpointWriteAttempted = true },
@@ -1628,7 +1531,7 @@ internal class ResponsesLlmProvider(
                     throw failure
                 }
                 return@observeTurnWork if (failure is ProviderUnavailableException) {
-                    runOfflineLocalHandoff()
+                    ManualCompactionStepResult.Unchanged("binding_changed")
                 } else {
                     runLocalHandoff(
                         config = binding.config,
@@ -1636,10 +1539,9 @@ internal class ResponsesLlmProvider(
                         limit = binding.threshold,
                         capacity = binding.effectiveWindow,
                         allowImages = binding.supportsImage,
-                        allowSuffixOpaque = onlineAllowSuffixOpaque,
                         privateBindingGeneration = binding.executionTarget.privateBindingGeneration,
                         beforeCommit = { writeRequiresImage ->
-                            revalidate(settings, binding, BindingEntry.ManualCheck, requireImage = originalRequiresImage || writeRequiresImage)
+                            revalidate(settings, binding, BindingEntry.ManualCheck, requireImage = writeRequiresImage)
                         },
                     )
                 }
@@ -1658,6 +1560,7 @@ internal class ResponsesLlmProvider(
         initialSettingsEntry: IndexedAgentCommit,
         initialSettings: KodexAgentSettings,
         targetThrough: HistoryPosition,
+        beforeWrite: suspend () -> Unit,
     ): Pair<MainTrackFrontier, IndexedAgentCommit> {
         val storage = host.storage
         val frontier = initialFrontier
@@ -1671,6 +1574,7 @@ internal class ResponsesLlmProvider(
             }
             val headIndex = storage.contentHeadAt(frontier)
             val updated = settings.copy(privateInvalidThrough = nextBound)
+            beforeWrite()
             try {
                 val committedIndex = host.commit(frontier, listOf(updated), replayThrough = headIndex)
                 val committedFrontier = frontier.copy(mainTrackIndex = committedIndex)
@@ -1709,13 +1613,13 @@ internal class ResponsesLlmProvider(
                     val group = storage.getCommitsIn(
                         actual.mainTrackIndex..actual.mainTrackIndex,
                         expectedRevertClock = frontier.revertClock,
-                    ).map { it.commit }
-                    if (group == listOf<AgentCommit>(updated)) {
-                        return actual to storage.responsesSettingsEntry(actual)
+                    ).singleOrNull()
+                    if (actual.mainTrackIndex == headIndex + 1 && group != null && group.partIndex == 0 && group.commit == updated) {
+                        return actual to group
                     }
                     throw MainTrackFrontierMismatchException(frontier.turnClock, frontier.mainTrackIndex, actual)
                 }
-                throw failure
+                throw RecoverableTurnInterruptionException("Private authorization write outcome is unknown.", failure)
             }
         }
     }
@@ -1762,22 +1666,14 @@ internal class ResponsesLlmProvider(
             modelWindow.checkpoint?.commit?.containsImageInput() == true ||
             modelWindow.suffix.containsImageRowInput() ||
             evidence.containsImageInput()
-        revalidate(settings, originalRequiresImage)
-        val allowSuffixOpaque = modelWindow.allowsSuffixOpaque(
-            settingsEntry = settingsEntry,
-            settings = settings,
-            binding = binding,
-            invalidThrough = settings.privateInvalidThrough,
-            agentId = storage.agentId,
-            revertClock = frontier.revertClock.value,
-        )
+        revalidate(settings, false)
         suspend fun handoff(
             handoffCause: HandoffCause,
             baseRequiresImage: Boolean,
             handoffFrontier: MainTrackFrontier = frontier,
             handoffSettings: KodexAgentSettings = settings,
         ): Long? {
-            revalidate(handoffSettings, baseRequiresImage)
+            revalidate(handoffSettings, baseRequiresImage && binding.supportsImage)
             return fallback.historyHandoff {
                 host.replaceResponsesWindow(
                     frontier = handoffFrontier,
@@ -1792,15 +1688,15 @@ internal class ResponsesLlmProvider(
                     writes = fallback.handoffWrites,
                     capacity = handoffCapacity,
                     beforeCommit = { writeRequiresImage ->
-                        revalidate(handoffSettings, baseRequiresImage || writeRequiresImage)
+                        revalidate(handoffSettings, writeRequiresImage)
                     },
                     allowImages = binding.supportsImage,
-                    allowSuffixOpaque = allowSuffixOpaque,
                     privateBindingGeneration = binding.executionTarget.privateBindingGeneration,
                     onRefused = onRefused,
                 )
             }
         }
+        if (originalRequiresImage && !binding.supportsImage) return handoff(HandoffCause.Unreadable, false)
         return when (binding.compactionMode) {
             ResponsesCompactionMode.Disabled -> error("Context compaction is disabled for '${binding.providerId}'.")
             is ResponsesCompactionMode.LocalSummary -> handoff(cause, originalRequiresImage)
@@ -1816,6 +1712,8 @@ internal class ResponsesLlmProvider(
                 }
                 val canUseRemoteV2 = split != null &&
                     evidence.work.none { it.item is UnknownWork } &&
+                    (split.closed.isNotEmpty() || evidence.history.isNotEmpty() ||
+                        evidence.artifact is CompactionPoint.Native || evidence.artifact is CompactionPoint.Summary) &&
                     rawActiveSlots.none { it.item is UnknownWork || it.item is CompactionPoint }
                 if (!canUseRemoteV2) {
                     return handoff(
@@ -1849,7 +1747,6 @@ internal class ResponsesLlmProvider(
                     epoch = frontier.revertClock.value,
                     checkpointPosition = modelWindow.checkpoint?.position,
                     privateInvalidThrough = settings.privateInvalidThrough,
-                    allowSuffixOpaque = allowSuffixOpaque,
                     privateBindingGeneration = binding.executionTarget.privateBindingGeneration,
                 )
                 val activeItems = rawActiveSlots.map { slot ->
@@ -1865,13 +1762,11 @@ internal class ResponsesLlmProvider(
                 if (remoteRequestRequiresImage && !compactRequiresImage) {
                     revalidate(settings, true)
                 }
-                val remoteWindowCommits = buildList<AgentCommit> {
-                    if (projectedInput.any { it is ResponseItem.Compaction }) {
-                        add(CompactionPoint.Native(encryptedContent = "sent"))
-                    }
-                    if (projectedInput.any { it is ResponseItem.Reasoning && !it.encryptedContent.isNullOrBlank() }) {
-                        add(StableReasoning(ResponseItem.Reasoning(encryptedContent = "sent")))
-                    }
+                val remotePrivateBinding = replay.currentPrivateBinding()
+                    ?: return handoff(cause, originalRequiresImage)
+                val originalCost = replay.project(evidence).cost(binding.protocol)
+                if (projectedInput.isEmpty() || handoffCapacity != null && originalCost > handoffCapacity) {
+                    return handoff(cause, originalRequiresImage)
                 }
                 val frozenThrough = if (headIndex > 0L) {
                     storage.getLastCommitsIn(
@@ -1900,7 +1795,6 @@ internal class ResponsesLlmProvider(
                     cause == HandoffCause.Rejected -> RemoteCompactionPurpose.AutoForced
                     else -> RemoteCompactionPurpose.AutoSoft
                 }
-                val remotePrivateBinding = replay.currentPrivateBinding()
                 fun wrapRemoteCheckpoint(
                     native: CompactionPoint.Native,
                     trailingProgress: List<AgentCommit> = emptyList(),
@@ -1913,29 +1807,37 @@ internal class ResponsesLlmProvider(
                         privateBinding = remotePrivateBinding,
                         acp = null,
                     )
-                    return CompactionPoint.Pruned(
+                    val point = CompactionPoint.Pruned(
                         items = listOf(inner) + activeItems + trailingProgress,
                         windowState = outerState,
                     )
+                    val cost = replay.projectCandidate(point, checkNotNull(frozenThrough)).cost(binding.protocol)
+                    if (handoffCapacity != null && cost >= handoffCapacity || cost >= originalCost) {
+                        throw ReplayProjectionFailure(0, "Remote checkpoint does not reduce the full replay cost.")
+                    }
+                    return point
                 }
+                var sent: List<ResponseItem> = emptyList()
                 host.commitRemoteResponsesWindow(
                     frontier = frontier,
                     settings = settings,
                     headIndex = headIndex,
-                    purpose = purpose,
-                    window = remoteWindowCommits,
-                    allowCipherRecovery = allowEncryptedCompactionSelfHeal,
+                    sentInput = { sent },
                     compact = {
                         val result = client.createRemoteCompactionV2Response(
                             request,
                             binding.target,
                             purpose,
-                            beforeSend = { revalidate(settings, remoteRequestRequiresImage) },
+                            beforeSend = {
+                                host.requireActiveTurn()
+                                revalidate(settings, remoteRequestRequiresImage)
+                                sent = projectedInput
+                            },
                         )
                         CompactionPoint.Native(result.compactionOutput.id, result.compactionOutput.encryptedContent, retained)
                     },
-                    recoverCipher = { invalidThrough ->
-                        onHealedEncryptedCompaction()
+                    recoverCipher = { invalidThrough, failure ->
+                        resetTurnSession()
                         onBeforeNonCheckpointWrite()
                         val (nextFrontier, nextSettingsEntry) = persistPrivateInvalidThrough(
                             host = host,
@@ -1943,8 +1845,11 @@ internal class ResponsesLlmProvider(
                             initialSettingsEntry = settingsEntry,
                             initialSettings = settings,
                             targetThrough = invalidThrough,
+                            beforeWrite = { revalidate(settings, false) },
                         )
                         onSettingsUpdated(nextFrontier, nextSettingsEntry)
+                        if (!allowEncryptedCompactionSelfHeal) throw failure
+                        onHealedEncryptedCompaction()
                         handoff(
                             HandoffCause.Cipher,
                             remoteRequestRequiresImage,
@@ -2006,6 +1911,7 @@ internal class ResponsesLlmProvider(
                 it.catalogIdentity === current.catalogIdentity &&
                     it.providerId == current.providerId &&
                     it.protocol == current.protocol &&
+                    it.privateBindingGeneration == current.privateBindingGeneration &&
                     it.target == current.target
             } ?: unavailable("connection changed during initial catalog refresh")
         } else {
@@ -2020,13 +1926,17 @@ internal class ResponsesLlmProvider(
         entry: BindingEntry,
         requireImage: Boolean = false,
     ) {
-        val actual = resolveResponsesBinding(
-            settings,
-            providerResolver?.invoke(expected.providerId),
-            requireImage = requireImage,
-            entry = entry,
-        )
-        expected.requireSame(actual)
+        try {
+            expected.requireSame(resolveResponsesBinding(
+                settings,
+                providerResolver?.invoke(expected.providerId),
+                requireImage = requireImage,
+                entry = entry,
+            ))
+        } catch (failure: ProviderUnavailableException) {
+            resetTurnSession()
+            throw failure
+        }
     }
 }
 
@@ -2105,8 +2015,7 @@ internal class ResponsesAttemptFailure(
     val usedWebSocketContinuation: Boolean = false,
     val usedTurnState: Boolean = false,
     val emittedVisibleOutput: Boolean = false,
-    val sentFullEncryptedReasoning: Boolean = false,
-    val sentFullNativeCompaction: Boolean = false,
+    val sentPrivate: Boolean = false,
     val exitFacts: ResponsesExitFacts? = null,
 ) : IllegalStateException(exception), OpenAiSelfFormattedFailure {
     var exitSummary: String? = null
@@ -2189,47 +2098,45 @@ private fun OpenAiFailureDiagnostic.isMissingContinuation(): Boolean =
         (errorParam == "previous_response_id" && httpStatus in setOf(400, 404)) ||
         isObservedCodelessInvalidPreviousResponseId()
 
-private fun OpenAiFailureDiagnostic?.isStructuredInvalidEncryptedContent(): Boolean =
-    this != null && (
-        reason == OpenAiFailureReason.InvalidEncryptedContent ||
-            errorCode == "invalid_encrypted_content" ||
-            errorType == "invalid_encrypted_content"
-        )
-
-private fun OpenAiFailureDiagnostic?.isInvalidEncryptedContent(): Boolean {
-    if (this == null) return false
-    if (reason == OpenAiFailureReason.InvalidEncryptedContent) return true
-    if (errorCode == "invalid_encrypted_content" || errorType == "invalid_encrypted_content") return true
-    val normalized = errorMessage?.lowercase() ?: return false
-    return "invalid_encrypted_content" in normalized ||
-        ("encrypted" in normalized && (
-            "could not be verified" in normalized ||
-                "could not be decrypted" in normalized ||
-                "unable to decrypt" in normalized ||
-                "cannot be decrypted" in normalized ||
-                "failed to decrypt" in normalized ||
-                "invalid encrypted content" in normalized ||
-                "decryption failed" in normalized
-            ))
+internal fun List<ResponseItem>.containsPrivateInput(): Boolean = any {
+    it is ResponseItem.Compaction || it is ResponseItem.Reasoning && !it.encryptedContent.isNullOrBlank()
 }
 
-internal fun Exception.requireCipherRecovery(allowed: Boolean, window: List<AgentCommit>) {
-    if (isNonSwallowableCompactionControlFailure() || !allowed ||
-        !isInvalidEncryptedContentFailure() || !window.containsNativeCompaction()
-    ) throw this
-}
+internal fun OpenAiResponsesDispatch.sentPrivateInput(selection: OpenAiResponsesWireSelection?): Boolean =
+    when {
+        requestMode == OpenAiResponsesRequestMode.Incremental && usedPreviousResponseId &&
+            transport == OpenAiResponsesTransport.WebSocketV2 ->
+            (selection as? OpenAiResponsesWireSelection.Incremental)?.deltaInput?.containsPrivateInput() == true
+        requestMode != OpenAiResponsesRequestMode.Full || usedPreviousResponseId -> false
+        transport == OpenAiResponsesTransport.HttpSse || selection === OpenAiResponsesWireSelection.Full ->
+            fullRequest.input.containsPrivateInput()
+        else -> false
+    }
 
 internal fun Throwable.isInvalidEncryptedContentFailure(): Boolean {
+    var rejected = false
     var current: Throwable? = this
     while (current != null) {
+        if (current.isNonSwallowableCompactionControlFailure() || current is OpenAiWebSocketUnknownOutcomeException ||
+            current is OpenAiResponseStreamIncompleteException || current is ResponsesAttemptFailure && !current.rejected
+        ) return false
         val diagnostic = (current as? OpenAiFailureDiagnosticCarrier)?.failureDiagnostic
-        if (diagnostic.blocksSpecialRecovery()) return false
-        if (diagnostic.isInvalidEncryptedContent()) {
-            return true
+        if (diagnostic != null) {
+            if (diagnostic.blocksSpecialRecovery() || diagnostic.httpStatus in setOf(408, 409, 429) ||
+                (diagnostic.httpStatus ?: 0) >= 500 ||
+                diagnostic.termination !in setOf(
+                    OpenAiFailureTermination.HttpError, OpenAiFailureTermination.StreamError, OpenAiFailureTermination.ResponseFailed,
+                ) || (diagnostic.termination == OpenAiFailureTermination.HttpError && diagnostic.httpStatus !in 400..499) ||
+                diagnostic.reason != null && diagnostic.reason != OpenAiFailureReason.InvalidEncryptedContent
+            ) return false
+            if (diagnostic.reason != OpenAiFailureReason.InvalidEncryptedContent &&
+                diagnostic.errorCode != "invalid_encrypted_content" && diagnostic.errorType != "invalid_encrypted_content"
+            ) return false
+            rejected = true
         }
         current = current.cause?.takeIf { it !== current }
     }
-    return false
+    return rejected
 }
 
 internal fun KodexAgentStorage.fallbackThreadId(settings: KodexAgentSettings): String =
@@ -2271,72 +2178,6 @@ private fun EstimatedContextUsage.matchesRemoteUsage(
     confirmed.commitIndex == baselineCommitIndex &&
     confirmed.revertClock == revertClock &&
     confirmed.instructions == instructions
-
-private fun ModelWindow.allowsSuffixOpaque(
-    settingsEntry: IndexedAgentCommit,
-    settings: KodexAgentSettings,
-    binding: ResponsesBinding,
-    invalidThrough: HistoryPosition?,
-    agentId: AgentId?,
-    revertClock: Long,
-): Boolean {
-    val targetConfig = binding.config
-    if (!binding.protocol.policy.nativeCompaction || targetConfig !is LlmConfig.Codex) return false
-    val authTarget = PrivateAuthorizationTarget(
-        protocol = binding.protocol.name,
-        providerId = targetConfig.providerId,
-        model = targetConfig.model.value,
-        cwd = settings.cwd,
-        generation = binding.executionTarget.privateBindingGeneration,
-        agentId = agentId,
-        revertClock = revertClock,
-        protocolAllowsNative = true,
-        invalidThrough = invalidThrough,
-    )
-    val responsePrivateBindings: Map<Long, CompactionPrivateBinding> = buildMap {
-        for (row in suffix) {
-            val recorded = (row.commit as? LlmRequestMeta.Response)?.privateBinding ?: continue
-            put(row.commitIndex, recorded)
-        }
-    }
-    val checkpointPos = checkpoint?.position
-    var active: KodexAgentSettings? = if (checkpointPos != null && settingsEntry.position <= checkpointPos) {
-        settings
-    } else {
-        null
-    }
-    fun matchesCurrent(snapshot: KodexAgentSettings?): Boolean {
-        if (snapshot == null) return false
-        val runner = snapshot.runner as? AgentRunnerSettings.Responses ?: return false
-        return when (val recorded = runner.providerConfig) {
-            is Recorded.Current -> isPrivateBindingCompatible(snapshot, settings)
-            is Recorded.Legacy ->
-                snapshot == settings &&
-                    recorded.value.providerId == targetConfig.providerId &&
-                    recorded.value.model == targetConfig.model
-        }
-    }
-    for (row in suffix) {
-        val commit = row.commit
-        if (commit is KodexAgentSettings) {
-            active = commit
-            continue
-        }
-        if (commit is StableReasoning &&
-            !commit.item.encryptedContent.isNullOrBlank() &&
-            (invalidThrough == null || row.position > invalidThrough)
-        ) {
-            val rowBinding = responsePrivateBindings[row.commitIndex]
-            val trusted = if (rowBinding != null) {
-                isPrivateContentReusable(authTarget, rowBinding, row.position)
-            } else {
-                matchesCurrent(active)
-            }
-            if (!trusted) return false
-        }
-    }
-    return true
-}
 
 /**
  * Estimates active context tokens strictly from the already-frozen [ModelWindow] snapshot,

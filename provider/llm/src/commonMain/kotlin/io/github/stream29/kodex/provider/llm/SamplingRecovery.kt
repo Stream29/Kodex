@@ -144,12 +144,16 @@ internal fun ModelWindow.samplingEvidence(): SamplingEvidence {
                 }
             }
             is Resume -> {
+                // A reconfiguration can explicitly request UserRequest. That changes
+                // execution intent, not the outcome of the outstanding wire operation.
                 val attached = commit.reason == ResumeReason.Recovery ||
-                    (commit.reason == null && (row.commitIndex in switchGroups || row.commitIndex in compactionGroups))
+                    row.commitIndex in switchGroups || row.commitIndex in compactionGroups
                 if (!attached) reset()
             }
             is AgentCommit.CompletedTool -> if (row.commitIndex !in switchGroups) reset()
-            is LlmRequestMeta.Usage -> if (row.commitIndex !in switchGroups) reset()
+            // A usage_update can precede actual completion. A missing TPS sample
+            // has its own success observation; a measurement alone is not an ACK.
+            is LlmRequestMeta.Usage -> Unit
             is KodexAgentSettings, is Continuation, is StableGeminiModelSteps, is ArchivedLog,
             is IndexEvent.NoSteer, is Snapshot.PendingTools, is Snapshot.AskUser -> Unit
             is IndexEvent.Steer, is AssistantMessage, is CompactionPoint,

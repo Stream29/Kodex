@@ -13,9 +13,13 @@ import io.github.stream29.kodex.agentstorage.contract.ext.modelWindowAt
 import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.MessagePhase
+import io.github.stream29.kodex.openai.ResponseItem
 import io.github.stream29.kodex.openai.jsoncodec.OpenAiJsonCodec
 import io.github.stream29.kodex.provider.llm.FrozenSwitchWindow
-import io.github.stream29.kodex.provider.llm.SwitchProgressability
+import io.github.stream29.kodex.provider.llm.SwitchContextUnavailable
+import io.github.stream29.kodex.provider.llm.appendAcp2878History
+import io.github.stream29.kodex.provider.llm.containsPrivateContent
+import io.github.stream29.kodex.provider.llm.testResponsesSettings
 import io.github.stream29.kodex.provider.llm.SwitchWindowKind
 import io.github.stream29.kodex.provider.llm.commitRetainedView
 import io.github.stream29.kodex.provider.llm.switchCommits
@@ -286,7 +290,100 @@ class AcpSwitchCodecTest {
         val preparedPlan = prepared.preparedPlanOrNull()
         assertEquals(SwitchWindowKind.ReplayWindow, preparedPlan?.kind)
         assertNull(preparedPlan?.checkpoint)
-        assertIs<SwitchProgressability.Blocked>(preparedPlan?.progressability)
+        assertFailsWith<SwitchContextUnavailable> {
+            AcpSwitchCodec.prepareWindow(
+                source, target, frozen, AcpWindowBudget(AgentId(610), frontier.revertClock) { false },
+            )
+        }
+    }
+
+    @Test
+    fun coldSwitchRetainsOnlyTheOwedTailOf2878AndPreservesItsOrder() = runTest {
+        val source = acpSettings()
+        val storage = InMemoryKodexAgentStorage(source, agentId = AgentId(2878))
+        storage.appendAcp2878History()
+        val frontier = storage.currentMainTrackFrontier()
+        val head = storage.currentHead()
+        val window = storage.modelWindowAt(head, AcpWindowTypes)
+        val boundary = window.suffix.last().position
+        val frozen = FrozenSwitchWindow(
+            storage, frontier, head.headIndex, boundary, window.suffix, null, emptyList(), null, true, window,
+        )
+        val prepared = AcpSwitchCodec.prepare(source, source.copy(cwd = AgentCwd("env-1", "/new")), frozen)
+        val handoff = assertIs<CompactionPoint.Pruned>(prepared.preparedPlanOrNull()?.checkpoint)
+        val expanded = handoff.expandWindow()
+        val pointer = assertIs<CompactionPoint.Handoff>(expanded.artifact)
+        assertEquals(boundary, HistoryPosition(pointer.throughCommitIndex, pointer.throughPartIndex))
+        assertEquals(listOf<AgentCommit>(user("continue")), expanded.active)
+        val restored = reduceAcpWindow(
+            ModelWindow(IndexedAgentCommit(head.headIndex + 1L, handoff), emptyList()), head.headIndex + 1L,
+        )
+        assertEquals(expanded.active, restored.activeWorkOwed)
+        assertEquals(formatSteerAsPromptParts(listOf(user("continue"))), renderAcpActiveWorkParts(restored.activeWorkOwed))
+    }
+
+    @Test
+    fun aDispatchCursorAloneCannotAuthorizeAColdHandoff() = runTest {
+        val source = acpSettings()
+        val target = source.copy(cwd = AgentCwd("env-1", "/new"))
+        val storage = InMemoryKodexAgentStorage(source)
+        val frontier = storage.beginTurn().second
+        val cursor = Continuation.Acp("acp", source.cwd, "external", 2L, emptySet())
+        val input = IndexedAgentCommit(2L, user("pending"))
+        val dispatch = IndexedAgentCommit(3L, cursor)
+        fun frozen(vararg tail: IndexedAgentCommit): FrozenSwitchWindow {
+            val window = ModelWindow(null, listOf(input, dispatch) + tail)
+            val through = window.suffix.last().position
+            return FrozenSwitchWindow(
+                storage, frontier, through.commitIndex, through, listOf(input), IndexedContinuation(3L, 0, cursor),
+                emptyList(), null, true, window,
+            )
+        }
+        assertFailsWith<SwitchContextUnavailable> { AcpSwitchCodec.prepare(source, target, frozen()) }
+        val response = LlmRequestMeta.Response(
+            elapsedNanoseconds = 1L, outputTokens = 1L, timingScope = LlmRequestMeta.ResponseTimingScope.PromptTurn,
+        )
+        for (terminal in listOf<AgentCommit>(response, assistant("done"), Completed.Success)) {
+            val closed = frozen(IndexedAgentCommit(4L, terminal))
+            val plan = AcpSwitchCodec.prepare(source, target, closed).preparedPlanOrNull()
+            val point = assertIs<CompactionPoint.Handoff>(plan?.checkpoint)
+            assertEquals(4L, point.throughCommitIndex)
+            assertTrue(point.expandWindow().active.isEmpty())
+        }
+    }
+
+    @Test
+    fun acpRetreatsTheClosedPrefixBeforeFallingBackToTheFrozenPointer() = runTest {
+        val storage = InMemoryKodexAgentStorage(testResponsesSettings(), agentId = AgentId(610))
+        val old = "old".repeat(5_000)
+        val active = "new".repeat(4_000)
+        val checkpoint = CompactionPoint.Handoff(1L, 0, listOf(user(old)))
+        val window = ModelWindow(
+            IndexedAgentCommit(2L, checkpoint),
+            listOf(
+                IndexedAgentCommit(3L, user(active)),
+                IndexedAgentCommit(4L, StableReasoning(ResponseItem.Reasoning(encryptedContent = "private"))),
+                IndexedAgentCommit(4L, StableAcpToolCall("external", "inspect"), partIndex = 1),
+            ),
+        )
+        val through = HistoryPosition(4L, 1)
+        val clock = storage.currentHead().revertClock
+        fun budget(reject: String) = AcpWindowBudget(AgentId(610), clock) { parts ->
+            parts.none { it is AcpPromptPart.Text && reject in it.text }
+        }
+        val reduced = window.acpHandoff(through, emptyList(), budget(old))
+        assertFalse(reduced.containsPrivateContent())
+        assertTrue(reduced.expandWindow().history.isEmpty())
+        assertEquals(user(active), reduced.expandWindow().active.first())
+        assertIs<StableAcpToolCall>(reduced.expandWindow().active.last())
+        val bare = CompactionPoint.Handoff(4L, 1)
+        assertEquals(bare, window.acpHandoff(through, emptyList(), budget(active)))
+        val oversized = reduceAcpWindow(ModelWindow(null, listOf(IndexedAgentCommit(3L, user(active)))), 3L)
+        val manual = planAcpCompaction(oversized, 3L, budget = budget(active))
+        assertEquals(CompactionPoint.Handoff(3L, 0), manual.checkpoint)
+        assertFailsWith<SwitchContextUnavailable> {
+            window.acpHandoff(through, emptyList(), AcpWindowBudget(AgentId(610), clock) { false })
+        }
     }
 
     @Test

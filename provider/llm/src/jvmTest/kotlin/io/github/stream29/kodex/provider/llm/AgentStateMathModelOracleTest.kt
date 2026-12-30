@@ -97,7 +97,6 @@ val agentStateMathModelOracleTest by testSuite(compartment = { TestCompartment.C
         assertEquals(SwitchWindowKind.ReuseContinuation, reusePlan.kind)
         assertEquals(through, reusePlan.boundary)
         assertNull(reusePlan.checkpoint)
-        assertIs<SwitchProgressability.Progressable>(reusePlan.progressability)
         assertEquals(
             SwitchCommitPlan(listOf(settings, Resume()), continuationReused = true),
             reuseCodec.switchCommits(settings, settings, listOf(unsupported), through, cursor, true),
@@ -115,7 +114,6 @@ val agentStateMathModelOracleTest by testSuite(compartment = { TestCompartment.C
         assertEquals(SwitchWindowKind.FreshWindow(explicitHandoff), settledPlan.kind)
         assertEquals(through, settledPlan.boundary)
         assertEquals(explicitHandoff, settledPlan.checkpoint)
-        assertIs<SwitchProgressability.Unknown>(settledPlan.progressability)
         assertEquals(1, reuseReplacementCalls)
         assertEquals(
             SwitchCommitPlan(listOf(settings, explicitHandoff, Continuation.Invalid("switch_llm", 7L)), continuationReused = false),
@@ -129,45 +127,37 @@ val agentStateMathModelOracleTest by testSuite(compartment = { TestCompartment.C
         assertEquals(SwitchWindowKind.ReplayWindow, replayPlan.kind)
         assertEquals(through, replayPlan.boundary)
         assertNull(replayPlan.checkpoint)
-        assertIs<SwitchProgressability.Progressable>(replayPlan.progressability)
         assertEquals(
             SwitchCommitPlan(listOf(settings, Continuation.Invalid("switch_llm"), Resume()), continuationReused = false),
             replacementCodec.switchCommits(settings, settings, listOf(message), through, cursor, true),
         )
         assertEquals(0, replacementCalls)
 
-        // 3. R6 default codec never synthesizes Repaired, Pruned (stripping active/completed tools), or empty Handoff.
+        // 3. A failed replay must leave a read-back anchor, never a bare cursor invalidation.
         val cases = listOf(
             listOf(message) to true,
             listOf(message, secret) to false,
             listOf(message, progress, pair) to false,
             listOf(unsupported) to false,
         )
-        for ((window, expectedProgressable) in cases) {
+        for ((window, replayable) in cases) {
             val plan = defaultCodec.switchPlan(settings, settings, window, through, null)
-            assertEquals(SwitchWindowKind.ReplayWindow, plan.kind)
             assertEquals(through, plan.boundary)
-            assertNull(plan.checkpoint)
-            if (expectedProgressable) {
-                assertIs<SwitchProgressability.Progressable>(plan.progressability)
-            } else {
-                assertIs<SwitchProgressability.Blocked>(plan.progressability)
-            }
+            val expected = if (replayable) listOf<AgentCommit>(settings) else listOf(settings, explicitHandoff)
+            assertEquals(if (replayable) null else explicitHandoff, plan.checkpoint)
             val withoutCursor = defaultCodec.switchCommits(settings, settings, window, through, null, false)
-            assertEquals(SwitchCommitPlan(listOf(settings), continuationReused = false), withoutCursor)
-            assertTrue(withoutCursor.commits.none { it is CompactionPoint })
+            assertEquals(SwitchCommitPlan(expected, continuationReused = false), withoutCursor)
             assertEquals(
-                SwitchCommitPlan(listOf(settings, Continuation.Invalid("switch_llm"), Resume()), continuationReused = false),
+                SwitchCommitPlan(expected + Continuation.Invalid("switch_llm") + Resume(), continuationReused = false),
                 defaultCodec.switchCommits(settings, settings, window, through, cursor, true),
             )
         }
 
-        // 4. Only an explicit replacement checkpoint emits FreshWindow(checkpoint) with a single lifecycle decision.
+        // 4. Use the target codec's replacement when available.
         val replacePlan = replacementCodec.switchPlan(settings, settings, listOf(unsupported), through, cursor)
         assertEquals(SwitchWindowKind.FreshWindow(explicitHandoff), replacePlan.kind)
         assertEquals(through, replacePlan.boundary)
         assertEquals(explicitHandoff, replacePlan.checkpoint)
-        assertIs<SwitchProgressability.Unknown>(replacePlan.progressability)
         assertEquals(1, replacementCalls)
         assertEquals(
             SwitchCommitPlan(listOf(settings, explicitHandoff, Continuation.Invalid("switch_llm")), continuationReused = false),
@@ -201,9 +191,7 @@ val agentStateMathModelOracleTest by testSuite(compartment = { TestCompartment.C
             oracleCompletedTool(oraclePendingReadMedia(1)) to AgentState.ToolCompleted,
         )
         for ((baseline, expectedState) in baselines) {
-            // Default SwitchCodec has no replacement checkpoint: reconfigure switches settings without
-            // fabricating an empty Handoff, Completed.Success, or Resume, and preserves the prior state.
-            run {
+            for (codec in listOf(defaultCodec, explicitHandoffCodec)) {
                 val storage = testStateStorage()
                 val host = TestTurnOwner(storage).also { it.acquire() }
                 storage.appendTestCommits(baseline)
@@ -211,27 +199,7 @@ val agentStateMathModelOracleTest by testSuite(compartment = { TestCompartment.C
                 val source = storage.getSettingsAt(frontier.mainTrackIndex)
                 val target = source.copy(cwd = CwdA, runner = AgentRunnerSettings.fresh(ProviderBConfig))
                 val applied = assertIs<SwitchLlmResult.Applied>(
-                    oracleProtocol(defaultCodec).reconfigure(
-                        ModelRequest(host, host, host), frontier, source, target,
-                        testPrefix(), emptyList(), emptyList(), resume = false, commandId = "blocked-switch",
-                    ),
-                )
-                assertFalse(applied.compacted)
-                assertFalse(applied.continuationReused)
-                assertEquals(listOf<AgentCommit>(target), storage.groupAt(applied.commitIndex))
-                assertEquals(expectedState, storage.testState())
-            }
-
-            // Explicit transparent Handoff checkpoint stays transparent with resume=false and preserves prior state.
-            run {
-                val storage = testStateStorage()
-                val host = TestTurnOwner(storage).also { it.acquire() }
-                storage.appendTestCommits(baseline)
-                val frontier = host.currentFrontier()
-                val source = storage.getSettingsAt(frontier.mainTrackIndex)
-                val target = source.copy(cwd = CwdA, runner = AgentRunnerSettings.fresh(ProviderBConfig))
-                val applied = assertIs<SwitchLlmResult.Applied>(
-                    oracleProtocol(explicitHandoffCodec).reconfigure(
+                    oracleProtocol(codec).reconfigure(
                         ModelRequest(host, host, host), frontier, source, target,
                         testPrefix(), emptyList(), emptyList(), resume = false, commandId = "handoff",
                     ),
@@ -247,10 +215,64 @@ val agentStateMathModelOracleTest by testSuite(compartment = { TestCompartment.C
                 assertEquals(source.windowId, writtenSettings.previousWindowId)
                 assertNotEquals(source.windowId, writtenSettings.windowId)
                 assertEquals(CompactionPoint.Handoff(frontier.mainTrackIndex, 0), group[1])
-                assertTrue(group.none { it is Completed.Success || it is Resume })
+                assertTrue(group.none { it is ArchivedLog.SwitchEvidence || it is Completed.Success || it is Resume })
                 assertEquals(expectedState, storage.testState())
             }
         }
+    }
+
+    test("an unconfirmed dispatch prevents replacement before settings or cursor invalidation") {
+        val storage = testStateStorage()
+        val host = TestTurnOwner(storage).also { it.acquire() }
+        val cursor = Continuation.Responses(ProviderAConfig.providerId, ProviderAConfig.model, CwdA, previousResponseId = "id")
+        storage.appendTestCommits(testUserMessage("pending"), cursor)
+        storage.appendTestCommits(StableResponsesObservation(TokenCountDiagnostics(
+            responses = ResponsesRequestDiagnostics("r", "codex", "2026-12-27T00:00:00Z", 1L, "OutcomeUnconfirmed", emptyList()),
+        )))
+        val before = storage.currentHead()
+        val source = storage.getSettingsAt(before.headIndex)
+        val codec = object : SwitchCodec {
+            override fun canReuseContinuation(source: KodexAgentSettings, continuation: Continuation, target: KodexAgentSettings) = false
+            override fun canReplay(window: List<AgentCommit>, target: KodexAgentSettings) = false
+        }
+        val result = oracleProtocol(codec).reconfigure(
+            host.modelRequest(), host.currentFrontier(), source, source.copy(runner = AgentRunnerSettings.fresh(ProviderBConfig)),
+            testPrefix(), emptyList(), emptyList(), resume = true, commandId = "pending",
+        )
+        assertEquals(SwitchLlmRejection.InvalidState, assertIs<SwitchLlmResult.Rejected>(result).reason)
+        assertEquals(before, storage.currentHead())
+    }
+
+    test("a lost append reply confirms only the submitted batch at the frozen head without a second append") {
+        val storage = testStateStorage()
+        val owner = TestTurnOwner(storage)
+        val frontier = owner.acquire()
+        val before = storage.currentHead()
+        val source = storage.getSettingsAt(before.headIndex)
+        val target = source.copy(runner = AgentRunnerSettings.fresh(ProviderBConfig))
+        val codec = object : SwitchCodec {
+            override fun canReuseContinuation(source: KodexAgentSettings, continuation: Continuation, target: KodexAgentSettings) = false
+            override fun canReplay(window: List<AgentCommit>, target: KodexAgentSettings) = true
+        }
+        val lostReply = object : RequestWrites by owner {
+            override suspend fun commit(
+                expected: MainTrackFrontier,
+                commits: List<AgentCommit>,
+                replayThrough: Long?,
+                expectedPending: List<PendingRecord>?,
+            ): Long {
+                owner.commit(expected, commits, replayThrough, expectedPending)
+                error("reply lost")
+            }
+        }
+        val result = oracleProtocol(codec).reconfigure(
+            ModelRequest(lostReply, owner, owner), frontier, source, target, testPrefix(),
+            emptyList(), emptyList(), resume = false, commandId = "lost",
+        )
+        val index = assertIs<SwitchLlmResult.Applied>(result).commitIndex
+        assertEquals(before.headIndex + 1, index)
+        assertEquals(index, storage.currentHead().headIndex)
+        assertEquals(listOf<AgentCommit>(target), storage.groupAt(index))
     }
 
     test("reconfigure checks the settled window and preserves pending on rejection or replay drift") {

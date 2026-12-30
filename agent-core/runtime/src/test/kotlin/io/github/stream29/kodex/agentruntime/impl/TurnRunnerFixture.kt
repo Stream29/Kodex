@@ -23,11 +23,8 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTerminalAwait
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
 import io.github.stream29.kodex.agentstorage.contract.MutableKodexAgentStorage
-import io.github.stream29.kodex.agentturn.contract.SwitchDecision
-import io.github.stream29.kodex.agentturn.contract.SwitchDecisionStatus
 import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.agentturn.contract.TurnStore
-import io.github.stream29.kodex.agentturn.contract.asEvidence
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.ReasoningEffort
@@ -155,7 +152,8 @@ internal class ScriptedProvider(
             prefixSource: AgentContextPrefixSource, frozenPending: List<PendingRecord>,
             settled: List<AgentCommit.CompletedTool>, resume: Boolean, commandId: String,
             revalidateTarget: (suspend () -> Unit)?,
-            decision: SwitchDecision,
+            resolvedPrevious: LlmConfig.Responses?,
+            replayThrough: Long?,
         ): SwitchLlmResult {
             // Safepoint traces only change the Codex model and park without resuming.
             val runner = source.runner as? AgentRunnerSettings.Responses
@@ -172,29 +170,17 @@ internal class ScriptedProvider(
                 source.copy(runner = runner.copy(providerConfig = Recorded.Current(sourceConfig.copy(model = nextConfig.model))))
             ) return SwitchLlmResult.Rejected(SwitchLlmRejection.Unsupported)
             require(frozenPending.all { it is PendingAwait } && settled.size == frozenPending.size)
-            require(writes.storage.agentId == decision.agentId) {
-                "SwitchDecision.agentId (${decision.agentId.value}) does not match storage agentId (${writes.storage.agentId?.value})."
-            }
-            require(decision.revertClock == frontier.revertClock) {
-                "SwitchDecision.revertClock (${decision.revertClock.value}) does not match frontier (${frontier.revertClock.value})."
-            }
-            require(decision.commandId == commandId) {
-                "SwitchDecision.commandId (${decision.commandId}) does not match commandId ($commandId)."
-            }
-            require(decision.status == SwitchDecisionStatus.Applied) {
-                "SwitchDecision.status must be Applied when changing settings, got ${decision.status}."
-            }
             val commits = buildList<AgentCommit> {
                 if (frozenPending.isNotEmpty()) {
                     add(Snapshot.PendingTools(emptyList()))
                     addAll(settled)
                 }
                 add(target)
-                add(decision.copy(blocked = false).asEvidence())
             }
+            revalidateTarget?.invoke()
             val index = writes.commit(
-                frontier, commits, replayThrough = writes.storage.currentHead().headIndex,
-                expectedPending = frozenPending.takeIf { it.isNotEmpty() },
+                frontier, commits, replayThrough = checkNotNull(replayThrough),
+                expectedPending = frozenPending,
             )
             return SwitchLlmResult.Applied(index, compacted = false, continuationReused = false)
         }

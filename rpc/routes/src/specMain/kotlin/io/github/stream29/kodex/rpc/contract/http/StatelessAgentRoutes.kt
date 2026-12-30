@@ -13,8 +13,6 @@ import io.github.stream29.kodex.rpc.models.CompactResult
 import io.github.stream29.kodex.rpc.models.CompactResultQuery
 import io.github.stream29.kodex.rpc.models.StreamingContentFrame
 import io.github.stream29.kodex.rpc.models.StreamingCursor
-import io.github.stream29.kodex.rpc.models.SwitchResult
-import io.github.stream29.kodex.rpc.models.SwitchResultQuery
 import io.github.stream29.kodex.rpc.models.TurnControlAccepted
 import io.github.stream29.kodex.rpc.models.TurnControlRequests
 import kotlinx.serialization.KSerializer
@@ -83,17 +81,6 @@ public object StatelessAgentRoutes {
         agent("A61", AgentBusiness::switchLlm, "/execution/reconfigure", BusinessScope.AgentConfiguration, CONTROL_PAYLOAD_CONFLICT)
             .accept(agentUrl, TurnControlRequests.SwitchLlm.serializer(), BusinessBudget.WX)
 
-    /** Read-only outcome lookup for a [switchLlm] command; never dispatches or retries control. */
-    public val switchResult: BusinessHttpRoute<BusinessParameters.Agent, SwitchResultQuery, SwitchResult> =
-        agent("A70", AgentBusiness::switchResult, "/execution/reconfigure/result", BusinessScope.AgentConfiguration, REVERT_CLOCK_MISMATCH)
-            .post(
-                agentUrl,
-                SwitchResultQuery.serializer(),
-                SwitchResult.serializer(),
-                BusinessBudget.Q,
-                recovery = BusinessRecovery.RetrySameQuery,
-            )
-
     public val revertTo: BusinessHttpRoute<BusinessParameters.Agent, TurnControlRequests.RevertTo, TurnControlAccepted> =
         turnControl("A62", AgentBusiness::revertTo, "/history/revert").accept(agentUrl, TurnControlRequests.RevertTo.serializer())
 
@@ -106,7 +93,7 @@ public object StatelessAgentRoutes {
             .post(agentUrl, AgentControlStopRequest.serializer(), StopResult.serializer(), BusinessBudget.W)
 
     public val routes: List<BusinessHttpRoute<*, *, *>> =
-        listOf(submitAskUserAnswer, compactResult, switchResult, stop) + subscriptions + controls
+        listOf(submitAskUserAnswer, compactResult, stop) + subscriptions + controls
 }
 
 private fun agent(

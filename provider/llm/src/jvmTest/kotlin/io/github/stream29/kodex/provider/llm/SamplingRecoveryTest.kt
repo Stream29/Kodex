@@ -15,6 +15,30 @@ import io.github.stream29.kodex.provider.llm.responses.pendingDispatch
 import kotlin.test.*
 
 val samplingRecoveryTest by testSuite {
+    test("historical unknown outcome ends on real ACP progress, never on a bare cursor, note or attached resume") {
+        val pending = listOf(
+            IndexedAgentCommit(1, observation("prior", "OutcomeUnconfirmed")),
+            IndexedAgentCommit(2, StableRetry(1, "retry")),
+            IndexedAgentCommit(3, Continuation.Acp("client", AgentCwd("env", "/"), "session", 2, emptySet())),
+            IndexedAgentCommit(4, IndexEvent.NoSteer.ProgressNote("progress")),
+            IndexedAgentCommit(4, LlmRequestMeta.Usage(4L), partIndex = 1),
+            IndexedAgentCommit(5, testResponsesSettings()),
+            IndexedAgentCommit(5, Resume(ResumeReason.UserRequest), partIndex = 1),
+        )
+        val unresolved = ModelWindow(null, pending).samplingEvidence()
+        assertEquals(setOf("prior"), unresolved.unconfirmed)
+        assertTrue(unresolved.blocksCompaction)
+        for (progress in listOf(
+            LlmRequestMeta.Response(1L, 1L, 1L, timingScope = LlmRequestMeta.ResponseTimingScope.PromptTurn),
+            testAssistantMessage("done"), Completed.Success, testUserMessage("next"),
+        )) {
+            val completed = pending + IndexedAgentCommit(6, progress)
+            assertFalse(ModelWindow(null, completed).samplingEvidence().blocksCompaction)
+            val current = ModelWindow(null, completed + IndexedAgentCommit(7, observation("new", "DispatchPending")))
+            assertEquals(setOf("new"), current.samplingEvidence().unconfirmed)
+        }
+    }
+
     test("only the latest outcome per logical request counts, even across recovery pages") {
         val memory = testStateStorage()
         memory.appendTestCommits(observation("old", "DispatchPending"))

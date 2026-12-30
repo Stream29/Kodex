@@ -14,12 +14,6 @@ import io.github.stream29.kodex.agentturn.contract.TurnInvalidException
 import io.github.stream29.kodex.agentturn.contract.TurnStoreException
 import kotlinx.coroutines.CancellationException
 
-internal enum class LocalCompactionFallbackStage {
-    None,
-    PrunedWithHandoff,
-    PureHandoff,
-}
-
 internal fun Throwable.isNonSwallowableCompactionControlFailure(): Boolean =
     this is CancellationException ||
         this is ProviderUnavailableException ||
@@ -37,10 +31,7 @@ internal suspend fun KodexAgentStorage.contentHeadAt(frontier: MainTrackFrontier
     return head.headIndex
 }
 
-/**
- * Responses and Gemini share one primary attempt per request and verify lost receipts.
- * Responses handles history handoff separately; only Gemini uses staged forced recovery.
- */
+/** Share the primary attempt budget and resolve lost compaction receipts before falling back. */
 internal class LocalCompactionFallback(
     private val budget: AutoMaintenanceBudget? = null,
 ) {
@@ -61,7 +52,6 @@ internal class LocalCompactionFallback(
         return index
     }
     private var primaryCompactionAttempted: Boolean = budget?.primaryCompactionAttempted ?: false
-    private var stage: LocalCompactionFallbackStage = LocalCompactionFallbackStage.None
 
     suspend fun tryPreCompaction(
         host: ModelRequest,
@@ -110,24 +100,5 @@ internal class LocalCompactionFallback(
             }
         }
         return committed != null
-    }
-
-    suspend fun recoverForced(
-        host: ModelRequest,
-        frontier: MainTrackFrontier,
-        primaryCompact: suspend () -> Long,
-        onPrimaryFailure: (Exception) -> Unit,
-        writeRecovery: suspend (LocalCompactionFallbackStage) -> Boolean,
-    ): Boolean {
-        if (tryPreCompaction(host, frontier, primaryCompact, onPrimaryFailure)) return true
-        if (usingHistoryHandoff || stage == LocalCompactionFallbackStage.PureHandoff) return false
-        host.requireActiveTurn()
-        if (stage == LocalCompactionFallbackStage.None && writeRecovery(LocalCompactionFallbackStage.PrunedWithHandoff)) {
-            stage = LocalCompactionFallbackStage.PrunedWithHandoff
-        } else {
-            if (!writeRecovery(LocalCompactionFallbackStage.PureHandoff)) return false
-            stage = LocalCompactionFallbackStage.PureHandoff
-        }
-        return true
     }
 }

@@ -360,26 +360,11 @@ internal val remoteCliLeaves: List<CliLeaf> = listOf(
     },
     CliLeaf(
         AgentConfigGet,
-        "Show the agent's workspace and runner configuration, or read one switch command's local decision.",
-        listOf(
-            agentOrCaller,
-            opt(
-                "command-id",
-                "ID",
-                "Read only this execution configuration command's local decision at the current revert_clock. Do not resubmit automatically on Unknown or Rejected.",
-            ),
-        ),
-        epilog = "Without --command-id, returns runner_kind and a single tagged llm_config object (current or legacy), plus read-only ACP runtime state when applicable. " +
-            "A null Gemini thinkingLevel uses the server default; a null Codex tier uses standard routing. " +
-            "With --command-id, queries only that command's local decision at the Agent's current revert_clock (no clock flag is accepted) and returns agent_id, command_id, revert_clock, status (Applied|Unchanged|Rejected|Unknown), compacted, and blocked. " +
-            "Applied and Unchanged include settings_index and recorded configuration fields when present; Rejected includes rejection_code when present. " +
-            "Rejected and Unknown never return the latest configuration, never resubmit automatically, and do not expose internal evidence.",
+        "Show the agent's current workspace and runner configuration.",
+        listOf(agentOrCaller),
+        epilog = "Returns runner_kind and a single tagged llm_config object (current or legacy), plus read-only ACP runtime state when applicable. " +
+            "A null Gemini thinkingLevel uses the server default; a null Codex tier uses standard routing.",
     ) {
-        option("--command-id")?.let { raw ->
-            requireSyntax(raw.isNotBlank() && '\u0000' !in raw) {
-                "--command-id must not be blank or contain NUL."
-            }
-        }
         ParsedStaticArgs.None
     },
     CliLeaf(
@@ -396,7 +381,7 @@ internal val remoteCliLeaves: List<CliLeaf> = listOf(
             "Built-in groups require --provider and --model; Codex and DeepSeek also require --reasoning-effort (only Codex allows --service-tier priority|flex|ultrafast; omit for standard routing); Gemini allows omitting --reasoning-effort for server default. " +
             "ACP requires --acp-client and the complete --acp-config set (may be empty; duplicate keys rejected; --unset-acp-config is removed). 'default' placeholders, partial groups, and mixing built-in with ACP options are rejected. " +
             "For delegated edits when the provider ID is not visible in the caller's catalog, pass --llm-kind codex|deepseek|gemini; protocol is never guessed and the target owner independently revalidates at the safepoint. " +
-            "Accepted means queued, not applied; check agent config get --command-id COMMAND_ID for that command's local decision (agent config get without --command-id shows the current configuration). Changes preempt active work and restart ACP when workspace or runner changes; omitting --resume preserves execution intent, --resume true continues when legally supported, and --resume false parks after settlement.",
+            "Accepted means queued, not applied. Use agent status or agent config get to see the current configuration. Changes preempt active work and restart ACP when workspace or runner changes; omitting --resume preserves execution intent, --resume true continues when legally supported, and --resume false parks after settlement.",
     ) {
         val resume = optionalResume()
         val acpOverrides = validateConfigSetOptions()

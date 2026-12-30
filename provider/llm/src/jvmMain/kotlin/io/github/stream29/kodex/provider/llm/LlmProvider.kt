@@ -11,9 +11,9 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
-import io.github.stream29.kodex.agentturn.contract.SwitchDecision
 import io.github.stream29.kodex.identity.UserContext
 import io.github.stream29.kodex.openai.CompactionPhase
 import io.github.stream29.kodex.openai.CompactionReason
@@ -201,12 +201,12 @@ private class BackendLlmProvider(
             resume: Boolean,
             commandId: String,
             revalidateTarget: (suspend () -> Unit)?,
-            decision: SwitchDecision,
+            resolvedPrevious: LlmConfig.Responses?,
+            replayThrough: Long?,
         ): SwitchLlmResult {
             val result = protocol(target).reconfigure(
                 ModelRequest(writes, control, remote), frontier, source, target, prefixSource,
-                frozenPending, settled, resume, commandId, revalidateTarget,
-                decision = decision,
+                frozenPending, settled, resume, commandId, revalidateTarget, resolvedPrevious, replayThrough,
             )
             if (result is SwitchLlmResult.Applied && result.commitIndex > frontier.mainTrackIndex) reset()
             return result

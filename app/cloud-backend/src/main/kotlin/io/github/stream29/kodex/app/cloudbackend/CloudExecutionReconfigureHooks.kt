@@ -79,7 +79,6 @@ internal fun cloudExecutionAdmission(
         }
     },
     guardDirectory = bridge::guardDirectory,
-    captureCatalogBasis = providers::captureCatalogBasis,
     captureCatalogPair = providers::captureCatalogPair,
 )
 
@@ -150,6 +149,11 @@ private suspend fun ProviderManager.captureCatalogPair(
             resolvedPrevious = expected.resolvedPrevious,
             revalidate = {
                 val actual = resolvePair()
+                // resolvePair has already admitted the target. A Legacy source may
+                // have changed (including becoming unresolvable) in the new frame.
+                if (actual.resolvedPrevious != expected.resolvedPrevious) {
+                    throw RejectedControl(SwitchLlmRejection.FrontierChanged.name, "Previous model resolution changed.")
+                }
                 if (actual.basis.target.providerId != expected.basis.target.providerId ||
                     actual.basis.target.catalogIdentity !== expected.basis.target.catalogIdentity ||
                     actual.basis.rowSource != expected.basis.rowSource ||
@@ -158,8 +162,7 @@ private suspend fun ProviderManager.captureCatalogPair(
                     actual.basis.target.privateBindingGeneration != expected.basis.target.privateBindingGeneration ||
                     actual.basis.target.compactionMode != expected.basis.target.compactionMode ||
                     actual.basis.effectiveWindow != expected.basis.effectiveWindow ||
-                    actual.basis.threshold != expected.basis.threshold ||
-                    actual.resolvedPrevious != expected.resolvedPrevious
+                    actual.basis.threshold != expected.basis.threshold
                 ) {
                     throw ProviderUnavailableException(
                         config.providerId,
@@ -169,116 +172,54 @@ private suspend fun ProviderManager.captureCatalogPair(
             },
         )
     }
-    is AgentRunnerSettings.Gemini -> captureCatalogBasis(target)?.let { revalidator ->
-        CatalogPairBasis(resolvedPrevious = null, revalidate = revalidator)
+    is AgentRunnerSettings.Gemini -> {
+        val config = runner.providerConfig.value
+        suspend fun resolve(): GeminiCatalogBasis {
+            val resolved = execution(currentUser()).resolveGeminiExecutionTarget(config.providerId)?.takeIf {
+                it.providerId == config.providerId &&
+                    it.apiKey.isNotBlank() &&
+                    it.catalogIdentity != null
+            } ?: throw ProviderUnavailableException(config.providerId)
+            val row = resolved.catalogRow(config.model) ?: throw ProviderUnavailableException(
+                config.providerId,
+                "Gemini model unavailable. Refresh the catalog or select another model.",
+            )
+            when (admitGeminiRow(config, row)) {
+                is GeminiRowResult.Admitted -> Unit
+                is GeminiRowResult.Rejected -> throw ProviderUnavailableException(
+                    config.providerId,
+                    "Unsupported Gemini thinking level for this model.",
+                )
+            }
+            val proj = row.effectiveProjection(null)
+            return GeminiCatalogBasis(
+                target = resolved,
+                rowSource = row.source,
+                effectiveWindow = proj.effectiveContextWindow,
+                threshold = proj.compactionThreshold,
+            )
+        }
+        val expected = resolve()
+        CatalogPairBasis {
+            val actual = resolve()
+            if (actual.target.providerId != expected.target.providerId ||
+                actual.target.catalogIdentity !== expected.target.catalogIdentity ||
+                actual.target.apiKey != expected.target.apiKey ||
+                actual.target.privateBindingGeneration != expected.target.privateBindingGeneration ||
+                actual.target.store != expected.target.store ||
+                actual.rowSource != expected.rowSource ||
+                actual.effectiveWindow != expected.effectiveWindow ||
+                actual.threshold != expected.threshold
+            ) {
+                throw ProviderUnavailableException(
+                    config.providerId,
+                    "Gemini binding changed. Refresh the catalog or select another model.",
+                )
+            }
+        }
     }
     is AgentRunnerSettings.Acp -> null
 }
-
-private suspend fun ProviderManager.captureCatalogBasis(settings: KodexAgentSettings): (suspend () -> Unit)? =
-    when (val runner = settings.runner) {
-        is AgentRunnerSettings.Responses -> {
-            val config = when (val recorded = runner.providerConfig) {
-                is Recorded.Current -> recorded.value
-                is Recorded.Legacy -> throw ProviderUnavailableException(
-                    recorded.value.providerId,
-                    "Legacy Responses configuration must be resolved before capturing catalog basis.",
-                )
-            }
-            suspend fun resolve(): ResponsesCatalogBasis {
-                val resolved = execution(currentUser()).resolveLlmExecutionTarget(config.providerId)?.takeIf {
-                    it.providerId == config.providerId &&
-                        it.catalogIdentity != null &&
-                        it.protocol != OpenAiResponsesProtocol.Unknown &&
-                        config.matchesProtocol(it.protocol)
-                } ?: throw ProviderUnavailableException(config.providerId)
-                val row = resolved.catalogRow(config.model) ?: throw ProviderUnavailableException(
-                    config.providerId,
-                    "Model '${config.model.value}' is unavailable for provider '${config.providerId}'.",
-                )
-                when (admitResponsesRow(Recorded.Current(config), resolved.protocol, row, requireImage = false)) {
-                    is ResponsesRowResult.Admitted -> Unit
-                    is ResponsesRowResult.Rejected -> throw ProviderUnavailableException(
-                        config.providerId,
-                        "The selected model, reasoning effort, or service tier is unavailable for provider '${config.providerId}'.",
-                    )
-                }
-                val proj = row.effectiveProjection(resolved.protocol)
-                return ResponsesCatalogBasis(
-                    target = resolved,
-                    rowSource = row.source,
-                    effectiveWindow = proj.effectiveContextWindow,
-                    threshold = proj.compactionThreshold,
-                )
-            }
-            val expected = resolve()
-            suspend {
-                val actual = resolve()
-                if (actual.target.providerId != expected.target.providerId ||
-                    actual.target.catalogIdentity !== expected.target.catalogIdentity ||
-                    actual.rowSource != expected.rowSource ||
-                    actual.target.protocol != expected.target.protocol ||
-                    actual.target.target != expected.target.target ||
-                    actual.target.privateBindingGeneration != expected.target.privateBindingGeneration ||
-                    actual.target.compactionMode != expected.target.compactionMode ||
-                    actual.effectiveWindow != expected.effectiveWindow ||
-                    actual.threshold != expected.threshold
-                ) {
-                    throw ProviderUnavailableException(
-                        config.providerId,
-                        "Responses binding changed. Refresh the catalog or select another model.",
-                    )
-                }
-            }
-        }
-        is AgentRunnerSettings.Gemini -> {
-            val config = runner.providerConfig.value
-            suspend fun resolve(): GeminiCatalogBasis {
-                val resolved = execution(currentUser()).resolveGeminiExecutionTarget(config.providerId)?.takeIf {
-                    it.providerId == config.providerId &&
-                        it.apiKey.isNotBlank() &&
-                        it.catalogIdentity != null
-                } ?: throw ProviderUnavailableException(config.providerId)
-                val row = resolved.catalogRow(config.model) ?: throw ProviderUnavailableException(
-                    config.providerId,
-                    "Gemini model unavailable. Refresh the catalog or select another model.",
-                )
-                when (admitGeminiRow(config, row)) {
-                    is GeminiRowResult.Admitted -> Unit
-                    is GeminiRowResult.Rejected -> throw ProviderUnavailableException(
-                        config.providerId,
-                        "Unsupported Gemini thinking level for this model.",
-                    )
-                }
-                val proj = row.effectiveProjection(null)
-                return GeminiCatalogBasis(
-                    target = resolved,
-                    rowSource = row.source,
-                    effectiveWindow = proj.effectiveContextWindow,
-                    threshold = proj.compactionThreshold,
-                )
-            }
-            val expected = resolve()
-            suspend {
-                val actual = resolve()
-                if (actual.target.providerId != expected.target.providerId ||
-                    actual.target.catalogIdentity !== expected.target.catalogIdentity ||
-                    actual.target.apiKey != expected.target.apiKey ||
-                    actual.target.privateBindingGeneration != expected.target.privateBindingGeneration ||
-                    actual.target.store != expected.target.store ||
-                    actual.rowSource != expected.rowSource ||
-                    actual.effectiveWindow != expected.effectiveWindow ||
-                    actual.threshold != expected.threshold
-                ) {
-                    throw ProviderUnavailableException(
-                        config.providerId,
-                        "Gemini binding changed. Refresh the catalog or select another model.",
-                    )
-                }
-            }
-        }
-        is AgentRunnerSettings.Acp -> null
-    }
 
 private fun LlmConfig.Responses.matchesProtocol(protocol: OpenAiResponsesProtocol): Boolean = when (this) {
     is LlmConfig.Codex -> protocol == OpenAiResponsesProtocol.ChatGptOAuth || protocol == OpenAiResponsesProtocol.CodexApi

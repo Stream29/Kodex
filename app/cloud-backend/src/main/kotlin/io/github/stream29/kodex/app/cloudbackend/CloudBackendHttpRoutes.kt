@@ -26,7 +26,9 @@ import io.github.stream29.kodex.backend.http.BusinessEffect
 import io.github.stream29.kodex.backend.http.BusinessError
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.BusinessJson
+import io.github.stream29.kodex.backend.http.BusinessProtocolHeader
 import io.github.stream29.kodex.backend.http.BusinessRejected
+import io.github.stream29.kodex.backend.http.businessProtocolError
 import io.github.stream29.kodex.backend.http.rejectBusiness
 import io.github.stream29.kodex.backend.http.singleLineDiagnostic
 import io.github.stream29.kodex.env.protocol.AgentConnectWebSocketPath
@@ -716,13 +718,23 @@ internal fun Routing.installCloudHttpRoutes(
 
 internal fun Routing.installCloudStaticWebRoutes(
     config: CloudBackendServerConfig,
+    protocolVersion: String,
     webAssets: CloudWebAssetIndex = CloudWebAssetIndex.load(config),
 ) {
     // Never fall back unmatched /api or /api/* routes or methods to SPA index.html.
     route("/api/{...}") {
         install(NoStoreHeadersPlugin)
         handle {
-            call.respond(HttpStatusCode.NotFound)
+            val error = businessProtocolError(protocolVersion, call.request.headers.getAll(BusinessProtocolHeader))
+            if (error == null) {
+                call.respond(HttpStatusCode.NotFound)
+            } else {
+                call.respondText(
+                    BusinessJson.encode(BusinessError.serializer(), BusinessError(error, call.publicFailure().requestId)),
+                    ContentType.Application.Json,
+                    HttpStatusCode.fromValue(error.status),
+                )
+            }
         }
     }
     installCloudWebAssetsRoutes(webAssets, config.publicStaticBaseUrl)

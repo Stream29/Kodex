@@ -23,6 +23,8 @@ public class AdmittedTarget(
     public val releaseGuard: (() -> Unit)?,
     /** Revalidates the catalog basis captured at initial target resolution. */
     public val revalidateCatalog: (suspend () -> Unit)? = null,
+    /** Previous Responses identity, resolved in the target's catalog frame. */
+    public val resolvedPrevious: LlmConfig.Responses? = null,
 )
 
 /** Single-snapshot catalog evidence for admitting a target and optionally resolving a legacy source. */
@@ -43,6 +45,6 @@ public expect class ExecutionAdmission(
     captureCatalogPair: (suspend (previous: KodexAgentSettings, target: KodexAgentSettings) -> CatalogPairBasis?)? = null,
 ) {
     public fun canDrain(previous: KodexAgentSettings, intent: ExecutionConfigurationIntent): Boolean
-    public fun isUnchangedForSampling(previous: KodexAgentSettings, intent: ExecutionConfigurationIntent): Boolean
+    public suspend fun isUnchangedForSampling(previous: KodexAgentSettings, intent: ExecutionConfigurationIntent): Boolean
     public suspend fun resolve(previous: KodexAgentSettings, intent: ExecutionConfigurationIntent): AdmittedTarget
 }

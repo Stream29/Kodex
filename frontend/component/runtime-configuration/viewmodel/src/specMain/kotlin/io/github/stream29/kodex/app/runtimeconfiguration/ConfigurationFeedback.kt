@@ -25,18 +25,6 @@ public fun configurationRejectionMessage(code: String, message: String = ""): St
     } else headline ?: "Configuration change rejected ($code)."
 }
 
-/** Explains that an A70 switch result took effect locally only and warns when takeover is blocked. */
-public fun switchLocalAppliedMessage(unchanged: Boolean, blocked: Boolean): String = when {
-    blocked && unchanged ->
-        "Configuration is unchanged locally only; unfinished work is retained and the target has not taken over. This change is not complete."
-    blocked ->
-        "Configuration was applied locally only; unfinished work is retained and the target has not taken over. This change is not complete."
-    unchanged ->
-        "Configuration is unchanged locally only; target takeover and task completion are not confirmed."
-    else ->
-        "Configuration was applied locally only; target takeover and task completion are not confirmed."
-}
-
 /** A fallback headline when the backend supplies no detail. */
 public fun ReconfigureAgentExecutionRejection.configurationMessage(): String = when (this) {
     ReconfigureAgentExecutionRejection.BaselineMismatch -> "The session changed. Review its current configuration and try again."

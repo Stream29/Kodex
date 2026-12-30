@@ -46,6 +46,7 @@ internal data class ResponsesTurnScopeIdentity(
     val turnId: String = "",
     val model: String = "",
     val catalogIdentity: CatalogIdentityKey? = null,
+    val privateBindingGeneration: String? = null,
 )
 
 /**
@@ -88,13 +89,6 @@ internal class ResponsesTurnSession(
     private var nextRequestToken: Long = 0L
     private var activeRequestToken: Long? = null
     private var confirmedTurnState: String? = null
-    private var healedEncryptedCompactionInTurn: Boolean = false
-
-    fun hasHealedEncryptedCompaction(): Boolean = synchronized(lock) { healedEncryptedCompactionInTurn }
-
-    fun markHealedEncryptedCompaction() {
-        synchronized(lock) { healedEncryptedCompactionInTurn = true }
-    }
 
     val isWebSocketDisabledForTurn: Boolean
         get() = synchronized(lock) { transportSession?.isWebSocketDisabledForTurn == true }
@@ -118,7 +112,6 @@ internal class ResponsesTurnSession(
                 baseline = null
                 pendingCandidate = null
                 confirmedTurnState = null
-                healedEncryptedCompactionInTurn = false
                 toClose = transportSession
                 transportSession = null
                 toReset = null

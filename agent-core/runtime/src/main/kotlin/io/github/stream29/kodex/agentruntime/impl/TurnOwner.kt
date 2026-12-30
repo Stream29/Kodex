@@ -70,15 +70,12 @@ import io.github.stream29.kodex.eventbus.contract.DynamicEventId
 import io.github.stream29.kodex.eventbus.contract.encode
 import io.github.stream29.kodex.agentturn.contract.QueuedControlEntry
 import io.github.stream29.kodex.agentturn.contract.RawControlsSnapshot
-import io.github.stream29.kodex.agentturn.contract.SwitchDecision
-import io.github.stream29.kodex.agentturn.contract.SwitchDecisionStatus
 import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.agentturn.contract.TurnError
 import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
 import io.github.stream29.kodex.agentturn.contract.TurnPhase
 import io.github.stream29.kodex.agentturn.contract.TurnStreamRenewalResult
 import io.github.stream29.kodex.agentturn.contract.TurnStreamSealResult
-import io.github.stream29.kodex.agentturn.contract.asEvidence
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.cancelAndJoin
@@ -1471,25 +1468,6 @@ internal class TurnOwner(
             }
         }
         result
-    }
-
-    suspend fun commitSwitchDecision(expected: MainTrackFrontier, decision: SwitchDecision): Long {
-        require(decision.agentId == agentId) {
-            "SwitchDecision agent mismatch: ${decision.agentId} != $agentId."
-        }
-        require(decision.revertClock == expected.revertClock) {
-            "SwitchDecision revertClock mismatch: ${decision.revertClock} != ${expected.revertClock}."
-        }
-        require(decision.status == SwitchDecisionStatus.Unchanged || decision.status == SwitchDecisionStatus.Rejected) {
-            "Standalone switch decision must be Unchanged or Rejected, got ${decision.status}."
-        }
-        return commitStrict(
-            expected = expected,
-            commits = listOf(decision.asEvidence()),
-            replayThrough = null,
-            cleanup = false,
-            explicitSourceEventIds = mapOf(0 to "control:${decision.commandId}"),
-        )
     }
 
     suspend fun commitProgressNote(command: TurnControl.ProgressNote): Long = writes.withLock {

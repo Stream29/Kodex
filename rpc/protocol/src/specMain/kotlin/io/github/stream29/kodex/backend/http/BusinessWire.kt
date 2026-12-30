@@ -15,6 +15,8 @@ import kotlin.time.Duration.Companion.seconds
 public const val BusinessHttpPrefix: String = "/api"
 /** Request header carrying the client's Kodex release version for business compatibility. */
 public const val BusinessProtocolHeader: String = "X-Kodex-Protocol"
+/** Applies to unmatched /api paths too, before reporting a missing route. */
+public expect fun businessProtocolError(expected: String, headers: List<String>?): BusinessErrorCode?
 /** Binary GET and PUT require environmentId and path as query parameters. */
 public const val EnvironmentFileContentPath: String = "/api/environments/files/content"
 public const val EnvironmentFileSizeHeader: String = "X-Kodex-File-Size"

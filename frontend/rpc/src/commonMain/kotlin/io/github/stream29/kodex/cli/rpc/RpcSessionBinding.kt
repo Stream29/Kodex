@@ -61,7 +61,6 @@ internal interface SessionBindingActions {
     fun followEnvironmentTerminalOutput(ref: ScriptRunRef, offset: ULong): Flow<EnvironmentTerminalOutputFrame>
     suspend fun killEnvironmentTerminal(ref: ScriptRunRef)
     suspend fun forkHistory(untilExclusive: Long, expectedRevertClock: Long): AgentId
-    suspend fun reconfigureExecution(request: ReconfigureAgentExecutionRequest): ReconfigureAgentExecutionResult
     suspend fun applyExecutionIntent(intent: ExecutionConfigurationIntent, expectedRevertClock: RevertClock, resume: Boolean?): ReconfigureAgentExecutionResult
 }
 
@@ -155,23 +154,19 @@ internal class RpcSessionBinding private constructor(
     suspend fun killEnvironmentTerminal(ref: ScriptRunRef): Unit =
         command(requiresCore = false) { actions.killEnvironmentTerminal(ref) }
     suspend fun reconfigureExecution(request: ReconfigureAgentExecutionRequest): ReconfigureAgentExecutionResult =
-        command { actions.reconfigureExecution(request) }
+        applyExecutionIntent(
+            executionTarget(request.targetCwd, request.targetProviderConfig),
+            request.resume,
+            request.expectedRevertClock?.toLong() ?: head.value.revertClock.value,
+        )
     internal suspend fun applyExecutionIntent(
         intent: ExecutionConfigurationIntent,
         resume: Boolean?,
         expectedRevertClock: Long = head.value.revertClock.value,
         checkOwner: () -> Unit = {},
     ): ReconfigureAgentExecutionResult = command {
-        coroutineScope {
-            val request = requireNotNull(coroutineContext[Job])
-            val link = owner.invokeOnCompletion { request.cancel() }
-            try {
-                checkOwner()
-                actions.applyExecutionIntent(intent, RevertClock(expectedRevertClock), resume).also { owner.ensureActive() }
-            } finally {
-                link.dispose()
-            }
-        }
+        checkOwner()
+        actions.applyExecutionIntent(intent, RevertClock(expectedRevertClock), resume).also { owner.ensureActive() }
     }
 
     suspend fun renameAgent(action: suspend () -> Unit): Unit =
@@ -252,12 +247,6 @@ internal class RpcSessionBinding private constructor(
                     global.killEnvironmentTerminal(ref)
                 override suspend fun forkHistory(untilExclusive: Long, expectedRevertClock: Long) =
                     global.forkAgentHistory(agentId, untilExclusive, expectedRevertClock)
-                override suspend fun reconfigureExecution(request: ReconfigureAgentExecutionRequest): ReconfigureAgentExecutionResult =
-                    core.switchExecution(
-                        agentId, request.executionIntent(),
-                        request.expectedRevertClock?.toLong()?.let(::RevertClock) ?: core.subscriptions.head.value.revertClock,
-                        resume = request.resume,
-                    )
                 override suspend fun applyExecutionIntent(intent: ExecutionConfigurationIntent, expectedRevertClock: RevertClock, resume: Boolean?) =
                     core.switchExecution(agentId, intent, expectedRevertClock, resume)
             }

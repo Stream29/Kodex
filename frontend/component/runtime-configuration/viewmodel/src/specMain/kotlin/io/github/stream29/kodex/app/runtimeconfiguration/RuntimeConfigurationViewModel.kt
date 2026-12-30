@@ -104,17 +104,8 @@ public sealed interface RuntimeConfigurationResult {
     /** Observed settings, not evidence of command attribution, continuation or a model response. */
     public data class Observed(public val settingsCommitIndex: Long) : RuntimeConfigurationResult
     public data object Applied : RuntimeConfigurationResult
-    /**
-     * Durable `A70 switchResult` outcome that took effect locally only; never proves target
-     * takeover or task completion. When [blocked] is `true`, unfinished work is retained and the
-     * target has not taken over.
-     */
-    public data class LocalApplied(
-        public val settingsCommitIndex: Long? = null,
-        public val unchanged: Boolean = false,
-        public val blocked: Boolean = false,
-        public val notice: String,
-    ) : RuntimeConfigurationResult
+    /** Queued; only the bound Agent's settings stream reports the effective configuration. */
+    public data object Accepted : RuntimeConfigurationResult
     public data class Rejected(
         public val rejection: ReconfigureAgentExecutionResult.Rejected,
         public val message: String,

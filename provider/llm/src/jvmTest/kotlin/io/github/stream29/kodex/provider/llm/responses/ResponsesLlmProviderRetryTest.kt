@@ -13,6 +13,24 @@ import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 
 val responsesLlmProviderRetryTest by testSuite {
+    test("incremental rejection concerns only the dispatched delta; HTTP fallback uses the full request") {
+        val native = ResponseItem.Compaction(encryptedContent = "native")
+        val reasoning = ResponseItem.Reasoning(encryptedContent = "reasoning")
+        val text = ResponseItem.Message(role = MessageRole.User, content = listOf(ContentItem.InputText("input")))
+        val full = ResponsesApiRequest(model = OpenAiModelId("model"), input = listOf(native, reasoning, text))
+        val incremental = OpenAiResponsesDispatch(
+            OpenAiResponsesTransport.WebSocketV2, OpenAiResponsesRequestMode.Incremental, 1L, full, true,
+        )
+        val delta = OpenAiResponsesWireSelection.Incremental("id", listOf(text))
+        assertFalse(incremental.sentPrivateInput(delta))
+        assertFalse(incremental.sentPrivateInput(OpenAiResponsesWireSelection.Full))
+        assertTrue(incremental.sentPrivateInput(delta.copy(deltaInput = listOf(reasoning, text))))
+        val fallback = OpenAiResponsesDispatch(
+            OpenAiResponsesTransport.HttpSse, OpenAiResponsesRequestMode.Full, null, full, false,
+        )
+        assertTrue(fallback.sentPrivateInput(delta))
+    }
+
     test("the first retry honors a 429 Retry-After above the jitter range") {
         val failure = ResponsesAttemptFailure(OpenAiFailureDiagnostic(OpenAiFailureTermination.HttpError, 429),
             mayResample = true, retryAfter = OpenAiRetryAfter.Delay(7.seconds))
@@ -55,6 +73,12 @@ val responsesLlmProviderRetryTest by testSuite {
         assertTrue(ResponsesAttemptFailure(upstream, mayResample = true).retryable)
         val encrypted = OpenAiFailureDiagnostic(http, 400, errorCode = "invalid_encrypted_content")
         assertFalse(encrypted.blocksSpecialRecovery())
+        assertTrue(ResponsesAttemptFailure(encrypted).isInvalidEncryptedContentFailure())
+        assertFalse(ResponsesAttemptFailure(encrypted.copy(errorCode = null, errorMessage = "invalid_encrypted_content"))
+            .isInvalidEncryptedContentFailure())
+        assertFalse(ResponsesAttemptFailure(encrypted.copy(reason = OpenAiFailureReason.ContextLengthExceeded))
+            .isInvalidEncryptedContentFailure())
+        assertFalse(ResponsesAttemptFailure(encrypted, emittedVisibleOutput = true).isInvalidEncryptedContentFailure())
         for (diagnostic in listOf(encrypted.copy(httpStatus = 401), encrypted.copy(httpStatus = 403),
             encrypted.copy(reason = OpenAiFailureReason.InsufficientQuota),
             encrypted.copy(reason = OpenAiFailureReason.SpendLimitExceeded))) {
@@ -94,6 +118,7 @@ val responsesLlmProviderRetryTest by testSuite {
             "window", settings.cwd, 0, 1)
         val request = ResponsesApiRequest(model = OpenAiModelId("model"), input = emptyList())
         val candidate = ResponsesTurnCandidate(scope, 3, 4, frontier, request, "accepted", emptyList())
+        assertNull(candidate.confirmedBaseline(candidate, frontier, 4, scope.copy(privateBindingGeneration = "new")) { 3L })
         assertNull(candidate.confirmedBaseline(null, frontier, 4, scope) { 3L })
         assertNull(candidate.confirmedBaseline(candidate, frontier, 4, scope) { null })
         assertNull(candidate.confirmedBaseline(candidate, frontier, 4, scope) { 5L })

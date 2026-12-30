@@ -54,6 +54,7 @@ import io.github.stream29.kodex.agentruntime.contract.RecoverableTurnInterruptio
 import io.github.stream29.kodex.agentstate.contract.AcpRemoteSnapshot
 import io.github.stream29.kodex.agentstate.contract.AgentContextPrefixSource
 import io.github.stream29.kodex.provider.llm.AcpOutputSealMode
+import io.github.stream29.kodex.provider.llm.AutoMaintenanceBudget
 import io.github.stream29.kodex.provider.llm.LlmProtocol
 import io.github.stream29.kodex.agentstate.contract.AgentStreamEvent
 import io.github.stream29.kodex.provider.llm.ContinuationObligation
@@ -73,11 +74,16 @@ import io.github.stream29.kodex.agentstate.contract.ProviderUnavailableException
 import io.github.stream29.kodex.agentstate.contract.RequestFinish
 import io.github.stream29.kodex.provider.llm.SteerPreflightResult
 import io.github.stream29.kodex.provider.llm.SwitchCodec
+import io.github.stream29.kodex.provider.llm.FrozenSwitchWindow
+import io.github.stream29.kodex.provider.llm.nextContextWindow
+import io.github.stream29.kodex.provider.llm.samplingEvidence
 import io.github.stream29.kodex.agentstate.contract.isProviderWriteOwnershipLost
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionPoint
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.expandWindow
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSource
@@ -224,7 +230,24 @@ internal class AcpLlmProvider(
     private val adapter = DaemonAcpCallAdapter(callClient, timeSource, remoteContextRegistry)
     private var agyAlertRetries = 0
 
-    override val replay: SwitchCodec get() = AcpSwitchCodec
+    private fun windowBudget(
+        clock: RevertClock,
+        session: String = "",
+        reserved: List<AcpPromptPart> = emptyList(),
+        tail: List<AcpPromptPart> = emptyList(),
+    ) = AcpWindowBudget(agentId, clock) { parts ->
+        adapter.remainingPromptPartBytes(session, reserved, parts + tail) > 0
+    }
+
+    override val replay: SwitchCodec = object : SwitchCodec by AcpSwitchCodec {
+        override suspend fun prepare(
+            source: KodexAgentSettings,
+            target: KodexAgentSettings,
+            frozen: FrozenSwitchWindow,
+        ): SwitchCodec = AcpSwitchCodec.prepareWindow(
+            source, target, frozen, windowBudget(frozen.frontier.revertClock),
+        )
+    }
 
     private suspend fun resolveClient(key: AcpBridgeKey): AcpClientConfig {
         val owner = activeOwner(key.agentId) ?: throw AcpClientUnavailableException(key.clientConfigId)
@@ -717,6 +740,14 @@ internal class AcpLlmProvider(
         turn: ProviderTurn,
         prefix: AgentContextPrefixSource,
         continuation: SamplingContinuation?,
+    ): SamplingOutcome = requestLlmStep(host, turn, prefix, continuation, budget = null)
+
+    override suspend fun requestLlmStep(
+        host: ModelRequest,
+        turn: ProviderTurn,
+        prefix: AgentContextPrefixSource,
+        continuation: SamplingContinuation?,
+        budget: AutoMaintenanceBudget?,
     ): SamplingOutcome {
         val alertRetry = continuation as? AcpAlertRetryContinuation
         fun finished(finish: RequestFinish): SamplingOutcome =
@@ -903,6 +934,9 @@ internal class AcpLlmProvider(
                 buildBusinessParts(inboundParts, turn) ?: return finished(RequestFinish.Skipped)
             } else {
                 buildBusinessParts(checkNotNull(coldPlan).directParts, turn)
+                    ?: emptyList<AcpPromptPart>().takeIf {
+                        turn.beforeInputsIndex != null && windowReduction.expanded?.artifact is CompactionPoint.Handoff
+                    }
                     ?: return finished(RequestFinish.Skipped)
             }
             val promptBoundaryIndex = resolveAcpPromptRecoveryBoundaryIndex(windowReduction.window)
@@ -1076,14 +1110,7 @@ internal class AcpLlmProvider(
                     waitingForAskIds = emptySet(),
                 )
                 val continuation = cursor
-                val coldParts = buildList<AcpPromptPart> {
-                    if (created && coldPlan != null) {
-                        val coldPrefix = checkNotNull(coldPlan).prefix
-                        coldPrefix.staticInstruction?.let { add(AcpPromptPart.Text(it)) }
-                        addAll(coldPrefix.prefixParts)
-                        coldPrefix.retrievalHint?.let { add(AcpPromptPart.Text(it)) }
-                    }
-                }
+                val coldParts = if (created) coldPlan?.prefix?.parts().orEmpty() else emptyList()
                 val trailingBusinessParts = buildList<AcpPromptPart> {
                     addAll(businessParts)
                     // ACP has no zero-input continuation API. A cold history handoff already
@@ -1118,18 +1145,44 @@ internal class AcpLlmProvider(
                 } else {
                     null
                 }
-                var cachedRemainingBytes: Long? = null
+                val remainingBytes = adapter.remainingPromptPartBytes(
+                    attached.externalSessionId, reservedPrefixParts, coldParts + trailingBusinessParts,
+                )
+                if (remainingBytes < 0L) {
+                    // No prompt has been staged. Replace the frozen window once, before dispatch;
+                    // a reused session must detach so it cannot skip the new history pointer.
+                    requireSafeAcpWindow(windowReduction, forColdStart = true)
+                    val window = windowReduction.window
+                    check(!window.samplingEvidence().blocksCompaction && !window.hasOpenAcpDispatch(settings)) {
+                        "Unresolved dispatch prevents ACP compaction."
+                    }
+                    val through = window.suffix.lastOrNull()?.position ?: checkNotNull(window.checkpoint).position
+                    check((budget?.handoffWrites ?: 0) < 2) { "ACP prompt still exceeds the transport limit." }
+                    val transport = windowBudget(
+                        frozenFrontier.revertClock, attached.externalSessionId, reservedPrefixParts,
+                        buildBusinessParts(emptyList(), turn).orEmpty(),
+                    )
+                    val point = window.acpHandoff(through, emptyList(), transport)
+                    host.requireActiveTurn()
+                    if (host.hasValidPreemptingControl()) return finished(RequestFinish.Deferred)
+                    val written = host.commit(
+                        frozenFrontier,
+                        listOf(point, settings.nextContextWindow(), Continuation.Invalid(CompactionSummaryInvalidationReason)),
+                        replayThrough = frozenFrontier.mainTrackIndex,
+                    )
+                    if (budget != null) {
+                        budget.handoffWrites++
+                        budget.lastHandoffIndex = written
+                    }
+                    releaseRetired = true
+                    return SamplingOutcome.Yield(SamplingYieldReason.WindowMaintenance)
+                }
                 val remoteContextPlan = planAcpRemoteContext(
                     snapshot = remoteSnapshot,
                     origin = attachOrigin,
                     deliveredFingerprint = deliveredFingerprint,
                     fitsBudget = { candidate ->
-                        val remaining = cachedRemainingBytes ?: adapter.remainingPromptPartBytes(
-                            externalSessionId = attached.externalSessionId,
-                            reservedPrefixParts = reservedPrefixParts,
-                            fixedParts = coldParts + trailingBusinessParts,
-                        ).also { cachedRemainingBytes = it }
-                        remaining >= 0L && adapter.encodedPromptPartBytes(candidate).toLong() <= remaining
+                        adapter.encodedPromptPartBytes(candidate).toLong() <= remainingBytes
                     },
                 )
                 if (remoteContextPlan.budgetDropped) {
@@ -2670,6 +2723,7 @@ internal class AcpLlmProvider(
             }
             suspend fun buildCompactPlan(atHead: Long): AcpCompactionPlan {
                 val window = host.storage.modelWindowAt(TimelineHead(frontier.revertClock, atHead), AcpWindowTypes)
+                check(!window.hasOpenAcpDispatch(settings)) { "Unconfirmed ACP dispatch prevents compaction." }
                 val reduction = host.storage.resolveAcpWindow(window, frontier.copy(mainTrackIndex = atHead), settings)
                 val acpState = reduceAcpContinuationState(window, settings)?.toCompactionAcpState()
                 return planAcpCompaction(
@@ -2677,6 +2731,7 @@ internal class AcpLlmProvider(
                     headIndex = atHead,
                     acpState = acpState,
                     commandId = host.compactionCommandId,
+                    budget = windowBudget(frontier.revertClock),
                 )
             }
             val initialPlan = buildCompactPlan(headIndex)
@@ -2703,7 +2758,7 @@ internal class AcpLlmProvider(
                     rebuildSummary = { atHead -> buildCompactPlan(atHead).checkpoint },
                 ) { batch, through -> host.commit(frontier, batch, replayThrough = through) }
 
-            if (active == null) return commitCheckpoint(null)
+            if (active == null || checkpoint.expandWindow().artifact is CompactionPoint.Handoff) return commitCheckpoint(null)
             val systemPromptAppend = prefix.resolve(settings, includeWorkspaceDocs = false).renderAcp()
             val key = settings.bridgeKey()
             val client = resolveClient(key)
@@ -2861,7 +2916,9 @@ internal class AcpLlmProvider(
         fun sanitizeReason(raw: String?): String =
             raw?.replace("\u0000", "")?.trim()?.takeIf { it.isNotEmpty() } ?: "no_safe_improvement"
 
+        host.requireActiveTurn()
         val frontier = host.currentFrontier()
+        if (frontier.mainTrackIndex <= 0L) return ManualCompactionStepResult.Unchanged("empty_history")
         val compactScope = acpCompactRecoveryScope(host.compactionCommandId, frontier)
         val initialRecoveryState = host.storage.readAcpScopedRecoveryState(frontier, compactScope)
         if (initialRecoveryState.isExhausted) {
@@ -2876,6 +2933,7 @@ internal class AcpLlmProvider(
         }
         suspend fun buildCompactPlan(atHead: Long): AcpCompactionPlan {
             val window = host.storage.modelWindowAt(TimelineHead(frontier.revertClock, atHead), AcpWindowTypes)
+            check(!window.hasOpenAcpDispatch(settings)) { "Unconfirmed ACP dispatch prevents compaction." }
             val reduction = host.storage.resolveAcpWindow(window, frontier.copy(mainTrackIndex = atHead), settings)
             val acpState = reduceAcpContinuationState(window, settings)?.toCompactionAcpState()
             return planAcpCompaction(
@@ -2883,6 +2941,8 @@ internal class AcpLlmProvider(
                 headIndex = atHead,
                 acpState = acpState,
                 commandId = host.compactionCommandId,
+                settled = host.settledPendingCommits,
+                budget = windowBudget(frontier.revertClock),
             )
         }
         val initialPlan = try {
@@ -2923,7 +2983,7 @@ internal class AcpLlmProvider(
             }
         }
 
-        if (host.interruptedPending || active == null) {
+        if (host.interruptedPending || active == null || checkpoint.expandWindow().artifact is CompactionPoint.Handoff) {
             val reason = if (active != null) {
                 CompactionDetachInvalidationReason
             } else {
@@ -3018,6 +3078,17 @@ internal class AcpLlmProvider(
                     } else {
                         tryLocalDetachOrUnchanged(CompactionSummaryInvalidationReason)
                     }
+                } catch (failure: Exception) {
+                    // A disconnected /compact may already have changed the remote session.
+                    // Never issue it again to resolve this manual command.
+                    if (failure !is RecoverableTurnInterruptionException &&
+                        (failure.isNonSwallowableCompactionControlFailure() || !AcpProviderSupport.isDisconnectError(failure))
+                    ) throw failure
+                    retireCompact = true
+                    currentCoroutineContext().ensureActive()
+                    host.requireActiveTurn()
+                    if (host.currentFrontier() != frontier) throw failure
+                    return ManualCompactionStepResult.Unchanged("acp_compact_unconfirmed")
                 }
                 remoteContextRegistry.invalidate(held.attachmentKey)
                 if (compactResult.stopReason != "end_turn") {

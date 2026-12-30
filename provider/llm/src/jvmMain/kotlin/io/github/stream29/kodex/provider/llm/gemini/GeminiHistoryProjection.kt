@@ -83,13 +83,13 @@ internal fun projectGeminiResponse(
  */
 internal fun projectGeminiHistory(
     commits: List<IndexedAgentCommit>,
-    scope: String?,
+    scope: GeminiReplayScope?,
     after: HistoryPosition? = null,
 ): List<JsonObject> = GeminiHistoryProjection(commits, scope, after).project()
 
 private class GeminiHistoryProjection(
     private val commits: List<IndexedAgentCommit>,
-    private val scope: String?,
+    private val scope: GeminiReplayScope?,
     private val after: HistoryPosition?,
 ) {
     private val steps = mutableListOf<JsonObject>()
@@ -116,11 +116,12 @@ private class GeminiHistoryProjection(
                 commit is StableGeminiModelSteps -> {
                     flushLegacy()
                     val round = rounds.getValue(position)
-                    val complete = round.results.size == commit.callIds.size
-                    if (after != null && row.position <= after && round.results.values.any { commits[it.row].position > after } &&
-                        (!complete || scope != commit.scope || round.requiresReadableReplay)
+                    val native = scope?.allows(commit.scope, row.position) == true &&
+                        round.results.size == commit.callIds.size && !round.requiresReadableReplay
+                    if (after != null && row.position <= after && !native &&
+                        (row.commitIndex == after.commitIndex || round.results.values.any { commits[it.row].position > after })
                     ) reject(position, "Remote replay lacks a complete, matching Gemini tool round.")
-                    if (scope != null && scope == commit.scope && complete && !round.requiresReadableReplay) {
+                    if (native) {
                         commit.steps.forEach { emit(position, it) }
                     } else {
                         // A partial round cannot replay its signatures: the signed call sequence
@@ -317,6 +318,8 @@ private data class ToolPair(
 )
 
 private fun toolCallId(commit: AgentCommit): String? = when (commit) {
+    // ACP records a readable external event, not a Gemini function call/result pair.
+    is StableAcpToolCall -> null
     is AgentCommit.CompletedTool -> commit.callId
     is StableFallbackJsonTool -> commit.callId
     else -> null

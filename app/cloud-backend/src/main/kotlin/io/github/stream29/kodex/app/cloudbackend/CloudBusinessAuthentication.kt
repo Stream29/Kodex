@@ -13,6 +13,7 @@ import io.github.stream29.kodex.auth.originsMatch
 import io.github.stream29.kodex.auth.verifyBrowserSession
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.BusinessProtocolHeader
+import io.github.stream29.kodex.backend.http.businessProtocolError
 import io.github.stream29.kodex.backend.http.rejectBusiness
 import io.github.stream29.kodex.backend.http.toBusinessRejected
 import io.github.stream29.kodex.identity.UserContext
@@ -26,7 +27,7 @@ import kotlinx.coroutines.withContext
 internal const val BusinessCsrfHeader = BusinessProtocolHeader
 
 internal fun ApplicationCall.hasValidProtocolHeader(protocolVersion: String): Boolean =
-    protocolVersion.isNotBlank() && request.headers.getAll(BusinessProtocolHeader)?.singleOrNull() == protocolVersion
+    businessProtocolError(protocolVersion, request.headers.getAll(BusinessProtocolHeader)) == null
 
 internal fun ApplicationCall.requireProtocolHeader(protocolVersion: String) {
     if (!hasValidProtocolHeader(protocolVersion)) {

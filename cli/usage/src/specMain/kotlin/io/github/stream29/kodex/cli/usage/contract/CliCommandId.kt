@@ -70,7 +70,7 @@ public enum class CliCommandId(
     AgentRead("agent read", "--agent ID [--types TYPE,...] [--from INDEX] [--to INDEX] [--first N | --last N]"),
     AgentRename("agent rename", "--agent ID --name TEXT"),
     AgentStatus("agent status", "--agent ID [--compact-command ID [--revert-clock CLOCK]]"),
-    AgentConfigGet("agent config get", "[--agent ID] [--command-id ID]"),
+    AgentConfigGet("agent config get", "[--agent ID]"),
     AgentConfigSet("agent config set", "[--agent ID] [--resume true|false] (--cwd ENV:DIR | [--cwd ENV:DIR] ($configTarget))"),
     AgentCommit("agent commit", "[--agent ID] --message TEXT"),
     AgentSubmit("agent submit", "--agent ID ($messageInput)"),

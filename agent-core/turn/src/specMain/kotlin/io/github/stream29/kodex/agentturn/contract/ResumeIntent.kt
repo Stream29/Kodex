@@ -12,6 +12,6 @@ public expect fun TurnControl.ReconfigureExecution.resumeIntent(): ResumeIntent
 
 /**
  * Returns the 64-character lowercase SHA-256 hex digest of UTF-8 encoded
- * [TurnControl.Compact.canonicalIdentity], matching [TurnControl.ReconfigureExecution.switchIdentity].
+ * [TurnControl.Compact.canonicalIdentity].
  */
 public expect fun TurnControl.Compact.compactIdentity(): String

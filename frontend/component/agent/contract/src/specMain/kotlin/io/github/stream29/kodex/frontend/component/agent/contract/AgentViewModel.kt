@@ -173,7 +173,8 @@ public interface AgentViewModel :
     }
 
     /**
-     * Atomically reconfigures the working location and complete [LlmConfig] in place.
+     * Submits the working location and complete [LlmConfig] as one intent. Returns the latest
+     * observed settings, which can still precede the change. Follow [settings] for updates.
      */
     public suspend fun reconfigureExecution(
         targetCwd: AgentCwd,

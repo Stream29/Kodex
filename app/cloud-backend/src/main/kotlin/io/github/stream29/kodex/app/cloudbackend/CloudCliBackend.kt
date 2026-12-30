@@ -102,8 +102,6 @@ import io.github.stream29.kodex.rpc.models.SaveMcpServerRequest
 import io.github.stream29.kodex.rpc.models.SaveUserNotificationHookRequest
 import io.github.stream29.kodex.rpc.models.SessionSpawnRequest
 import io.github.stream29.kodex.rpc.models.SubagentSpawnRequest
-import io.github.stream29.kodex.rpc.models.SwitchResult
-import io.github.stream29.kodex.rpc.models.SwitchResultQuery
 import io.github.stream29.kodex.rpc.models.TurnControlAccepted
 import io.github.stream29.kodex.rpc.models.TurnControlRequests
 import io.github.stream29.kodex.rpc.models.UpsertEnvironmentShellMode
@@ -402,26 +400,6 @@ internal class CloudCliBackend(
         targetRevertClock: RevertClock?,
     ): CliCompactionStatus =
         CliCompactionStatus(agent.compactResult(agentId, CompactResultQuery(commandId, targetRevertClock)))
-
-    override suspend fun readAgentSwitchResult(agentId: AgentId, commandId: String): SwitchResult {
-        val head = agent.getHead(agentId)
-        val result = agent.switchResult(agentId, SwitchResultQuery(commandId, head.revertClock))
-        if (result.commandId != commandId) {
-            throw BusinessRejected(
-                BusinessErrorCode.INTERNAL,
-                BusinessEffect.Unknown,
-                message = "Switch result returned a different command ID.",
-            )
-        }
-        if (result.revertClock != head.revertClock) {
-            throw BusinessRejected(
-                BusinessErrorCode.INTERNAL,
-                BusinessEffect.Unknown,
-                message = "Switch result returned a different revert clock.",
-            )
-        }
-        return result
-    }
 
     override suspend fun revertAgent(agentId: AgentId, commandId: String, untilExclusive: Long, resume: Boolean) =
         agent.revertAtCurrentClock(agentId, commandId, untilExclusive, resume)

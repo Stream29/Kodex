@@ -2,7 +2,6 @@ package io.github.stream29.kodex.rpc.models
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmConfig
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import kotlinx.serialization.EncodeDefault
 import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.SerialName
@@ -23,38 +22,10 @@ public data class ReconfigureAgentExecutionRequest(
 
 @Serializable
 public sealed interface ReconfigureAgentExecutionResult {
-    /**
-     * Local-only configuration update confirmed by `A70 switchResult`.
-     * Never proves target takeover or task completion; when [blocked] is `true`,
-     * unfinished work is retained and the target has not taken over.
-     */
+    /** Acknowledges queue admission, not a change to the observed settings. */
     @Serializable
-    @SerialName("updated")
-    public data class Updated(
-        public val commitIndex: Long,
-        public val workspace: AgentCwd,
-        public val runner: AgentRunnerSettings,
-        public val compacted: Boolean = false,
-        @OptIn(ExperimentalSerializationApi::class)
-        @EncodeDefault(EncodeDefault.Mode.NEVER)
-        public val blocked: Boolean = false,
-    ) : ReconfigureAgentExecutionResult
-
-    /**
-     * Local-only no-op outcome confirmed by `A70 switchResult`.
-     * Never proves target takeover or task completion; when [blocked] is `true`,
-     * unfinished work is retained and the target has not taken over.
-     */
-    @Serializable
-    @SerialName("unchanged")
-    public data class Unchanged(
-        public val commitIndex: Long? = null,
-        public val workspace: AgentCwd? = null,
-        public val runner: AgentRunnerSettings? = null,
-        @OptIn(ExperimentalSerializationApi::class)
-        @EncodeDefault(EncodeDefault.Mode.NEVER)
-        public val blocked: Boolean = false,
-    ) : ReconfigureAgentExecutionResult
+    @SerialName("accepted")
+    public data object Accepted : ReconfigureAgentExecutionResult
 
     @Serializable
     @SerialName("rejected")

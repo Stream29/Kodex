@@ -39,7 +39,6 @@ import io.github.stream29.kodex.app.history.contract.AgentHistoryViewModel
 import io.github.stream29.kodex.app.history.contract.HistoryRowKey
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationResult
 import io.github.stream29.kodex.app.runtimeconfiguration.configurationMessage
-import io.github.stream29.kodex.app.runtimeconfiguration.switchLocalAppliedMessage
 import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.FrontendToastHost
 import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.FrontendToastSeverity
 import io.github.stream29.kodex.app.runtimeconfiguration.hasOnlineAcpClient
@@ -503,37 +502,12 @@ internal class RpcAgentViewModel(
         cwd: AgentCwd,
         resume: Boolean,
     ): RuntimeConfigurationResult = when (val result = binding.applyExecutionIntent(intent, resume, checkOwner = owner::ensureActive)) {
-        is ReconfigureAgentExecutionResult.Updated -> {
+        ReconfigureAgentExecutionResult.Accepted -> {
             owner.ensureActive()
-            if (result.blocked) reportBlockedSwitch(result.commitIndex, unchanged = false)
-            RuntimeConfigurationResult.LocalApplied(
-                settingsCommitIndex = result.commitIndex,
-                unchanged = false,
-                blocked = result.blocked,
-                notice = switchLocalAppliedMessage(unchanged = false, blocked = result.blocked),
-            )
-        }
-        is ReconfigureAgentExecutionResult.Unchanged -> {
-            owner.ensureActive()
-            if (result.blocked) reportBlockedSwitch(result.commitIndex, unchanged = true)
-            RuntimeConfigurationResult.LocalApplied(
-                settingsCommitIndex = result.commitIndex,
-                unchanged = true,
-                blocked = result.blocked,
-                notice = switchLocalAppliedMessage(unchanged = true, blocked = result.blocked),
-            )
+            RuntimeConfigurationResult.Accepted
         }
         is ReconfigureAgentExecutionResult.Rejected ->
             RuntimeConfigurationResult.Rejected(result, rejectionMessage(result, cwd.environmentId, cwd.path))
-    }
-
-    private fun reportBlockedSwitch(commitIndex: Long?, unchanged: Boolean) {
-        val message = switchLocalAppliedMessage(unchanged = unchanged, blocked = true)
-        toastHost?.show(
-            message = message,
-            severity = FrontendToastSeverity.Warning,
-            key = "switch-blocked:${binding.agentId.value}:${commitIndex ?: "unchanged"}",
-        )
     }
 
     override suspend fun updateWorkingDirectory(workingDirectory: String): Unit = executionMutex.withLock {
@@ -560,31 +534,7 @@ internal class RpcAgentViewModel(
             current.cwd == targetCwd && previousGemini == targetProviderConfig
         ) return current
         return when (val result = reconfigureExecutionResult(targetCwd, targetProviderConfig, resume)) {
-            is ReconfigureAgentExecutionResult.Updated -> {
-                if (result.blocked) reportBlockedSwitch(result.commitIndex, unchanged = false)
-                val observed = binding.settings.value
-                if (observed.cwd == result.workspace &&
-                    observed.runner == result.runner
-                ) {
-                    observed
-                } else {
-                    observed.copy(
-                        cwd = result.workspace,
-                        runner = result.runner,
-                    )
-                }
-            }
-            is ReconfigureAgentExecutionResult.Unchanged -> {
-                if (result.blocked) reportBlockedSwitch(result.commitIndex, unchanged = true)
-                val observed = binding.settings.value
-                val workspace = result.workspace
-                val runner = result.runner
-                if (workspace != null && runner != null && (observed.cwd != workspace || observed.runner != runner)) {
-                    observed.copy(cwd = workspace, runner = runner)
-                } else {
-                    observed
-                }
-            }
+            ReconfigureAgentExecutionResult.Accepted -> binding.settings.value
             is ReconfigureAgentExecutionResult.Rejected -> error(rejectionMessage(result, targetCwd.environmentId, targetCwd.path))
         }
     }
@@ -665,14 +615,7 @@ internal class RpcAgentViewModel(
     ): AgentCwd = when (val result = checkedExecutionResult(
         binding.applyExecutionIntent(intent, resume = false, checkOwner = owner::ensureActive),
     )) {
-        is ReconfigureAgentExecutionResult.Updated -> {
-            if (result.blocked) reportBlockedSwitch(result.commitIndex, unchanged = false)
-            result.workspace
-        }
-        is ReconfigureAgentExecutionResult.Unchanged -> {
-            if (result.blocked) reportBlockedSwitch(result.commitIndex, unchanged = true)
-            result.workspace ?: binding.settings.value.cwd
-        }
+        ReconfigureAgentExecutionResult.Accepted -> binding.settings.value.cwd
         is ReconfigureAgentExecutionResult.Rejected -> error(rejectionMessage(result, target.environmentId, target.path))
     }
 

@@ -52,12 +52,28 @@ internal class ResponsesBinding(
     val target: ProviderTarget get() = executionTarget.target
     val protocol: OpenAiResponsesProtocol get() = executionTarget.protocol
     val compactionMode: ResponsesCompactionMode get() = executionTarget.compactionMode
+    val costDomain = MaintenanceCostDomain(
+        executionTarget.protocol.name, config.providerId, executionTarget.privateBindingGeneration,
+        config.model.value, "responses-tokens",
+    )
+
+    fun ceiling(budget: AutoMaintenanceBudget): Long? {
+        val rejected = budget.rejectedCosts[costDomain] ?: return effectiveWindow
+        return minOf(effectiveWindow ?: Long.MAX_VALUE, rejected - 1L)
+    }
+
+    /** Handoff candidates, unlike direct sends, must be strictly below both bounds. */
+    fun handoffLimit(budget: AutoMaintenanceBudget): Long? {
+        val rejected = budget.rejectedCosts[costDomain] ?: return effectiveWindow
+        return minOf(effectiveWindow ?: Long.MAX_VALUE, rejected)
+    }
 
     fun requireSame(actual: ResponsesBinding) {
         if (actual.config != config ||
             actual.recordedConfig != recordedConfig ||
             actual.providerId != providerId ||
             actual.executionTarget.catalogIdentity !== executionTarget.catalogIdentity ||
+            actual.executionTarget.privateBindingGeneration != executionTarget.privateBindingGeneration ||
             actual.rowSource != rowSource ||
             actual.protocol != protocol ||
             actual.target != target ||
@@ -278,20 +294,20 @@ internal class ResponsesSwitchCodec(
         if (!resolvedProtocol.policy.supports(targetRunner, tools)) {
             throw SwitchTargetUnsupportedException("Unsupported DeepSeek request options or tools.")
         }
-        val allowSuffixOpaque = resolvedProtocol.policy.nativeCompaction &&
-            isPrivateBindingCompatible(source, target)
-        val effectiveInvalidThrough = maxHistoryPosition(source.privateInvalidThrough, target.privateInvalidThrough)
         val revertClock = frozen.frontier.revertClock
         val agent = frozen.storage.agentId
         val boundary = frozen.handoffThrough
+        val priorBound = maxHistoryPosition(source.privateInvalidThrough, target.privateInvalidThrough)
+        val effectiveInvalidThrough = if (isPrivateBindingCompatible(source, target, frozen.resolvedPrevious)) priorBound
+            else maxHistoryPosition(priorBound, boundary)
         val pointer = pureHandoffCheckpoint(boundary)
 
-        var prefixAvailable = true
         val renderedPrefix = try {
             frozen.prefixSource?.resolve(target)?.renderBuiltIn().orEmpty()
         } catch (failure: ContextScanRejected) {
             failure.cause?.let { if (it.isNonSwallowableCompactionControlFailure()) throw it }
-            prefixAvailable = false
+            // An unavailable workspace scan is not a catalog rejection. Sampling
+            // resolves the prefix again and checks the complete request before send.
             ""
         }
 
@@ -301,92 +317,38 @@ internal class ResponsesSwitchCodec(
         val evidence = modelWindow.responsesSlots(frozen.settled)
         val sampling = modelWindow.samplingEvidence()
 
-        val (plan, finalRequiresImage) = when {
-            !prefixAvailable -> SwitchWindowPlan(
-                kind = SwitchWindowKind.ReplayWindow,
-                boundary = boundary,
-                progressability = SwitchProgressability.Unknown("Workspace prefix is temporarily unavailable."),
-            ) to false
-            evidence.ambiguous -> SwitchWindowPlan(
-                kind = SwitchWindowKind.ReplayWindow,
-                boundary = boundary,
-                progressability = SwitchProgressability.Unknown("Previous checkpoint boundary is ambiguous."),
-            ) to false
-            else -> {
-                val replay = ResponsesWindow(
-                    settings = target,
-                    config = targetConfig,
-                    protocol = resolvedProtocol,
-                    prefix = renderedPrefix,
-                    tools = tools,
-                    agent = agent,
-                    epoch = revertClock.value,
-                    checkpointPosition = modelWindow.checkpoint?.position,
-                    privateInvalidThrough = effectiveInvalidThrough,
-                    allowSuffixOpaque = allowSuffixOpaque,
-                    privateBindingGeneration = binding.executionTarget.privateBindingGeneration,
-                )
-                val fastInput = try {
-                    replay.project(evidence)
-                } catch (failure: ReplayProjectionFailure) {
-                    if (failure.position < 0) throw SwitchTargetUnsupportedException(failure.message.orEmpty())
-                    null
-                }
-                val fastRequiresImage = fastInput?.containsImageInput() == true || evidence.containsImageInput()
-                val fastCost = fastInput?.cost(resolvedProtocol)
-                // Tiers 2 & 3 share the same projection: never rewrite a checkpoint just to mask private content.
-                // Switches never re-cut on soft thresholds; replay when full projection fits hard capacity.
-                val fastFits = fastInput != null &&
-                    (allowImages || !fastRequiresImage) &&
-                    (capacity == null || (fastCost != null && fastCost <= capacity))
-                when {
-                    fastFits -> SwitchWindowPlan(
-                        kind = SwitchWindowKind.ReplayWindow,
-                        boundary = boundary,
-                        progressability = SwitchProgressability.Progressable("Full window replay passed strict checks."),
-                    ) to fastRequiresImage
-                    sampling.blocksCompaction -> SwitchWindowPlan(
-                        kind = SwitchWindowKind.ReplayWindow,
-                        boundary = boundary,
-                        progressability = SwitchProgressability.Blocked(
-                            "Unconfirmed dispatch or active retry budget blocks checkpoint replacement.",
-                        ),
-                    ) to false
-                    else -> {
-                        val chosen = try {
-                            replay.select(
-                                evidence = evidence,
-                                pointer = pointer,
-                                limit = null,
-                                cause = HandoffCause.Soft,
-                                capacity = capacity,
-                                allowImages = allowImages,
-                                blocksCompaction = false,
-                            )
-                        } catch (failure: ReplayProjectionFailure) {
-                            if (failure.position < 0) throw SwitchTargetUnsupportedException(failure.message.orEmpty())
-                            null
-                        }
-                        if (chosen == null) {
-                            SwitchWindowPlan(
-                                kind = SwitchWindowKind.ReplayWindow,
-                                boundary = boundary,
-                                progressability = SwitchProgressability.Blocked(
-                                    "No legal checkpoint preserves active work within target constraints.",
-                                ),
-                            ) to false
-                        } else {
-                            SwitchWindowPlan(
-                                kind = SwitchWindowKind.FreshWindow(chosen),
-                                boundary = boundary,
-                                progressability = SwitchProgressability.Progressable(
-                                    "Local checkpoint preserved active work within target constraints.",
-                                ),
-                            ) to chosen.containsImageInput()
-                        }
-                    }
-                }
-            }
+        val replay = ResponsesWindow(
+            settings = target,
+            config = binding.config,
+            protocol = resolvedProtocol,
+            prefix = renderedPrefix,
+            tools = tools,
+            agent = agent,
+            epoch = revertClock.value,
+            checkpointPosition = modelWindow.checkpoint?.position,
+            privateInvalidThrough = effectiveInvalidThrough,
+            privateBindingGeneration = binding.executionTarget.privateBindingGeneration,
+        )
+        val full = try {
+            replay.project(evidence)
+        } catch (failure: ReplayProjectionFailure) {
+            if (failure.position < 0) throw SwitchTargetUnsupportedException(failure.message.orEmpty())
+            null
+        }
+        val requiresImage = full?.containsImageInput() == true || evidence.containsImageInput()
+        val (plan, finalRequiresImage) = if (full != null && (allowImages || !requiresImage) &&
+            (capacity == null || full.cost(resolvedProtocol) <= capacity)
+        ) {
+            SwitchWindowPlan(SwitchWindowKind.ReplayWindow, boundary) to requiresImage
+        } else {
+            val chosen = replay.select(
+                evidence, pointer, limit = null, cause = HandoffCause.Soft, capacity = capacity,
+                allowImages = allowImages, blocksCompaction = sampling.blocksCompaction,
+            ) ?: throw SwitchTargetUnsupportedException(
+                if (sampling.blocksCompaction) "Cannot replace a window with an unresolved dispatch or retry."
+                else "The target cannot fit its fixed request and history pointer.",
+            )
+            SwitchWindowPlan(SwitchWindowKind.FreshWindow(chosen), boundary) to chosen.containsImageInput()
         }
         if (finalRequiresImage) {
             resolveResponsesBinding(target, resolvedTarget, requireImage = true, entry = BindingEntry.SwitchPrepare)

@@ -134,6 +134,9 @@ internal class GeminiInteractionsClient(
     private val requestTimeoutMillis: Long = REQUEST_TIMEOUT_MILLIS,
     private val sseIdleTimeoutMillis: Long = DEFAULT_SSE_IDLE_TIMEOUT_MILLIS,
     private val timeSource: TimeSource.WithComparableMarks = TimeSource.Monotonic,
+    private val send: (HttpRequest) -> HttpResponse<InputStream> = {
+        http.send(it, HttpResponse.BodyHandlers.ofInputStream())
+    },
 ) {
     suspend fun create(
         apiKey: String,
@@ -183,7 +186,7 @@ internal class GeminiInteractionsClient(
                             beforeSend?.invoke()
                             attempt.submitted = timeSource.markNow()
                             readTransport {
-                                val res = http.send(request, HttpResponse.BodyHandlers.ofInputStream())
+                                val res = send(request)
                                 opened = res
                                 if (abandoned.get()) {
                                     runCatching { res.body().close() }
@@ -205,9 +208,7 @@ internal class GeminiInteractionsClient(
                     result
                 } else {
                     beforeSend?.invoke()
-                    readTransport {
-                        http.send(request, HttpResponse.BodyHandlers.ofInputStream())
-                    }
+                    readTransport { send(request) }
                 }
                 response.body().bufferedReader(Charsets.UTF_8).use { reader ->
                     val status = response.statusCode()

@@ -40,8 +40,8 @@ public fun isPrivateContentReusable(
     val source = provenance ?: return false
     if (originPosition == null) return false
     if (target.invalidThrough != null && originPosition <= target.invalidThrough) return false
-    if (source.agentId != null && source.agentId != target.agentId) return false
-    if (source.revertClock != null && source.revertClock != target.revertClock) return false
+    if (source.agentId == null || source.agentId != target.agentId) return false
+    if (source.revertClock != target.revertClock) return false
     return source.protocol == target.protocol &&
         source.providerId == target.providerId &&
         source.model == target.model &&
@@ -49,12 +49,19 @@ public fun isPrivateContentReusable(
         source.generation == expectedGeneration
 }
 
-/** Shared binding-compatibility check for Codex private replay boundaries across switches and receipts. */
+/** A legacy source requires the same catalog frame as the admitted target. */
 public fun isPrivateBindingCompatible(
     source: KodexAgentSettings,
     target: KodexAgentSettings,
+    resolvedPrevious: LlmConfig.Responses? = null,
 ): Boolean {
-    val sourceConfig = ((source.runner as? AgentRunnerSettings.Responses)?.providerConfig as? Recorded.Current)?.value
+    val sourceConfig = when (val recorded = (source.runner as? AgentRunnerSettings.Responses)?.providerConfig) {
+        null -> null
+        is Recorded.Current -> recorded.value
+        is Recorded.Legacy -> resolvedPrevious?.takeIf {
+            it.providerId == recorded.value.providerId && it.model == recorded.value.model
+        }
+    }
     val targetConfig = ((target.runner as? AgentRunnerSettings.Responses)?.providerConfig as? Recorded.Current)?.value
     return sourceConfig is LlmConfig.Codex &&
         targetConfig is LlmConfig.Codex &&

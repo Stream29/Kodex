@@ -189,7 +189,6 @@ public interface CliCoreBackend : CliResourceBackend {
         commandId: String,
         targetRevertClock: RevertClock? = null,
     ): CliCompactionStatus
-    public suspend fun readAgentSwitchResult(agentId: AgentId, commandId: String): SwitchResult
     public suspend fun revertAgent(agentId: AgentId, commandId: String, untilExclusive: Long, resume: Boolean): TurnControlAccepted
     public suspend fun getActiveTurnLeaseId(agentId: AgentId): TurnLeaseId?
     public suspend fun stopAgentTurn(agentId: AgentId, request: AgentControlStopRequest): StopResult

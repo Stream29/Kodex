@@ -38,8 +38,8 @@ internal class GeminiLlmProvider(
     private val resolveTarget: suspend (String) -> GeminiExecutionTarget?,
     toolSpecs: List<ToolSpec>,
     private val clock: Clock = Clock.System,
+    private val client: GeminiInteractionsClient = GeminiInteractionsClient(),
 ) : LlmProtocol {
-    private val client = GeminiInteractionsClient()
     private val tools = toolSpecs.mapNotNull(::geminiTool)
     private val toolNames = tools.mapNotNull { it.geminiString("name") }.toSet()
 
@@ -51,7 +51,7 @@ internal class GeminiLlmProvider(
         val binding: Binding,
         val context: RequestContext,
         val modelWindow: ModelWindow,
-        val scope: String,
+        val scope: GeminiReplayScope,
         val full: List<JsonObject>,
         val previous: String?,
         val input: List<JsonObject>,
@@ -232,25 +232,24 @@ internal class GeminiLlmProvider(
                 }
                 state.recoveryWindow.prepare(frontier, settings, binding, context, historyThrough, modelWindow)
                 val rows = modelWindow.geminiWindowRows(storage.agentId, frontier.revertClock)
-                val scope = context.scope(storage, frontier, settings, binding.target)
+                val scope = context.scope(storage, frontier, settings, binding, modelWindow)
                 val full = safeProjection(rows, scope)
-                if (full == null) {
+                if (full == null || !state.recoveryWindow.sendable(full)) {
                     check(!sampling.blocksCompaction) { GeminiCompactionBlockedMessage }
                     check(state.recoveryWindow.forced(frontier, settings)) { GeminiRecoveryBudgetMessage }
                     state.resumeAttempt = null
                     state.frontier = host.currentFrontier()
                     return yieldOutcome(SamplingYieldReason.WindowMaintenance)
                 }
-                state.recoveryWindow.checkRetry(full)
                 if (full.isEmpty()) {
                     return SamplingOutcome.Finished(
                         ModelResponse(if (state.attempted) RequestFinish.Finish else RequestFinish.Skipped, null),
                     )
                 }
-                val candidate = if (binding.target.store) modelWindow.geminiCursor(scope, rows) else null
-                var previous = candidate?.second?.interactionId
-                val input = candidate?.let { (position, _) -> safeProjection(rows, scope, after = position) }
-                    ?.takeIf { it.isNotEmpty() } ?: full.also { previous = null }
+                val candidate = if (binding.target.store) modelWindow.geminiCursor(scope, rows)
+                    ?.takeIf { it.input.isNotEmpty() && state.recoveryWindow.sendable(it.input) } else null
+                val previous = candidate?.cursor?.interactionId
+                val input = candidate?.input ?: full
                 state.logicalId = UUID.randomUUID().toString()
                 state.needsDispatch = true
                 GeminiPendingAttempt(
@@ -297,6 +296,9 @@ internal class GeminiLlmProvider(
 
             requireSendable()
             recovery.revalidate(settings, binding)
+            // Resumed attempts, including the no-ID retry, bypass projection above.
+            state.recoveryWindow.checkRetry(full)
+            if (previous != null) state.recoveryWindow.checkRetry(input)
             requireSendable()
             // Exactly one pending dispatch per logical ID, including after transport failures.
             if (state.needsDispatch) {
@@ -348,7 +350,7 @@ internal class GeminiLlmProvider(
                             return@withStreamingOutput preemptedFinish()
                         }
                         val requiresTools = completedResponse.status == GeminiInteractionsStatus.REQUIRES_ACTION
-                        val projected = projectGeminiResponse(completedResponse.steps, scope, requiresTools)
+                        val projected = projectGeminiResponse(completedResponse.steps, scope.digest, requiresTools)
                         val drafts = projected.calls.map { call ->
                             // Never dispatch an unadvertised local action from a provider response.
                             require(when (call) {
@@ -375,8 +377,8 @@ internal class GeminiLlmProvider(
                                 draft
                             }
                         }
-                        val cursor = completedResponse.id?.takeIf { binding.target.store }?.let {
-                            Continuation.Gemini(it, scope, geminiHistoryDigest(rows.map { row -> row.commit } +
+                        val cursor = completedResponse.id?.takeIf { binding.target.store && scope.bound }?.let {
+                            Continuation.Gemini(it, scope.digest, geminiHistoryDigest(rows.map { row -> row.commit } +
                                 projected.commits.filterNot { item -> item is Completed }))
                         } ?: Continuation.Invalid("gemini_local_replay")
                         val usage = completedResponse.usage
@@ -519,9 +521,9 @@ internal class GeminiLlmProvider(
                     listOf(StableResponsesObservation(receipt("Rejected"))),
                     replayThrough = replayThrough,
                 )
-                if (failure.kind != GeminiInteractionsErrorKind.CONTEXT_WINDOW_EXCEEDED ||
-                    state.retries >= SAMPLING_MAX_RECOVERY_RETRIES
-                ) throw failure
+                if (failure.kind != GeminiInteractionsErrorKind.CONTEXT_WINDOW_EXCEEDED) throw failure
+                state.recoveryWindow.rejected(full)
+                if (state.retries >= SAMPLING_MAX_RECOVERY_RETRIES) throw failure
                 if (isPreempted() || host.hasValidPreemptingControl()) {
                     currentCoroutineContext().ensureActive()
                     host.requireActiveTurn()
@@ -533,7 +535,6 @@ internal class GeminiLlmProvider(
                 val afterReject = rejectedWindow.samplingEvidence()
                 state.evidence = afterReject
                 if (afterReject.blocksCompaction) throw failure
-                state.recoveryWindow.rejected(full)
                 if (state.recoveryWindow.forced(frontier, settings, rejectedWindow)) {
                     state.fallback = StableRetry(state.retries + 1, failure.kind.name)
                     state.resumeAttempt = null

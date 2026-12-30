@@ -292,20 +292,10 @@ When a delegated caller's catalog does not contain the target provider ID, pass
 revalidates at the safepoint.
 
 `agent config set` returns `agent_id`, `command_id`, and `accepted: true` (HTTP 202),
-confirming that the command was queued rather than applied. Query that command's
-local decision at the Agent's current `revert_clock` (no clock flag is accepted)
-with `--command-id`:
-
-```sh
-kodex agent config get --agent 12 --command-id "$COMMAND_ID"
-```
-
-The command-result response returns `agent_id`, `command_id`, `revert_clock`,
-`status` (`Applied`, `Unchanged`, `Rejected`, or `Unknown`), `compacted`, and
-`blocked` (plus `settings_index` and recorded config fields when present for
-`Applied`/`Unchanged`, or `rejection_code` when present for `Rejected`).
-`Rejected` and `Unknown` never return the latest configuration and must not be
-resubmitted automatically. Without `--command-id`, `kodex agent config get --agent 12`
+confirming that the command was queued rather than applied. Check the current
+configuration with `kodex agent status --agent 12` or watch the session for
+changes and rejections. Don't automatically resubmit an unconfirmed change.
+`kodex agent config get --agent 12`
 returns `runner_kind`, tagged `llm_config`, and ACP runtime fields when applicable.
 All runners use `kodex agent submit`, `kodex agent status` and `kodex agent stop`.
 

@@ -20,7 +20,8 @@ internal fun String.isDeepSeekEmptyThinkingCallId(): Boolean =
     DeepSeekEmptyThinkingCallId.matches(this)
 
 internal val ResponsesWindowTypes: Set<CommitType> =
-    CommitType.IndexCommitTypes + CommitType.WorkCommitTypes + ResponsesReceiptTypes + CommitType.SnapshotPendingTools
+    CommitType.IndexCommitTypes + CommitType.WorkCommitTypes + ResponsesReceiptTypes +
+        CommitType.SnapshotPendingTools + CommitType.Continuation + CommitType.CompletedSuccess
 
 /** Only a closed settlement set inherits the binding of its generating Success. */
 internal data class ReplayToolGroup(
@@ -132,9 +133,10 @@ internal fun ModelWindow.responsesSlots(
     val steps = suffix.filter { it.commit is StableGeminiModelSteps }.groupBy { it.commitIndex }
     val geminiSteps = steps.keys
     val gemini = suffix.filter { it.commit.responsesReceipt()?.responses?.outcome == "Gemini:Success" }
+    val geminiGroups = geminiSteps + gemini.map { it.commitIndex }
     val ordinary = receipts.groupBy { it.commitIndex }
         .filterValues { it.size == 1 }
-        .mapValues { it.value.single() } - (geminiSteps + gemini.map { it.commitIndex })
+        .mapValues { it.value.single() } - geminiGroups
 
     // Await settlement writes [remaining, local results..., steerables...]. Neither
     // the reduced snapshot nor a local result is model output. Hosted calls are.
@@ -173,20 +175,35 @@ internal fun ModelWindow.responsesSlots(
         (after + 1) until dispatch.commitIndex
     }
 
-    val lastSuccess = receipts.lastOrNull()?.position
-    fun beforeInputEnd(at: HistoryPosition, receipt: HistoryPosition?): Boolean =
-        receipt != null && at < receipt && at.commitIndex != receipt.commitIndex
+    // ACP commits a dispatch cursor BEFORE entering the wire. A handover with observed
+    // asks proves receipt only through its watermark. A final/prompt measurement closes
+    // earlier groups, never concurrent parts or the synthetic settlement appended below.
+    var coveredThrough = (receipts.lastOrNull()?.commitIndex ?: 0L) - 1L
+    for (row in suffix) {
+        val prior = row.commitIndex - 1
+        val through = when (val commit = row.commit) {
+            is Continuation.Acp -> {
+                if (commit.waitingForAskIds.isNullOrEmpty()) continue
+                (commit.lastDispatchedCommitIndex ?: continue).takeIf { it <= prior } ?: continue
+            }
+            is LlmRequestMeta.Response ->
+                if (commit.timingScope == LlmRequestMeta.ResponseTimingScope.PromptTurn) prior else continue
+            is AssistantMessage.Final, is Completed.Success -> if (row.commitIndex !in geminiGroups) prior else continue
+            else -> continue
+        }
+        coveredThrough = maxOf(coveredThrough, through)
+    }
 
     fun isGeminiCoverable(item: AgentCommit): Boolean =
         item is AgentCommit.Steerable || item is CompactionPoint.Summary || item is AgentCommit.CompletedTool
 
-    val responsesCoversCheckpoint = checkpointRow != null && beforeInputEnd(checkpointRow.position, lastSuccess)
+    val responsesCoversCheckpoint = checkpointRow != null && checkpointRow.commitIndex <= coveredThrough
     val geminiCoversCheckpoint = checkpointRow != null && geminiInputs.any { checkpointRow.commitIndex in it }
     fun coveredBySuffixReceipt(item: AgentCommit): Boolean =
         item !is UnknownWork && (responsesCoversCheckpoint || (isGeminiCoverable(item) && geminiCoversCheckpoint))
 
     fun deliveredInSuffix(item: AgentCommit, at: HistoryPosition): Boolean =
-        item !is UnknownWork && (beforeInputEnd(at, lastSuccess) ||
+        item !is UnknownWork && (at.commitIndex <= coveredThrough ||
             (isGeminiCoverable(item) && geminiInputs.any { at.commitIndex in it }))
 
     val rawGroups = if (ambiguous) emptyList() else windowState?.groups.orEmpty()
@@ -222,10 +239,17 @@ internal fun ModelWindow.responsesSlots(
             add(ReplaySlot(item, origin = null, delivered = delivered, inbound = inbound, generation = generation, group = toolGroup))
         }
 
-        val responsePrivateBindings: Map<Long, CompactionPrivateBinding> = buildMap {
-            for (row in suffix) {
-                val binding = (row.commit as? LlmRequestMeta.Response)?.privateBinding ?: continue
-                put(row.commitIndex, binding)
+        val responseCounts = suffix.asSequence()
+            .filter { it.commit is LlmRequestMeta.Response || it.commit is StableResponsesObservation }
+            .groupingBy { it.commitIndex }.eachCount()
+        fun provenance(row: IndexedAgentCommit): CompactionPrivateBinding? {
+            val end = ordinary[row.commitIndex] ?: return null
+            if (end.position <= row.position || responseCounts[row.commitIndex] != 1) return null
+            val response = end.commit as? LlmRequestMeta.Response ?: return null
+            if (response.timingScope != LlmRequestMeta.ResponseTimingScope.ModelResponse) return null
+            val diagnostics = response.diagnostics ?: return null
+            return response.privateBinding?.takeIf {
+                diagnostics.requestedModel == it.model && diagnostics.responses?.providerId == it.providerId
             }
         }
         var generation: Long? = null
@@ -247,7 +271,7 @@ internal fun ModelWindow.responsesSlots(
                     inbound = item is StableUserMessage && row.commitIndex !in generated,
                     generation = owner,
                     group = if (tool) owners[owner] else null,
-                    privateBinding = if (item is StableReasoning) responsePrivateBindings[row.commitIndex] else null,
+                    privateBinding = if (item is StableReasoning) provenance(row) else null,
                 ),
             )
         }

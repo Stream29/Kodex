@@ -421,6 +421,9 @@ public actual object BusinessSse {
     }
 }
 
+public actual fun businessProtocolError(expected: String, headers: List<String>?): BusinessErrorCode? =
+    if (expected.isNotBlank() && headers?.singleOrNull() == expected) null else BusinessErrorCode.UPGRADE_REQUIRED
+
 public actual fun environmentTextMime(extension: String): String? = when (extension) {
     "md", "markdown" -> "text/markdown"
     "html", "htm" -> "text/html"

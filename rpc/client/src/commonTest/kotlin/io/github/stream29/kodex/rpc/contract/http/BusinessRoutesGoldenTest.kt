@@ -3,6 +3,7 @@ package io.github.stream29.kodex.rpc.contract.http
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
+import io.github.stream29.kodex.backend.http.businessProtocolError
 import io.github.stream29.kodex.env.protocol.EnvironmentEnrollmentRedeemPath
 import io.github.stream29.kodex.rpc.models.AccountEmailCodeRequest
 import io.github.stream29.kodex.rpc.models.AccountEmailStatus
@@ -12,8 +13,6 @@ import io.github.stream29.kodex.rpc.models.EmailCodeResult
 import io.github.stream29.kodex.rpc.models.EmailConfirmation
 import io.github.stream29.kodex.rpc.models.InvitationAcceptance
 import io.github.stream29.kodex.rpc.models.InviteEmailCodeRequest
-import io.github.stream29.kodex.rpc.models.SwitchResult
-import io.github.stream29.kodex.rpc.models.SwitchResultQuery
 import io.github.stream29.kodex.rpc.models.TenantInvitationPreview
 import io.github.stream29.kodex.tool.spawnterminal.ScriptRunRef
 import kotlinx.serialization.SerializationException
@@ -199,36 +198,14 @@ class BusinessRoutesGoldenTest {
     }
 
     @Test
-    fun switchResultRouteContractIsReadOnlyAndAgentScoped() {
-        val route = StatelessAgentRoutes.switchResult
-        assertTrue(route in StatelessAgentRoutes.routes)
-        assertTrue(route in AgentBusinessRoutes.all)
-        assertTrue(route in BusinessRoutes.all)
-        assertTrue(StatelessAgentRoutes.controls.none { it.id == route.id })
-        assertTrue(StatelessAgentRoutes.subscriptions.none { it.id == route.id })
-        assertEquals("A70", route.id)
-        assertEquals(BusinessFamily.Agent, route.family)
-        assertEquals(BusinessHttpMethod.POST, route.method)
-        assertEquals("/agents/{agentId}/execution/reconfigure/result", route.relativePath)
-        assertEquals("/api/agents/{agentId}/execution/reconfigure/result", route.pathTemplate)
-        assertEquals("switchResult", route.businessMethod)
-        assertEquals(BusinessScope.AgentConfiguration, route.scope)
-        assertEquals(BusinessHttpResponse.Json, route.response)
-        assertEquals(200, route.successStatus)
-        assertEquals(BusinessBudget.Q, route.budget)
-        assertEquals(BusinessRecovery.RetrySameQuery, route.recovery)
-        assertEquals(
-            setOf(BusinessErrorCode.AGENT_NOT_FOUND, BusinessErrorCode.REVERT_CLOCK_MISMATCH),
-            route.domainErrors,
-        )
-        assertFalse(route.requiresExpectedSubject)
-        assertEquals(SwitchResultQuery.serializer(), route.requestSerializer)
-        assertEquals(SwitchResult.serializer(), route.responseSerializer)
-
-        val params = BusinessParameters.Agent(AgentId(42))
-        val tokens = route.url.encode(params)
-        assertEquals(mapOf("agentId" to "42"), tokens.path)
-        assertTrue(tokens.query.isEmpty())
-        assertEquals(params, route.url.decode(tokens.path.mapValues { listOf(it.value) }, emptyMap()))
+    fun retiredConfigurationPathStillRequiresProtocolUpgrade() {
+        assertTrue(BusinessRoutes.all.none { it.pathTemplate == "/api/agents/{agentId}/execution/reconfigure/result" })
+        val expected = "0.23.1"
+        for (headers in listOf(null, emptyList(), listOf("0.23.0"), listOf(expected, expected))) {
+            val error = assertNotNull(businessProtocolError(expected, headers))
+            assertEquals(BusinessErrorCode.UPGRADE_REQUIRED, error)
+            assertEquals(426, error.status)
+        }
+        assertNull(businessProtocolError(expected, listOf(expected)))
     }
 }

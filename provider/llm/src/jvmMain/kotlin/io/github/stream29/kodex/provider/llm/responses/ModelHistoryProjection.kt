@@ -126,12 +126,3 @@ internal fun List<AgentCommit>.withoutHandoffs(): List<AgentCommit> = mapNotNull
         else -> commit
     }
 }
-
-internal fun List<AgentCommit>.containsEncryptedReasoning(): Boolean = any { commit ->
-    when (commit) {
-        is StableReasoning -> !commit.item.encryptedContent.isNullOrBlank()
-        is CompactionPoint.Repaired -> commit.items.containsEncryptedReasoning()
-        is CompactionPoint.Pruned -> commit.items.containsEncryptedReasoning()
-        else -> false
-    }
-}

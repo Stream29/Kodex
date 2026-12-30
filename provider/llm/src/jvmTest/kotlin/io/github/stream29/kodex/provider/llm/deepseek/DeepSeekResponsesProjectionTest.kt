@@ -291,7 +291,7 @@ val deepSeekResponsesProjectionTest by testSuite(compartment = { TestCompartment
             s.appendTestCommits(Snapshot.PendingTools(emptyList()), t)
             val (proj, sel) = eval(s)
             assertIs<ReplayProjectionFailure>(proj.exceptionOrNull())
-            assertNull(sel.getOrThrow())
+            assertIs<CompactionPoint.Handoff>(sel.getOrThrow())
         }
         run {
             // Missing Snapshot.PendingTools evidence.
@@ -302,7 +302,7 @@ val deepSeekResponsesProjectionTest by testSuite(compartment = { TestCompartment
             s.appendTestCommits(t)
             val (proj, sel) = eval(s)
             assertIs<ReplayProjectionFailure>(proj.exceptionOrNull())
-            assertNull(sel.getOrThrow())
+            assertIs<CompactionPoint.Handoff>(sel.getOrThrow())
         }
         run {
             // Adjacent groups must not borrow ET marker.
@@ -316,7 +316,7 @@ val deepSeekResponsesProjectionTest by testSuite(compartment = { TestCompartment
             s.appendTestCommits(Snapshot.PendingTools(emptyList()), t2)
             val (proj, sel) = eval(s)
             assertIs<ReplayProjectionFailure>(proj.exceptionOrNull())
-            assertNull(sel.getOrThrow())
+            assertIs<CompactionPoint.Handoff>(sel.getOrThrow())
         }
         run {
             // Mismatched arguments vs pending snapshot.
@@ -327,7 +327,7 @@ val deepSeekResponsesProjectionTest by testSuite(compartment = { TestCompartment
             s.appendTestCommits(Snapshot.PendingTools(emptyList()), t)
             val (proj, sel) = eval(s)
             assertIs<ReplayProjectionFailure>(proj.exceptionOrNull())
-            assertNull(sel.getOrThrow())
+            assertIs<CompactionPoint.Handoff>(sel.getOrThrow())
         }
         run {
             // Missing sibling item from parallel ET group.
@@ -339,7 +339,7 @@ val deepSeekResponsesProjectionTest by testSuite(compartment = { TestCompartment
             s.appendTestCommits(Snapshot.PendingTools(listOf(p2)), t1)
             val (proj, sel) = eval(s)
             assertIs<ReplayProjectionFailure>(proj.exceptionOrNull())
-            assertNull(sel.getOrThrow())
+            assertIs<CompactionPoint.Handoff>(sel.getOrThrow())
         }
         run {
             // Direct slot guards: cross-generation and duplicate call_id cannot pass under ET.
@@ -355,7 +355,7 @@ val deepSeekResponsesProjectionTest by testSuite(compartment = { TestCompartment
                 ReplaySlot(t2, origin = HistoryPosition(3L, 0), generation = null, group = group),
             ))
             assertIs<ReplayProjectionFailure>(runCatching { window.project(crossGen) }.exceptionOrNull())
-            assertNull(window.select(crossGen, pointer, null, HandoffCause.Unreadable, null))
+            assertEquals(pointer, window.select(crossGen, pointer, null, HandoffCause.Unreadable, null))
 
             val duplicate = evidenceOf(listOf(
                 user,
@@ -363,7 +363,7 @@ val deepSeekResponsesProjectionTest by testSuite(compartment = { TestCompartment
                 ReplaySlot(t1, origin = HistoryPosition(3L, 0), generation = 2L, group = group),
             ))
             assertIs<ReplayProjectionFailure>(runCatching { window.project(duplicate) }.exceptionOrNull())
-            assertNull(window.select(duplicate, pointer, null, HandoffCause.Unreadable, null))
+            assertEquals(pointer, window.select(duplicate, pointer, null, HandoffCause.Unreadable, null))
         }
     }
 }

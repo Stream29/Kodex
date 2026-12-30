@@ -1,6 +1,5 @@
 package io.github.stream29.kodex.rpc.models
 
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.contract.ManualCompactionFollowup
 import io.github.stream29.kodex.agentstorage.contract.ResumeIntent
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
@@ -19,7 +18,8 @@ public typealias AgentTurnError = io.github.stream29.kodex.agentturn.contract.Ag
 /**
  * The caller supplies one stable command ID per intent from admission through reconciliation.
  * The same agent and ID with the same operation and semantic payload returns the same admission
- * without re-execution; reuse with a different payload conflicts. Invocation fencing is separate
+ * without re-enqueueing; reuse with a different payload conflicts. A worker can resolve an
+ * unacknowledged configuration intent again after a crash. Invocation fencing is separate
  * from deduplication. A null target revert clock explicitly means no timeline precondition.
  */
 public object TurnControlRequests {
@@ -116,35 +116,6 @@ public enum class AgentControlStopResult {
     TargetChanged,
     NoActiveWork,
 }
-
-/** Read-only query for the durable outcome of a `switchLlm` command under one timeline generation. */
-@Serializable
-public data class SwitchResultQuery(
-    public val commandId: String,
-    public val revertClock: RevertClock,
-)
-
-/** Outcome classification returned by the read-only `switchLlm` result query (`A70`). */
-@Serializable
-public enum class SwitchResultStatus {
-    Unknown,
-    Applied,
-    Unchanged,
-    Rejected,
-}
-
-/** Public wire projection of a `switchLlm` outcome without internal diagnostic evidence. */
-@Serializable
-public data class SwitchResult(
-    public val commandId: String,
-    public val revertClock: RevertClock,
-    public val status: SwitchResultStatus,
-    public val settingsIndex: Long? = null,
-    public val settings: KodexAgentSettings? = null,
-    public val compacted: Boolean = false,
-    public val blocked: Boolean = false,
-    public val rejectionCode: String? = null,
-)
 
 /** Read-only query for the exact outcome of a manual `compact` command. */
 @Serializable

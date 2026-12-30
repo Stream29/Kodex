@@ -27,7 +27,6 @@ import io.github.stream29.kodex.rpc.models.AgentStateValue
 import io.github.stream29.kodex.rpc.models.CompactResultStatus
 import io.github.stream29.kodex.rpc.models.SubagentSpawnRequest
 import io.github.stream29.kodex.rpc.models.SubagentSpawnResult
-import io.github.stream29.kodex.rpc.models.SwitchResultStatus
 import io.ktor.http.HttpStatusCode
 import kotlin.uuid.Uuid
 import kotlinx.serialization.builtins.ListSerializer
@@ -208,34 +207,6 @@ internal fun CliHandlers.registerAgentCommands(backend: CliCoreBackend) {
     command(CliCommandId.AgentConfigGet) { args ->
         val target = agentOrDefaultTarget(args)
         executeSessionAgentEnvelope(agentId = target, initialPhase = "config_get") {
-            args.option("--command-id")?.let { commandId ->
-                if (commandId.isBlank() || '\u0000' in commandId) {
-                    cliUsage("--command-id must not be blank or contain NUL.")
-                }
-                val result = backend.readAgentSwitchResult(target, commandId)
-                return@executeSessionAgentEnvelope buildJsonObject {
-                    put("agent_id", target.value)
-                    put("command_id", result.commandId)
-                    put("revert_clock", result.revertClock.value)
-                    put("status", CliJson.encodeToJsonElement(SwitchResultStatus.serializer(), result.status))
-                    put("compacted", result.compacted)
-                    put("blocked", result.blocked)
-                    when (result.status) {
-                        SwitchResultStatus.Applied,
-                        SwitchResultStatus.Unchanged,
-                        -> {
-                            result.settingsIndex?.let { put("settings_index", it) }
-                            result.settings?.let { putAgentConfigFields(backend, it) }
-                        }
-                        SwitchResultStatus.Rejected -> {
-                            result.rejectionCode
-                                ?.takeIf { it.isNotBlank() && '\u0000' !in it }
-                                ?.let { put("rejection_code", it) }
-                        }
-                        SwitchResultStatus.Unknown -> Unit
-                    }
-                }
-            }
             val settings = backend.readAgentSnapshot(target).settings
             buildJsonObject {
                 put("agent_id", target.value)

@@ -7,11 +7,11 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingPatch
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTerminal
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
-import io.github.stream29.kodex.agentturn.contract.SwitchDecision
 import io.github.stream29.kodex.openai.ToolSpec
 
 /** Shared application resources. Only an acquired turn receives write capabilities. */
@@ -61,6 +61,15 @@ public enum class AutoMaintenanceOutcome {
     Compacted,
 }
 
+/** Costs are comparable only within the same model binding and estimation method. */
+public data class MaintenanceCostDomain(
+    public val protocol: String,
+    public val providerId: String,
+    public val generation: String?,
+    public val model: String,
+    public val estimator: String,
+)
+
 /**
  * Minimal cross-refreeze recovery & compaction budget owned by `TurnRunner` per origin group and
  * revert clock. Survives window replacements and sampling yields without resetting on refreeze.
@@ -72,7 +81,7 @@ public class AutoMaintenanceBudget {
     public var primaryCompactionAttempted: Boolean = false
     public var usingHistoryHandoff: Boolean = false
     public var cipherRecoveryAttempted: Boolean = false
-    public var lastRejectedCost: Long? = null
+    public val rejectedCosts: MutableMap<MaintenanceCostDomain, Long> = mutableMapOf()
     public var lastNoImprovementKey: String? = null
     public var lastUnconfirmedEvidenceKey: String? = null
 }
@@ -207,7 +216,8 @@ public interface LlmTurn : AutoCloseable {
         resume: Boolean,
         commandId: String,
         revalidateTarget: (suspend () -> Unit)? = null,
-        decision: SwitchDecision,
+        resolvedPrevious: LlmConfig.Responses? = null,
+        replayThrough: Long? = null,
     ): SwitchLlmResult
 
     public fun reset()

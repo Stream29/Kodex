@@ -911,7 +911,7 @@ internal class CloudBackendAssembly(
                         installCloudAgentRetiredTerminalReportRoute()
                         installCloudAgentFileTransferRoutes(activeHub.channel.fileTransfers)
 
-                        installCloudStaticWebRoutes(config, webAssets = webAssets)
+                        installCloudStaticWebRoutes(config, protocolVersion, webAssets = webAssets)
                     }
                 }
 

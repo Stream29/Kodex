@@ -19,8 +19,6 @@ import io.github.stream29.kodex.rpc.models.SessionSpawnRequest
 import io.github.stream29.kodex.rpc.models.SessionSpawnResult
 import io.github.stream29.kodex.rpc.models.StreamingContentFrame
 import io.github.stream29.kodex.rpc.models.StreamingCursor
-import io.github.stream29.kodex.rpc.models.SwitchResult
-import io.github.stream29.kodex.rpc.models.SwitchResultQuery
 import io.github.stream29.kodex.rpc.models.TurnControlAccepted
 import io.github.stream29.kodex.rpc.models.TurnControlRequests
 import kotlinx.coroutines.flow.Flow
@@ -75,13 +73,6 @@ public interface AgentBusiness {
     public suspend fun compactResult(agentId: AgentId, request: CompactResultQuery): CompactResult
     /** See [submit] for the HTTP 202 matching-`commandId` admission guarantee and `Unconfirmed` failure semantics. */
     public suspend fun switchLlm(agentId: AgentId, request: TurnControlRequests.SwitchLlm): TurnControlAccepted
-    /**
-     * Read-only lookup for a [switchLlm] outcome bound to `(agentId, request.revertClock, request.commandId)`.
-     * Never dispatches or retries control commands and exposes no internal evidence. Implementations must fail
-     * with `BusinessCallFailure.Unconfirmed` on the same route if the response `commandId` or `revertClock`
-     * does not match the request.
-     */
-    public suspend fun switchResult(agentId: AgentId, request: SwitchResultQuery): SwitchResult
     /** See [submit] for the HTTP 202 matching-`commandId` admission guarantee and `Unconfirmed` failure semantics. */
     public suspend fun revertTo(agentId: AgentId, request: TurnControlRequests.RevertTo): TurnControlAccepted
 

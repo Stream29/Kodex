@@ -83,8 +83,6 @@ import io.github.stream29.kodex.rpc.models.Metadata
 import io.github.stream29.kodex.rpc.models.StreamingContentFrame
 import io.github.stream29.kodex.rpc.models.StreamingCursor
 import io.github.stream29.kodex.rpc.models.SubagentSummary
-import io.github.stream29.kodex.rpc.models.SwitchResult
-import io.github.stream29.kodex.rpc.models.SwitchResultQuery
 import io.github.stream29.kodex.rpc.models.TPS_WINDOW_SIZE
 import io.github.stream29.kodex.rpc.models.Tps
 import io.github.stream29.kodex.rpc.models.TpsObservation
@@ -631,20 +629,6 @@ public class AgentControlOperations(
             agentId,
             TurnControl.ReconfigureExecution(request.commandId, request.targetRevertClock, request.intent, request.resume),
         )
-
-    /** Read-only outcome lookup for a `switchLlm` command under one timeline generation (`A70`). */
-    public suspend fun switchResult(agentId: AgentId, query: SwitchResultQuery): SwitchResult {
-        access.require(agentId, AgentAction.Configure)
-        return mapRevertMismatch {
-            sessions.withAgentReadSnapshot(agentId) {
-                val head = storage.currentHead()
-                if (head.revertClock != query.revertClock) {
-                    throw RevertClockMismatchException(query.revertClock, head.revertClock)
-                }
-                storage.resolveSwitchResult(agentId, query, head)
-            } ?: throw AgentNotFound()
-        }
-    }
 
     public suspend fun revertTo(agentId: AgentId, request: TurnControlRequests.RevertTo): TurnControlAccepted =
         accept(

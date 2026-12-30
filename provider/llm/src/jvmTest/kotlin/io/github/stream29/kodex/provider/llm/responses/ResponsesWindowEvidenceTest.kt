@@ -3,6 +3,7 @@ package io.github.stream29.kodex.provider.llm.responses
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingReadMedia
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTerminal
@@ -12,6 +13,7 @@ import io.github.stream29.kodex.agentstorage.contract.ext.ModelWindow
 import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
 import io.github.stream29.kodex.openai.ResponseItem
 import io.github.stream29.kodex.openai.ResponseItemId
+import io.github.stream29.kodex.openai.OpenAiResponsesProtocol
 import io.github.stream29.kodex.provider.llm.CompactionSplit
 import io.github.stream29.kodex.provider.llm.appendTestCommits
 import io.github.stream29.kodex.provider.llm.gemini.GEMINI_PURE_DISPATCH
@@ -46,6 +48,82 @@ private fun mediaPair(id: String): Pair<PendingReadMedia, StableReadMedia> {
 }
 
 val responsesWindowEvidenceTest by testSuite(compartment = { TestCompartment.Concurrent }) {
+    test("ACP closure covers only earlier groups; dispatch cursor and usage alone prove nothing") {
+        val user = testUserMessage("old")
+        val active = testUserMessage("same group")
+        val checkpoint = IndexedAgentCommit(1L, CompactionPoint.Pruned(listOf(user)))
+        val cursor = Continuation.Acp("client", AgentCwd("env", "/"), "session", 1L, emptySet())
+        fun slots(receipt: AgentCommit) = ModelWindow(checkpoint, listOf(
+            IndexedAgentCommit(2L, StableAcpToolCall("external", "inspect")),
+            IndexedAgentCommit(3L, active),
+            IndexedAgentCommit(3L, receipt, partIndex = 1),
+        )).responsesSlots(listOf(testCompletedTool(testFunctionCall("new", "new"), "a"))).work
+        for (receipt in listOf(cursor, cursor.copy(waitingForAskIds = null), LlmRequestMeta.Usage(10))) {
+            assertTrue(slots(receipt).none { it.delivered })
+        }
+        val handover = slots(cursor.copy(waitingForAskIds = setOf(AskId(4))))
+        assertEquals(listOf(true, false, false, false), handover.map { it.delivered })
+        for (receipt in listOf(
+            LlmRequestMeta.Response(10L, 1L, 1L, timingScope = LlmRequestMeta.ResponseTimingScope.PromptTurn),
+            testAssistantMessage("final"), Completed.Success,
+        )) {
+            val work = slots(receipt)
+            assertEquals(listOf(true, true, false), work.take(3).map { it.delivered })
+            assertFalse(work.last().delivered)
+        }
+    }
+
+    test("only a unique later successful response authorizes the exact reasoning slot and new outer point") {
+        val settings = testResponsesSettings()
+        val config = ((settings.runner as AgentRunnerSettings.Responses).providerConfig as Recorded.Current).value
+        val protocol = OpenAiResponsesProtocol.CodexApi
+        val id = AgentId(912)
+        val source = CompactionPrivateBinding(protocol.name, config.providerId, config.model.value, settings.cwd, "g", id, 0L)
+        val diagnostics = successReceipt("r", config.providerId, config.model.value).diagnostics.copy(model = "returned-snapshot")
+        val receipt = LlmRequestMeta.Response(10L, 2L, 1L, diagnostics = diagnostics, privateBinding = source)
+        val secret = StableReasoning(ResponseItem.Reasoning(encryptedContent = "secret"))
+        fun evidence(vararg group: AgentCommit): ResponsesEvidence = ModelWindow(null, group.mapIndexed { index, item ->
+            IndexedAgentCommit(2L, item, partIndex = index)
+        }).responsesSlots()
+        fun replay(generation: String? = "g", through: HistoryPosition? = null) = ResponsesWindow(
+            settings, config, protocol, "", emptyList(), id, 0L, privateInvalidThrough = through,
+            privateBindingGeneration = generation,
+        )
+        val authorized = evidence(secret, receipt)
+        assertTrue(replay().project(authorized).input.containsPrivateInput())
+        assertFalse(replay("new").project(authorized).input.containsPrivateInput())
+        assertFalse(replay(null).project(authorized).input.containsPrivateInput())
+        assertFalse(replay(through = HistoryPosition(2L, 0)).project(authorized).input.containsPrivateInput())
+        for (bad in listOf(
+            evidence(secret), evidence(receipt, secret), evidence(secret, receipt, receipt),
+            evidence(secret, receipt.copy(privateBinding = source.copy(agentId = null))),
+            evidence(secret, receipt.copy(privateBinding = source.copy(revertClock = null))),
+            evidence(secret, receipt.copy(diagnostics = diagnostics.copy(requestedModel = "other"))),
+            evidence(secret, receipt.copy(diagnostics = diagnostics.copy(responses = diagnostics.responses?.copy(outcome = "Rejected")))),
+            evidence(secret, StableResponsesObservation(diagnostics)),
+        )) assertFalse(replay().project(bad).input.containsPrivateInput())
+
+        val inbound = testUserMessage("input")
+        val window = ModelWindow(
+            IndexedAgentCommit(1L, CompactionPoint.Summary("old ".repeat(1000))),
+            listOf(
+                IndexedAgentCommit(2L, secret), IndexedAgentCommit(2L, receipt, partIndex = 1),
+                IndexedAgentCommit(3L, inbound),
+            ),
+        ).responsesSlots()
+        val active = window.copy(groups = listOf(CompactionGroup(0, 2, CompactionRole.Generation, CompactionDelivery.Pending)))
+        val point = assertNotNull(replay(through = HistoryPosition(1L, 0)).select(
+            active, CompactionPoint.Handoff(3L, 0), null, HandoffCause.Manual, null,
+        ))
+        assertEquals(source, point.windowState?.privateBinding)
+        val written = ModelWindow(IndexedAgentCommit(4L, point), emptyList()).responsesSlots()
+        val actual = ResponsesWindow(
+            settings, config, protocol, "", emptyList(), id, 0L, HistoryPosition(4L, 0),
+            HistoryPosition(1L, 0), "g",
+        )
+        assertTrue(actual.project(written).input.containsPrivateInput())
+    }
+
     test("single-window closure ignores arbitrary history before the checkpoint") {
         val u0 = testUserMessage("old-u")
         val u1 = testUserMessage("active-u")

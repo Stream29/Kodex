@@ -76,7 +76,6 @@ internal fun CloudBusinessRoutes.registerAgentDomains(
     agentUnary(S.compact) { p, b -> agent.compact(p.agentId, b) }
     agentUnary(S.compactResult) { p, b -> agent.compactResult(p.agentId, b) }
     agentUnary(S.switchLlm) { p, b -> agent.switchLlm(p.agentId, b) }
-    agentUnary(S.switchResult) { p, b -> agent.switchResult(p.agentId, b) }
     agentUnary(S.revertTo) { p, b -> agent.revertTo(p.agentId, b) }
     agentUnary(S.stop) { p, b -> agent.stop(p.agentId, b) }
 

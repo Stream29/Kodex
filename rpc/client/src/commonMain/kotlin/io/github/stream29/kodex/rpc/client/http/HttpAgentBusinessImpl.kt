@@ -16,8 +16,6 @@ import io.github.stream29.kodex.rpc.models.AgentSnapshotQuery
 import io.github.stream29.kodex.rpc.models.CompactResult
 import io.github.stream29.kodex.rpc.models.CompactResultQuery
 import io.github.stream29.kodex.rpc.models.StreamingCursor
-import io.github.stream29.kodex.rpc.models.SwitchResult
-import io.github.stream29.kodex.rpc.models.SwitchResultQuery
 import io.github.stream29.kodex.rpc.models.TurnControlAccepted
 import io.github.stream29.kodex.rpc.models.TurnControlRequests
 
@@ -62,20 +60,6 @@ private class HttpAgentBusinessAdapter(
     }
     override suspend fun switchLlm(agentId: AgentId, request: TurnControlRequests.SwitchLlm) =
         accept(R.switchLlm, agentId, request, request.commandId)
-    override suspend fun switchResult(agentId: AgentId, request: SwitchResultQuery): SwitchResult {
-        val result = client.unary(R.switchResult, P.Agent(agentId), request)
-        if (result.commandId != request.commandId) {
-            throw BusinessCallException(
-                BusinessCallFailure.Unconfirmed, R.switchResult.id, "Returned a different command ID",
-            )
-        }
-        if (result.revertClock != request.revertClock) {
-            throw BusinessCallException(
-                BusinessCallFailure.Unconfirmed, R.switchResult.id, "Returned a different revert clock",
-            )
-        }
-        return result
-    }
     override suspend fun revertTo(agentId: AgentId, request: TurnControlRequests.RevertTo) =
         accept(R.revertTo, agentId, request, request.commandId)
     override suspend fun stop(agentId: AgentId, request: AgentControlStopRequest) =
