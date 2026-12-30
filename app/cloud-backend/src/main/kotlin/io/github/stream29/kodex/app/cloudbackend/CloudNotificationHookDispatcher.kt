@@ -6,12 +6,12 @@ import io.github.stream29.kodex.agentsession.notification.Notification
 import io.github.stream29.kodex.agentsession.notification.resolveNotification
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.app.backend.persistence.PostgresUserNotificationHookStore
-import io.github.stream29.kodex.backend.http.protectDiagnosticCredentials
 import io.github.stream29.kodex.backend.http.singleLineDiagnostic
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentOperation
 import io.github.stream29.kodex.environment.host.EnvironmentFileSystem
 import io.github.stream29.kodex.environment.host.RemoteExecutionResult
+import io.github.stream29.kodex.environment.host.protectEnvironmentDiagnostic
 import io.github.stream29.kodex.eventing.router.TurnFact
 import io.github.stream29.kodex.identity.UserContext
 import io.github.stream29.kodex.identity.userContextElement
@@ -173,7 +173,7 @@ internal suspend fun EnvironmentConnectionHub.invokeRemoteHook(
 ): String? = withContext(userContextElement(owner)) {
     val environmentId = EnvironmentId(hook.environmentId)
     // Queued events can outlive the environment binding seen when the hooks were selected.
-    if (channel.inventory.bindEnvironment(owner, environmentId) == null) return@withContext "Environment unavailable."
+    if (!channel.inventory.canBindEnvironment(owner, environmentId)) return@withContext "Environment unavailable."
     val gateway = EnvironmentFileSystem(
         hub = channel,
         environmentId = environmentId,
@@ -186,13 +186,22 @@ internal suspend fun EnvironmentConnectionHub.invokeRemoteHook(
             payloadJson = payloadJson,
         ),
     )
-    (result as? RemoteExecutionResult.Failure)?.agentFacingMessage
+    when (result) {
+        is RemoteExecutionResult.Failure -> result.agentFacingMessage
+        is RemoteExecutionResult.Success -> {
+            val code = result.value.exitCode
+            if (code == 0) null else "Command exited with exit code $code."
+        }
+    }
+}
+
+internal fun UserNotificationHook.remoteFailureDiagnostic(message: String): String {
+    fun field(text: String) = text.protectEnvironmentDiagnostic().singleLineDiagnostic()
+    return "hook '${field(name)}' failed on env='${field(environmentId)}': ${field(message)}"
 }
 
 internal suspend fun EnvironmentConnectionHub.executeBackendHook(owner: UserContext, hook: UserNotificationHook, payload: String) {
     invokeRemoteHook(owner, hook, payload)?.let { message ->
-        hookDispatcherLogger.warn {
-            "Remote notification hook '${hook.name}' failed on env='${hook.environmentId}': ${message.protectDiagnosticCredentials().singleLineDiagnostic()}"
-        }
+        hookDispatcherLogger.warn { "Remote notification ${hook.remoteFailureDiagnostic(message)}" }
     }
 }

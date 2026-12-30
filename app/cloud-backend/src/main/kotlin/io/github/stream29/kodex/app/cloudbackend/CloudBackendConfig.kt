@@ -35,6 +35,8 @@ public data class CloudBackendServerConfig(
     public val turnClaimTtlMs: Long = DefaultTurnClaimTtlMs,
     public val turnWatchdogIntervalMs: Long = DefaultTurnWatchdogIntervalMs,
     public val turnWakeupPrefetch: Int = DefaultTurnWakeupPrefetch,
+    /** Explicit opt-in for managed turn retention (`KODEX_TURN_MANAGED_RETENTION`); defaults off. */
+    public val turnManagedRetention: Boolean = false,
     public val authReverifyIntervalMs: Long = DefaultAuthReverifyIntervalMs,
     public val commandAdmissionNamespace: String = "default",
     public val injectKodexSystemPrompt: Boolean = true,

@@ -190,12 +190,12 @@ internal fun CloudBusinessRoutes.registerAccountAccessDomains(
         val displayName = normalizeDisplayName(it.displayName) ?: rejectBusiness(BusinessErrorCode.INVALID_REQUEST)
         membership.updateProfile(identity.user, displayName)
     }
-    account(G.getTenant) { membership.membership(identity.user).tenant }
+    account(G.getTenant) { membership.tenant(identity.user) }
     account(G.updateTenantName, managerOnly = true) {
         if (it.name.isBlank() || '\u0000' in it.name) rejectBusiness(BusinessErrorCode.INVALID_REQUEST)
         membership.rename(identity.user, it.name)
     }
-    account(G.listTenantMembers) { membership.membership(identity.user).members }
+    account(G.listTenantMembers) { membership.members(identity.user) }
     account(G.updateMemberRole, managerOnly = true) { membership.changeRole(identity.user, it.userId, it.role) }
     account(G.transferTenantOwnership, ownerOnly = true) { membership.transferOwnership(identity.user, it.targetUserId) }
     account(G.removeMember, managerOnly = true) { membership.remove(identity.user, it.userId) }

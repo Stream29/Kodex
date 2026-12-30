@@ -19,11 +19,13 @@ import com.github.ajalt.clikt.parameters.types.long
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.agentsession.BackendStopping
 import io.github.stream29.kodex.agentsession.StreamingContentReader
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.postgres.PostgresConfig
 import io.github.stream29.kodex.agentstorage.postgres.PostgresCredentials
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentstorage.postgres.PostgresPoolConfig
 import io.github.stream29.kodex.agentstorage.postgres.PostgresSslMode
+import io.github.stream29.kodex.agentstorage.postgres.physicalAgentExists
 import io.github.stream29.kodex.app.backend.persistence.schema.MigrateSocketTimeoutSeconds
 import io.github.stream29.kodex.app.backend.persistence.schema.PostgresSchemaVersion
 import io.github.stream29.kodex.app.backend.persistence.schema.migrateKodexPostgresSchema
@@ -294,7 +296,7 @@ internal abstract class UserScopedCommand(name: String) : PostgresCliCommand(nam
             requireKodexPostgresSchema(database)
             val users: UserStore = PostgresUserTenantStore(
                 database,
-                effects = { _, _, _, _ -> error("Member deletion is not a local account operation.") },
+                effects = { _, _, _ -> error("Member deletion is not a local account operation.") },
                 onRevoked = {},
             )
             action(database, users, users.readByLogin(identity) ?: throw UsageError("No active account for --login."))
@@ -502,6 +504,11 @@ internal open class ServeCommand(
         "--inject-kodex-system-prompt",
         help = "Append Kodex CLI guidance on supported ACP clients.",
     ).flag("--no-inject-kodex-system-prompt", default = true)
+    private val turnManagedRetentionRaw: String? by option(
+        "--turn-managed-retention",
+        envvar = EnvTurnManagedRetention,
+        help = "Enable managed Redis turn retention (true or false; default false; requires physical Agent existence read)",
+    )
     private val openAiWsV2Raw: String? by option(
         "--openai-ws-v2",
         envvar = EnvOpenAiWsV2,
@@ -533,6 +540,7 @@ internal open class ServeCommand(
 
     override fun run() {
         openAiWsV2Enabled = parseOpenAiWsV2Enabled(openAiWsV2Raw)
+        val turnManagedRetention = parseTurnManagedRetentionEnabled(turnManagedRetentionRaw)
         val role = CloudBackendRole.entries.singleOrNull { it.wireValue == roleOption }
             ?: throw UsageError("--role must be api, worker or all.")
         val tls = when {
@@ -570,6 +578,7 @@ internal open class ServeCommand(
             turnClaimTtlMs = turnClaimTtlMs,
             turnWatchdogIntervalMs = turnWatchdogIntervalMs,
             turnWakeupPrefetch = turnWakeupPrefetch,
+            turnManagedRetention = turnManagedRetention,
             injectKodexSystemPrompt = injectKodexSystemPrompt,
             sseMaxPerCredential = sseMaxPerCredential,
             sseMaxPerInstance = sseMaxPerInstance,
@@ -604,6 +613,7 @@ internal open class ServeCommand(
                 "sseMaxPerCredential=${serverConfig.sseMaxPerCredential} sseMaxPerInstance=${serverConfig.sseMaxPerInstance} " +
                 "pg=$pgHost:$pgPort/$pgDatabase redis=$redisConnectionConfig " +
                 "turnKeyPrefix=${serverConfig.turnKeyPrefix} wakeupStreamKey=$wakeupStreamKey " +
+                "turnManagedRetention=${serverConfig.turnManagedRetention} " +
                 "openAiWsV2=$openAiWsV2Enabled smtpConfigured=${serverConfig.smtpConfigPath != null}"
         }
 
@@ -647,6 +657,11 @@ internal open class ServeCommand(
             openPostgresDatabase(role = role).use { database ->
                 requireKodexPostgresSchema(database)
                 if (database.hasReadOnlyPool) verifyReadOnlySqlRole(database, checkNotNull(pgRoUser))
+                val managedAgentExists: (suspend (AgentId) -> Boolean)? = if (serverConfig.turnManagedRetention) {
+                    database::physicalAgentExists
+                } else {
+                    null
+                }
                 SharedRedisClient.open(redisConnectionConfig).use { sharedRedis ->
                     RedisTurnStore(
                         client = sharedRedis,
@@ -654,8 +669,17 @@ internal open class ServeCommand(
                         wakeupStreamKey = wakeupStreamKey,
                         leaseTtlMs = serverConfig.turnLeaseTtlMs,
                         claimTtlMs = serverConfig.turnClaimTtlMs,
+                        agentExists = managedAgentExists,
                     ).use { turnStore ->
-                        val wakeups = if (role.runsWorker) RedisTurnWakeups(sharedRedis, wakeupStreamKey) else null
+                        val wakeups = if (role.runsWorker) {
+                            RedisTurnWakeups(
+                                sharedRedis,
+                                wakeupStreamKey,
+                                managedRetention = serverConfig.turnManagedRetention,
+                            )
+                        } else {
+                            null
+                        }
                         wakeups.use { turnWakeups ->
                             runBlocking {
                                 val environmentBridge = CloudEnvironmentRuntimeBridge(
@@ -886,6 +910,19 @@ internal fun parsePostgresSslMode(raw: String): PostgresSslMode = when (raw.trim
     else -> throw IllegalArgumentException(
         "Invalid PostgreSQL sslmode '$raw'; expected disable, require, verify-ca, or verify-full.",
     )
+}
+
+internal const val EnvTurnManagedRetention: String = "KODEX_TURN_MANAGED_RETENTION"
+
+internal fun parseTurnManagedRetentionEnabled(raw: String?): Boolean {
+    if (raw == null) return false
+    return when (raw.trim().lowercase()) {
+        "true" -> true
+        "false" -> false
+        else -> throw IllegalArgumentException(
+            "Invalid $EnvTurnManagedRetention value '${raw.take(64)}'; expected 'true' or 'false'.",
+        )
+    }
 }
 
 internal const val EnvOpenAiWsV2: String = "KODEX_OPENAI_WS_V2"

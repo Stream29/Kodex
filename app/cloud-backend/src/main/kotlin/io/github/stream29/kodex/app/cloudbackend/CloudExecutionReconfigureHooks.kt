@@ -28,10 +28,11 @@ import io.github.stream29.kodex.app.settings.contract.GeminiRowResult
 import io.github.stream29.kodex.app.settings.contract.ResponsesRowResult
 import io.github.stream29.kodex.app.settings.contract.admitGeminiRow
 import io.github.stream29.kodex.app.settings.contract.admitResponsesRow
+import io.github.stream29.kodex.openai.CatalogModelRow
+import io.github.stream29.kodex.openai.EffectiveModelProjection
 import io.github.stream29.kodex.openai.ModelCatalogRowSource
 import io.github.stream29.kodex.openai.OpenAiResponsesProtocol
-import io.github.stream29.kodex.openai.compactionThreshold
-import io.github.stream29.kodex.openai.effectiveContextWindow
+import io.github.stream29.kodex.openai.projectCatalogModelRow
 import io.github.stream29.kodex.provider.ProviderManager
 import io.github.stream29.kodex.provider.llm.ExecutionAdmission
 import io.github.stream29.kodex.provider.llm.RejectedControl
@@ -42,6 +43,9 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.withContext
 
 private val reconfigureLogger = KotlinLogging.logger {}
+
+private fun CatalogModelRow.effectiveProjection(protocol: OpenAiResponsesProtocol?): EffectiveModelProjection =
+    projection ?: projectCatalogModelRow(model, source, protocol, emptyList())
 
 private data class ResponsesCatalogBasis(
     val target: ProviderExecutionTarget,
@@ -105,11 +109,12 @@ private suspend fun ProviderManager.captureCatalogBasis(settings: KodexAgentSett
                         "The selected model, reasoning effort, or service tier is unavailable for provider '${config.providerId}'.",
                     )
                 }
+                val proj = row.effectiveProjection(resolved.protocol)
                 return ResponsesCatalogBasis(
                     target = resolved,
                     rowSource = row.source,
-                    effectiveWindow = row.model.effectiveContextWindow()?.takeIf { it > 0L },
-                    threshold = row.model.compactionThreshold(),
+                    effectiveWindow = proj.effectiveContextWindow,
+                    threshold = proj.compactionThreshold,
                 )
             }
             val expected = resolve()
@@ -150,11 +155,12 @@ private suspend fun ProviderManager.captureCatalogBasis(settings: KodexAgentSett
                         "Unsupported Gemini thinking level for this model.",
                     )
                 }
+                val proj = row.effectiveProjection(null)
                 return GeminiCatalogBasis(
                     target = resolved,
                     rowSource = row.source,
-                    effectiveWindow = row.model.effectiveContextWindow()?.takeIf { it > 0L },
-                    threshold = row.model.compactionThreshold(),
+                    effectiveWindow = proj.effectiveContextWindow,
+                    threshold = proj.compactionThreshold,
                 )
             }
             val expected = resolve()

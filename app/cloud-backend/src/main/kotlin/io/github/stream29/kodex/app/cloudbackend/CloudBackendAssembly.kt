@@ -27,7 +27,9 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.postgres.AgentTurnSettlement
 import io.github.stream29.kodex.agentstorage.postgres.PostgresAgentStorage
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
-import io.github.stream29.kodex.agentturn.contract.TurnStore
+import io.github.stream29.kodex.agentstorage.postgres.PostgresErrorKind
+import io.github.stream29.kodex.agentstorage.postgres.PostgresFailure
+import io.github.stream29.kodex.agentturn.redis.RedisTurnStoreHandle
 import io.github.stream29.kodex.agentturn.core.TurnWakeupSource
 import io.github.stream29.kodex.agentturn.core.TurnWakeupWorker
 import io.github.stream29.kodex.agentturn.core.TurnWatchdog
@@ -153,18 +155,21 @@ import kotlin.coroutines.EmptyCoroutineContext
 import kotlin.time.Clock
 import kotlin.time.Duration.Companion.minutes
 import kotlin.time.Duration.Companion.seconds
+import kotlin.time.TimeSource
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineName
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.flowOn
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -180,7 +185,7 @@ internal class CloudBackendAssembly(
     private val checkAdmission: () -> Unit,
     private val checkRedisReady: suspend () -> Boolean,
     private val environmentBridge: CloudEnvironmentRuntimeBridge,
-    private val turnStore: TurnStore,
+    private val turnStore: RedisTurnStoreHandle,
     private val turnWakeupSource: TurnWakeupSource?,
     private val sharedRedis: SharedRedisClient,
     private val turnStreaming: TurnStreamSink?,
@@ -192,7 +197,7 @@ internal class CloudBackendAssembly(
     constructor(
         scope: CoroutineScope, protocolVersion: String, config: CloudBackendServerConfig, database: PostgresDatabase,
         createClient: () -> ModelClient, checkAdmission: () -> Unit, checkRedisReady: suspend () -> Boolean,
-        environmentBridge: CloudEnvironmentRuntimeBridge, turnStore: TurnStore, turnWakeupSource: TurnWakeupSource,
+        environmentBridge: CloudEnvironmentRuntimeBridge, turnStore: RedisTurnStoreHandle, turnWakeupSource: TurnWakeupSource,
         enableTurnWakeupWorker: Boolean, enableTurnWatchdog: Boolean, sharedRedis: SharedRedisClient,
         turnStreaming: TurnStreamSink, streamingReader: StreamingContentReader,
     ) : this(
@@ -392,7 +397,7 @@ internal class CloudBackendAssembly(
         val runtimeFactory = execution?.let { llm ->
             val writer = checkNotNull(turnStreaming)
             val executionHooks = CloudExecutionReconfigureHooks(database::terminalAuthFloor, environmentBridge, acpBridges)
-            ownerBoundAgentRuntimeFactory(database::activeAgentOwner) { user, storage, isSubagent, loadAgentPath, readAgentState ->
+            ownerBoundAgentRuntimeFactory(database::activeAgentOwner) { user, storage, isSubagent, loadAgentPath, readAgentState, verifyBeforeStart ->
                 ensureAdmission()
                 val contextSources = unified.read(user).contextSources()
                 buildMasterAgentRuntime(
@@ -417,6 +422,8 @@ internal class CloudBackendAssembly(
                     turnNotificationCallbacks = notificationSource,
                     executionReconfigureHooks = executionHooks,
                     isSubagent = isSubagent,
+                    wakeupConditionalStart = config.turnManagedRetention,
+                    verifyBeforeStart = verifyBeforeStart,
                 )
             }
         }
@@ -436,16 +443,71 @@ internal class CloudBackendAssembly(
         val adminStore = PostgresAdminStore(database, clock)
         val membership = TenantMembershipService(users, removal)
         if (role.runsWorker) backgroundScope.launch(CoroutineName("cloud-member-removal-recovery")) {
-            suspend fun runRecoverySweep() {
-                membership.resumeRemovals()
-                for (finished in adminStore.finishPendingTenantDeletions()) {
-                    broadcastTenantDeletionInvalidation(sharedRedis, namespace, finished, activeHub.owners)
+            /**
+             * Runs one recovery scan stage and logs only recoverable [PostgresFailure] errors.
+             *
+             * @return the scan result, or `null` only when this scan hit a recoverable [PostgresFailure].
+             */
+            suspend fun <T : Any> scanOrWarn(stage: String, scan: suspend () -> T): T? {
+                currentCoroutineContext().ensureActive()
+                return try {
+                    scan()
+                } catch (failure: PostgresFailure) {
+                    val recoverable = when (failure.kind) {
+                        PostgresErrorKind.LockNotAvailable,
+                        PostgresErrorKind.QueryCanceled,
+                        PostgresErrorKind.SerializationFailure,
+                        PostgresErrorKind.DeadlockDetected,
+                        -> true
+                        PostgresErrorKind.ConnectionException -> when (failure.sqlState) {
+                            null, "08000", "08001", "08003", "08006", "08007",
+                            "57P01", "57P02", "57P03", "57P05", "53300",
+                            -> true
+                            else -> false
+                        }
+                        PostgresErrorKind.Other -> when (failure.sqlState) {
+                            "57P01", "57P02", "57P03", "57P05", "53300" -> true
+                            else -> false
+                        }
+                        else -> false
+                    }
+                    if (!recoverable) throw failure
+                    currentCoroutineContext().ensureActive()
+                    serverLogger.warn(failure.forDiagnosticLog()) {
+                        "$stage recovery scan failed with recoverable ${failure.kind}/${failure.sqlState ?: "none"}; retrying next sweep."
+                    }
+                    null
                 }
             }
-            runRecoverySweep()
-            while (isActive) {
-                delay(1.minutes)
-                runRecoverySweep()
+            val wakeups = Channel<Unit>(Channel.CONFLATED)
+            val collector = launch(start = CoroutineStart.UNDISPATCHED) {
+                hints.memberRemovalWakeups.collect { wakeups.trySend(Unit) }
+            }
+            try {
+                while (true) {
+                    currentCoroutineContext().ensureActive()
+                    wakeups.tryReceive()
+                    val started = TimeSource.Monotonic.markNow()
+                    val memberResult = scanOrWarn("member removal", membership::resumeRemovals)
+                    val finishedTenants = scanOrWarn("tenant deletion", adminStore::finishPendingTenantDeletions)
+                    if (finishedTenants != null) {
+                        for (finished in finishedTenants) {
+                            broadcastTenantDeletionInvalidation(sharedRedis, namespace, finished, activeHub.owners)
+                        }
+                    }
+                    val sweepFailed = memberResult == null || finishedTenants == null
+                    if (sweepFailed) {
+                        // Preserve the full failure backoff interval when either scan hit a recoverable failure.
+                        delay(1.minutes)
+                    } else {
+                        withTimeoutOrNull(1.minutes) { wakeups.receive() }
+                        val remaining = 5.seconds - started.elapsedNow()
+                        if (remaining.isPositive()) delay(remaining)
+                    }
+                }
+            } finally {
+                collector.cancel()
+                wakeups.close()
             }
         }
         val repository: KodexSessionRepository = sessionStore
@@ -929,6 +991,16 @@ internal class CloudBackendAssembly(
             settlement.updatedHead?.let { head -> persistence.notifyTurnAskWithdrawn(agentId, head) }
         }
         startUnclosedTurnFallbackScanner(workerScope, database, turnStore, onTurnSettled = onTurnSettled)
+        if (config.turnManagedRetention) {
+            check(turnStore.managedRetention) {
+                "Managed turn retention requires a managed RedisTurnStoreHandle."
+            }
+            startManagedRetentionScanner(
+                scope = workerScope,
+                database = database,
+                turnStore = turnStore,
+            )
+        }
         val watchdog = TurnWatchdog(
             turnStore = turnStore,
             activeOwner = database::activeAgentOwner,

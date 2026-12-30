@@ -5,12 +5,23 @@ import io.github.stream29.kodex.agentstorage.postgres.PostgresFailure
 import io.github.stream29.kodex.app.backend.persistence.PostgresUnifiedSettingsStore
 import io.github.stream29.kodex.app.backend.persistence.PostgresUserNotificationHookStore
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
+import io.github.stream29.kodex.backend.http.BusinessJson
+import io.github.stream29.kodex.backend.http.BusinessSse
+import io.github.stream29.kodex.backend.http.BusinessStringPrefix
 import io.github.stream29.kodex.backend.http.rejectBusiness
 import io.github.stream29.kodex.backend.http.requireWriteOwner
 import io.github.stream29.kodex.identity.ResourceScope
+import io.github.stream29.kodex.identity.UserContext
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes as G
+import io.github.stream29.kodex.rpc.models.HookListFrame
+import io.github.stream29.kodex.rpc.models.SaveUserNotificationHookRequest
+import io.github.stream29.kodex.rpc.models.UserNotificationHook
+import io.github.stream29.kodex.rpc.models.UserNotificationHookKind
 import kotlin.time.Duration.Companion.seconds
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 
 internal fun CloudBusinessRoutes.registerSettingsDomains(
@@ -48,16 +59,25 @@ internal fun CloudBusinessRoutes.registerSettingsDomains(
             settingsOutcome { unified.compareAndSetTenant(identity.user, b.expectedRevision, b.patch, b.tenantContextDirs) }
         }
     }
-    unary(G.listUserNotificationHooks) { _, b -> admission.read { hooks.list(identity.user, b.kind) } }
+    stream(G.listUserNotificationHooks) { _, b ->
+        val snapshot = admission.read { hooks.list(identity.user, b.kind) }
+        hookListFrames(b.kind, snapshot)
+    }
     unary(G.saveUserNotificationHook) { _, b ->
-        admission.run {
-            if (b.name.isBlank() || b.command.isBlank()) rejectBusiness(BusinessErrorCode.INVALID_REQUEST)
-            settingsOutcome(BusinessErrorCode.INVALID_ENVIRONMENT_OR_DIRECTORY) {
-                hooks.save(identity.user, b.kind, b.name, b.environmentId, b.command, b.enabled, b.hookId)
-            }
-        }
+        admission.run { executeUserNotificationHookSave(hooks, identity.user, b) }
     }
     unary(G.deleteUserNotificationHook) { _, b -> admission.run { hooks.delete(identity.user, b.hookId) } }
+}
+
+internal suspend fun executeUserNotificationHookSave(
+    hooks: PostgresUserNotificationHookStore,
+    caller: UserContext,
+    request: SaveUserNotificationHookRequest,
+): UserNotificationHook {
+    if (request.name.isBlank() || request.command.isBlank()) rejectBusiness(BusinessErrorCode.INVALID_REQUEST)
+    return settingsOutcome(BusinessErrorCode.INVALID_ENVIRONMENT_OR_DIRECTORY) {
+        hooks.save(caller, request)
+    }
 }
 
 internal inline fun <T> settingsOutcome(
@@ -72,4 +92,95 @@ internal inline fun <T> settingsOutcome(
 } catch (failure: PostgresFailure) {
     if (failure.kind != PostgresErrorKind.UniqueViolation) throw failure
     rejectBusiness(BusinessErrorCode.RESOURCE_NAME_CONFLICT)
+}
+
+private suspend fun String.boundedJsonPrefix(start: Int, byteBudget: Long): BusinessStringPrefix {
+    val context = currentCoroutineContext()
+    var end = start
+    var bytes = 0L
+    while (end < length && bytes < byteBudget) {
+        context.ensureActive()
+        val part = BusinessJson.stringPrefix(this, end, minOf(64 * 1024L, byteBudget - bytes))
+        if (part.endExclusive == end) break
+        end = part.endExclusive
+        bytes += part.bytes
+    }
+    context.ensureActive()
+    return BusinessStringPrefix(end, bytes)
+}
+
+private fun hookListFrames(
+    kind: UserNotificationHookKind,
+    snapshot: List<UserNotificationHook>,
+): Flow<HookListFrame> = flow {
+    val context = currentCoroutineContext()
+    context.ensureActive()
+    if (snapshot.isEmpty()) {
+        emit(HookListFrame.End(0))
+        return@flow
+    }
+    val route = G.listUserNotificationHooks
+    val event = checkNotNull(route.response.event)
+    val maxFrameBytes = route.budget.responseBytes.toLong()
+    val sampleRow = UserNotificationHook(
+        hookId = "a",
+        kind = kind,
+        name = "a",
+        environmentId = "a",
+        command = "a",
+        enabled = true,
+    )
+    val sampleRowBytes = BusinessJson.encode(UserNotificationHook.serializer(), sampleRow)
+        .encodeToByteArray().size.toLong()
+    val rowsShellBytes = BusinessSse.frame(
+        event,
+        route.responseSerializer,
+        HookListFrame.Rows(listOf(sampleRow)),
+    ).encodeToByteArray().size.toLong() - sampleRowBytes
+    val rowsBudget = maxFrameBytes - rowsShellBytes
+    check(rowsBudget >= 0L) { "Hook list rows frame budget exhausted." }
+    val partShellBytes = maxOf(
+        BusinessSse.frame(event, route.responseSerializer, HookListFrame.Part("a", last = false))
+            .encodeToByteArray().size.toLong() - 1L,
+        BusinessSse.frame(event, route.responseSerializer, HookListFrame.Part("a", last = true))
+            .encodeToByteArray().size.toLong() - 1L,
+    )
+    val partBudget = maxFrameBytes - partShellBytes
+    check(partBudget > 0L) { "Hook list part frame budget exhausted." }
+
+    var batch = mutableListOf<UserNotificationHook>()
+    var usedBytes = rowsShellBytes
+    for (hook in snapshot) {
+        context.ensureActive()
+        val rowJson = BusinessJson.encode(UserNotificationHook.serializer(), hook)
+        val rowBytes = rowJson.encodeToByteArray().size.toLong()
+        if (rowBytes > rowsBudget) {
+            if (batch.isNotEmpty()) {
+                emit(HookListFrame.Rows(batch))
+                batch = mutableListOf()
+                usedBytes = rowsShellBytes
+            }
+            var start = 0
+            while (start < rowJson.length) {
+                context.ensureActive()
+                val part = rowJson.boundedJsonPrefix(start, partBudget)
+                check(part.endExclusive > start) { "Hook list part frame made no progress." }
+                val end = part.endExclusive
+                emit(HookListFrame.Part(rowJson.substring(start, end), last = end == rowJson.length))
+                start = end
+            }
+            continue
+        }
+        if (batch.isNotEmpty() && usedBytes + 1L + rowBytes > maxFrameBytes) {
+            emit(HookListFrame.Rows(batch))
+            batch = mutableListOf()
+            usedBytes = rowsShellBytes
+        }
+        usedBytes += if (batch.isEmpty()) rowBytes else 1L + rowBytes
+        batch += hook
+    }
+    context.ensureActive()
+    if (batch.isNotEmpty()) emit(HookListFrame.Rows(batch))
+    context.ensureActive()
+    emit(HookListFrame.End(snapshot.size))
 }

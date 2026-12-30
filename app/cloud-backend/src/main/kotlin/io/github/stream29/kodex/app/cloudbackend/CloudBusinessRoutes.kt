@@ -41,9 +41,11 @@ import io.github.stream29.kodex.rpc.contract.http.BusinessRoutes
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes as G
 import io.github.stream29.kodex.rpc.contract.http.StatelessAgentRoutes
 import io.github.stream29.kodex.rpc.contract.http.SubjectHeader
+import io.github.stream29.kodex.rpc.contract.http.acceptsRequestBytes
 import io.github.stream29.kodex.rpc.contract.http.decode
 import io.github.stream29.kodex.rpc.contract.http.encodeExpectedSubject
 import io.github.stream29.kodex.rpc.contract.http.encodeValue
+import io.github.stream29.kodex.rpc.contract.http.requestBytesFor
 import io.github.stream29.kodex.rpc.contract.http.requiresExpectedSubject
 import io.github.stream29.kodex.rpc.models.AccessPasswordChangeResult
 import io.github.stream29.kodex.terminal.TerminalCallerVerifier
@@ -87,7 +89,6 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
-import kotlinx.serialization.KSerializer
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 
@@ -150,8 +151,8 @@ internal class CloudBusinessRoutes(
         check(missing.isEmpty()) { "Missing business routes: $missing" }
     }
 
-    private suspend fun CloudBusinessCall.verifyCredential() {
-        if (!translateAuthRejection { identity.credential?.verify?.invoke() == true }) {
+    private suspend fun CloudBusinessCall.verifyCredential(afterOwnershipTransfer: Boolean = false) {
+        if (!translateAuthRejection { identity.credential?.verify(afterOwnershipTransfer) == true }) {
             rejectBusiness(BusinessErrorCode.UNAUTHENTICATED)
         }
     }
@@ -229,7 +230,7 @@ internal class CloudBusinessRoutes(
                         // G06 with OperatorCookie already verified and deleted this session inside the committed transaction.
                         if (!context.consumeSelfRevokedPasswordChange(result)) {
                             try {
-                                context.verifyCredential()
+                                context.verifyCredential(afterOwnershipTransfer = spec === G.transferTenantOwnership)
                             } catch (failure: BusinessRejected) {
                                 // Loss of the credential after a command cannot prove it wasn't applied.
                                 if (spec.recovery == BusinessRecovery.RetrySameQuery) throw failure
@@ -272,9 +273,12 @@ internal class CloudBusinessRoutes(
             withContext(context.callerContext()) {
                 subscriptions.registered(context.user, checkNotNull(context.identity.credential), observation.remaining(spec.wait)) { lease ->
                     writeBusinessStream(spec, observation, subscriptions, lease, timing) {
+                        if (spec === G.listUserNotificationHooks) context.identity.recheckProcessCredential()
                         observation.measure(BusinessStage.Handler) {
                             database.reviewBusinessAccess(spec, parameters, body)
-                            context.open(parameters, body)
+                            val flow = context.open(parameters, body)
+                            if (spec === G.listUserNotificationHooks) context.verifyCredential()
+                            flow
                         }
                     }
                 }
@@ -401,7 +405,7 @@ internal class CloudBusinessRoutes(
         val parameters = decodeRequest {
             spec.url.decode(pathParameters.toMap(), request.queryParameters.toMap())
         }
-        val body = readBody(spec.requestSerializer, spec.requestBytes)
+        val body = readBody(spec)
         if (body is BusinessRequests.FrontendError &&
             body.message?.let { BusinessUtf8.byteCount(it) > BusinessFrontendErrorMaxTextBytes.toUInt() } == true
         ) rejectBusiness(BusinessErrorCode.REQUEST_TOO_LARGE, "Frontend error message exceeds $BusinessFrontendErrorMaxTextBytes bytes.")
@@ -426,7 +430,9 @@ private inline fun <T> RoutingCall.readRequestTransport(block: () -> T): T = try
     throw failure
 }
 
-internal suspend fun <B> RoutingCall.readBody(serializer: KSerializer<B>?, requestBytes: Int): B {
+internal suspend fun <B> RoutingCall.readBody(spec: BusinessHttpRoute<*, B, *>): B {
+    val serializer = spec.requestSerializer
+    val requestBytes = spec.requestBytes
     val length = request.headers.getAll(HttpHeaders.ContentLength)?.let {
         it.singleOrNull()?.toLongOrNull()?.takeIf { value -> value >= 0 }
             ?: rejectBusiness(BusinessErrorCode.INVALID_REQUEST, "Expected one non-negative Content-Length header.")
@@ -489,7 +495,18 @@ internal suspend fun <B> RoutingCall.readBody(serializer: KSerializer<B>?, reque
         if (read > requestBytes - output.size()) rejectBusiness(BusinessErrorCode.REQUEST_TOO_LARGE, "Request body exceeds $requestBytes bytes.")
         output.write(buffer, 0, read)
     }
-    return decodeRequest { BusinessJson.decode(serializer, output.toByteArray()) }
+    val rawBytes = output.size()
+    val decoded = decodeRequest { BusinessJson.decode(serializer, output.toByteArray()) }
+    if (!spec.acceptsRequestBytes(decoded, rawBytes.toUInt())) {
+        val actualLimit = spec.requestBytesFor(decoded)
+        val message = if (rawBytes > actualLimit) {
+            "Request body exceeds $actualLimit bytes."
+        } else {
+            "Hook content exceeds the size limit."
+        }
+        rejectBusiness(BusinessErrorCode.REQUEST_TOO_LARGE, message)
+    }
+    return decoded
 }
 
 private class BusinessJsonContent(

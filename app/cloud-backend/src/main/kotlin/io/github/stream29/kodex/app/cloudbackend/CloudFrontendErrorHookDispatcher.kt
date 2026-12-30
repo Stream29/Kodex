@@ -5,8 +5,7 @@ import io.github.stream29.kodex.app.backend.persistence.PostgresUserNotification
 import io.github.stream29.kodex.backend.http.BusinessEffect
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.BusinessRejected
-import io.github.stream29.kodex.backend.http.protectDiagnosticCredentials
-import io.github.stream29.kodex.backend.http.singleLineDiagnostic
+import io.github.stream29.kodex.identity.ResourceOwner
 import io.github.stream29.kodex.identity.UserContext
 import io.github.stream29.kodex.rpc.models.UserNotificationHook
 import io.github.stream29.kodex.rpc.models.UserNotificationHookKind
@@ -45,19 +44,45 @@ internal class CloudFrontendErrorHookDispatcher(
         require(queueCapacity > 0) { "queueCapacity must be positive, got $queueCapacity." }
     }
 
+    private data class Snapshot(
+        val owner: ResourceOwner.User,
+        val hooks: List<UserNotificationHook>,
+    ) {
+        var refs: Int = 0
+        private val hash: Int = 31 * owner.hashCode() + hooks.hashCode()
+
+        override fun hashCode(): Int = hash
+    }
+
     private data class QueuedFrontendError(
         val owner: UserContext,
-        val hooks: List<UserNotificationHook>,
+        val snapshot: Snapshot,
         val payloadJson: String,
     )
 
     private val dispatcherScope: CoroutineScope = parentScope.supervisorChildScope()
     private val queue = Channel<QueuedFrontendError>(capacity = queueCapacity)
     private val lifecycleLock = Any()
+    private var snapshots: HashMap<Snapshot, Snapshot>? = HashMap()
     @Volatile
     private var started = false
     @Volatile
     private var closed = false
+
+    private fun acquireSnapshot(owner: UserContext, hooks: List<UserNotificationHook>): Snapshot {
+        val candidate = Snapshot(ResourceOwner.User(owner.userId, owner.tenantId), hooks)
+        return synchronized(lifecycleLock) {
+            val index = snapshots ?: return@synchronized candidate
+            index.getOrPut(candidate) { candidate }.also { it.refs++ }
+        }
+    }
+
+    private fun releaseSnapshot(snapshot: Snapshot) {
+        synchronized(lifecycleLock) {
+            val index = snapshots ?: return
+            if (--snapshot.refs == 0) index.remove(snapshot)
+        }
+    }
 
     fun start() {
         synchronized(lifecycleLock) {
@@ -69,6 +94,7 @@ internal class CloudFrontendErrorHookDispatcher(
             ) {
                 try {
                     for (item in queue) {
+                        releaseSnapshot(item.snapshot)
                         dispatch(item)
                     }
                 } catch (cancelled: CancellationException) {
@@ -81,6 +107,7 @@ internal class CloudFrontendErrorHookDispatcher(
                 } finally {
                     synchronized(lifecycleLock) { closed = true }
                     queue.cancel()
+                    synchronized(lifecycleLock) { snapshots = null }
                 }
             }
         }
@@ -100,9 +127,11 @@ internal class CloudFrontendErrorHookDispatcher(
             put("type", JsonPrimitive("unhandled_error"))
             put("message", message?.let(::JsonPrimitive) ?: JsonNull)
         }.toString()
-        val result = queue.trySend(QueuedFrontendError(owner, selected, payloadJson))
+        val snapshot = acquireSnapshot(owner, selected)
+        val result = queue.trySend(QueuedFrontendError(owner, snapshot, payloadJson))
+        if (result.isSuccess) return
+        releaseSnapshot(snapshot)
         when {
-            result.isSuccess -> return
             result.isClosed -> throw BusinessRejected(
                 BusinessErrorCode.UNAVAILABLE,
                 BusinessEffect.NotApplied,
@@ -131,14 +160,14 @@ internal class CloudFrontendErrorHookDispatcher(
     private suspend fun dispatch(item: QueuedFrontendError) {
         // The member or hook may have been removed while an earlier command was running.
         val current = try {
-            hooks.forDispatch(item.owner, UserNotificationHookKind.TuiLocalError).toSet()
+            hooks.recheckFrontendErrorHooks(item.owner, item.snapshot.hooks.map { it.hookId })
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: Exception) {
             frontendHookLogger.warn(failure.forDiagnosticLog()) { "Could not recheck frontend error hooks." }
             return
         }
-        for (hook in item.hooks) {
+        for (hook in item.snapshot.hooks) {
             if (hook !in current) continue
             try {
                 executeHook(item.owner, hook, item.payloadJson)
@@ -155,8 +184,6 @@ internal class CloudFrontendErrorHookDispatcher(
 
 internal suspend fun EnvironmentConnectionHub.executeFrontendErrorHook(owner: UserContext, hook: UserNotificationHook, payload: String) {
     invokeRemoteHook(owner, hook, payload)?.let { message ->
-        frontendHookLogger.warn {
-            "Remote frontend error hook '${hook.name}' failed on env='${hook.environmentId}': ${message.protectDiagnosticCredentials().singleLineDiagnostic()}"
-        }
+        frontendHookLogger.warn { "Remote frontend error ${hook.remoteFailureDiagnostic(message)}" }
     }
 }

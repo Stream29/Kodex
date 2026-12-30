@@ -31,6 +31,8 @@ import io.github.stream29.kodex.agentturn.contract.QueuedControlEntry
 import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
 import io.github.stream29.kodex.agentturn.contract.TurnState
+import io.github.stream29.kodex.agentturn.contract.TurnAgentDeletedException
+import io.github.stream29.kodex.agentturn.contract.TurnNotAdmittedException
 import io.github.stream29.kodex.agentturn.contract.TurnStore
 import io.github.stream29.kodex.app.backend.persistence.McpOAuthRedirectUriResolution
 import io.github.stream29.kodex.app.backend.persistence.PostgresMcpServerStore
@@ -402,10 +404,16 @@ internal class CloudCliBackend(
         val storage = storage(agentId)
         storage.compactionReceipt(commandId, head).terminal?.let { return CliCompactionStatus(it) }
         // An absent command alone is not evidence of completion.
-        return CliCompactionStatus(queued = turnStore.listRawControlsWithVersion(agentId).entries.any {
-            val command = (it as? QueuedControlEntry.Valid)?.control
-            command is TurnControl.Compact && command.commandId == commandId
-        })
+        return try {
+            CliCompactionStatus(queued = turnStore.listRawControlsWithVersion(agentId).entries.any {
+                val command = (it as? QueuedControlEntry.Valid)?.control
+                command is TurnControl.Compact && command.commandId == commandId
+            })
+        } catch (failure: TurnAgentDeletedException) {
+            rejectBusiness(BusinessErrorCode.AGENT_NOT_FOUND, cause = failure)
+        } catch (failure: TurnNotAdmittedException) {
+            rejectBusiness(BusinessErrorCode.UNAVAILABLE, failure.message, cause = failure)
+        }
     }
 
     override suspend fun readAgentSwitchResult(agentId: AgentId, commandId: String): SwitchResult {
@@ -574,12 +582,8 @@ internal class CloudCliBackend(
         settingsOutcome { unified.compareAndSetTenant(user, request.expectedRevision, request.patch, request.tenantContextDirs) }
     }
     override suspend fun listUserNotificationHooks(kind: UserNotificationHookKind) = admission.read { hooks.list(user, kind) }
-    override suspend fun saveUserNotificationHook(request: SaveUserNotificationHookRequest) = admission.run {
-        if (request.name.isBlank() || request.command.isBlank()) rejectBusiness(BusinessErrorCode.INVALID_REQUEST)
-        settingsOutcome(BusinessErrorCode.INVALID_ENVIRONMENT_OR_DIRECTORY) {
-            hooks.save(user, request.kind, request.name, request.environmentId, request.command, request.enabled, request.hookId)
-        }
-    }
+    override suspend fun saveUserNotificationHook(request: SaveUserNotificationHookRequest) =
+        admission.run { executeUserNotificationHookSave(hooks, user, request) }
     override suspend fun deleteUserNotificationHook(hookId: String) = admission.run { hooks.delete(user, hookId) }
 
     override suspend fun runWebSearch(agentId: AgentId?, commands: SearchCommands) =

@@ -12,6 +12,7 @@ import io.github.stream29.kodex.backend.http.BusinessSseKeepalive
 import io.github.stream29.kodex.backend.http.BusinessUtf8
 import io.github.stream29.kodex.rpc.contract.http.BusinessHttpRoute
 import io.github.stream29.kodex.rpc.contract.http.BusinessRecovery
+import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes
 import io.github.stream29.kodex.rpc.contract.http.StatelessAgentRoutes
 import io.github.stream29.kodex.rpc.models.StreamingContentFrame
 import io.ktor.http.ContentType
@@ -37,9 +38,10 @@ import kotlin.time.Duration
 
 private val keepaliveBytes = BusinessSseKeepalive.encodeToByteArray()
 
-// A53 is finite for recovery purposes, but its current cursor must be accepted before HTTP 200.
+// A53 and G136 are finite for recovery purposes, but their first frame must be accepted before HTTP 200.
 internal fun BusinessHttpRoute<*, *, *>.awaitsFirstSnapshot(): Boolean =
     this == StatelessAgentRoutes.streamingContent ||
+        this == GlobalBusinessRoutes.listUserNotificationHooks ||
         (response.event == BusinessSseEvent.Snapshot && recovery != BusinessRecovery.FiniteStream)
 
 /** Validate within the one cold collection; probing the first frame would reopen the source. */

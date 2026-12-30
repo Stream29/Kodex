@@ -3,6 +3,8 @@ package io.github.stream29.kodex.app.cloudbackend
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.agentsession.BackendStopping
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
+import io.github.stream29.kodex.agentstorage.postgres.PostgresErrorKind
+import io.github.stream29.kodex.agentstorage.postgres.PostgresFailure
 import io.github.stream29.kodex.app.backend.persistence.BusinessCommandAdmission
 import io.github.stream29.kodex.app.backend.persistence.CloudCommandAdmission
 import io.github.stream29.kodex.app.backend.persistence.CloudMcpOAuthCallbackPath
@@ -229,7 +231,7 @@ internal fun <C, B, R> Route.authEndpoint(
                     call.requireProtocolHeader(protocolVersion)
                     val context = call.prepare()
                     readingBody = true
-                    val decoded = call.readBody(spec.requestSerializer, spec.requestBytes)
+                    val decoded = call.readBody(spec)
                     readingBody = false
                     if (admitCommand != null) {
                         admittingCommand = true
@@ -280,11 +282,23 @@ internal fun <C, B, R> Route.authEndpoint(
                 )
                 return@handle
             } catch (failure: Exception) {
-                httpRoutesLogger.error(failure.forDiagnosticLog()) {
-                    "Auth handler or encoding failed for ${spec.id} (requestId=$requestId, effect=$unknownOnUnexpected)"
+                val code = if (
+                    spec == AuthRoutes.lookupTenantInvitation &&
+                    failure is PostgresFailure &&
+                    failure.kind == PostgresErrorKind.ConnectionException
+                ) {
+                    httpRoutesLogger.warn(failure.forDiagnosticLog()) {
+                        "Auth PG connection failure for ${spec.id} (requestId=$requestId, effect=$unknownOnUnexpected)"
+                    }
+                    BusinessErrorCode.UNAVAILABLE
+                } else {
+                    httpRoutesLogger.error(failure.forDiagnosticLog()) {
+                        "Auth handler or encoding failed for ${spec.id} (requestId=$requestId, effect=$unknownOnUnexpected)"
+                    }
+                    BusinessErrorCode.INTERNAL
                 }
                 call.respondAuthErrorSafe(
-                    spec.id, requestId, BusinessError(BusinessErrorCode.INTERNAL, requestId, unknownOnUnexpected),
+                    spec.id, requestId, BusinessError(code, requestId, unknownOnUnexpected),
                 )
                 return@handle
             }

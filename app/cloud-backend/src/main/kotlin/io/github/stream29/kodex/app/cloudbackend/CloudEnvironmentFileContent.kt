@@ -1,10 +1,13 @@
 package io.github.stream29.kodex.app.cloudbackend
 
 import io.github.stream29.kodex.environment.host.EnvironmentFileSystem
+import io.github.stream29.kodex.environment.host.RemoteExecutionResult
 import io.github.stream29.kodex.environment.host.requireConditionalWrite
 import io.github.stream29.kodex.environment.host.requireValue
 import io.github.stream29.kodex.identity.UserContext
 import io.github.stream29.kodex.backend.http.rejectBusiness
+import io.github.stream29.kodex.backend.http.boundDiagnostic
+import io.github.stream29.kodex.backend.http.protectDiagnosticCredentials
 import io.github.stream29.kodex.backend.http.BusinessRejected
 import io.github.stream29.kodex.backend.http.BusinessDecimal
 import io.github.stream29.kodex.backend.http.BusinessEffect
@@ -17,18 +20,22 @@ import io.github.stream29.kodex.backend.http.EnvironmentFileContentPath
 import io.github.stream29.kodex.backend.http.EnvironmentFileIfVersionParameter
 import io.github.stream29.kodex.backend.http.EnvironmentFileKindWire
 import io.github.stream29.kodex.backend.http.EnvironmentFilePathHeader
+import io.github.stream29.kodex.backend.http.EnvironmentFilePreviewParameter
 import io.github.stream29.kodex.backend.http.EnvironmentFileSizeHeader
 import io.github.stream29.kodex.backend.http.EnvironmentFileStatWire
 import io.github.stream29.kodex.backend.http.EnvironmentFileVersionHeader
 import io.github.stream29.kodex.backend.http.EnvironmentFileWrittenWire
 import io.github.stream29.kodex.backend.http.EnvironmentTextMaxBytes
+import io.github.stream29.kodex.backend.http.environmentPreviewLimit
 import io.github.stream29.kodex.env.protocol.EnvironmentOperation
 import io.github.stream29.kodex.env.protocol.EnvironmentOperationResult.FileReadOutcome
 import io.github.stream29.kodex.env.protocol.EnvironmentOperationResult.FileStat
 import io.github.stream29.kodex.env.protocol.EnvironmentOperationResult.FileWriteOutcome
 import io.github.stream29.kodex.env.protocol.FileKind
+import io.github.stream29.kodex.env.protocol.FileReadError
 import io.github.stream29.kodex.env.protocol.FileWriteCondition
 import io.github.stream29.kodex.env.protocol.FileWriteConflictReason
+import io.github.stream29.kodex.env.protocol.RemoteCallState
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpMethod
@@ -57,10 +64,24 @@ import java.security.MessageDigest
 
 internal fun CloudBusinessRoutes.registerEnvironmentFileContent(currentHub: () -> EnvironmentConnectionHub?) {
     binary("EnvironmentFileRead", EnvironmentFileContentPath, HttpMethod.Get) { observation, user ->
-        val (id, target) = environmentTarget("maxBytes", EnvironmentFileIfVersionParameter, allowWorkingDirectory = true)
-        val limit = request.queryParameters["maxBytes"]?.let {
+        val (id, target) = environmentTarget(
+            "maxBytes",
+            EnvironmentFilePreviewParameter,
+            EnvironmentFileIfVersionParameter,
+            allowWorkingDirectory = true,
+        )
+        val rawMaxBytes = request.queryParameters["maxBytes"]
+        val rawPreview = request.queryParameters[EnvironmentFilePreviewParameter]
+        if (rawMaxBytes != null && rawPreview != null) {
+            rejectBusiness(BusinessErrorCode.INVALID_REQUEST, "Cannot combine maxBytes and preview.")
+        }
+        val preview = rawPreview != null
+        val limit = (rawPreview ?: rawMaxBytes)?.let {
             BusinessDecimal.longOrNull(it)?.takeIf { n -> n > 0 }
-                ?: rejectBusiness(BusinessErrorCode.INVALID_REQUEST, "Expected a positive maxBytes.")
+                ?: rejectBusiness(
+                    BusinessErrorCode.INVALID_REQUEST,
+                    "Expected a positive ${if (preview) EnvironmentFilePreviewParameter else "maxBytes"}.",
+                )
         }
         val knownVersion = request.queryParameters[EnvironmentFileIfVersionParameter]?.also { version ->
             if (version.isNotEmpty() && (version.length != 64 || version.any { it !in '0'..'9' && it !in 'a'..'f' })) {
@@ -72,10 +93,7 @@ internal fun CloudBusinessRoutes.registerEnvironmentFileContent(currentHub: () -
         val stat = observation.measure(BusinessStage.Daemon) { gateway.stat(target).requireValue() }
         if (!stat.exists) rejectBusiness(BusinessErrorCode.NOT_FOUND)
         if (stat.kind != FileKind.File) {
-            respondEnvironmentError(observation, BusinessErrorCode.INVALID_ENVIRONMENT_OR_DIRECTORY, buildJsonObject {
-                put("category", "environment_not_a_file")
-                put("message", "Expected a regular file.")
-            })
+            respondNotRegularFile(observation, "Expected a regular file.")
             return@binary
         }
         if (!stat.readable) {
@@ -83,8 +101,11 @@ internal fun CloudBusinessRoutes.registerEnvironmentFileContent(currentHub: () -
         }
         val size = checkNotNull(stat.sizeBytes)
         if (limit != null && size > limit) tooLarge(stat)
+        val previewLimit = if (preview) checkNotNull(limit) else null
+        val maxBytes = previewLimit?.let { stat.canonicalPath.environmentPreviewLimit(it) } ?: limit
+        val zeroLength = previewLimit != null && size > checkNotNull(maxBytes)
         val version = if (knownVersion != null) stat.metadataVersion() else null
-        if (version != null && version == knownVersion) {
+        if (!zeroLength && version != null && version == knownVersion) {
             fileMetadata(stat)
             response.header(EnvironmentFileVersionHeader, version)
             observation.respond(this, 0, successfulStatus = HttpStatusCode.NoContent.value) {
@@ -92,7 +113,7 @@ internal fun CloudBusinessRoutes.registerEnvironmentFileContent(currentHub: () -
             }
             return@binary
         }
-        streamEnvironmentFile(gateway, target, stat, size, limit, version, observation)
+        streamEnvironmentFile(gateway, target, stat, size, maxBytes, previewLimit, version, observation)
     }
     binary("EnvironmentFileWrite", EnvironmentFileContentPath, HttpMethod.Put) { observation, user ->
         val (id, target) = environmentTarget("expectedSha256", allowWorkingDirectory = false)
@@ -173,6 +194,14 @@ private fun RoutingCall.environmentTarget(
     return required("environmentId") to EnvironmentOperation.StatFile(required("path"), query["workingDirectory"])
 }
 
+private suspend fun RoutingCall.respondNotRegularFile(
+    observation: BusinessObservation,
+    message: String,
+) = respondEnvironmentError(observation, BusinessErrorCode.INVALID_ENVIRONMENT_OR_DIRECTORY, buildJsonObject {
+    put("category", "environment_not_a_file")
+    put("message", message)
+})
+
 private suspend fun RoutingCall.respondEnvironmentError(
     observation: BusinessObservation,
     code: BusinessErrorCode,
@@ -216,15 +245,26 @@ private suspend fun RoutingCall.streamEnvironmentFile(
     target: EnvironmentOperation.StatFile,
     stat: FileStat,
     size: Long,
-    limit: Long?,
+    maxBytes: Long?,
+    previewLimit: Long?,
     version: String?,
     observation: BusinessObservation,
 ) = supervisorScope {
     val call = this@streamEnvironmentFile
+    val zeroLength = previewLimit != null && size > checkNotNull(maxBytes)
     val ready = CompletableDeferred<Unit>()
     val writer = CompletableDeferred<ByteWriteChannel>()
-    val body = async {
-        val result = gateway.readFileStream(target.path, target.workingDirectory, maxBytes = limit) { chunk, count ->
+    fun FileStat.matchesStat(): Boolean =
+        canonicalPath == stat.canonicalPath && sizeBytes == size &&
+            (version == null || (lastModifiedNanos == stat.lastModifiedNanos && fileKey == stat.fileKey))
+    val body = async<RemoteExecutionResult.Failure?> {
+        val raw = gateway.readFileStream(
+            target.path,
+            target.workingDirectory,
+            length = if (zeroLength) 0L else null,
+            maxBytes = maxBytes,
+        ) { chunk, count ->
+            check(!zeroLength) { "Unexpected file content for zero-length preview read." }
             ready.complete(Unit)
             val channel = writer.await()
             try {
@@ -234,17 +274,25 @@ private suspend fun RoutingCall.streamEnvironmentFile(
                 observation.observeWriteFailure(failure)
                 throw failure
             }
-        }.requireValue()
-        when (result) {
-            is FileReadOutcome.TooLarge -> call.tooLarge(result.stat)
+        }
+        if (!ready.isCompleted && raw is RemoteExecutionResult.Failure) return@async raw
+        when (val result = raw.requireValue()) {
+            is FileReadOutcome.TooLarge -> {
+                if (previewLimit != null) {
+                    val actualSize = result.stat.sizeBytes
+                    check(actualSize != null && (actualSize > previewLimit || (zeroLength && result.stat.matchesStat()))) {
+                        "Environment file changed between stat and read."
+                    }
+                }
+                call.tooLarge(result.stat)
+            }
             is FileReadOutcome.RevisionMismatch -> error("Unconditional file read rejected.")
             is FileReadOutcome.Completed -> check(
-                result.stat.canonicalPath == stat.canonicalPath && result.bytesTransferred == size &&
-                    result.stat.sizeBytes == size && (result.stat.sha256 == null || result.stat.sha256 == result.sha256) &&
-                    (version == null || (result.stat.lastModifiedNanos == stat.lastModifiedNanos &&
-                        result.stat.fileKey == stat.fileKey)),
+                !zeroLength && result.stat.matchesStat() && result.bytesTransferred == size &&
+                    (result.stat.sha256 == null || result.stat.sha256 == result.sha256),
             ) { "Environment file changed between stat and read." }
         }
+        null
     }
     suspend fun ByteWriteChannel.finishBody() {
         // E3 compares the streamed receipt to both the producer and the daemon before returning.
@@ -259,9 +307,26 @@ private suspend fun RoutingCall.streamEnvironmentFile(
     }
     try {
         // Preserve business errors before the first byte, including a rejected or empty read.
-        select<Unit> {
-            ready.onAwait { }
-            body.onAwait { }
+        val failure = select<RemoteExecutionResult.Failure?> {
+            ready.onAwait { null }
+            body.onAwait { it }
+        }
+        if (failure != null) {
+            currentCoroutineContext().ensureActive()
+            if (!ready.isCompleted && !call.response.isCommitted) {
+                when ((failure.state as? RemoteCallState.FailedToolError)?.code) {
+                    FileReadError.NotFound -> rejectBusiness(BusinessErrorCode.NOT_FOUND, failure.agentFacingMessage)
+                    FileReadError.NotRegular -> {
+                        call.respondNotRegularFile(
+                            observation,
+                            failure.agentFacingMessage.protectDiagnosticCredentials().boundDiagnostic(512),
+                        )
+                        return@supervisorScope
+                    }
+                    else -> Unit
+                }
+            }
+            failure.requireValue()
         }
         call.fileMetadata(stat)
         if (version != null) call.response.header(EnvironmentFileVersionHeader, version)

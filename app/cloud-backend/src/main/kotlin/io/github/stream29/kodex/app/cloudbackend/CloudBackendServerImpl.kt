@@ -5,8 +5,8 @@ package io.github.stream29.kodex.app.cloudbackend
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.agentsession.StreamingContentReader
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
-import io.github.stream29.kodex.agentturn.contract.TurnStore
 import io.github.stream29.kodex.agentturn.core.TurnWakeupSource
+import io.github.stream29.kodex.agentturn.redis.RedisTurnStoreHandle
 import io.github.stream29.kodex.app.backend.persistence.CloudTurnStreaming
 import io.github.stream29.kodex.openai.client.contract.OpenAiClient as ModelClient
 import io.github.stream29.kodex.utils.redis.SharedRedisClient
@@ -25,7 +25,7 @@ internal suspend fun <R> withCloudBackendServer(
     checkAdmission: () -> Unit,
     checkRedisReady: suspend () -> Boolean,
     environmentBridge: CloudEnvironmentRuntimeBridge,
-    turnStore: TurnStore,
+    turnStore: RedisTurnStoreHandle,
     turnWakeupSource: TurnWakeupSource,
     enableTurnWakeupWorker: Boolean,
     enableTurnWatchdog: Boolean,
