@@ -16,6 +16,7 @@ import io.github.stream29.kodex.scheduler.contract.RetryPolicy
 import io.github.stream29.kodex.scheduler.contract.ScheduleSpec
 import io.github.stream29.kodex.scheduler.postgres.PgEffect
 import io.github.stream29.kodex.scheduler.postgres.PgHandlers
+import io.github.stream29.kodex.scheduler.postgres.cancelScheduleFireJobs
 import io.github.stream29.kodex.scheduler.postgres.withJobs
 import org.jetbrains.exposed.v1.jdbc.JdbcTransaction
 import java.sql.Connection
@@ -66,7 +67,7 @@ public object CollectEventsJob : JobDefinition<Unit> {
 
 public fun JobDefinition<Long>.ref(id: Long): JobRef<Long> = JobRef(this, JobKey(id.toString()))
 
-/** Shared L0 kind for `schedule.fire` so session tree deletion can cancel schedule jobs in Level 9 order. */
+/** Shared L0 kind for `schedule.fire` so session tree deletion can cancel schedule jobs in job-key order. */
 public object FireScheduleJob : JobDefinition<Long> {
     override val kind: JobKind = JobKind.ScheduleFire
     override val codec: JobCodec<Long> = LongJobCodec
@@ -74,15 +75,14 @@ public object FireScheduleJob : JobDefinition<Long> {
     override fun key(value: Long): JobKey = JobKey(value.toString())
 }
 
-/** Builds a Level 9 [JobRef] for cancelling `schedule.fire` job [scheduleId] without depending on `agent-schedule-postgres`. */
+/** Builds a [JobRef] for cancelling `schedule.fire` job [scheduleId] without depending on `agent-schedule-postgres`. */
 public fun scheduleFireJobRef(scheduleId: Long): JobRef<Long> =
     FireScheduleJob.ref(scheduleId)
 
-/** Called under the exclusive tree lock (Level 9). */
+/** Called under the exclusive tree lock; cancels `schedule.fire` jobs in job-key (`COLLATE "C"`) order. */
 public fun JdbcTransaction.cancelScheduleJobsInOrder(scheduleIds: Collection<Long>) {
     if (scheduleIds.isEmpty()) return
-    val refs = scheduleIds.map(::scheduleFireJobRef).sortedBy { it.key.value }
-    withJobs { for (ref in refs) cancelIfPresent(ref) }
+    cancelScheduleFireJobs(scheduleIds.map(FireScheduleJob::key))
 }
 
 /** Registers the singleton `events.gc:global` job with [Guard.Missing]. */

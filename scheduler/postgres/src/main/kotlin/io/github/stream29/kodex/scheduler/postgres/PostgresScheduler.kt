@@ -6,6 +6,7 @@ import io.github.stream29.kodex.scheduler.contract.Firing
 import io.github.stream29.kodex.scheduler.contract.JobAdministration
 import io.github.stream29.kodex.scheduler.contract.JobDeadLetters
 import io.github.stream29.kodex.scheduler.contract.JobDefinition
+import io.github.stream29.kodex.scheduler.contract.JobKey
 import io.github.stream29.kodex.scheduler.contract.JobScheduler
 import io.github.stream29.kodex.scheduler.contract.SchedulerEngine
 import kotlinx.coroutines.flow.Flow
@@ -24,6 +25,15 @@ public fun <R> JdbcTransaction.withJobAdministration(block: JobAdministration.()
 /** Reads retained dead letters in `(kind, job_key)` order, without decoding job payloads or plans. */
 public fun <R> JdbcTransaction.withJobDeadLetters(block: JobDeadLetters.() -> R): R =
     JobStore(this).scoped { block() }
+
+/**
+ * Cancels `schedule.fire` jobs for [keys] in job-key (`COLLATE "C"`) order in one statement.
+ * Only for callers already holding the owning tree's exclusive lock.
+ */
+public fun JdbcTransaction.cancelScheduleFireJobs(keys: Collection<JobKey>): Unit {
+    if (keys.isEmpty()) return
+    JobStore(this).scoped { this.cancelScheduleFireJobs(keys) }
+}
 
 public interface PgTransactionRunner {
     /** Runs a top-level transaction and returns only after commit. An error from [block] rolls it back. */

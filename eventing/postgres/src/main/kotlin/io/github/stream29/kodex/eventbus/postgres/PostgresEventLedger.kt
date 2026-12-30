@@ -155,25 +155,24 @@ public class PostgresEventLedger(
         payload: DynamicEventRecordPayload,
         now: Instant,
     ): List<DirectWakeup>? {
-        val encoded = DynamicEventJson.encodeToJsonElement(DynamicEventRecordPayload.serializer(), payload).cleanText()
-        val stored = DynamicEventJson.decodeFromJsonElement(DynamicEventRecordPayload.serializer(), encoded)
-        val completionSourceId = (stored.body as? DynamicEventBody.SubagentCompleted)?.sourceEventId?.takeIf(String::isNotBlank)
-        // The upsert locks both a pre-existing subscription and a newly created address through commit.
-        val pending = jdbc.prepareStatement(
-            """INSERT INTO pending_events AS p(event_id, tenant_id) $EMISSION_ADDRESS
-               ON CONFLICT (event_id) DO UPDATE SET updated_at = pg_catalog.statement_timestamp()
-               WHERE p.tenant_id = excluded.tenant_id AND (p.payload IS NULL
-                  OR (?::text IS NOT NULL AND p.payload->'body'->>'source_event_id' IS DISTINCT FROM ?::text))
-               RETURNING listeners, payload, deadline""",
-        ).use { stmt ->
-            stmt.setString(1, eventId)
-            stmt.setString(2, tenantId.value)
-            stmt.setObject(3, parseDynamicEventId(eventId).sourceAgent()?.value)
-            stmt.setString(4, completionSourceId)
-            stmt.setString(5, completionSourceId)
-            stmt.executeQuery().use { if (!it.next()) return null else it.event(eventId) }
+        return withNormalized(payload) { encoded, stored, completionSourceId ->
+            // The upsert locks both a pre-existing subscription and a newly created address through commit.
+            val pending = jdbc.prepareStatement(
+                """INSERT INTO pending_events AS p(event_id, tenant_id) $EMISSION_ADDRESS
+                   ON CONFLICT (event_id) DO UPDATE SET updated_at = pg_catalog.statement_timestamp()
+                   WHERE p.tenant_id = excluded.tenant_id AND (p.payload IS NULL
+                      OR (?::text IS NOT NULL AND p.payload->'body'->>'source_event_id' IS DISTINCT FROM ?::text))
+                   RETURNING listeners, payload, deadline""",
+            ).use { stmt ->
+                stmt.setString(1, eventId)
+                stmt.setString(2, tenantId.value)
+                stmt.setObject(3, parseDynamicEventId(eventId).sourceAgent()?.value)
+                stmt.setString(4, completionSourceId)
+                stmt.setString(5, completionSourceId)
+                stmt.executeQuery().use { if (!it.next()) null else it.event(eventId) }
+            } ?: return null
+            writeEmission(pending, encoded.toString(), stored, now)
         }
-        return writeEmission(pending, encoded, stored, now)
     }
 
     /**
@@ -204,19 +203,18 @@ public class PostgresEventLedger(
         payload: DynamicEventRecordPayload,
         now: Instant,
     ): List<DirectWakeup>? {
-        val encoded = DynamicEventJson.encodeToJsonElement(DynamicEventRecordPayload.serializer(), payload).cleanText()
-        val stored = DynamicEventJson.decodeFromJsonElement(DynamicEventRecordPayload.serializer(), encoded)
-        val completionSourceId = (stored.body as? DynamicEventBody.SubagentCompleted)?.sourceEventId?.takeIf(String::isNotBlank)
-        if (lockedPending.payload != null) {
-            val existingSourceId = (lockedPending.payload?.body as? DynamicEventBody.SubagentCompleted)?.sourceEventId
-            if (completionSourceId == null || existingSourceId == completionSourceId) return null
+        return withNormalized(payload) { encoded, stored, completionSourceId ->
+            if (lockedPending.payload != null) {
+                val existingSourceId = (lockedPending.payload?.body as? DynamicEventBody.SubagentCompleted)?.sourceEventId
+                if (completionSourceId == null || existingSourceId == completionSourceId) return null
+            }
+            writeEmission(lockedPending, encoded.toString(), stored, now)
         }
-        return writeEmission(lockedPending, encoded, stored, now)
     }
 
     private fun writeEmission(
         pending: PendingEvent,
-        encoded: JsonElement,
+        encodedJson: String,
         stored: DynamicEventRecordPayload,
         now: Instant,
     ): List<DirectWakeup> {
@@ -227,7 +225,7 @@ public class PostgresEventLedger(
             """UPDATE pending_events SET payload = ?::jsonb, listeners = '{}',
                deadline = ?::timestamptz, updated_at = pg_catalog.statement_timestamp() WHERE event_id = ? AND tenant_id = ?""",
         ).use {
-            it.setString(1, encoded.toString())
+            it.setString(1, encodedJson)
             it.setObject(2, deadline.toJavaInstant().atOffset(ZoneOffset.UTC))
             it.setString(3, eventId)
             it.setString(4, tenantId.value)
@@ -238,12 +236,36 @@ public class PostgresEventLedger(
             .emissionWakeups(pending.listeners)
     }
 
-    override fun emit(eventId: String, payload: DynamicEventRecordPayload, now: Instant): Boolean {
-        val wakeups = recordEmission(eventId, payload, now) ?: return false
+    private fun enqueueAll(wakeups: List<DirectWakeup>) {
         for (wakeup in wakeups) {
             enqueueDirectWakeup(wakeup.agentId, wakeup.command, wakeup.createdAt)
         }
+    }
+
+    override fun emit(eventId: String, payload: DynamicEventRecordPayload, now: Instant): Boolean {
+        val wakeups = recordEmission(eventId, payload, now) ?: return false
+        enqueueAll(wakeups)
         return true
+    }
+
+    /**
+     * Emits ownerless `TargetDeleted` for [targets] in input order within the same transaction
+     * where every pending target row is already locked in ascending `COLLATE "C"` order with its
+     * settled listener snapshot. Returns immediately for an empty list; otherwise normalizes once
+     * for this call and aborts the whole transaction if any snapshot violates the pending,
+     * non-empty listener precondition or fails the emission update.
+     */
+    public fun emitTargetDeleted(targets: List<PendingEvent>, now: Instant) {
+        if (targets.isEmpty()) return
+        withNormalized(DynamicEventRecordPayload(body = DynamicEventBody.TargetDeleted)) { encoded, stored, _ ->
+            val encodedJson = encoded.toString()
+            for (pending in targets) {
+                check(pending.payload == null && pending.listeners.isNotEmpty()) {
+                    "TargetDeleted requires a pending row with listeners: ${pending.eventId}."
+                }
+                enqueueAll(writeEmission(pending, encodedJson, stored, now))
+            }
+        }
     }
 
     override fun resetCompletion(agentId: AgentId) {
@@ -294,6 +316,16 @@ public class PostgresEventLedger(
             if (it.executeUpdate() == 1) tx.hintAfterCommit(OutboxReady)
         }
     }
+}
+
+private inline fun <R> withNormalized(
+    payload: DynamicEventRecordPayload,
+    block: (encoded: JsonElement, stored: DynamicEventRecordPayload, completionSourceId: String?) -> R,
+): R {
+    val encoded = DynamicEventJson.encodeToJsonElement(DynamicEventRecordPayload.serializer(), payload).cleanText()
+    val stored = DynamicEventJson.decodeFromJsonElement(DynamicEventRecordPayload.serializer(), encoded)
+    val completionSourceId = (stored.body as? DynamicEventBody.SubagentCompleted)?.sourceEventId?.takeIf(String::isNotBlank)
+    return block(encoded, stored, completionSourceId)
 }
 
 private fun JsonElement.cleanText(): JsonElement = when (this) {

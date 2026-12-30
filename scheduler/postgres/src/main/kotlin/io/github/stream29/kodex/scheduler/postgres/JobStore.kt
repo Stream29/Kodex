@@ -122,6 +122,38 @@ internal class JobStore(private val transaction: JdbcTransaction) : JobScheduler
         return Mutation.Written(version)
     }
 
+    fun cancelScheduleFireJobs(keys: Collection<JobKey>) {
+        checkScope()
+        if (keys.isEmpty()) return
+        val connection = jdbc
+        val array = connection.createArrayOf("text", keys.map(JobKey::value).toTypedArray())
+        val deleted = try {
+            query(
+                """
+                WITH locked AS (
+                    SELECT kind, job_key FROM scheduled_jobs
+                    WHERE kind = ? AND job_key = ANY(?)
+                    ORDER BY job_key COLLATE "C" FOR UPDATE
+                )
+                DELETE FROM scheduled_jobs j USING locked l
+                WHERE j.kind = l.kind AND j.job_key = l.job_key
+                RETURNING j.job_key
+                """.trimIndent(),
+                JobKind.ScheduleFire.value, array,
+            ) {
+                JobKey(getString("job_key"))
+            }
+        } finally {
+            array.free()
+        }
+        if (deleted.isNotEmpty()) {
+            transaction.hintAfterCommit(JobHint.Ready)
+            for (key in deleted) {
+                transaction.hintScheduleCatalogIfApplicable(JobKind.ScheduleFire, key)
+            }
+        }
+    }
+
     override fun <P : Any> redrive(ref: JobRef<P>, expected: Version): Mutation {
         val current = lock(ref.kind, ref.key) ?: return Mutation.Absent
         if (current.status != DeadLetter || current.id.version != expected) return Mutation.Conflict

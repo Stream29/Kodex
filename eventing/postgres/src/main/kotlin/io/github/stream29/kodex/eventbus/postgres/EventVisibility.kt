@@ -10,7 +10,7 @@ import io.github.stream29.kodex.identity.reviewAgentAccess
 import java.sql.Connection
 import java.sql.PreparedStatement
 
-internal fun DynamicEventId.sourceAgent(): AgentId? = when (this) {
+public fun DynamicEventId.sourceAgent(): AgentId? = when (this) {
     is DynamicEventId.Completed -> agent
     is DynamicEventId.Resolved -> agent
     is DynamicEventId.Stopped -> agent

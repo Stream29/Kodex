@@ -312,6 +312,10 @@ public class WakeupOutboxWorker(
             }
         } catch (cancelled: CancellationException) {
             throw cancelled
+        } catch (_: TurnAgentDeletedException) {
+            logger.info { "Wakeup ${entry.commandId} target agent ${entry.agentId} deleted; acknowledging outbox row." }
+            ackOutboxRow(entry)
+            return
         } catch (error: Exception) {
             logger.warn(error) { "Wakeup ${entry.commandId} delivery error for agent ${entry.agentId}; scheduling retry." }
             null
