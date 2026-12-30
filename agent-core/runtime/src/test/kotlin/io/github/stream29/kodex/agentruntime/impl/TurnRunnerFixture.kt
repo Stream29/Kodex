@@ -162,8 +162,14 @@ internal class ScriptedProvider(
             val next = target.runner as? AgentRunnerSettings.Responses
             val sourceConfig = (runner?.providerConfig as? Recorded.Current)?.value as? LlmConfig.Codex
             val nextConfig = (next?.providerConfig as? Recorded.Current)?.value as? LlmConfig.Codex
+            val plannedPauseIndex = writes.storage.currentHead().headIndex + 1L
+            val validPause = target.pausedThrough == null ||
+                target.pausedThrough == source.pausedThrough ||
+                target.pausedThrough == plannedPauseIndex
             if (resume || runner == null || next == null || sourceConfig == null || nextConfig == null ||
-                target != source.copy(runner = runner.copy(providerConfig = Recorded.Current(sourceConfig.copy(model = nextConfig.model))))
+                !validPause ||
+                target.copy(pausedThrough = source.pausedThrough) !=
+                source.copy(runner = runner.copy(providerConfig = Recorded.Current(sourceConfig.copy(model = nextConfig.model))))
             ) return SwitchLlmResult.Rejected(SwitchLlmRejection.Unsupported)
             require(frozenPending.all { it is PendingAwait } && settled.size == frozenPending.size)
             require(writes.storage.agentId == decision.agentId) {

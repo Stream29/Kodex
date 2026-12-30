@@ -17,10 +17,12 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.toFailedToolEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingInvalidToolCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingInvalidToolInvocation
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwaitRecord
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PatchDispatchState
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingPatch
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingReadMedia
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTerminal
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingToolCall
+import io.github.stream29.kodex.agentstorage.cleanmodels.toInterruptedToolEvent
 import io.github.stream29.kodex.agentstorage.contract.BoundPendingSpawnTerminal
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
 import io.github.stream29.kodex.agentstorage.contract.TerminalAwaitTransition
@@ -35,8 +37,18 @@ import io.github.stream29.kodex.tool.contract.ToolName
 import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalClient
 import io.github.stream29.kodex.utils.logging.tool
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.async
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.time.Clock
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.Instant
@@ -52,17 +64,26 @@ internal enum class ToolDispatchOutcome {
 
 private class YieldToControl : CancellationException("Control selected before tool dispatch.")
 
+private class ToolOperationInterrupted : CancellationException("Tool operation interrupted for control yield.")
+
 /** Survives a control yield, but not completion, loss of the batch, or a new lease. */
 private class WorkspaceToolPermit(
     private val workspace: TurnWorkspace,
     private val mount: WorkspaceMount,
-    val frontier: MainTrackFrontier,
-    val pending: PendingToolCall,
+    var frontier: MainTrackFrontier,
+    var pending: PendingToolCall,
     private val checkControl: suspend () -> Unit,
+    private val onBeforePatchAttempt: (suspend () -> String)? = null,
+    private val onPatchOfflineBeforeDispatch: (suspend (String) -> Unit)? = null,
 ) : ToolDispatchPermit {
     private class Unsent(val generation: Long, val completion: AgentCommit.CompletedTool)
     private var unsent: Unsent? = null
     private var selected: ToolDispatchTarget? = null
+
+    fun updatePosition(nextFrontier: MainTrackFrontier, nextPending: PendingToolCall) {
+        frontier = nextFrontier
+        pending = nextPending
+    }
 
     fun requireOriginalMount() = workspace.checkMount(mount)
 
@@ -110,16 +131,21 @@ private class WorkspaceToolPermit(
             val owner = workspace.select(mount, id, workspace.lookup(mount, id), checkControl = checkControl)
             authorized(owner)?.let { return it }
             val generation = owner?.generation ?: return failure(notSent(id, owner, "no active connection"))
+            // Commit the fenced MayHaveRun marker before the first side-effecting dispatch leaves this process.
+            val attemptId = onBeforePatchAttempt?.invoke()
             val first = attempt(generation)
             if (!first.offlineBeforeDispatch) return first.completion
-            // The operation (including any file transfer slot) has returned. Store this before
-            // checking controls so that a rejected Revert cannot authorize a second first attempt.
+            // The operation (including any file transfer slot) has returned. Roll back MayHaveRun
+            // only for this exact unsent attempt and store unsent before checking controls so a
+            // rejected Revert cannot authorize a second first attempt.
+            if (attemptId != null) onPatchOfflineBeforeDispatch?.invoke(attemptId)
             unsent = Unsent(generation, first.completion)
         }
         val prior = checkNotNull(unsent)
         val replacement = workspace.replacement(mount, id, prior.generation, checkControl)
         authorized(replacement)?.let { return it }
         val nextGeneration = replacement?.generation ?: return prior.completion
+        onBeforePatchAttempt?.invoke()
         return attempt(nextGeneration).completion
     }
 }
@@ -140,13 +166,22 @@ internal class KodexToolRuntime(
     private val workspace: TurnWorkspace?,
     private val origin: MainTrackFrontier,
     originalBatch: List<PendingRecord>,
+    private val replacePending: (suspend (PendingRecord, PendingRecord) -> Long)? = null,
+    private val confirmPatchTransition: (PendingPatch, PendingPatch) -> Unit = { _, _ -> },
+    private val observeYield: (() -> Flow<Unit>)? = null,
 ) {
     private val toolsByName: Map<ToolName, Tool> = ToolRouting.index(tools)
     private fun List<PendingRecord>.ordinary() = filterIsInstance<PendingToolCall>().filterNot { it is PendingAwaitRecord }
     private val authorized = originalBatch.ordinary()
+    private val dispatchRevoked = AtomicBoolean(false)
     private var consumed = 0
     private var expected: MainTrackFrontier? = origin
     private var permit: WorkspaceToolPermit? = null
+
+    private enum class ToolSettlementWinner {
+        Result,
+        Interrupted,
+    }
 
     suspend fun handlePendingTools(): ToolDispatchOutcome = try {
         drainBatch()
@@ -154,10 +189,17 @@ internal class KodexToolRuntime(
         currentCoroutineContext().ensureActive()
         host.requireActiveTurn()
         ToolDispatchOutcome.YieldedForControl
+    } catch (_: ToolOperationInterrupted) {
+        dispatchRevoked.set(true)
+        currentCoroutineContext().ensureActive()
+        host.requireActiveTurn()
+        ToolDispatchOutcome.YieldedForControl
     }
 
+    @OptIn(kotlin.uuid.ExperimentalUuidApi::class)
     private suspend fun drainBatch(): ToolDispatchOutcome {
         while (true) {
+            if (dispatchRevoked.get()) throw YieldToControl()
             host.requireActiveTurn()
             val frontier = recoveryOperation { host.currentFrontier() }
             if (frontier.revertClock != origin.revertClock || frontier.turnClock != origin.turnClock ||
@@ -165,16 +207,28 @@ internal class KodexToolRuntime(
             ) throw RecoverableTurnInterruptionException("Pending batch changed before dispatch.")
             val position = recoveryOperation { host.storage.getStateAndPendingAt(frontier.revertClock, frontier.mainTrackIndex) }
             val remaining = position.pending.ordinary()
-            if (remaining != authorized.subList(consumed, authorized.size)) {
+            if (remaining.size != authorized.size - consumed ||
+                !remaining.indices.all { idx ->
+                    val actual = remaining[idx]
+                    val target = authorized[consumed + idx]
+                    actual == target || (idx == 0 && actual is PendingPatch && target is PendingPatch &&
+                        actual.callId == target.callId && actual.itemId == target.itemId && actual.diff == target.diff)
+                }
+            ) {
                 throw RecoverableTurnInterruptionException("Pending calls no longer match the authorized batch.")
             }
             val nextOrdinary = remaining.firstOrNull() ?: return ToolDispatchOutcome.BatchCompleted
             if (position.state !is AgentState.ToolPending) {
                 throw RecoverableTurnInterruptionException("Tool batch is no longer dispatchable.")
             }
+            var currentPending: PendingToolCall = nextOrdinary
             suspend fun checkControl() {
-                if (recoveryOperation { hasActionableControl(frontier, nextOrdinary) }) throw YieldToControl()
-                if (recoveryOperation { host.currentFrontier() } != frontier) {
+                if (dispatchRevoked.get() || recoveryOperation { hasActionableControl(expected ?: frontier, currentPending) }) {
+                    dispatchRevoked.set(true)
+                    throw YieldToControl()
+                }
+                val currentFrontier = recoveryOperation { host.currentFrontier() }
+                if (currentFrontier != (expected ?: frontier)) {
                     throw RecoverableTurnInterruptionException("Tool frontier changed before dispatch.")
                 }
             }
@@ -187,10 +241,64 @@ internal class KodexToolRuntime(
             }
             checkControl()
             host.requireActiveTurn()
+            if (nextOrdinary is PendingPatch && nextOrdinary.dispatchState != PatchDispatchState.NotDispatched) {
+                // LegacyUnknown and MayHaveRun never authorize a redispatch; settle truthfully as unknown outcome.
+                logger.tool(nextOrdinary.toolName, nextOrdinary.callId).runToolCall {
+                    warn { "Skipping apply_patch redispatch because dispatchState=${nextOrdinary.dispatchState}." }
+                    completeToolCall(nextOrdinary.toInterruptedToolEvent())
+                }
+                consumed++
+                permit = null
+                expected = null
+                continue
+            }
+            suspend fun transitionPatch(expectedPatch: PendingPatch, updatedPatch: PendingPatch): PendingPatch {
+                val replace = checkNotNull(replacePending) {
+                    "PendingPatch dispatch-state CAS requires replacePending."
+                }
+                replace(expectedPatch, updatedPatch)
+                confirmPatchTransition(expectedPatch, updatedPatch)
+                val updatedFrontier = host.currentFrontier()
+                currentPending = updatedPatch
+                expected = updatedFrontier
+                permit?.updatePosition(updatedFrontier, updatedPatch)
+                return updatedPatch
+            }
+            val onBeforePatchAttempt: (suspend () -> String)? = if (nextOrdinary is PendingPatch) {
+                {
+                    checkControl()
+                    val current = currentPending as PendingPatch
+                    check(current.dispatchState == PatchDispatchState.NotDispatched) {
+                        "Cannot dispatch PendingPatch ${current.callId} from state ${current.dispatchState}."
+                    }
+                    val attemptId = Uuid.random().toString()
+                    transitionPatch(current, current.copy(dispatchState = PatchDispatchState.MayHaveRun(attemptId)))
+                    attemptId
+                }
+            } else null
+            val onPatchOfflineBeforeDispatch: (suspend (String) -> Unit)? = if (nextOrdinary is PendingPatch) {
+                { attemptId ->
+                    val current = currentPending as PendingPatch
+                    check(current.dispatchState == PatchDispatchState.MayHaveRun(attemptId)) {
+                        "Cannot roll back PendingPatch ${current.callId} from state ${current.dispatchState} (expected attempt=$attemptId)."
+                    }
+                    transitionPatch(current, current.copy(dispatchState = PatchDispatchState.NotDispatched))
+                }
+            } else null
             val needsWorkspace = nextOrdinary is PendingPatch || nextOrdinary is PendingReadMedia ||
                 (nextOrdinary is PendingSpawnTerminal && nextOrdinary.terminalId == null)
             if (permit == null && workspace != null && needsWorkspace) {
-                permit = workspace.mount()?.let { WorkspaceToolPermit(workspace, it, frontier, nextOrdinary, ::checkControl) }
+                permit = workspace.mount()?.let {
+                    WorkspaceToolPermit(
+                        workspace = workspace,
+                        mount = it,
+                        frontier = frontier,
+                        pending = nextOrdinary,
+                        checkControl = ::checkControl,
+                        onBeforePatchAttempt = onBeforePatchAttempt,
+                        onPatchOfflineBeforeDispatch = onPatchOfflineBeforeDispatch,
+                    )
+                }
             }
             when (nextOrdinary) {
                 is PendingInvalidToolCall -> {
@@ -212,16 +320,23 @@ internal class KodexToolRuntime(
                 else -> {
                     val toolName = ToolRouting.requireName(nextOrdinary)
                     logger.tool(toolName.toString(), nextOrdinary.callId).runToolCall {
-                        handleToolCall(nextOrdinary) {
-                            toolsByName[toolName]?.handle(nextOrdinary, permit)
-                                ?: nextOrdinary.toFailedToolEvent("Unsupported tool call: $toolName")
-                        }
+                        handleToolCall(
+                            pendingProvider = { currentPending },
+                            operation = {
+                                if (permit == null && nextOrdinary is PendingPatch) {
+                                    onBeforePatchAttempt?.invoke()
+                                }
+                                toolsByName[toolName]?.handle(currentPending, permit)
+                                    ?: currentPending.toFailedToolEvent("Unsupported tool call: $toolName")
+                            },
+                        )
                     }
                 }
             }
             consumed++
             permit = null
             expected = null
+            if (dispatchRevoked.get()) return ToolDispatchOutcome.YieldedForControl
         }
     }
 
@@ -300,16 +415,68 @@ internal class KodexToolRuntime(
     }
 
     private suspend fun KLogger.handleToolCall(
-        pending: PendingToolCall,
+        pendingProvider: () -> PendingToolCall,
         operation: suspend () -> AgentCommit.CompletedTool,
     ) {
         var executionFailure: Exception? = null
+        val yieldFlow = observeYield?.invoke()
         val completed = try {
-            operation().also { result ->
-                currentCoroutineContext().ensureActive()
+            val result = if (yieldFlow == null) {
+                operation()
+            } else {
+                val gateLock = Any()
+                var winner: ToolSettlementWinner? = null
+                coroutineScope {
+                    val child = async { operation() }
+                    val observer = launch(start = CoroutineStart.UNDISPATCHED) {
+                        yieldFlow.first {
+                            if (synchronized(gateLock) { winner != null }) return@first true
+                            val shouldInterrupt = try {
+                                hasActionableControl(expected ?: origin, pendingProvider())
+                            } catch (cancelled: CancellationException) {
+                                throw cancelled
+                            } catch (_: Exception) {
+                                return@first false
+                            }
+                            if (!shouldInterrupt) return@first false
+                            val cancelChild = synchronized(gateLock) {
+                                if (winner != null || child.isCompleted) {
+                                    false
+                                } else {
+                                    winner = ToolSettlementWinner.Interrupted
+                                    dispatchRevoked.set(true)
+                                    true
+                                }
+                            }
+                            if (cancelChild) child.cancel(ToolOperationInterrupted())
+                            true
+                        }
+                    }
+                    try {
+                        val value = child.await()
+                        val wonResult = synchronized(gateLock) {
+                            if (winner == null) {
+                                winner = ToolSettlementWinner.Result
+                                true
+                            } else {
+                                winner == ToolSettlementWinner.Result
+                            }
+                        }
+                        if (!wonResult) throw ToolOperationInterrupted()
+                        value
+                    } finally {
+                        withContext(NonCancellable) {
+                            observer.cancelAndJoin()
+                            if (!child.isCompleted) child.cancelAndJoin()
+                        }
+                    }
+                }
+            }
+            result.also { completedResult ->
+                val activePending = pendingProvider()
                 // [C8] Exact call-id identity validation prevents a tool from completing another pending call.
-                require(result.callId == pending.callId) {
-                    "Tool returned mismatched call id: expected ${pending.callId}, got ${result.callId}."
+                require(completedResult.callId == activePending.callId) {
+                    "Tool returned mismatched call id: expected ${activePending.callId}, got ${completedResult.callId}."
                 }
             }
         } catch (cancellation: CancellationException) {
@@ -319,12 +486,13 @@ internal class KodexToolRuntime(
             currentCoroutineContext().ensureActive()
             executionFailure = failure
             error(failure) { "Tool execution failed." }
-            pending.toFailedToolEvent(openAiFailureSummary(failure))
+            pendingProvider().toFailedToolEvent(openAiFailureSummary(failure))
         }
         // State-bound tools may atomically persist their own specialized output.
+        val activePending = pendingProvider()
         val storage = host.storage
         val remainsPending = storage.getPendingToolsAtOrNull(host.currentFrontier().mainTrackIndex)
-            ?.contains(pending) == true
+            ?.contains(activePending) == true
         if (remainsPending) {
             try {
                 completeToolCall(completed)
@@ -371,6 +539,8 @@ private suspend fun <Result> KLogger.runToolCall(
         }
     } catch (yield: YieldToControl) {
         throw yield
+    } catch (interrupted: ToolOperationInterrupted) {
+        throw interrupted
     } catch (cancellation: CancellationException) {
         info { "Tool call cancelled." }
         throw cancellation

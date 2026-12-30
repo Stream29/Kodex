@@ -8,12 +8,33 @@ import io.github.stream29.kodex.agentturn.contract.QueuedControlEntry
 import io.github.stream29.kodex.agentturn.contract.TurnControl
 
 /**
+ * Pure durable-state predicate returning `true` when [stateCommitIndex] is suppressed by an
+ * active historical [pausedThrough] bound (`pausedThrough != null && stateCommitIndex != null &&
+ * stateCommitIndex <= pausedThrough`).
+ */
+public fun isResumePausedAt(stateCommitIndex: Long?, pausedThrough: Long?): Boolean =
+    pausedThrough != null && stateCommitIndex != null && stateCommitIndex <= pausedThrough
+
+/**
  * Pure durable-state predicate shared by wakeup filtering, Watchdog recovery, and Cloud wakeup
  * entry checks: returns `true` when [this] justifies running or waking an Agent with an empty
  * control queue (`Resuming`, or `AwaitPending` with at least one immediate outcome).
  */
 public fun AgentState.wakesWithoutControls(): Boolean =
     this == AgentState.Resuming || (this is AgentState.AwaitPending && hasImmediateOutcome)
+
+/**
+ * Pause-aware overload: suppresses waking on an older [AgentState.Resuming] entry at or before
+ * [pausedThrough] while preserving immediate [AgentState.AwaitPending] deliveries.
+ */
+public fun AgentState.wakesWithoutControls(
+    stateCommitIndex: Long?,
+    pausedThrough: Long?,
+): Boolean = when {
+    this is AgentState.AwaitPending && hasImmediateOutcome -> true
+    this == AgentState.Resuming -> !isResumePausedAt(stateCommitIndex, pausedThrough)
+    else -> false
+}
 
 /**
  * Pure durable-state predicate returning `true` when [this] is [AgentState.AwaitPending]

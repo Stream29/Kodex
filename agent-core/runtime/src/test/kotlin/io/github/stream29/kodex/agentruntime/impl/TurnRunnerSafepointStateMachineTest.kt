@@ -815,13 +815,14 @@ private sealed interface QueuedCmd {
  *   1. Before binding a turn, parked states discard the stale timeout prefix; cancellation preempts the remaining FIFO
  *   2. ToolPending defers non-Revert controls until ordinary tools are settled
  *   3. Notes precede ordinary inputs but follow terminal settlement. Stop flushes notes before abort.
- *   4. ReconfigureExecution(resume=false) settles AwaitPending atomically and parks
+ *   4. ReconfigureExecution(resume=false) settles AwaitPending atomically, persists pausedThrough for runnable/settled states, and parks
  * AwaitPending parks without a lease or watchdog entry and wakes via an event.
  */
 private class SafepointOracleModel {
     private enum class WatchdogState { None, QueuedWork, ExpiredTurnClaim }
 
     private var basePhase: ObservedPhase = ObservedPhase.Empty
+    private var paused: Boolean = false
     private val pendingTools = mutableSetOf<String>()
     private var pendingAwait: String? = null
     private var terminalAwait: String? = null
@@ -851,6 +852,7 @@ private class SafepointOracleModel {
     private fun settleOrdinaryTools() {
         if (pendingTools.isNotEmpty()) {
             pendingTools.clear()
+            paused = false
             basePhase = ObservedPhase.ToolCompleted
         }
     }
@@ -877,6 +879,7 @@ private class SafepointOracleModel {
             pendingTools.clear()
             pendingAwait = null
         }
+        paused = false
         basePhase = ObservedPhase.Error
         errorCodes += "stop" to "CANCELLED"
         leaseHeld = false
@@ -953,7 +956,8 @@ private class SafepointOracleModel {
             val canSilentPark = prePhase == ObservedPhase.Empty ||
                 prePhase == ObservedPhase.AssistantFinal ||
                 prePhase == ObservedPhase.Error ||
-                prePhase == ObservedPhase.AwaitPending
+                prePhase == ObservedPhase.AwaitPending ||
+                (canRequestLlm(prePhase) && paused)
             val selectedIndex = when {
                 prePhase == ObservedPhase.ToolPending -> -1
                 terminalAwait != null -> queue.indexOfFirst { it !is QueuedCmd.Note }
@@ -964,7 +968,7 @@ private class SafepointOracleModel {
             val checkingIsolation = candidate is QueuedCmd.Reconfigure ||
                 (candidate is QueuedCmd.Note && queue.any { it is QueuedCmd.Reconfigure })
             val parked = (checkingIsolation || draining) &&
-                prePhase != ObservedPhase.ToolPending && prePhase != ObservedPhase.Resuming
+                prePhase != ObservedPhase.ToolPending && (prePhase != ObservedPhase.Resuming || paused)
             if (!canSilentPark && !parked) break
             if (selectedIndex < 0) {
                 if (!fastPathHandled && queue.isEmpty()) break
@@ -977,7 +981,7 @@ private class SafepointOracleModel {
                     fastPathHandled = true
                 }
                 is QueuedCmd.Reconfigure -> {
-                    if (!parked || cmd.model != activeModel) break
+                    if (!parked || cmd.model != activeModel || (canRequestLlm(prePhase) && !paused)) break
                     draining = true
                     consumed += queue.removeAt(selectedIndex).id
                     fastPathHandled = true
@@ -1028,6 +1032,7 @@ private class SafepointOracleModel {
                         if (phase == ObservedPhase.AwaitPending) {
                             pendingAwait = null
                         }
+                        paused = false
                         basePhase = ObservedPhase.UserMessage
                         pendingSampleInputs += cmd.id
                         continue
@@ -1035,6 +1040,7 @@ private class SafepointOracleModel {
                     is QueuedCmd.AwaitTimeout -> {
                         if (phase == ObservedPhase.AwaitPending && pendingAwait == cmd.callId) {
                             pendingAwait = null
+                            paused = false
                             basePhase = ObservedPhase.ToolCompleted
                         }
                         continue
@@ -1042,19 +1048,32 @@ private class SafepointOracleModel {
                     is QueuedCmd.Resume -> {
                         val postPhase = effectivePhase()
                         if (canRequestLlm(postPhase) || postPhase == ObservedPhase.AssistantFinal || postPhase == ObservedPhase.Error) {
+                            paused = false
                             basePhase = ObservedPhase.Resuming
                         }
                         continue
                     }
                     is QueuedCmd.Reconfigure -> {
-                        if (cmd.model == activeModel) continue
+                        val currentPhase = effectivePhase()
+                        val hadPending = pendingAwait != null || terminalAwait != null
+                        if (cmd.model == activeModel) {
+                            if (canRequestLlm(currentPhase) && !paused) {
+                                paused = true
+                                leaseHeld = false
+                                watchdogState = if (queue.isNotEmpty()) WatchdogState.QueuedWork else WatchdogState.None
+                                lastOutcome = StepOutcome.Finished
+                                return
+                            }
+                            continue
+                        }
                         settleTerminal()
                         if (pendingAwait != null) {
                             pendingAwait = null
                             basePhase = ObservedPhase.ToolCompleted
                         }
                         activeModel = cmd.model
-                        // ReconfigureExecution(resume=false) explicitly parks and releases the lease.
+                        // ReconfigureExecution(resume=false) persists pausedThrough for runnable/settled states and parks.
+                        paused = canRequestLlm(currentPhase) || hadPending
                         leaseHeld = false
                         watchdogState = if (queue.isNotEmpty()) WatchdogState.QueuedWork else WatchdogState.None
                         lastOutcome = StepOutcome.Finished
@@ -1071,6 +1090,9 @@ private class SafepointOracleModel {
             }
 
             if (canRequestLlm(phaseAfterCmd)) {
+                if (paused) {
+                    return park(phaseAfterCmd)
+                }
                 if (cancelDuringSampleArmed) {
                     noteBeforeStop?.let { enqueue(QueuedCmd.Note(it)) }
                     // Priority 1: Cancelling preempts during sampling; remaining queue stays untouched.

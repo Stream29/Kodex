@@ -33,6 +33,7 @@ import io.github.stream29.kodex.agentruntime.contract.ExecutionReconfigureHooks
 import io.github.stream29.kodex.agentruntime.contract.RecoverableTurnInterruptionException
 import io.github.stream29.kodex.agentruntime.contract.TurnNotificationCallbacks
 import io.github.stream29.kodex.agentruntime.contract.TurnStreamSink
+import io.github.stream29.kodex.agentruntime.contract.isResumePausedAt
 import io.github.stream29.kodex.agentruntime.contract.wakesWithoutControls
 import io.github.stream29.kodex.agentruntime.composition.KodexAgentDependencies
 import io.github.stream29.kodex.agentruntime.composition.WorkspaceMount
@@ -44,15 +45,19 @@ import io.github.stream29.kodex.agentstate.contract.AcpRemoteSkill
 import io.github.stream29.kodex.agentstate.contract.AcpRemoteSnapshot
 import io.github.stream29.kodex.agentstate.contract.AgentContextPrefixSource
 import io.github.stream29.kodex.agentstate.contract.AgentState
+import io.github.stream29.kodex.agentstate.contract.AgentStateAndPending
+import io.github.stream29.kodex.agentstate.contract.ManualCompactionHandling
 import io.github.stream29.kodex.agentstate.contract.ProviderUnavailableException
 import io.github.stream29.kodex.agentstate.contract.RequestFinish
 import io.github.stream29.kodex.agentstate.contract.SwitchLlmRejection
 import io.github.stream29.kodex.agentstate.contract.SwitchLlmResult
 import io.github.stream29.kodex.agentstate.contract.TurnContextPrefixSource
-import io.github.stream29.kodex.agentstate.contract.allowsCompactionPhase
 import io.github.stream29.kodex.agentstate.contract.canManuallyCompact
 import io.github.stream29.kodex.agentstate.contract.canRequestLlm
 import io.github.stream29.kodex.agentstate.contract.canPark
+import io.github.stream29.kodex.agentstate.contract.canResume
+import io.github.stream29.kodex.agentstate.contract.manualCompactionHandling
+import io.github.stream29.kodex.agentstate.contract.mergeResumeReason
 import io.github.stream29.kodex.agentstate.contract.getStateAndPendingAt
 import io.github.stream29.kodex.agentstate.contract.getStateAt
 import io.github.stream29.kodex.agentstate.contract.hasImmediateOutcome
@@ -76,6 +81,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSpawnTermi
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentAskEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCompletedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableScriptRunExitedEvent
+import io.github.stream29.kodex.agentstorage.cleanmodels.toInterruptedCommitOrNull
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwaitRecord
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
@@ -83,6 +89,11 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTe
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingToolCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTerminalAwait
 import io.github.stream29.kodex.agentstorage.contract.DynamicEventAgentStorage
+import io.github.stream29.kodex.agentstorage.contract.ManualCompactionCommitResult
+import io.github.stream29.kodex.agentstorage.contract.ManualCompactionFollowup
+import io.github.stream29.kodex.agentstorage.contract.ManualCompactionPendingFence
+import io.github.stream29.kodex.agentstorage.contract.ManualCompactionReceiptConflictException
+import io.github.stream29.kodex.agentstorage.contract.ManualCompactionWriteOutcome
 import io.github.stream29.kodex.agentstorage.contract.compactionReceipt
 import io.github.stream29.kodex.agentstorage.contract.getCommitsIn
 import io.github.stream29.kodex.agentstorage.contract.TurnErrorAlreadyCommittedException
@@ -116,6 +127,7 @@ import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.agentturn.contract.TurnStopReason
 import io.github.stream29.kodex.agentturn.contract.TurnWorkBoundary
 import io.github.stream29.kodex.agentturn.contract.asEvidence
+import io.github.stream29.kodex.agentturn.contract.resumeIntent
 import io.github.stream29.kodex.agentturn.contract.settlementMessage
 import io.github.stream29.kodex.agentturn.contract.switchIdentity
 import io.github.stream29.kodex.agentturn.contract.TurnStore
@@ -464,8 +476,14 @@ internal class TurnRunner(
             timeSource = timeSource, leaseTtlMs = lease.ttlMs,
         )
 
-        private suspend fun parkedAt(frontier: MainTrackFrontier, state: AgentState): Boolean {
-            if (state is AgentState.ToolPending || state == AgentState.Resuming ||
+        private suspend fun parkedAt(
+            frontier: MainTrackFrontier,
+            state: AgentState,
+            stateCommitIndex: Long? = null,
+            pausedThrough: Long? = null,
+        ): Boolean {
+            if (state is AgentState.ToolPending ||
+                (state == AgentState.Resuming && !isResumePausedAt(stateCommitIndex, pausedThrough)) ||
                 state is AgentState.AwaitPending && state.hasImmediateOutcome
             ) return false
             val stop = storage.currentTurnStop()
@@ -540,12 +558,18 @@ internal class TurnRunner(
                 val prePosition = recoveryOperation {
                     storage.getStateAndPendingAt(preFrontier.revertClock, preFrontier.mainTrackIndex)
                 }
+                val preSettings = if (preFrontier.mainTrackIndex > 0L) {
+                    recoveryOperation { storage.getSettingsAtOrNull(preFrontier.mainTrackIndex) }
+                } else null
+                val prePaused = isResumePausedAt(prePosition.stateCommit?.commitIndex, preSettings?.pausedThrough)
                 val snapshot = recoveryOperation { controls.refresh() }
                 if (checkingWakeupEntry) {
-                    if (snapshot.entries.isEmpty() && !prePosition.state.wakesWithoutControls()) {
+                    if (snapshot.entries.isEmpty() &&
+                        !prePosition.state.wakesWithoutControls(prePosition.stateCommit?.commitIndex, preSettings?.pausedThrough)
+                    ) {
                         val finished = finishIdle(snapshot.version) {
                             release.parked = prePosition.state is AgentState.AwaitPending ||
-                                prePosition.state is AgentState.Completed.Failure
+                                prePosition.state is AgentState.Completed.Failure || prePaused
                             release.silentIdleExit = true
                         }
                         if (finished) {
@@ -556,14 +580,16 @@ internal class TurnRunner(
                     }
                     checkingWakeupEntry = false
                 }
-                val canSilentPark = prePosition.state.canPark || prePosition.state == AgentState.Empty
+                val canSilentPark = prePosition.state.canPark || prePosition.state == AgentState.Empty ||
+                    (prePosition.state.canRequestLlm && prePaused)
                 val selected = selectRunnable(prePosition.state, prePosition.pending, snapshot, preFrontier.revertClock)
                 val candidate = (selected?.entry as? QueuedControlEntry.Valid)?.control
                 val checkingIsolation = candidate is TurnControl.ReconfigureExecution || candidate is TurnControl.Compact ||
                     (candidate is TurnControl.ProgressNote || selected?.entry is QueuedControlEntry.Corrupted) &&
                     snapshot.commands.any { it is TurnControl.ReconfigureExecution || it is TurnControl.Compact }
                 val draining = initial.geminiDrainFrontier == preFrontier
-                val parked = (checkingIsolation || draining) && parkedAt(preFrontier, prePosition.state)
+                val parked = (checkingIsolation || draining) &&
+                    parkedAt(preFrontier, prePosition.state, prePosition.stateCommit?.commitIndex, preSettings?.pausedThrough)
                 parkedOrigin = preFrontier.takeIf { parked }
                 if (!canSilentPark && !parked) break
                 if (selected == null) {
@@ -571,7 +597,7 @@ internal class TurnRunner(
                     if (!fastPathHandled && snapshot.entries.isEmpty() && !cancelled) break
                     val finished = finishIdle(snapshot.version) {
                         release.parked = prePosition.state is AgentState.AwaitPending ||
-                            prePosition.state is AgentState.Completed.Failure
+                            prePosition.state is AgentState.Completed.Failure || prePaused
                         release.silentIdleExit = true
                     }
                     if (finished) {
@@ -659,6 +685,14 @@ internal class TurnRunner(
                                     val target = admission.resolve(previous, command.intent)
                                     try {
                                         if (!target.unchanged) break
+                                        val needsPauseOrResume = when (command.resume) {
+                                            true -> prePosition.state is AgentState.Completed ||
+                                                prePosition.state is AgentState.AwaitPending ||
+                                                previous.pausedThrough != null
+                                            false -> prePosition.state.canRequestLlm && !prePaused
+                                            null -> false
+                                        }
+                                        if (needsPauseOrResume) break
                                     } finally {
                                         target.releaseGuard?.invoke()
                                     }
@@ -1289,6 +1323,9 @@ internal class TurnRunner(
                 hasActionableControl = ::hasActionableControlForToolPending,
                 workspace = workspace,
                 origin = origin,
+                replacePending = host::replacePending,
+                confirmPatchTransition = batch::confirmPatchTransition,
+                observeYield = host::observePreemptingControl,
             )
 
         private suspend fun captureRetirement(): AcpRetirement =
@@ -1484,7 +1521,11 @@ internal class TurnRunner(
             val previous = settingsRow?.commit as? KodexAgentSettings
                 ?: error("No settings at ${frontier.mainTrackIndex}.")
             val settingsIndex = settingsRow.commitIndex
-            val frozenPending = pendingAt(frontier)
+            val position = recoveryOperation {
+                storage.getStateAndPendingAt(revertClock, frontier.mainTrackIndex)
+            }
+            val previousWasPaused = isResumePausedAt(position.stateCommit?.commitIndex, previous.pausedThrough)
+            val frozenPending = position.pending
             if (frozenPending.any { it !is PendingAwaitRecord }) {
                 return persistInTurnSwitchDecision(
                     frontier = frontier,
@@ -1520,6 +1561,7 @@ internal class TurnRunner(
                 )
             }
             val settled = mutableListOf<AgentCommit.CompletedTool>()
+            var hasDeliveredAwait = false
             suspend fun reviewedOutcomes(): Map<String, EventOutcome> =
                 if (storage is DynamicEventAgentStorage && frozenPending.isNotEmpty()) {
                     recoveryOperation { storage.reconfigureAwaitOutcomes(revertClock, frozenPending) }
@@ -1527,9 +1569,29 @@ internal class TurnRunner(
 
             var reviewed = emptyMap<String, EventOutcome>()
             var targetUnchanged = false
+            var effectiveTargetSettings = target.settings
+            var effectiveResume = when (command.resume) {
+                true -> true
+                false -> false
+                null -> when (val state = position.state) {
+                    is AgentState.AwaitPending -> state.hasImmediateOutcome
+                    else -> state.canRequestLlm && !previousWasPaused
+                }
+            }
             val result = try {
                 if (!isFrontierCurrent()) return ReconfigureOutcome.Retry
                 if (target.unchanged) {
+                    // Revalidate both catalog and directory evidence before releasing the guard on Unchanged.
+                    try {
+                        target.revalidateCatalog?.invoke()
+                        (target.releaseGuard as? RevalidatingDirectoryGuard)?.revalidate()
+                    } catch (drift: Exception) {
+                        if (drift is CancellationException) throw drift
+                        if (drift is ProviderUnavailableException || drift is RejectedControl) {
+                            return ReconfigureOutcome.Retry
+                        }
+                        throw drift
+                    }
                     targetUnchanged = true
                     null
                 } else {
@@ -1560,6 +1622,9 @@ internal class TurnRunner(
                                     val outcome = if (storage is DynamicEventAgentStorage) {
                                         reviewed[record.callId]
                                     } else record.localOutcome()
+                                    if (outcome is EventOutcome.Occurred || outcome is EventOutcome.TimedOut) {
+                                        hasDeliveredAwait = true
+                                    }
                                     settled += StableAwait(
                                         callId = record.callId,
                                         itemId = record.itemId,
@@ -1569,17 +1634,45 @@ internal class TurnRunner(
                                 }
                                 is PendingSpawnTerminalAwait -> {
                                     val denied = reviewed[record.callId] as? EventOutcome.Retired
-                                    settled += if (denied != null) record.retired(denied) else {
-                                        resolveSpawnTerminalSettlementForReconfigure(
+                                    if (denied != null) {
+                                        settled += record.retired(denied)
+                                    } else {
+                                        val completed = resolveSpawnTerminalSettlementForReconfigure(
                                             record = record,
                                             observation = prefetched.getValue(record),
                                             exit = exits[record.terminalId],
                                         )
+                                        if (exits[record.terminalId] != null ||
+                                            (completed.result as? StableSpawnTerminalResult.Output)?.value.isFinalExit
+                                        ) {
+                                            hasDeliveredAwait = true
+                                        }
+                                        settled += completed
                                     }
                                 }
                                 else -> error("Unexpected non-await pending record.")
                             }
                         }
+                    }
+                    effectiveResume = when (command.resume) {
+                        true -> true
+                        false -> false
+                        null -> when (val state = position.state) {
+                            is AgentState.AwaitPending -> state.hasImmediateOutcome || hasDeliveredAwait
+                            else -> state.canRequestLlm && !previousWasPaused
+                        }
+                    }
+                    val upperHead = recoveryOperation { storage.currentHead() }
+                    if (upperHead.revertClock != revertClock) {
+                        throw RevertClockMismatchException(revertClock, upperHead.revertClock)
+                    }
+                    val plannedIndex = maxOf(upperHead.headIndex, frontier.mainTrackIndex) + 1L
+                    effectiveTargetSettings = when {
+                        effectiveResume && target.settings.pausedThrough != null ->
+                            target.settings.copy(pausedThrough = null)
+                        !effectiveResume && (position.state.canRequestLlm || frozenPending.isNotEmpty()) ->
+                            target.settings.copy(pausedThrough = plannedIndex)
+                        else -> target.settings
                     }
                     val appliedDecision = SwitchDecision(
                         agentId = agentId,
@@ -1591,8 +1684,9 @@ internal class TurnRunner(
                     )
                     host.withControlSource(command.commandId, { it is KodexAgentSettings }) {
                         llm.reconfigure(
-                            frontier, previous, target.settings, turnPrefix, frozenPending, settled,
-                            command.resume, command.commandId,
+                            frontier, previous, effectiveTargetSettings, turnPrefix, frozenPending, settled,
+                            effectiveResume,
+                            command.commandId,
                             revalidateTarget = {
                                 target.revalidateCatalog?.invoke()
                                 (target.releaseGuard as? RevalidatingDirectoryGuard)?.revalidate()
@@ -1609,20 +1703,118 @@ internal class TurnRunner(
             }
             if (targetUnchanged) {
                 if (!isFrontierCurrent()) return ReconfigureOutcome.Retry
-                return persistInTurnSwitchDecision(
-                    frontier = frontier,
-                    command = command,
-                    decision = SwitchDecision(
-                        agentId = agentId,
-                        revertClock = revertClock,
-                        commandId = command.commandId,
-                        identity = command.switchIdentity(),
-                        settingsIndex = settingsIndex,
-                        status = SwitchDecisionStatus.Unchanged,
-                    ),
+                val needsPause = command.resume == false &&
+                    position.state.canRequestLlm && !previousWasPaused
+                val needsResume = command.resume == true &&
+                    (position.state is AgentState.Completed || position.state is AgentState.AwaitPending || previous.pausedThrough != null)
+                if (!needsPause && !needsResume) {
+                    return persistInTurnSwitchDecision(
+                        frontier = frontier,
+                        command = command,
+                        decision = SwitchDecision(
+                            agentId = agentId,
+                            revertClock = revertClock,
+                            commandId = command.commandId,
+                            identity = command.switchIdentity(),
+                            settingsIndex = settingsIndex,
+                            status = SwitchDecisionStatus.Unchanged,
+                        ),
+                    )
+                }
+                val head = recoveryOperation { storage.currentHead() }
+                if (head.revertClock != revertClock) throw RevertClockMismatchException(revertClock, head.revertClock)
+                val upper = head.headIndex
+                val prefetched = if (needsResume && frozenPending.isNotEmpty()) {
+                    prefetchSpawnTerminalsForReconfigure(frozenPending.filterIsInstance<PendingSpawnTerminalAwait>())
+                } else emptyMap()
+                if (needsResume && frozenPending.isNotEmpty()) {
+                    val exits = if (prefetched.isEmpty()) emptyMap() else {
+                        val merged = recoveryOperation { controls.refresh() }.terminalExits(revertClock).toMutableMap()
+                        val missing = prefetched.values
+                            .filter { it.ref !in merged && !it.snapshot.isFinalExit }
+                            .mapTo(mutableSetOf()) { it.ref }
+                        if (storage is DynamicEventAgentStorage && missing.isNotEmpty()) {
+                            for ((ref, fact) in recoveryOperation { storage.readTerminalExits(missing) }) {
+                                fact.terminalExit()?.takeIf { it.terminalId == ref }?.let { merged[ref] = it }
+                            }
+                        }
+                        merged
+                    }
+                    reviewed = reviewedOutcomes()
+                    val now = dependencies.clock.now()
+                    for (record in frozenPending) {
+                        when (record) {
+                            is PendingAwait -> {
+                                val outcome = if (storage is DynamicEventAgentStorage) reviewed[record.callId] else record.localOutcome()
+                                settled += StableAwait(
+                                    callId = record.callId,
+                                    itemId = record.itemId,
+                                    arguments = record.arguments,
+                                    result = StableAwaitEventResult.Output(outcome.awaitOutput(now)),
+                                )
+                            }
+                            is PendingSpawnTerminalAwait -> {
+                                val denied = reviewed[record.callId] as? EventOutcome.Retired
+                                settled += if (denied != null) record.retired(denied) else {
+                                    resolveSpawnTerminalSettlementForReconfigure(
+                                        record = record,
+                                        observation = prefetched.getValue(record),
+                                        exit = exits[record.terminalId],
+                                    )
+                                }
+                            }
+                            else -> error("Unexpected non-await pending record.")
+                        }
+                    }
+                    if (reviewedOutcomes() != reviewed) {
+                        throw RecoverableTurnInterruptionException("Await access changed during reconfiguration.")
+                    }
+                }
+                val appliedSettings = if (needsPause) {
+                    previous.copy(pausedThrough = maxOf(upper, frontier.mainTrackIndex) + 1L)
+                } else {
+                    previous.copy(pausedThrough = null)
+                }
+                val appliedDecision = SwitchDecision(
+                    agentId = agentId,
+                    revertClock = revertClock,
+                    commandId = command.commandId,
+                    identity = command.switchIdentity(),
+                    settingsIndex = settingsIndex,
+                    status = SwitchDecisionStatus.Applied,
                 )
+                val unchangedBatch = buildList<AgentCommit> {
+                    if (needsResume && frozenPending.isNotEmpty()) {
+                        add(Snapshot.PendingTools(emptyList()))
+                        addAll(settled)
+                    }
+                    add(appliedSettings)
+                    add(appliedDecision.asEvidence())
+                    if (needsResume) add(Resume(ResumeReason.UserRequest))
+                }
+                try {
+                    host.withControlSource(command.commandId, { it is KodexAgentSettings }) {
+                        host.commit(
+                            frontier,
+                            unchangedBatch,
+                            replayThrough = upper,
+                            expectedPending = frozenPending.takeIf { needsResume && it.isNotEmpty() },
+                        )
+                    }
+                } catch (failure: MainTrackFrontierMismatchException) {
+                    if (failure.isProviderWriteOwnershipLost()) throw failure
+                    return ReconfigureOutcome.Retry
+                }
+                val receipt = storage.reconfigureReceipt(command, revertClock, appliedSettings)
+                    ?: throw RecoverableTurnInterruptionException(
+                        "Missing settings receipt for unchanged-target switch ${command.commandId}.",
+                    )
+                if (receipt.outcome == ReconfigureReceiptOutcome.Malformed) {
+                    throw malformedReconfigureException(command, receipt)
+                }
+                return ReconfigureOutcome.Handled(receipt)
             }
-            val receipt = storage.reconfigureReceipt(command, revertClock, target.settings)
+            val receipt = storage.reconfigureReceipt(command, revertClock, effectiveTargetSettings)
             if (receipt?.outcome == ReconfigureReceiptOutcome.Malformed) {
                 throw malformedReconfigureException(command, receipt)
             }
@@ -1716,9 +1908,11 @@ internal class TurnRunner(
                     } finally {
                         if (change.previous.runner is AgentRunnerSettings.Acp && !change.reused) retirement?.retire()
                     }
-                    if (change.previous.cwd != change.applied.cwd || !command.resume) {
+                    val resumed = receipt.group.any { it is Resume }
+                    val pausedByThisCommit = change.applied.pausedThrough == receipt.source.commitIndex
+                    if (change.previous.cwd != change.applied.cwd || !resumed || pausedByThisCommit) {
                         release.parked = true
-                        release.wakeEvenIfIdle = command.resume
+                        release.wakeEvenIfIdle = resumed && !pausedByThisCommit
                     }
                     clearDispatchTools = true
                     if (receipt.source.partIndex > 0) settledWork = true
@@ -1917,11 +2111,21 @@ internal class TurnRunner(
                 ).waiting) && phase !is AgentState.AwaitPending
             ) {
                 val ready = host.currentFrontier()
-                val readyPhase = storage.getStateAt(ready.revertClock, ready.mainTrackIndex)
-                if (readyPhase.canRequestLlm || readyPhase is AgentState.Completed) {
-                    val recorded = if (readyPhase == AgentState.Resuming) resumeAt(ready) else null
+                val readyPosition = storage.getStateAndPendingAt(ready.revertClock, ready.mainTrackIndex)
+                val readyPhase = readyPosition.state
+                val settings = storage.getSettingsAtOrNull(ready.mainTrackIndex)
+                val wasPaused = isResumePausedAt(readyPosition.stateCommit?.commitIndex, settings?.pausedThrough)
+                if (readyPhase.canResume(command.reason) &&
+                    !(command.reason == ResumeReason.Recovery && wasPaused)
+                ) {
+                    val recorded = if (readyPhase == AgentState.Resuming && !wasPaused) resumeAt(ready) else null
                     val reason = mergeResumeReason(recorded?.reason, command.reason)
-                    if (recorded?.reason != reason) {
+                    if (command.reason != ResumeReason.Recovery &&
+                        settings != null && (settings.pausedThrough != null || wasPaused)
+                    ) {
+                        host.commitResumeClearingPause(ready, settings, Resume(reason), resumeSourceId)
+                        committedResumeSource = resumeSourceId
+                    } else if (recorded?.reason != reason) {
                         host.commitResume(ready, Resume(reason), resumeSourceId)
                         committedResumeSource = resumeSourceId
                     }
@@ -1997,90 +2201,531 @@ internal class TurnRunner(
             }
         }
 
-        /** True only for a definitive provider refusal before any write, not an unknown commit. */
-        private suspend fun compactAt(command: TurnControl.Compact): Boolean {
-            var unavailable = false
-            var commitFrontier: MainTrackFrontier? = null
-            var committedIndex: Long? = null
-            var expectedBatch = emptyList<AgentCommit>()
-            val checkpoint: CheckpointCommit = { expected, commits, replayThrough, expectedPending ->
+        private suspend fun compactAt(
+            command: TurnControl.Compact,
+            position: AgentStateAndPending,
+        ): ManualCompactRunResult {
+            val requestedIntent = command.resumeIntent()
+            val frontier = host.currentFrontier()
+            val revertClock = frontier.revertClock
+            val frozenPending = position.pending
+            val preState = position.state
+            val preSettings = if (frontier.mainTrackIndex > 0L) {
+                recoveryOperation { storage.getSettingsAtOrNull(frontier.mainTrackIndex) }
+            } else null
+            val preWasPaused = isResumePausedAt(position.stateCommit?.commitIndex, preSettings?.pausedThrough)
+            val existingResume = if (preState == AgentState.Resuming && !preWasPaused) resumeAt(frontier) else null
+
+            // Prepare local pending settlement delta without writing before the single atomic tx.
+            val deltaCommits = mutableListOf<AgentCommit>()
+            val settledToolCommits = mutableListOf<AgentCommit.CompletedTool>()
+            val terminalsToDisableNotify = mutableListOf<ScriptRunRef>()
+            var hasDeliveredOrTimedOutAwait = false
+            var reviewedAwaits = emptyMap<String, EventOutcome>()
+            val hasAwaits = frozenPending.any { it is PendingAwaitRecord }
+            suspend fun reviewedAwaitOutcomes(): Map<String, EventOutcome> =
+                if (storage is DynamicEventAgentStorage && hasAwaits) {
+                    recoveryOperation { storage.reconfigureAwaitOutcomes(revertClock, frozenPending) }
+                } else emptyMap()
+
+            if (frozenPending.isNotEmpty()) {
+                deltaCommits += Snapshot.PendingTools(emptyList())
+                val starts = storage.bindingStarts(frontier, frozenPending)
+                val batchDeadline = TimeSource.Monotonic.markNow() + TerminalObservationBatchBudgetMillis.milliseconds
+                val ordinaryObservations = mutableMapOf<PendingSpawnTerminal, TerminalObservation>()
+                val awaitPrefetched = prefetchSpawnTerminalsForReconfigure(
+                    frozenPending.filterIsInstance<PendingSpawnTerminalAwait>(),
+                )
+                for (record in frozenPending) {
+                    if (record is PendingSpawnTerminal && record.terminalId != null && record.dispatchTicket != null) {
+                        val startedAt = starts[record] ?: continue
+                        ordinaryObservations[record] = spawnTerminalClient.observeBinding(
+                            record, startedAt, closing = true, batchDeadline = batchDeadline,
+                        )
+                    }
+                }
+                val exits = if (ordinaryObservations.isEmpty() && awaitPrefetched.isEmpty()) {
+                    emptyMap()
+                } else {
+                    val merged = recoveryOperation { controls.refresh() }.terminalExits(revertClock).toMutableMap()
+                    val missing = buildSet {
+                        for (obs in ordinaryObservations.values) {
+                            if (!obs.decision.isExited &&
+                                obs.decision !is BoundTerminalRecoveryResult.UnknownOutcome && obs.ref !in merged
+                            ) add(obs.ref)
+                        }
+                        for (obs in awaitPrefetched.values) {
+                            if (!obs.snapshot.isFinalExit && obs.ref !in merged) add(obs.ref)
+                        }
+                    }
+                    if (storage is DynamicEventAgentStorage && missing.isNotEmpty()) {
+                        for ((ref, fact) in recoveryOperation { storage.readTerminalExits(missing) }) {
+                            fact.terminalExit()?.takeIf { it.terminalId == ref }?.let { merged[ref] = it }
+                        }
+                    }
+                    merged
+                }
+                reviewedAwaits = reviewedAwaitOutcomes()
+                val now = dependencies.clock.now()
+                for (record in frozenPending) {
+                    when (record) {
+                        is PendingAwait -> {
+                            val outcome = if (storage is DynamicEventAgentStorage) {
+                                reviewedAwaits[record.callId]
+                            } else record.localOutcome()
+                            if (outcome is EventOutcome.Occurred || outcome is EventOutcome.TimedOut) {
+                                hasDeliveredOrTimedOutAwait = true
+                            }
+                            val rawOutput = outcome.awaitOutput(now)
+                            val output = if (rawOutput.interrupted) {
+                                rawOutput.copy(eventIds = record.arguments.eventIds)
+                            } else rawOutput
+                            val completed = StableAwait(
+                                callId = record.callId,
+                                itemId = record.itemId,
+                                arguments = record.arguments,
+                                result = StableAwaitEventResult.Output(output),
+                            )
+                            deltaCommits += completed
+                            settledToolCommits += completed
+                        }
+                        is PendingSpawnTerminalAwait -> {
+                            val denied = reviewedAwaits[record.callId] as? EventOutcome.Retired
+                            val completed = if (denied != null) {
+                                record.retired(denied)
+                            } else {
+                                resolveSpawnTerminalSettlementForReconfigure(
+                                    record = record,
+                                    observation = awaitPrefetched.getValue(record),
+                                    exit = exits[record.terminalId],
+                                ).also { settled ->
+                                    val output = (settled.result as? StableSpawnTerminalResult.Output)?.value
+                                    if (exits[record.terminalId] != null || output.isFinalExit) {
+                                        hasDeliveredOrTimedOutAwait = true
+                                    } else if (!record.arguments.notifyOnExit) {
+                                        terminalsToDisableNotify += record.terminalId
+                                    }
+                                }
+                            }
+                            deltaCommits += completed
+                            settledToolCommits += completed
+                        }
+                        is PendingSpawnTerminal -> {
+                            val observed = ordinaryObservations[record]
+                            if (observed != null) {
+                                val decision = observed.decision
+                                val result = when {
+                                    decision is BoundTerminalRecoveryResult.UnknownOutcome ->
+                                        StableSpawnTerminalResult.Failure(decision.message)
+                                    decision.isExited ->
+                                        checkNotNull(observed.output(dependencies.clock, null))
+                                    else -> {
+                                        val output = observed.output(dependencies.clock, exits[observed.ref])
+                                        if (output != null && output.value.isFinalExit) output else {
+                                            observed.error?.let {
+                                                logger.warn(it) { "Could not snapshot interrupted terminal ${observed.ref.value}." }
+                                            }
+                                            if (!observed.arguments.notifyOnExit) terminalsToDisableNotify += observed.ref
+                                            StableSpawnTerminalResult.Failure(
+                                                "Tool execution interrupted before manual compaction; terminal ${observed.ref.value} may still be running.",
+                                            )
+                                        }
+                                    }
+                                }
+                                val completed = StableSpawnTerminal(record.callId, record.itemId, observed.arguments, result)
+                                deltaCommits += completed
+                                settledToolCommits += completed
+                            } else {
+                                val failure = record.toInterruptedCommitOrNull("tool execution interrupted before manual compaction")
+                                if (failure != null) {
+                                    deltaCommits += failure
+                                    if (failure is AgentCommit.CompletedTool) settledToolCommits += failure
+                                }
+                            }
+                        }
+                        else -> {
+                            val failure = record.toInterruptedCommitOrNull("tool execution interrupted before manual compaction")
+                            if (failure != null) {
+                                deltaCommits += failure
+                                if (failure is AgentCommit.CompletedTool) settledToolCommits += failure
+                            }
+                        }
+                    }
+                }
+            }
+
+            val shouldResume: Boolean
+            val shouldPause: Boolean
+            val followup: ManualCompactionFollowup
+            val resumeReason: ResumeReason
+            when (preState) {
+                AgentState.Empty -> {
+                    shouldResume = false
+                    shouldPause = false
+                    followup = if (command.resume == true) {
+                        ManualCompactionFollowup.Blocked
+                    } else {
+                        ManualCompactionFollowup.Parked
+                    }
+                    resumeReason = ResumeReason.UserRequest
+                }
+                is AgentState.Completed -> {
+                    if (command.resume == true) {
+                        shouldResume = true
+                        shouldPause = false
+                        followup = ManualCompactionFollowup.Continued
+                    } else {
+                        shouldResume = false
+                        shouldPause = false
+                        followup = ManualCompactionFollowup.Parked
+                    }
+                    resumeReason = ResumeReason.UserRequest
+                }
+                is AgentState.AwaitPending -> {
+                    when (command.resume) {
+                        true -> {
+                            shouldResume = true
+                            shouldPause = false
+                            followup = ManualCompactionFollowup.Continued
+                            resumeReason = ResumeReason.UserRequest
+                        }
+                        false -> {
+                            shouldResume = false
+                            shouldPause = true
+                            followup = ManualCompactionFollowup.Parked
+                            resumeReason = ResumeReason.Recovery
+                        }
+                        null -> {
+                            if (preState.hasImmediateOutcome || hasDeliveredOrTimedOutAwait) {
+                                shouldResume = true
+                                shouldPause = false
+                                followup = ManualCompactionFollowup.Continued
+                            } else {
+                                shouldResume = false
+                                shouldPause = true
+                                followup = ManualCompactionFollowup.Parked
+                            }
+                            resumeReason = ResumeReason.Recovery
+                        }
+                    }
+                }
+                is AgentState.ToolPending -> {
+                    when (command.resume) {
+                        true -> {
+                            shouldResume = true
+                            shouldPause = false
+                            followup = ManualCompactionFollowup.Continued
+                            resumeReason = ResumeReason.UserRequest
+                        }
+                        null -> {
+                            shouldResume = true
+                            shouldPause = false
+                            followup = ManualCompactionFollowup.Continued
+                            resumeReason = ResumeReason.Recovery
+                        }
+                        false -> {
+                            shouldResume = false
+                            shouldPause = true
+                            followup = ManualCompactionFollowup.Parked
+                            resumeReason = ResumeReason.Recovery
+                        }
+                    }
+                }
+                else -> {
+                    when (command.resume) {
+                        true -> {
+                            shouldResume = true
+                            shouldPause = false
+                            followup = ManualCompactionFollowup.Continued
+                            resumeReason = mergeResumeReason(existingResume?.reason, ResumeReason.UserRequest)
+                        }
+                        false -> {
+                            shouldResume = false
+                            shouldPause = true
+                            followup = ManualCompactionFollowup.Parked
+                            resumeReason = ResumeReason.Recovery
+                        }
+                        null -> {
+                            if (!preWasPaused) {
+                                shouldResume = true
+                                shouldPause = false
+                                followup = ManualCompactionFollowup.Continued
+                                resumeReason = mergeResumeReason(
+                                    existingResume?.reason,
+                                    existingResume?.reason ?: ResumeReason.Recovery,
+                                )
+                            } else {
+                                shouldResume = false
+                                shouldPause = true
+                                followup = ManualCompactionFollowup.Parked
+                                resumeReason = ResumeReason.Recovery
+                            }
+                        }
+                    }
+                }
+            }
+
+            val pendingFence = if (frozenPending.isNotEmpty()) {
+                ManualCompactionPendingFence.Settle(frozenPending)
+            } else {
+                ManualCompactionPendingFence.CompareOnly(emptyList())
+            }
+
+            suspend fun ensureAwaitsUnchanged() {
+                if (storage is DynamicEventAgentStorage && hasAwaits && reviewedAwaitOutcomes() != reviewedAwaits) {
+                    throw RecoverableTurnInterruptionException("Await access changed during manual compaction.")
+                }
+            }
+
+            suspend fun commitAtomicManualCompact(
+                expected: MainTrackFrontier,
+                commits: List<AgentCommit>,
+                replayThrough: Long?,
+                outcome: ManualCompactionWriteOutcome,
+                sourceEventIds: Map<Int, String>,
+            ): ManualCompactionCommitResult {
+                ensureAwaitsUnchanged()
+                return host.commitManualCompaction(
+                    commandId = command.commandId,
+                    targetRevertClock = command.targetRevertClock?.value,
+                    resumeIntent = requestedIntent,
+                    outcome = outcome,
+                    executionFollowup = followup,
+                    expected = expected,
+                    commits = commits,
+                    replayThrough = replayThrough,
+                    sourceEventIds = sourceEventIds,
+                    pendingFence = pendingFence,
+                )
+            }
+
+            suspend fun reconcileAfterUnknownCommit(failure: Exception): ManualCompactionCommitResult? {
+                val receipt = try {
+                    recoveryOperation { storage.getManualCompactionReceipt(agentId, command.commandId) }
+                } catch (readFailure: Exception) {
+                    if (readFailure !== failure) failure.addSuppressed(readFailure)
+                    if (readFailure is CancellationException || readFailure is TurnInvalidException ||
+                        readFailure is TurnCancellingException || readFailure.isProviderWriteOwnershipLost()
+                    ) throw readFailure
+                    return null
+                } ?: return null
+                if (receipt.resumeIntent != requestedIntent) {
+                    throw ManualCompactionReceiptConflictException(
+                        agentId, command.commandId, receipt.resumeIntent, requestedIntent,
+                    )
+                }
+                return ManualCompactionCommitResult(receipt = receipt, commitIndex = null, replayed = true)
+            }
+
+            if (preState == AgentState.Empty || preSettings == null) {
+                val emptyOutcome = ManualCompactionWriteOutcome.Unchanged("empty_history")
+                val emptyHead = recoveryOperation { storage.currentHead() }
+                if (emptyHead.revertClock != revertClock) {
+                    throw RevertClockMismatchException(revertClock, emptyHead.revertClock)
+                }
+                val emptyReplayThrough = maxOf(frontier.mainTrackIndex, emptyHead.headIndex)
+                val committed = try {
+                    commitAtomicManualCompact(
+                        expected = frontier,
+                        commits = emptyList(),
+                        replayThrough = emptyReplayThrough,
+                        outcome = emptyOutcome,
+                        sourceEventIds = emptyMap(),
+                    )
+                } catch (conflict: ManualCompactionReceiptConflictException) {
+                    publishRejection(command, "SOURCE_CONFLICT", conflict.message ?: "Command ID conflict.")
+                    return ManualCompactRunResult(parkAfterCompact = false, settledPending = false, resumed = false)
+                } catch (failure: Exception) {
+                    if (failure is CancellationException || failure is RecoverableTurnInterruptionException ||
+                        failure.isProviderWriteOwnershipLost() || failure is TurnInvalidException ||
+                        failure is TurnCancellingException || failure is TurnErrorAlreadyCommittedException ||
+                        failure is MainTrackFrontierMismatchException || failure is RevertClockMismatchException ||
+                        failure is TurnStoreException
+                    ) throw failure
+                    val reconciled = try {
+                        reconcileAfterUnknownCommit(failure)
+                    } catch (conflict: ManualCompactionReceiptConflictException) {
+                        publishRejection(command, "SOURCE_CONFLICT", conflict.message ?: "Command ID conflict.")
+                        return ManualCompactRunResult(parkAfterCompact = false, settledPending = false, resumed = false)
+                    }
+                    reconciled?.also { republishRecoveredHead() }
+                        ?: throw RecoverableTurnInterruptionException(
+                            "Manual compaction ${command.commandId} has no confirmed receipt; retaining the command.",
+                            failure,
+                        )
+                }
+                return ManualCompactRunResult(
+                    parkAfterCompact = committed.receipt.executionFollowup != ManualCompactionFollowup.Continued,
+                    settledPending = false,
+                    resumed = committed.receipt.executionFollowup == ManualCompactionFollowup.Continued,
+                )
+            }
+
+            var commitAttempted = false
+            var committedResult: ManualCompactionCommitResult? = null
+            val checkpoint: CheckpointCommit = { expected, commits, replayThrough, _ ->
                 require(commits.count { it is CompactionPoint } == 1) { "Expected one manual checkpoint." }
-                commitFrontier = expected
-                val batch = commits.map { item ->
+                val headNow = storage.currentHead()
+                if (headNow.revertClock != expected.revertClock) {
+                    throw RevertClockMismatchException(expected.revertClock, headNow.revertClock)
+                }
+                val effectiveReplayThrough = replayThrough ?: maxOf(expected.mainTrackIndex, headNow.headIndex)
+                val plannedIndex = effectiveReplayThrough + 1L
+                val rewritten = commits.map { item ->
                     when (item) {
                         is CompactionPoint.Native -> item.copy(commandId = command.commandId)
                         is CompactionPoint.Summary -> item.copy(commandId = command.commandId)
+                        is KodexAgentSettings -> when {
+                            shouldPause -> item.copy(pausedThrough = plannedIndex)
+                            shouldResume && item.pausedThrough != null -> item.copy(pausedThrough = null)
+                            else -> item
+                        }
                         else -> item
                     }
                 }
-                val next = if (command.resume) Resume() else Completed.Success
-                expectedBatch = batch + next
+                val settingsIncluded = rewritten.any { it is KodexAgentSettings }
+                val trailingSettings = if (!settingsIncluded && (shouldPause || (shouldResume && preSettings.pausedThrough != null))) {
+                    listOf(
+                        preSettings.copy(
+                            pausedThrough = if (shouldPause) plannedIndex else null,
+                        ),
+                    )
+                } else emptyList()
+                val batch = buildList<AgentCommit> {
+                    addAll(deltaCommits)
+                    addAll(rewritten)
+                    addAll(trailingSettings)
+                    if (shouldResume) add(Resume(resumeReason))
+                }
+                val cpIndex = batch.indexOfFirst { it is CompactionPoint }
+                val sourceIds = if (cpIndex >= 0) mapOf(cpIndex to "control:${command.commandId}") else emptyMap()
+                commitAttempted = true
                 try {
-                    host.withControlSource(command.commandId, { it is CompactionPoint }) {
-                        host.commit(expected, expectedBatch, replayThrough, expectedPending)
-                    }.also { committedIndex = it }
+                    val result = commitAtomicManualCompact(
+                        expected = expected,
+                        commits = batch,
+                        replayThrough = effectiveReplayThrough,
+                        outcome = ManualCompactionWriteOutcome.Compacted,
+                        sourceEventIds = sourceIds,
+                    )
+                    committedResult = result
+                    result.commitIndex ?: expected.mainTrackIndex
                 } catch (failure: MainTrackFrontierMismatchException) {
                     if (failure.progressDrift && failure.actual == expected) {
-                        commitFrontier = null
-                        expectedBatch = emptyList()
+                        commitAttempted = false
                     }
                     throw failure
                 }
             }
+
             llm.reset()
             host.phase(TurnPhase.Compacting)
             try {
-                val frontier = host.currentFrontier()
-                check(storage.getStateAt(frontier.revertClock, frontier.mainTrackIndex).allowsCompactionPhase) {
-                    "Cannot compact empty history or history with pending tools."
+                val stepOutcome = try {
+                    llm.compactManual(
+                        settings = preSettings,
+                        prefix = turnPrefix,
+                        commandId = command.commandId,
+                        checkpoint = checkpoint,
+                        interruptedPending = frozenPending.isNotEmpty(),
+                        settledPendingCommits = settledToolCommits,
+                    )
+                } catch (conflict: ManualCompactionReceiptConflictException) {
+                    throw conflict
+                } catch (failure: Exception) {
+                    if (commitAttempted ||
+                        failure is CancellationException ||
+                        failure is RecoverableTurnInterruptionException ||
+                        failure.isProviderWriteOwnershipLost() ||
+                        failure is TurnInvalidException ||
+                        failure is TurnCancellingException ||
+                        failure is TurnErrorAlreadyCommittedException ||
+                        failure is MainTrackFrontierMismatchException ||
+                        failure is RevertClockMismatchException ||
+                        failure is TurnStoreException
+                    ) throw failure
+                    val sanitized = failure.message?.replace("\u0000", "")?.trim()?.takeIf { it.isNotEmpty() }
+                        ?: "no_safe_improvement"
+                    ManualCompactionStepResult.Unchanged(sanitized)
                 }
-                llm.compact(storage.getSettingsAt(frontier.mainTrackIndex), turnPrefix, command.commandId, checkpoint)
-                if (committedIndex == null) throw RecoverableTurnInterruptionException(
-                    "Compaction ${command.commandId} returned without a confirmed checkpoint.",
+
+                val finalResult = when (stepOutcome) {
+                    is ManualCompactionStepResult.Compacted -> {
+                        committedResult ?: throw RecoverableTurnInterruptionException(
+                            "Compaction ${command.commandId} returned Compacted without a confirmed receipt.",
+                        )
+                    }
+                    is ManualCompactionStepResult.Unchanged -> {
+                        val safeReason = stepOutcome.reason.replace("\u0000", "").trim().ifEmpty { "no_safe_improvement" }
+                        val currentHead = storage.currentHead()
+                        if (currentHead.revertClock != revertClock) {
+                            throw RevertClockMismatchException(revertClock, currentHead.revertClock)
+                        }
+                        val effectiveReplayThrough = maxOf(frontier.mainTrackIndex, currentHead.headIndex)
+                        val plannedIndex = effectiveReplayThrough + 1L
+                        val needsResumeWrite = shouldResume &&
+                            (preState is AgentState.Completed || preWasPaused || frozenPending.isNotEmpty())
+                        val needsSettingsWrite = shouldPause || (needsResumeWrite && preSettings.pausedThrough != null)
+                        val unchangedBatch = buildList<AgentCommit> {
+                            addAll(deltaCommits)
+                            if (needsSettingsWrite) {
+                                add(preSettings.copy(pausedThrough = if (shouldPause) plannedIndex else null))
+                            }
+                            if (needsResumeWrite) {
+                                add(Resume(resumeReason))
+                            }
+                        }
+                        commitAttempted = true
+                        commitAtomicManualCompact(
+                            expected = frontier,
+                            commits = unchangedBatch,
+                            replayThrough = effectiveReplayThrough,
+                            outcome = ManualCompactionWriteOutcome.Unchanged(safeReason),
+                            sourceEventIds = emptyMap(),
+                        ).also { committedResult = it }
+                    }
+                }
+                if (finalResult.replayed) republishRecoveredHead()
+                disableTerminalNotificationsBestEffort(terminalsToDisableNotify)
+                return ManualCompactRunResult(
+                    parkAfterCompact = finalResult.receipt.executionFollowup != ManualCompactionFollowup.Continued,
+                    settledPending = frozenPending.isNotEmpty(),
+                    resumed = finalResult.receipt.executionFollowup == ManualCompactionFollowup.Continued,
                 )
+            } catch (conflict: ManualCompactionReceiptConflictException) {
+                publishRejection(command, "SOURCE_CONFLICT", conflict.message ?: "Command ID conflict.")
+                return ManualCompactRunResult(parkAfterCompact = false, settledPending = false, resumed = false)
             } catch (failure: Exception) {
                 if (failure is CancellationException || failure is RecoverableTurnInterruptionException ||
                     failure.isProviderWriteOwnershipLost() || failure is TurnInvalidException ||
                     failure is TurnCancellingException || failure is TurnErrorAlreadyCommittedException ||
-                    failure is MainTrackFrontierMismatchException || failure is TurnStoreException
+                    failure is MainTrackFrontierMismatchException || failure is RevertClockMismatchException ||
+                    failure is TurnStoreException
                 ) throw failure
-                val expected = commitFrontier
-                if (committedIndex == null && expected != null) {
-                    val actual = host.currentFrontier()
-                    if (actual.revertClock != expected.revertClock || actual.turnClock != expected.turnClock) throw failure
-                    val head = storage.currentHead()
-                    if (head.revertClock != expected.revertClock) throw failure
-                    val receipt = storage.compactionReceipt(command.commandId, head).terminal
-                    if (receipt?.commit is CompactionPoint && receipt.commitIndex == actual.mainTrackIndex &&
-                        receipt.commitIndex > expected.mainTrackIndex
-                    ) {
-                        val group = storage.getCommitsIn(receipt.commitIndex..receipt.commitIndex, expectedRevertClock = expected.revertClock)
-                        val offset = expectedBatch.indexOfFirst { it is CompactionPoint }
-                        val start = group.indexOfFirst { it.position == receipt.position } - offset
-                        if (start >= 0 && group.drop(start).take(expectedBatch.size).map { it.commit } == expectedBatch) {
-                            committedIndex = receipt.commitIndex
-                        }
+                val reconciled = if (commitAttempted) {
+                    try {
+                        reconcileAfterUnknownCommit(failure)
+                    } catch (conflict: ManualCompactionReceiptConflictException) {
+                        publishRejection(command, "SOURCE_CONFLICT", conflict.message ?: "Command ID conflict.")
+                        return ManualCompactRunResult(parkAfterCompact = false, settledPending = false, resumed = false)
                     }
-                }
-                if (committedIndex != null) {
-                    logger.warn { "Compaction ${command.commandId} committed at $committedIndex despite a subsequent error." }
+                } else null
+                if (reconciled != null) {
                     republishRecoveredHead()
-                } else {
-                    if (expected != null) {
-                        throw RecoverableTurnInterruptionException(
-                            "Compaction ${command.commandId} has no confirmed receipt; retaining the command.", failure,
-                        )
-                    }
-                    unavailable = failure is ProviderUnavailableException
-                    val diagnostic = failure.compactionFailure()
-                    report(
-                        command, "COMPACTION_GENERATION_FAILED", diagnostic.message,
-                        compaction = ManualCompactionResult(command.commandId, ManualCompactionResult.Status.GenerationFailed, diagnostic.reason),
+                    disableTerminalNotificationsBestEffort(terminalsToDisableNotify)
+                    return ManualCompactRunResult(
+                        parkAfterCompact = reconciled.receipt.executionFollowup != ManualCompactionFollowup.Continued,
+                        settledPending = frozenPending.isNotEmpty(),
+                        resumed = reconciled.receipt.executionFollowup == ManualCompactionFollowup.Continued,
                     )
                 }
+                throw RecoverableTurnInterruptionException(
+                    "Manual compaction ${command.commandId} has no confirmed receipt; retaining the command.",
+                    failure,
+                )
+            } finally {
+                host.phase(TurnPhase.Running)
             }
-            host.phase(TurnPhase.Running)
-            return unavailable
         }
 
         private suspend fun recordCompactionFailure(result: ManualCompactionResult, message: String) {
@@ -2104,17 +2749,142 @@ internal class TurnRunner(
             val index = frontier.mainTrackIndex
             if (events.isEmpty()) return index
             check(index > 0) { "Steering requires initialized settings." }
+            val currentSettings = storage.getLastCommitsIn(
+                1L..index, setOf(CommitType.SnapshotLlmSettings), 1, frontier.revertClock,
+            ).lastOrNull()?.commit as? KodexAgentSettings
             val commits = when (val state = storage.getStateAt(frontier.revertClock, index)) {
                 is AgentState.ToolPending, is AgentState.AwaitPending -> error("Cannot steer while $state.")
                 is AgentState.Completed -> {
-                    val settings = storage.getLastCommitsIn(
-                        1L..index, setOf(CommitType.SnapshotLlmSettings), 1, frontier.revertClock,
-                    ).lastOrNull()?.commit as? KodexAgentSettings ?: error("No settings at $index.")
-                    listOf(settings.copy(turnId = Uuid.generateV7().toString())) + events
+                    val settings = currentSettings ?: error("No settings at $index.")
+                    listOf(settings.copy(turnId = Uuid.generateV7().toString(), pausedThrough = null)) + events
                 }
-                else -> events
+                else -> if (currentSettings?.pausedThrough != null) {
+                    listOf(currentSettings.copy(turnId = Uuid.generateV7().toString(), pausedThrough = null)) + events
+                } else events
             }
             return host.commit(frontier, commits)
+        }
+
+        private suspend fun runAutoMaintenanceAtSafepoint(
+            point: AutoMaintenancePoint,
+            budget: AutoMaintenanceBudget,
+            incomingEvents: List<AgentCommit.Steerable> = emptyList(),
+        ): Boolean {
+            val mFrontier = host.currentFrontier()
+            if (mFrontier.mainTrackIndex <= 0L) return false
+            val mPos = storage.getStateAndPendingAt(mFrontier.revertClock, mFrontier.mainTrackIndex)
+            if (mPos.state == AgentState.Empty ||
+                mPos.state is AgentState.ToolPending ||
+                mPos.state is AgentState.AwaitPending
+            ) return false
+            val mSettings = storage.getSettingsAtOrNull(mFrontier.mainTrackIndex) ?: return false
+            if (mSettings.runner is AgentRunnerSettings.Acp) return false
+            val outcome = try {
+                llm.maintainContext(
+                    settings = mSettings,
+                    prefix = turnPrefix,
+                    workspacePrefix = TurnContextPrefixSource(projection(waitForConnection = false)),
+                    point = point,
+                    budget = budget,
+                    incomingEvents = incomingEvents,
+                )
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                if (failure.isProviderWriteOwnershipLost() ||
+                    failure is TurnInvalidException ||
+                    failure is TurnCancellingException ||
+                    failure is RecoverableTurnInterruptionException ||
+                    failure is MainTrackFrontierMismatchException ||
+                    failure is RevertClockMismatchException
+                ) throw failure
+                logger.debug(failure) {
+                    "Automatic maintenance skipped at ${point.name} for agent $agentId."
+                }
+                AutoMaintenanceOutcome.NoOp
+            }
+            return outcome == AutoMaintenanceOutcome.Compacted
+        }
+
+        private suspend fun handleCompactControl(
+            command: TurnControl.Compact,
+            frontier: MainTrackFrontier,
+            position: AgentStateAndPending,
+        ): ManualCompactControlOutcome {
+            val requestedIntent = command.resumeIntent()
+            val existingReceipt = recoveryOperation {
+                storage.getManualCompactionReceipt(agentId, command.commandId)
+            }
+            if (existingReceipt != null) {
+                if (existingReceipt.resumeIntent != requestedIntent) {
+                    isolatedControls = false
+                    publishRejection(
+                        command,
+                        "SOURCE_CONFLICT",
+                        "Manual compaction command '${command.commandId}' already settled with " +
+                            "resumeIntent=${existingReceipt.resumeIntent.wireName}, requested=${requestedIntent.wireName}.",
+                    )
+                    return ManualCompactControlOutcome(handledCompact = false)
+                }
+                republishRecoveredHead()
+                return ManualCompactControlOutcome(
+                    handledCompact = false,
+                    returnFromTurn = existingReceipt.executionFollowup != ManualCompactionFollowup.Continued,
+                )
+            }
+            val currentHead = recoveryOperation { storage.currentHead() }
+            if (currentHead.revertClock != frontier.revertClock) {
+                throw RevertClockMismatchException(frontier.revertClock, currentHead.revertClock)
+            }
+            val legacy = recoveryOperation { storage.compactionReceipt(command.commandId, currentHead) }
+            if (legacy.terminal != null) {
+                republishRecoveredHead()
+                return ManualCompactControlOutcome(handledCompact = false)
+            }
+            val eligible = recoveryOperation {
+                storage.canManuallyCompact(position, frontier.revertClock, allowInterruptAndUnchanged = true)
+            }
+            if (!eligible) {
+                throw RejectedControl("PRECONDITION_FAILED", "Cannot compact at the current revert clock.")
+            }
+            val handling = position.state.manualCompactionHandling()
+            val compactResult = compactAt(command, position)
+            isolatedControls = false
+            return ManualCompactControlOutcome(
+                handledCompact = true,
+                clearDispatchTools = compactResult.settledPending ||
+                    handling == ManualCompactionHandling.InterruptPendingAndCompact,
+                interruptedWork = compactResult.resumed && (
+                    compactResult.settledPending ||
+                        handling == ManualCompactionHandling.InterruptPendingAndCompact
+                    ),
+                returnFromTurn = compactResult.parkAfterCompact,
+            )
+        }
+
+        private suspend fun settleNonHeadCompactYieldIfNeeded(): Boolean {
+            val postYieldFrontier = host.currentFrontier()
+            val postYieldPosition = storage.getStateAndPendingAt(
+                postYieldFrontier.revertClock, postYieldFrontier.mainTrackIndex,
+            )
+            val postYieldSnapshot = controls.refresh()
+            val postYieldSelected = selectRunnable(
+                postYieldPosition.state,
+                postYieldPosition.pending,
+                postYieldSnapshot,
+                postYieldFrontier.revertClock,
+            )
+            if (postYieldPosition.state is AgentState.ToolPending &&
+                postYieldSelected == null &&
+                postYieldSnapshot.commands.any {
+                    it is TurnControl.Compact &&
+                        storage.isValidPendingManualCompact(it, postYieldFrontier)
+                }
+            ) {
+                settleInterruptedTools(host, cleanup = false)
+                return true
+            }
+            return false
         }
 
         private suspend fun advanceBoundTurn() {
@@ -2122,8 +2892,23 @@ internal class TurnRunner(
             // Keep the grant only for this provider-produced batch, including a rejected Revert.
             var dispatchTools: KodexToolRuntime? = null
             var obligation = ContinuationObligation.None
+            var pendingSampling: SamplingContinuation? = null
             var noProgress = 0
             var lastNoProgressFact: NoProgressFact? = null
+            var autoOriginKey = "initial"
+            val autoMaintenanceBudgets = mutableMapOf<Pair<RevertClock, String>, AutoMaintenanceBudget>()
+            var lastFinalMaintainedKey: String? = null
+
+            fun budgetFor(revertClock: RevertClock, originKey: String): AutoMaintenanceBudget =
+                autoMaintenanceBudgets.getOrPut(revertClock to originKey) { AutoMaintenanceBudget() }
+
+            suspend fun abandonPendingSampling() {
+                val active = pendingSampling ?: return
+                pendingSampling = null
+                withContext(NonCancellable) {
+                    runCatching { llm.abandonSampling(active) }
+                }
+            }
 
             fun resetObligations(resetNoProgress: Boolean = false) {
                 beforeInputs = null
@@ -2167,7 +2952,8 @@ internal class TurnRunner(
                 check(++noProgress < 8) { "Provider made no progress after repeated continuations." }
             }
 
-            while (true) {
+            try {
+                while (true) {
                 val frontier = recoveryOperation { host.currentFrontier() }
                 val position = recoveryOperation { storage.getStateAndPendingAt(frontier.revertClock, frontier.mainTrackIndex) }
                 val phase = position.state
@@ -2186,6 +2972,7 @@ internal class TurnRunner(
                     continue
                 }
                 if (selected != null) {
+                    abandonPendingSampling()
                     val rawEntry = selected.entry
                     if (rawEntry is QueuedControlEntry.Corrupted) {
                         controls.isolateCorrupted(rawEntry, snapshot.version, selected.index)
@@ -2317,10 +3104,25 @@ internal class TurnRunner(
                         if (unavailable != null) throw unavailable
                         when (command) {
                             is TurnControl.Steer -> {
+                                val steerOriginKey = "steer:${command.commandId}"
+                                val steerFrontier = if (liveSteer != null && liveSteer.events.isNotEmpty() &&
+                                    frontier.mainTrackIndex > 0L &&
+                                    phase !is AgentState.ToolPending &&
+                                    phase !is AgentState.AwaitPending
+                                ) {
+                                    runAutoMaintenanceAtSafepoint(
+                                        point = AutoMaintenancePoint.BeforeConsumeSteer,
+                                        budget = budgetFor(frontier.revertClock, steerOriginKey),
+                                        incomingEvents = liveSteer.events,
+                                    )
+                                    host.currentFrontier()
+                                } else frontier
                                 val outcome = handleSteerCommand(
-                                    command, frontier, phase, liveSteer, steerSourceId,
+                                    command, steerFrontier, phase, liveSteer, steerSourceId,
                                     builtinListenerEventId != null, selected.hasDeferredProgressNote,
                                 )
+                                autoOriginKey = steerOriginKey
+                                lastFinalMaintainedKey = null
                                 acknowledge = outcome.acknowledge
                                 if (outcome.clearDispatchTools) dispatchTools = null
                                 if (beforeInputs == null && outcome.beforeInputs != null) beforeInputs = outcome.beforeInputs
@@ -2340,15 +3142,25 @@ internal class TurnRunner(
                                 committedResumeSource = handleResumeCommand(
                                     command, frontier, phase, position.stateCommit, resumeSourceId,
                                 )
+                                if (command.reason != ResumeReason.Recovery) {
+                                    autoOriginKey = "resume:${command.commandId}"
+                                    lastFinalMaintainedKey = null
+                                }
                                 dispatchTools = null
                                 continue
                             }
                             is TurnControl.Compact -> {
-                                val eligible = recoveryOperation { storage.canManuallyCompact(position, frontier.revertClock) }
-                                if (!eligible) throw RejectedControl("PRECONDITION_FAILED", "Cannot compact with empty history or pending work.")
-                                val unavailable = compactAt(command)
-                                if (!unavailable || !dependencies.llm.isIsolatedUnavailable(storage.getSettingsAt(frontier.mainTrackIndex))) {
-                                    isolatedControls = false
+                                val compactOutcome = handleCompactControl(command, frontier, position)
+                                if (compactOutcome.handledCompact) {
+                                    autoOriginKey = "compact:${command.commandId}"
+                                    lastFinalMaintainedKey = null
+                                }
+                                if (compactOutcome.clearDispatchTools) dispatchTools = null
+                                if (compactOutcome.interruptedWork) obligation = ContinuationObligation.InterruptedWork
+                                if (compactOutcome.returnFromTurn) {
+                                    release.parked = true
+                                    release.wakeEvenIfIdle = false
+                                    return
                                 }
                                 continue
                             }
@@ -2364,6 +3176,8 @@ internal class TurnRunner(
                                 val completion = completeReconfigureExecution(
                                     entry, snapshot.version, command, frontier, receipt, retirement,
                                 )
+                                autoOriginKey = "switch:${command.commandId}"
+                                lastFinalMaintainedKey = null
                                 acknowledge = completion.acknowledge
                                 if (completion.clearDispatchTools) dispatchTools = null
                                 if (completion.settledWork) obligation = ContinuationObligation.SettledWork
@@ -2377,6 +3191,9 @@ internal class TurnRunner(
                             is TurnControl.Revert -> {
                                 handleRevertCommand(command, frontier) {
                                     resetObligations(resetNoProgress = true)
+                                    autoMaintenanceBudgets.clear()
+                                    autoOriginKey = "initial"
+                                    lastFinalMaintainedKey = null
                                     reverted = true
                                 }
                                 return
@@ -2439,6 +3256,7 @@ internal class TurnRunner(
                 }
 
                 if (phase is AgentState.ToolPending) {
+                    abandonPendingSampling()
                     val batch = dispatchTools
                     if (batch != null) {
                         host.phase(TurnPhase.ExecuteTool)
@@ -2447,7 +3265,13 @@ internal class TurnRunner(
                         noProgress = 0
                         lastNoProgressFact = null
                         when (dispatchOutcome) {
-                            ToolDispatchOutcome.YieldedForControl -> continue
+                            ToolDispatchOutcome.YieldedForControl -> {
+                                if (settleNonHeadCompactYieldIfNeeded()) {
+                                    dispatchTools = null
+                                    obligation = ContinuationObligation.InterruptedWork
+                                }
+                                continue
+                            }
                             ToolDispatchOutcome.BatchCompleted -> {
                                 dispatchTools = null
                                 val afterToolsFrontier = host.currentFrontier()
@@ -2457,6 +3281,10 @@ internal class TurnRunner(
                                     is AgentState.ToolPending -> Unit // Non-local pending remains without permission; cleared on next loop.
                                     else -> {
                                         obligation = ContinuationObligation.SettledWork
+                                        runAutoMaintenanceAtSafepoint(
+                                            AutoMaintenancePoint.AfterWorkSettled,
+                                            budgetFor(afterToolsFrontier.revertClock, autoOriginKey),
+                                        )
                                     }
                                 }
                             }
@@ -2472,9 +3300,11 @@ internal class TurnRunner(
 
                 if (phase.canRequestLlm) {
                     val settings = storage.getSettingsAt(frontier.mainTrackIndex)
+                    val paused = isResumePausedAt(position.stateCommit?.commitIndex, settings.pausedThrough)
                     val resumeEval = storage.continuationAt(frontier, settings, position.stateCommit)
                     val unconsumedResume = resumeEval.unconsumedResume
-                    if (resumeEval.shouldPark(beforeInputs)) {
+                    if ((paused && beforeInputs == null) || resumeEval.shouldPark(beforeInputs)) {
+                        abandonPendingSampling()
                         val parkSnapshot = controls.refresh()
                         if (selectRunnable(phase, position.pending, parkSnapshot, frontier.revertClock) == null &&
                             finishIfIdle(parkSnapshot.version, notifyCompleted = false, preserveSealedStream = true)
@@ -2486,8 +3316,14 @@ internal class TurnRunner(
                         continue
                     }
                     val refreshed = controls.refresh()
-                    if (selectRunnable(phase, position.pending, refreshed, frontier.revertClock) != null) continue
-                    if (host.currentFrontier() != frontier) continue
+                    if (selectRunnable(phase, position.pending, refreshed, frontier.revertClock) != null) {
+                        abandonPendingSampling()
+                        continue
+                    }
+                    if (host.currentFrontier() != frontier) {
+                        abandonPendingSampling()
+                        continue
+                    }
                     val resolvedObligation = when {
                         obligation == ContinuationObligation.InterruptedWork -> ContinuationObligation.InterruptedWork
                         resumeEval.unfinishedDispatch -> ContinuationObligation.InterruptedWork
@@ -2506,9 +3342,36 @@ internal class TurnRunner(
                     val before = host.currentFrontier()
                     val previouslyRanTurn = ranTurn
                     ranTurn = true
-                    val response = llm.requestLlm(
+                    val activeContinuation = pendingSampling
+                    pendingSampling = null
+                    val activeBudget = budgetFor(before.revertClock, autoOriginKey)
+                    val outcome = llm.requestLlmStep(
                         settings, turn, turnPrefix, TurnContextPrefixSource(projection(waitForConnection = true)),
+                        continuation = activeContinuation,
+                        budget = activeBudget,
                     )
+                    if (outcome is SamplingOutcome.Yield) {
+                        if (!outcome.attempted) ranTurn = previouslyRanTurn
+                        host.phase(TurnPhase.Running)
+                        pendingSampling = outcome.continuation
+                        val delayMs = outcome.retryDelayMs
+                        if (delayMs != null && delayMs > 0L && host.awaitDelayOrPreempt(delayMs)) {
+                            abandonPendingSampling()
+                        }
+                        if (outcome.continuation == null) {
+                            val after = host.currentFrontier()
+                            val nextPosition = storage.getStateAndPendingAt(after.revertClock, after.mainTrackIndex)
+                            recordNoProgressCheck(
+                                RequestFinish.Deferred, progress = false, after, nextPosition.state,
+                                nextPosition.pending, controls.refresh(),
+                            )
+                        } else {
+                            noProgress = 0
+                            lastNoProgressFact = null
+                        }
+                        continue
+                    }
+                    val response = (outcome as SamplingOutcome.Finished).response
                     val result = response.finish
                     if (result == RequestFinish.Deferred ||
                         result == RequestFinish.Skipped ||
@@ -2539,6 +3402,16 @@ internal class TurnRunner(
                             ContinuationObligation.InterruptedWork
                         } else ContinuationObligation.None
                     }
+                    if (next is AgentState.Completed) {
+                        val finalKey = "${after.revertClock.value}:${after.mainTrackIndex}"
+                        if (lastFinalMaintainedKey != finalKey) {
+                            lastFinalMaintainedKey = finalKey
+                            runAutoMaintenanceAtSafepoint(
+                                AutoMaintenancePoint.BeforeExitAfterFinal,
+                                budgetFor(after.revertClock, autoOriginKey),
+                            )
+                        }
+                    }
                     val refreshedAfter = if (result == RequestFinish.Deferred ||
                         result == RequestFinish.YieldedAfterWait ||
                         (result == RequestFinish.Continue && !progress)
@@ -2552,27 +3425,51 @@ internal class TurnRunner(
                 }
 
                 if (phase is AgentState.AwaitPending && phase.hasImmediateOutcome) {
+                    abandonPendingSampling()
                     settleAwaits(phase.events, dependencies.clock.now()) { false }
                     dispatchTools = null
                     obligation = ContinuationObligation.SettledWork
                     noProgress = 0
                     lastNoProgressFact = null
+                    runAutoMaintenanceAtSafepoint(
+                        AutoMaintenancePoint.AfterWorkSettled,
+                        budgetFor(frontier.revertClock, autoOriginKey),
+                    )
                     continue
                 }
 
-                if (!phase.canPark && phase != AgentState.Empty && ranTurn) {
+                abandonPendingSampling()
+                if (phase is AgentState.Completed) {
+                    val finalKey = "${frontier.revertClock.value}:${frontier.mainTrackIndex}"
+                    if (lastFinalMaintainedKey != finalKey) {
+                        lastFinalMaintainedKey = finalKey
+                        runAutoMaintenanceAtSafepoint(
+                            AutoMaintenancePoint.BeforeExitAfterFinal,
+                            budgetFor(frontier.revertClock, autoOriginKey),
+                        )
+                    }
+                }
+                val parkPaused = phase.canRequestLlm && frontier.mainTrackIndex > 0L &&
+                    isResumePausedAt(
+                        position.stateCommit?.commitIndex,
+                        storage.getSettingsAtOrNull(frontier.mainTrackIndex)?.pausedThrough,
+                    )
+                if (!phase.canPark && !parkPaused && phase != AgentState.Empty && ranTurn) {
                     error("Execution cannot park in phase $phase.")
                 }
                 if (finishIfIdle(
                         snapshot.version,
                         notifyCompleted = phase is AgentState.Completed.Success,
-                        preserveSealedStream = phase is AgentState.Completed.Success || phase is AgentState.AwaitPending,
+                        preserveSealedStream = phase is AgentState.Completed.Success || phase is AgentState.AwaitPending || parkPaused,
                     )
                 ) {
-                    release.parked = phase is AgentState.AwaitPending || phase is AgentState.Completed.Failure
+                    release.parked = phase is AgentState.AwaitPending || phase is AgentState.Completed.Failure || parkPaused
                     return
                 }
                 controls.refresh()
+                }
+            } finally {
+                abandonPendingSampling()
             }
         }
 
@@ -2587,12 +3484,19 @@ internal class TurnRunner(
             if (currentFrontier != expected || currentPosition.state !is AgentState.ToolPending ||
                 currentPosition.pending.firstOrNull { it is PendingToolCall && it !is PendingAwaitRecord } != pending
             ) throw RecoverableTurnInterruptionException("Tool dispatch no longer owns the selected pending call.")
-            return selectRunnable(
+            val selected = selectRunnable(
                 currentPosition.state,
                 currentPosition.pending,
                 refreshed,
                 currentFrontier.revertClock,
-            ) != null
+            )
+            if (selected != null) {
+                val compact = (selected.entry as? QueuedControlEntry.Valid)?.control as? TurnControl.Compact
+                return compact == null || storage.isValidPendingManualCompact(compact, currentFrontier)
+            }
+            return refreshed.commands.any {
+                it is TurnControl.Compact && storage.isValidPendingManualCompact(it, currentFrontier)
+            }
         }
 
         // Only the current execution position can authorize a resume, never an older request.
@@ -2601,17 +3505,8 @@ internal class TurnRunner(
                 .takeIf { it.state == AgentState.Resuming }?.stateCommit ?: return null
             val resume = stateCommit.commit as? Resume ?: return null
             val settings = storage.getSettingsAtOrNull(frontier.mainTrackIndex) ?: return resume
+            if (isResumePausedAt(stateCommit.commitIndex, settings.pausedThrough)) return null
             return storage.continuationAt(frontier, settings, stateCommit).unconsumedResume
-        }
-
-        private fun mergeResumeReason(current: ResumeReason?, incoming: ResumeReason): ResumeReason = when {
-            current == ResumeReason.Handoff || incoming == ResumeReason.Handoff ->
-                ResumeReason.Handoff
-            current == ResumeReason.UserRequest || incoming == ResumeReason.UserRequest ->
-                ResumeReason.UserRequest
-            current == ResumeReason.Recovery || incoming == ResumeReason.Recovery ->
-                ResumeReason.Recovery
-            else -> incoming
         }
 
         private fun TurnControl?.containsObjectiveEventSteer(): Boolean =
@@ -2697,7 +3592,11 @@ internal class TurnRunner(
                             StableAwaitEventResult.Output(
                                 pending.localOutcome(inboundOccurred)?.awaitOutput(now) ?: when {
                                     timedOut(pending) -> AwaitEventOutput(now, timedOut = true)
-                                    else -> AwaitEventOutput(now, interrupted = true)
+                                    else -> AwaitEventOutput(
+                                        now,
+                                        interrupted = true,
+                                        eventIds = if (preserveInterruptedTargets) pending.arguments.eventIds else null,
+                                    )
                                 },
                             ),
                         ),
@@ -2812,6 +3711,11 @@ internal class TurnRunner(
         private suspend fun stillNeedsResume(command: TurnControl.Resume, frontier: MainTrackFrontier): Boolean {
             val since = command.interruptedAtIndex ?: return true
             if (since > frontier.mainTrackIndex) return false
+            val position = storage.getStateAndPendingAt(frontier.revertClock, frontier.mainTrackIndex)
+            val settings = if (frontier.mainTrackIndex > 0L) {
+                storage.getSettingsAtOrNull(frontier.mainTrackIndex)
+            } else null
+            if (isResumePausedAt(position.stateCommit?.commitIndex, settings?.pausedThrough)) return false
             return storage.getLastCommitsIn(
                 since..frontier.mainTrackIndex, setOf(CommitType.AssistantMessageFinal, CommitType.CompactionPoint, CommitType.CompletedSuccess, CommitType.CompletedFailure), limit = 1,
                 expectedRevertClock = frontier.revertClock,
@@ -3237,10 +4141,28 @@ internal class TurnRunner(
         }
 
         private suspend fun settleInterruptedTools(host: TurnOwner, cleanup: Boolean) {
+            settlePendingBatchForInterruption(host, cleanup = cleanup, includeAwaits = false)
+        }
+
+        /**
+         * Selective interruption settlement (Ragdoll `ClearPending` / `CancelTx` semantics) without
+         * emitting a Stop `Completed.Failure`. Bound terminals are reconciled via their original
+         * `(terminalId, dispatchTicket)` without killing background processes or re-dispatching;
+         * `PendingPatch` and unbound terminals preserve exact dispatch evidence; when
+         * [includeAwaits] is `true` (live in-turn interruption), remaining awaits are settled via
+         * lock-checked `settleAwaits(..., preserveInterruptedTargets = true)`.
+         */
+        internal suspend fun settlePendingBatchForInterruption(
+            host: TurnOwner,
+            cleanup: Boolean,
+            includeAwaits: Boolean,
+            reason: String? = null,
+        ): InterruptedBatchSettlement {
             val settlement = host.Settlement(cleanup)
             val current = recoveryOperation { settlement.currentFrontier() }
             val pending = recoveryOperation { storage.getStateAndPendingAt(current.revertClock, current.mainTrackIndex).pending }
             val starts = storage.bindingStarts(current, pending)
+            var settledOrdinary = 0
             for (record in pending) if (record !is PendingAwaitRecord) {
                 if (record is PendingSpawnTerminal && record.terminalId != null && record.dispatchTicket != null) {
                     recoverBoundPendingSpawnTerminal(
@@ -3258,14 +4180,37 @@ internal class TurnRunner(
                         },
                     )
                 } else {
-                    val failure = record.settleInterrupted("Tool execution interrupted before completion")
+                    val failure = record.toInterruptedCommitOrNull(reason)
                     settlement.settlePending(
                         record,
                         failure as? AgentCommit.CompletedTool,
                         trailingCommits = listOfNotNull(failure?.takeUnless { it is AgentCommit.CompletedTool }),
                     )
                 }
+                settledOrdinary++
             }
+            if (!includeAwaits) {
+                return InterruptedBatchSettlement(
+                    settledOrdinaryCount = settledOrdinary,
+                    settledAwaitCount = 0,
+                    absorbedTerminalRefs = emptySet(),
+                )
+            }
+            check(!cleanup) { "In-turn await interruption settlement requires cleanup = false." }
+            val afterOrdinary = recoveryOperation { host.currentFrontier() }
+            val awaits = recoveryOperation {
+                storage.getStateAndPendingAt(afterOrdinary.revertClock, afterOrdinary.mainTrackIndex).pending
+            }.filterIsInstance<PendingAwaitRecord>()
+            val absorbed = if (awaits.isEmpty()) {
+                emptySet()
+            } else {
+                settleAwaits(awaits, dependencies.clock.now(), preserveInterruptedTargets = true) { false }
+            }
+            return InterruptedBatchSettlement(
+                settledOrdinaryCount = settledOrdinary,
+                settledAwaitCount = awaits.size,
+                absorbedTerminalRefs = absorbed,
+            )
         }
 
     }
@@ -3321,6 +4266,12 @@ internal class TurnRunner(
         }
     }
 
+    internal data class InterruptedBatchSettlement(
+        val settledOrdinaryCount: Int,
+        val settledAwaitCount: Int,
+        val absorbedTerminalRefs: Set<ScriptRunRef>,
+    )
+
     private class TurnRelease {
         @Volatile var finishResult: CompletableDeferred<Boolean>? = null
         @Volatile var boundTurnClock: TurnClock? = null
@@ -3339,6 +4290,19 @@ internal class TurnRunner(
         val mainTrackIndex: Long,
     )
 }
+
+private data class ManualCompactRunResult(
+    val parkAfterCompact: Boolean,
+    val settledPending: Boolean,
+    val resumed: Boolean,
+)
+
+private data class ManualCompactControlOutcome(
+    val handledCompact: Boolean,
+    val clearDispatchTools: Boolean = false,
+    val interruptedWork: Boolean = false,
+    val returnFromTurn: Boolean = false,
+)
 
 private data class IndexedCustomRoot(
     val globalIndex: Int,

@@ -17,6 +17,8 @@ import io.github.stream29.kodex.openai.ReasoningEffort
 import io.github.stream29.kodex.openai.normalizeEffort
 import io.github.stream29.kodex.provider.llm.ExecutionAdmission
 import io.github.stream29.kodex.provider.llm.RejectedControl
+import io.github.stream29.kodex.provider.llm.containsPrivateContent
+import io.github.stream29.kodex.provider.llm.isPrivateBindingCompatible
 import io.github.stream29.kodex.tool.spawnterminal.ScriptRunRef
 
 internal enum class ReconfigureReceiptOutcome {
@@ -44,11 +46,15 @@ internal data class ConfirmedChange(
     fun matches(
         target: KodexAgentSettings,
         expectedPrivateInvalidThrough: HistoryPosition? = target.privateInvalidThrough,
+        expectedPausedThrough: Long? = target.pausedThrough,
     ): Boolean {
         val base = if (!compacted) target else target.copy(
             windowNumber = target.windowNumber + 1, previousWindowId = target.windowId, windowId = applied.windowId,
         )
-        return applied == base.copy(privateInvalidThrough = expectedPrivateInvalidThrough)
+        return applied == base.copy(
+            privateInvalidThrough = expectedPrivateInvalidThrough,
+            pausedThrough = expectedPausedThrough,
+        )
     }
 }
 
@@ -246,15 +252,35 @@ private suspend fun KodexAgentStorage.confirmChange(
     if (reused && (compacted || cursor is Continuation.Acp && pending.isNotEmpty())) {
         return malformedReceipt(source, group, "Switch group illegally reused continuation across compaction or ACP pending settlement.")
     }
-    if (command.resume && group.getOrNull(part++) != Resume()) {
-        return malformedReceipt(source, group, "Switch group is missing required Resume commit.")
+    val resumeCommit = group.getOrNull(part) as? Resume
+    when (command.resume) {
+        true -> {
+            if (resumeCommit == null) {
+                return malformedReceipt(source, group, "Switch group is missing required Resume commit.")
+            }
+            part++
+        }
+        false -> {
+            if (resumeCommit != null) {
+                return malformedReceipt(source, group, "Switch group unexpectedly emitted Resume when resume=false.")
+            }
+        }
+        null -> if (resumeCommit != null) part++
     }
     if (!matchesSwitchGroup(before, revertClock, cursor, group.subList(0, part), group)) {
         return malformedReceipt(source, group, "Switch group parts do not match expected switch layout.")
     }
+    val allowedPausedThrough = setOf(previous.pausedThrough, source.commitIndex, null)
+    if (applied.pausedThrough !in allowedPausedThrough) {
+        return malformedReceipt(
+            source,
+            group,
+            "Unexpected pausedThrough ${applied.pausedThrough}; allowed=$allowedPausedThrough.",
+        )
+    }
 
     val prevBound = previous.privateInvalidThrough
-    val bindingCompatible = privateBindingCompatible(previous, applied)
+    val bindingCompatible = isPrivateBindingCompatible(previous, applied)
     val allowedInvalidThrough: Set<HistoryPosition?> = if (bindingCompatible) {
         setOf(prevBound)
     } else {
@@ -301,7 +327,7 @@ private suspend fun KodexAgentStorage.confirmChange(
 
     val change = ConfirmedChange(previous, applied, compacted, reused, disable)
     if (admitted != null) {
-        return if (admitted == applied || change.matches(admitted, applied.privateInvalidThrough)) {
+        return if (admitted == applied || change.matches(admitted, applied.privateInvalidThrough, applied.pausedThrough)) {
             ReconfigureReceipt(source, group, change = change, decision = decision, outcome = ReconfigureReceiptOutcome.Confirmed)
         } else {
             malformedReceipt(source, group, "Switch settings do not match admitted target.")
@@ -329,32 +355,16 @@ private suspend fun KodexAgentStorage.confirmChange(
     } catch (_: RejectedControl) {
         return malformedReceipt(source, group, "Historical execution admission rejected the recorded switch.")
     }
-    return if (!target.unchanged && change.matches(target.settings, applied.privateInvalidThrough)) {
+    val legacyUpgrade = (previous.runner as? AgentRunnerSettings.Responses)?.providerConfig is Recorded.Legacy &&
+        (applied.runner as? AgentRunnerSettings.Responses)?.providerConfig is Recorded.Current
+    val resumeStateChanged = applied.pausedThrough != previous.pausedThrough || resumeCommit != null
+    return if ((!target.unchanged || legacyUpgrade || resumeStateChanged) &&
+        change.matches(target.settings, applied.privateInvalidThrough, applied.pausedThrough)
+    ) {
         ReconfigureReceipt(source, group, change = change, decision = decision, outcome = ReconfigureReceiptOutcome.Confirmed)
     } else {
         malformedReceipt(source, group, "Recorded switch settings do not match historical admission target.")
     }
-}
-
-private fun privateBindingCompatible(
-    source: KodexAgentSettings,
-    target: KodexAgentSettings,
-): Boolean {
-    val sourceConfig = ((source.runner as? AgentRunnerSettings.Responses)?.providerConfig as? Recorded.Current)?.value
-    val targetConfig = ((target.runner as? AgentRunnerSettings.Responses)?.providerConfig as? Recorded.Current)?.value
-    return sourceConfig is LlmConfig.Codex &&
-        targetConfig is LlmConfig.Codex &&
-        sourceConfig.providerId == targetConfig.providerId &&
-        sourceConfig.model == targetConfig.model &&
-        source.cwd == target.cwd
-}
-
-private fun AgentCommit.containsPrivateContent(): Boolean = when (this) {
-    is CompactionPoint.Native -> true
-    is CompactionPoint.Pruned -> items.any { it.containsPrivateContent() }
-    is CompactionPoint.Repaired -> items.any { it.containsPrivateContent() }
-    is StableReasoning -> !item.encryptedContent.isNullOrEmpty()
-    else -> false
 }
 
 private fun FixedLegacyResponses.matchesRecorded(selected: LlmConfig.Responses): Boolean =

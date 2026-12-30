@@ -86,10 +86,10 @@ private class TurnWatchdogImpl(
             val parkedStop = expired?.leaseId?.isParkedStopLease() == true
             val cancelling = expired?.phase is TurnPhase.Cancelling
             val immediateAwait = snapshot.phase == WatchdogAgentPhase.AwaitPendingImmediate
-            val resumingHandoff = !parkedStop && snapshot.phase == WatchdogAgentPhase.Resuming
+            val resumingHandoff = !parkedStop && !snapshot.paused && snapshot.phase == WatchdogAgentPhase.Resuming
             val wakeContinuation = cancelling || resumingHandoff
             val recovery = if (expired != null && !parkedStop &&
-                !wakeContinuation && !snapshot.isError &&
+                !wakeContinuation && !snapshot.isError && !snapshot.paused &&
                 (expired.turnClock == null || expired.turnClock == snapshot.frontier.turnClock) &&
                 snapshot.phase != WatchdogAgentPhase.Parked
             ) snapshot.recoveryResume() else null

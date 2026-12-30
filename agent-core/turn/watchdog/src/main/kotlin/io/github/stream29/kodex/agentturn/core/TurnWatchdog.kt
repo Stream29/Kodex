@@ -25,6 +25,8 @@ public data class TurnAgentSnapshot(
     public val frontier: MainTrackFrontier,
     public val phase: WatchdogAgentPhase,
     public val isError: Boolean = false,
+    /** True when the effective `Snapshot.LlmSettings.pausedThrough` suppresses the current `Resume`. */
+    public val paused: Boolean = false,
 )
 
 /**

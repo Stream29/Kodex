@@ -50,12 +50,19 @@ import io.github.stream29.kodex.agentstorage.contract.DynamicEventAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.FailureBatchInput
 import io.github.stream29.kodex.agentstorage.contract.FailureBatchReceipt
 import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
+import io.github.stream29.kodex.agentstorage.contract.MainTrackCommitIndex
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontierMismatchException
+import io.github.stream29.kodex.agentstorage.contract.ManualCompactionCommitResult
+import io.github.stream29.kodex.agentstorage.contract.ManualCompactionFollowup
+import io.github.stream29.kodex.agentstorage.contract.ManualCompactionPendingFence
+import io.github.stream29.kodex.agentstorage.contract.ManualCompactionWriteOutcome
 import io.github.stream29.kodex.agentstorage.contract.MutableKodexAgentStorage
+import io.github.stream29.kodex.agentstorage.contract.ResumeIntent
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
 import io.github.stream29.kodex.agentstorage.contract.TerminalAwaitTransition
+import io.github.stream29.kodex.agentstorage.contract.compactionReceipt
 import io.github.stream29.kodex.agentstorage.contract.getCommitsIn
 import io.github.stream29.kodex.agentstorage.contract.getPendingToolsAtOrNull
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAtOrNull
@@ -73,6 +80,8 @@ import io.github.stream29.kodex.agentturn.contract.TurnStreamRenewalResult
 import io.github.stream29.kodex.agentturn.contract.TurnStreamSealResult
 import io.github.stream29.kodex.agentturn.contract.asEvidence
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -95,6 +104,7 @@ import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.filter
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.mapNotNull
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.sync.Mutex
@@ -213,17 +223,42 @@ internal fun TurnControl.Steer.pureListenerObservedEventIdOrNull(self: AgentId):
     return observed.eventId
 }
 
+internal suspend fun KodexAgentStorage.isValidPendingManualCompact(
+    command: TurnControl.Compact,
+    frontier: MainTrackFrontier,
+): Boolean {
+    if (command.targetRevertClock != null && command.targetRevertClock != frontier.revertClock) return false
+    val self = agentId
+    if (self != null && getManualCompactionReceipt(self, command.commandId) != null) return false
+    val head = currentHead()
+    if (head.revertClock != frontier.revertClock) return false
+    val legacy = compactionReceipt(command.commandId, head)
+    return legacy.terminal == null && !legacy.sourceOccupied
+}
+
 internal suspend fun KodexAgentStorage.hasValidPreemptingHead(
     commands: List<TurnControl>, frontier: MainTrackFrontier,
     admission: ExecutionAdmission,
 ): Boolean {
     val ids = commands.filterIsInstance<TurnControl.Steer>().mapNotNullTo(mutableSetOf()) { it.sourceEventId }
     val committed = if (ids.isEmpty()) emptySet() else findCommittedSourceEventIds(ids, frontier.revertClock)
+    var behindResumeBarrier = false
     for (command in commands) {
         if (command.targetRevertClock != null && command.targetRevertClock != frontier.revertClock) continue
         when (command) {
             is TurnControl.ProgressNote, is TurnControl.AwaitTimeout -> continue
+            is TurnControl.Resume -> {
+                behindResumeBarrier = true
+                continue
+            }
+            is TurnControl.Compact -> {
+                // Valid manual Compact may penetrate a Resume barrier solely to request yielding
+                // (never grants early execution or ACK, and never jumps ahead of an earlier Revert).
+                if (isValidPendingManualCompact(command, frontier)) return true
+                continue
+            }
             is TurnControl.Steer -> {
+                if (behindResumeBarrier) continue
                 if (command.sourceEventId in committed) continue
                 val self = agentId
                 if (self != null) {
@@ -240,11 +275,14 @@ internal suspend fun KodexAgentStorage.hasValidPreemptingHead(
                 if (events.any { it !is StableScriptRunExitedEvent || it.terminalId !in absorbed }) return true
             }
             is TurnControl.ReconfigureExecution -> {
+                if (behindResumeBarrier) continue
                 val current = getSettingsAtOrNull(frontier.mainTrackIndex) ?: return true
                 if (!admission.isUnchangedForSampling(current, command.intent)) return true
             }
-            is TurnControl.Revert -> return true
-            else -> return false
+            is TurnControl.Revert -> {
+                if (behindResumeBarrier) continue
+                return true
+            }
         }
     }
     return false
@@ -467,6 +505,41 @@ internal class TurnOwner(
     override suspend fun hasValidPreemptingControl(): Boolean {
         val snapshot = controls.refresh()
         return mutableStorage.hasValidPreemptingHead(snapshot.commands, currentFrontier(), admission)
+    }
+
+    /**
+     * Waits up to [delayMs] for a bounded backoff requested by a provider step, waking immediately
+     * when a valid preempting control arrives (returns `true`) or cancellation fires.
+     */
+    suspend fun awaitDelayOrPreempt(delayMs: Long): Boolean {
+        if (hasValidPreemptingControl()) return true
+        if (delayMs <= 0L) return false
+        return coroutineScope {
+            val preempted = java.util.concurrent.atomic.AtomicBoolean(false)
+            val timer = launch { delay(delayMs) }
+            val observer = launch(start = CoroutineStart.UNDISPATCHED) {
+                observePreemptingControl().first {
+                    try {
+                        hasValidPreemptingControl()
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        false
+                    }
+                }
+                preempted.set(true)
+                timer.cancel()
+            }
+            try {
+                timer.join()
+                preempted.get()
+            } finally {
+                withContext(NonCancellable) {
+                    observer.cancelAndJoin()
+                    timer.cancelAndJoin()
+                }
+            }
+        }
     }
 
     suspend fun phase(phase: TurnPhase) {
@@ -1338,6 +1411,67 @@ internal class TurnOwner(
             expected, listOf(resume), replayThrough = null, cleanup = false,
             explicitSourceEventIds = sourceId?.let { mapOf(0 to it) }.orEmpty(),
         )
+
+    suspend fun commitResumeClearingPause(
+        expected: MainTrackFrontier,
+        settings: KodexAgentSettings,
+        resume: Resume,
+        sourceId: String?,
+    ): Long =
+        commitStrict(
+            expected, listOf(settings.copy(pausedThrough = null), resume), replayThrough = null, cleanup = false,
+            explicitSourceEventIds = sourceId?.let { mapOf(1 to it) }.orEmpty(),
+        )
+
+    suspend fun commitManualCompaction(
+        commandId: String,
+        targetRevertClock: Long?,
+        resumeIntent: ResumeIntent,
+        outcome: ManualCompactionWriteOutcome,
+        executionFollowup: ManualCompactionFollowup,
+        expected: MainTrackFrontier,
+        commits: List<AgentCommit>,
+        replayThrough: Long?,
+        sourceEventIds: Map<Int, String> = emptyMap(),
+        pendingFence: ManualCompactionPendingFence? = null,
+    ): ManualCompactionCommitResult = writes.withLock {
+        val actual = ownedFrontier(cleanup = false)
+        if (expected.revertClock != actual.revertClock) {
+            throw RevertClockMismatchException(expected.revertClock, actual.revertClock)
+        }
+        if (expected != actual) {
+            throw MainTrackFrontierMismatchException(expected.turnClock, expected.mainTrackIndex, actual)
+        }
+        val result = runWrite {
+            mutableStorage.commitManualCompactionIfAt(
+                commandId = commandId,
+                targetRevertClock = targetRevertClock,
+                resumeIntent = resumeIntent,
+                outcome = outcome,
+                executionFollowup = executionFollowup,
+                revertClock = expected.revertClock,
+                turnClock = expected.turnClock,
+                mainTrackIndex = expected.mainTrackIndex,
+                commits = commits,
+                timestamp = clock.now(),
+                replayThrough = replayThrough,
+                expectedLeaseId = leaseId.value,
+                sourceEventIds = sourceEventIds,
+                pendingFence = pendingFence,
+            )
+        }
+        val writtenIndex = result.commitIndex
+        if (writtenIndex != null && !result.replayed) {
+            withContext(NonCancellable) {
+                if (commits.any { it.commitType !in CommitType.NonMainTrackCommitTypes }) {
+                    revokeSealedStreamBestEffort()
+                }
+                reconcileAfterWrite()
+                onCommit(expected.revertClock, writtenIndex, commits)
+            }
+        }
+        result
+    }
 
     suspend fun commitSwitchDecision(expected: MainTrackFrontier, decision: SwitchDecision): Long {
         require(decision.agentId == agentId) {

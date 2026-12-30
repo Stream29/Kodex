@@ -22,7 +22,9 @@ internal data class SelectedControlEntry(
  * Deterministic selection policy over the unified `:controls` FIFO:
  * 1. Isolate the earliest [QueuedControlEntry.Corrupted] entry.
  * 2. Silently discard the earliest stale [TurnControl.ProgressNote] (`targetRevertClock != revertClock`).
- * 3. In [AgentState.ToolPending], only yield to an effective [TurnControl.Revert] at the front of non-note controls.
+ * 3. In [AgentState.ToolPending], only yield to an effective [TurnControl.Revert] or
+ *    [TurnControl.Compact] at the front of non-note controls (non-head manual compacts request
+ *    tool-batch yielding separately without jumping ahead of preceding main-track controls).
  * 4. In [AgentState.AwaitPending] with any [PendingSpawnTerminalAwait], defer all ready [TurnControl.ProgressNote]
  *    entries and select the first main-track control (or `null` to park cleanly via version-fenced `finishTurnIfIdle`).
  * 5. In all other phases, honor an effective front [TurnControl.Revert] first; otherwise prioritize ready
@@ -94,6 +96,12 @@ internal fun selectRunnable(
         val firstNonNote = entries[firstNonNoteIndex] as QueuedControlEntry.Valid
         val control = firstNonNote.control
         if (control is TurnControl.Revert && control.targetRevertClock == revertClock) {
+            return SelectedControlEntry(firstNonNote, firstNonNoteIndex)
+        }
+        if (mode == ControlSelectionMode.ToolPending &&
+            control is TurnControl.Compact &&
+            (control.targetRevertClock == null || control.targetRevertClock == revertClock)
+        ) {
             return SelectedControlEntry(firstNonNote, firstNonNoteIndex)
         }
     }
