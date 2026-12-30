@@ -60,19 +60,49 @@ internal class LocalCompactionFallback {
     suspend fun tryPreCompaction(
         host: ModelRequest,
         frontier: MainTrackFrontier,
-        primaryCompact: suspend () -> Long,
+        primaryCompact: suspend () -> Long?,
         onPrimaryFailure: (Exception) -> Unit,
-        afterCommit: suspend () -> Unit = {},
+        onUnavailable: suspend () -> Boolean = { false },
     ): Boolean {
-        if (primaryCompactionAttempted) return false
+        if (primaryCompactionAttempted) return onUnavailable()
         primaryCompactionAttempted = true
-        return tryPrimaryCompaction(
-            host = host,
-            frontier = frontier,
-            primaryCompact = primaryCompact,
-            onPrimaryFailure = onPrimaryFailure,
-            afterCommit = afterCommit,
-        )
+        val committed = try {
+            primaryCompact()
+        } catch (failure: Exception) {
+            if (usingHistoryHandoff || failure.isNonSwallowableCompactionControlFailure()) throw failure
+            val actual = try {
+                host.currentFrontier()
+            } catch (readFailure: Exception) {
+                if (readFailure.isNonSwallowableCompactionControlFailure()) throw readFailure
+                failure.addSuppressed(readFailure)
+                throw failure
+            }
+            if (actual.revertClock != frontier.revertClock) {
+                throw RevertClockMismatchException(frontier.revertClock, actual.revertClock)
+            }
+            if (actual.turnClock != frontier.turnClock) {
+                throw MainTrackFrontierMismatchException(frontier.turnClock, frontier.mainTrackIndex, actual)
+            }
+            if (actual.mainTrackIndex > frontier.mainTrackIndex) {
+                val committedCompaction = try {
+                    val head = TimelineHead(frontier.revertClock, actual.mainTrackIndex)
+                    val latest = host.storage.modelWindowAt(head, emptySet()).checkpoint
+                    latest != null && latest.commitIndex > frontier.mainTrackIndex
+                } catch (readFailure: Exception) {
+                    if (readFailure.isNonSwallowableCompactionControlFailure()) throw readFailure
+                    failure.addSuppressed(readFailure)
+                    throw failure
+                }
+                if (committedCompaction) return true
+                throw MainTrackFrontierMismatchException(frontier.turnClock, frontier.mainTrackIndex, actual)
+            } else if (actual != frontier) {
+                throw MainTrackFrontierMismatchException(frontier.turnClock, frontier.mainTrackIndex, actual)
+            } else {
+                onPrimaryFailure(failure)
+                return onUnavailable()
+            }
+        }
+        return committed != null
     }
 
     suspend fun recoverForced(
@@ -92,54 +122,5 @@ internal class LocalCompactionFallback {
             stage = LocalCompactionFallbackStage.PureHandoff
         }
         return true
-    }
-
-    private suspend fun tryPrimaryCompaction(
-        host: ModelRequest,
-        frontier: MainTrackFrontier,
-        primaryCompact: suspend () -> Long,
-        onPrimaryFailure: (Exception) -> Unit,
-        afterCommit: suspend () -> Unit,
-    ): Boolean = try {
-        primaryCompact()
-        afterCommit()
-        true
-    } catch (failure: Exception) {
-        if (usingHistoryHandoff || failure.isNonSwallowableCompactionControlFailure()) throw failure
-        val actual = try {
-            host.currentFrontier()
-        } catch (readFailure: Exception) {
-            if (readFailure.isNonSwallowableCompactionControlFailure()) throw readFailure
-            failure.addSuppressed(readFailure)
-            throw failure
-        }
-        if (actual.revertClock != frontier.revertClock) {
-            throw RevertClockMismatchException(frontier.revertClock, actual.revertClock)
-        }
-        if (actual.turnClock != frontier.turnClock) {
-            throw MainTrackFrontierMismatchException(frontier.turnClock, frontier.mainTrackIndex, actual)
-        }
-        if (actual.mainTrackIndex > frontier.mainTrackIndex) {
-            val committedCompaction = try {
-                val head = TimelineHead(frontier.revertClock, actual.mainTrackIndex)
-                val latest = host.storage.modelWindowAt(head, emptySet()).checkpoint
-                latest != null && latest.commitIndex > frontier.mainTrackIndex
-            } catch (readFailure: Exception) {
-                if (readFailure.isNonSwallowableCompactionControlFailure()) throw readFailure
-                failure.addSuppressed(readFailure)
-                throw failure
-            }
-            if (committedCompaction) {
-                afterCommit()
-                true
-            } else {
-                throw MainTrackFrontierMismatchException(frontier.turnClock, frontier.mainTrackIndex, actual)
-            }
-        } else if (actual != frontier) {
-            throw MainTrackFrontierMismatchException(frontier.turnClock, frontier.mainTrackIndex, actual)
-        } else {
-            onPrimaryFailure(failure)
-            false
-        }
     }
 }

@@ -354,7 +354,7 @@ internal class ResponsesLlmProvider(
                 suspend fun localReplacement(cause: HandoffCause, originalRequiresImage: Boolean): Boolean {
                     resetTurnSession()
                     revalidate(settings, binding, requireImage = originalRequiresImage)
-                    compactionFallback.historyHandoff {
+                    return compactionFallback.historyHandoff {
                         host.replaceResponsesWindow(
                             frontier = frontier,
                             settings = settings,
@@ -375,9 +375,7 @@ internal class ResponsesLlmProvider(
                             privateBindingGeneration = null,
                             writeNewFormat = writeNewFormat,
                         )
-                    } ?: return false
-                    refreshAfterCompaction()
-                    return true
+                    } != null
                 }
                 suspend fun recoverFromInvalidEncryptedContent(
                     sentNativeCompaction: Boolean,
@@ -447,9 +445,8 @@ internal class ResponsesLlmProvider(
                         },
                     )
                 }
-                val local = target.compactionMode is ResponsesCompactionMode.LocalSummary || compactionFallback.usingHistoryHandoff
-                suspend fun changeWindow(cause: HandoffCause, originalRequiresImage: Boolean): Boolean {
-                    if (compactForRequest(cause, originalRequiresImage) == null) return false
+                suspend fun changeWindow(changed: Boolean): Boolean {
+                    if (!changed) return false
                     refreshAfterCompaction()
                     return true
                 }
@@ -460,21 +457,28 @@ internal class ResponsesLlmProvider(
                     replay.project(slots)
                 } catch (failure: ReplayProjectionFailure) {
                     if (failure.position < 0 || compactionFallback.handoffWrites > 0 || isPureEmptyHandoff) throw failure
-                    localReplacement(HandoffCause.Unreadable, slotsRequireImage)
+                    if (!changeWindow(localReplacement(HandoffCause.Unreadable, slotsRequireImage))) throw failure
                     continue
                 }
                 val requestRequiresImage = slotsRequireImage || request.containsImageInput()
                 revalidate(settings, binding, requireImage = requestRequiresImage)
                 suspend fun recoverFromContextLengthExceeded(): Boolean {
                     if (isPureEmptyHandoff || sampling.blocksCompaction) return false
-                    if (local || !canAutoCompact) return localReplacement(HandoffCause.Rejected, requestRequiresImage)
-                    if (compactionFallback.tryPreCompaction(
-                            host, frontier, { checkNotNull(compactForRequest(HandoffCause.Rejected, requestRequiresImage)) },
-                            { failure -> ResponsesCompactionLogger.warn(failure) { "Remote compaction failed; using protected history." } },
-                            { refreshAfterCompaction() },
-                        )) return true
-                    if (compactionFallback.usingHistoryHandoff) return false
-                    return localReplacement(HandoffCause.Rejected, requestRequiresImage)
+                    val changed = when (binding.compactionMode) {
+                        ResponsesCompactionMode.Disabled,
+                        is ResponsesCompactionMode.LocalSummary,
+                        -> localReplacement(HandoffCause.Rejected, requestRequiresImage)
+                        ResponsesCompactionMode.RemoteV2 -> compactionFallback.tryPreCompaction(
+                            host = host,
+                            frontier = frontier,
+                            primaryCompact = { compactForRequest(HandoffCause.Rejected, requestRequiresImage) },
+                            onPrimaryFailure = { failure ->
+                                ResponsesCompactionLogger.warn(failure) { "Remote compaction failed; using protected history." }
+                            },
+                            onUnavailable = { localReplacement(HandoffCause.Rejected, requestRequiresImage) },
+                        )
+                    }
+                    return changeWindow(changed)
                 }
                 if (capacity != null && request.cost(protocol) > capacity) {
                     if (isPureEmptyHandoff) {
@@ -483,7 +487,7 @@ internal class ResponsesLlmProvider(
                             "Responses window still exceeds target capacity; refusing to send.",
                         )
                     }
-                    check(compactionFallback.handoffWrites == 0 && localReplacement(HandoffCause.Soft, requestRequiresImage)) {
+                    check(compactionFallback.handoffWrites == 0 && changeWindow(localReplacement(HandoffCause.Soft, requestRequiresImage))) {
                         "Responses window still exceeds target capacity; refusing to send."
                     }
                     continue
@@ -515,25 +519,24 @@ internal class ResponsesLlmProvider(
                     request.cost(protocol)
                 }
                 val overBudget = effectiveUsage != null && limit != null && effectiveUsage >= limit
-                if (!sampling.blocksCompaction && local && overBudget && !compactionFallback.usingHistoryHandoff) {
-                    if (changeWindow(HandoffCause.Soft, requestRequiresImage)) continue
-                } else if (!sampling.blocksCompaction && !local && canAutoCompact && overBudget) {
-                    if (compactionFallback.tryPreCompaction(
+                if (!sampling.blocksCompaction && overBudget) {
+                    val changed = when (binding.compactionMode) {
+                        ResponsesCompactionMode.Disabled -> false
+                        is ResponsesCompactionMode.LocalSummary ->
+                            !compactionFallback.usingHistoryHandoff &&
+                                compactForRequest(HandoffCause.Soft, requestRequiresImage) != null
+                        ResponsesCompactionMode.RemoteV2 -> compactionFallback.tryPreCompaction(
                             host = host,
                             frontier = frontier,
-                            primaryCompact = {
-                                checkNotNull(compactForRequest(HandoffCause.Soft, requestRequiresImage))
-                            },
+                            primaryCompact = { compactForRequest(HandoffCause.Soft, requestRequiresImage) },
                             onPrimaryFailure = { failure ->
                                 ResponsesCompactionLogger.warn(failure) {
                                     "Best-effort pre-compaction failed (agent=${storage.agentId}, provider=$providerId); continuing with uncompacted context."
                                 }
                             },
-                            afterCommit = { refreshAfterCompaction() },
                         )
-                    ) {
-                        continue
                     }
+                    if (changeWindow(changed)) continue
                 }
                 val finish = try {
                     preemptable { withContext(trace) {
@@ -1352,7 +1355,6 @@ internal class ResponsesLlmProvider(
                 )
             }
         }
-        if (fallback.usingHistoryHandoff) return handoff(cause, originalRequiresImage)
         return when (binding.compactionMode) {
             ResponsesCompactionMode.Disabled -> error("Context compaction is disabled for '${binding.providerId}'.")
             is ResponsesCompactionMode.LocalSummary -> handoff(cause, originalRequiresImage)
