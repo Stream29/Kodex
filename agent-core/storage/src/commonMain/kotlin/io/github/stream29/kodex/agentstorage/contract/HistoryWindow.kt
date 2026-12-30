@@ -7,23 +7,31 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Snapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SubagentHistoryCommit
 import kotlin.time.Instant
 
 private fun checkSize(size: Int) {
     require(size in 1..HistoryPaging.MaxSize) { "Invalid history window size: $size." }
 }
 
-private fun ChildMatch.toTargetResolution(): TargetResolution = when (this) {
-    is ChildMatch.Matched -> TargetResolution.Found(row.key)
-    is ChildMatch.ScanBudgetReached -> TargetResolution.ScanBudgetReached(resumeCursor)
-    ChildMatch.NotFound -> TargetResolution.NotFound
+private sealed interface AroundTarget {
+    data class Hit(val location: HistoryIndexLocation) : AroundTarget
+
+    /**
+     * @property resumeCursor Oldest visible commit group index to continue scanning,
+     *   or `null` when the target range has been exhausted.
+     */
+    data class Miss(val resumeCursor: Long? = null) : AroundTarget
+
+    fun toTargetResolution(): TargetResolution = when (this) {
+        is Hit -> TargetResolution.Found(location.row)
+        is Miss -> resumeCursor?.let(TargetResolution::ScanBudgetReached) ?: TargetResolution.NotFound
+    }
 }
 
 private suspend fun KodexAgentStorage.validateAndResolveAround(
     query: InitialWindow.Around,
     head: TimelineHead,
-): ChildMatch {
+): AroundTarget {
     val expected = query.expectedClock
     if (expected != null && expected != head.revertClock) throw RevertClockMismatchException(expected, head.revertClock)
     checkSize(query.olderSize)
@@ -37,22 +45,19 @@ internal suspend fun KodexAgentStorage.readNavigationAround(
     currentHead: TimelineHead,
 ): AgentHistoryResult {
     currentHead.requireHistoryBoundary(currentHead)
-    val match = validateAndResolveAround(query, currentHead)
-    if (match is ChildMatch.ScanBudgetReached) {
-        return AgentHistoryResult.NoWindow(currentHead, match.resumeCursor)
-    }
-    if (match is ChildMatch.NotFound && query.target.exactAnchor) {
-        return AgentHistoryResult.NoWindow(currentHead, resumeCursor = null)
+    val target = validateAndResolveAround(query, currentHead)
+    if (target is AroundTarget.Miss && (target.resumeCursor != null || query.target.exactAnchor)) {
+        return AgentHistoryResult.NoWindow(currentHead, target.resumeCursor)
     }
     val window = projectHistoryWindow(
         query = query,
         head = currentHead,
         knownPendingCount = null,
-        resolvedTarget = match,
+        resolvedTarget = target,
         expand = emptyList(),
         after = 0L,
     )
-    return AgentHistoryResult.Window(currentHead, window, lastStreamInvalidatingIndex(currentHead))
+    return readWindowResult(currentHead, window)
 }
 
 public actual suspend fun KodexAgentStorage.readHistoryWindow(
@@ -65,7 +70,7 @@ public actual suspend fun KodexAgentStorage.readHistoryWindow(
     }
     val head = query.atHead ?: currentHead
     currentHead.requireHistoryBoundary(head)
-    var resolvedTarget: ChildMatch? = null
+    var resolvedTarget: AroundTarget? = null
     var expand: List<String> = emptyList()
     var after = 0L
     when (query) {
@@ -96,7 +101,7 @@ private suspend fun KodexAgentStorage.projectHistoryWindow(
     query: WindowQuery,
     head: TimelineHead,
     knownPendingCount: Int?,
-    resolvedTarget: ChildMatch?,
+    resolvedTarget: AroundTarget?,
     expand: List<String>,
     after: Long,
 ): WindowView {
@@ -123,27 +128,41 @@ private suspend fun KodexAgentStorage.projectHistoryWindow(
     val page = when (query) {
         is InitialWindow.Latest -> projection.scan(1L..end, query.size, backward = true)
         is InitialWindow.Around -> {
-            val foundRow = (resolvedTarget as? ChildMatch.Matched)?.row
-            if (foundRow == null) {
+            val found = (resolvedTarget as? AroundTarget.Hit)?.location
+            if (found == null) {
                 projection.scan(1L..end, HistoryPaging.InitialLoadSize, backward = true)
             } else {
-                suspend fun successor(row: HistoryDisplayRow, scope: HistoryProjectionScope): HistoryDisplayRow? {
-                    val span = afterPositionUpTo(row.position, checkNotNull(endPos)) ?: return null
-                    return readHistoryDisplay(span, scope, 1, CommitGroupPageDirection.First, clock).firstOrNull()
+                suspend fun successor(
+                    location: HistoryIndexLocation,
+                    deepest: HistoryIndexLocation.Level,
+                ): HistoryIndexLocation? {
+                    val span = afterPositionUpTo(location.row.position, checkNotNull(endPos)) ?: return null
+                    return firstIndexLocation(span, deepest, clock)
                 }
                 // Center the page on the visible ancestor, but keep the original row as the scroll target.
-                var center: HistoryDisplayRow = foundRow
-                if (foundRow.commit is SubagentHistoryCommit) {
-                    successor(foundRow, HistoryProjectionScope.HistoryBoundaries)?.let { boundary ->
+                var center: HistoryIndexLocation = found
+                if (found.level == HistoryIndexLocation.Level.Subagent) {
+                    successor(found, HistoryIndexLocation.Level.ProgressNote)?.let { boundary ->
                         center = boundary
-                        if (boundary.commit.isProgressNote) targetNote = boundary.key else targetAnchor = boundary.position
+                        when (boundary.level) {
+                            HistoryIndexLocation.Level.ProgressNote -> targetNote = boundary.row
+                            HistoryIndexLocation.Level.Anchor -> targetAnchor = boundary.row.position
+                            HistoryIndexLocation.Level.Subagent ->
+                                error("Unexpected subagent location from ProgressNote boundary probe at ${boundary.row}.")
+                        }
                     }
                 }
-                if (center.commit.isProgressNote && sealedThrough != null && center.position <= sealedThrough) {
-                    center = checkNotNull(successor(center, HistoryProjectionScope.OuterAnchors))
-                    targetAnchor = center.position
+                if (center.level == HistoryIndexLocation.Level.ProgressNote &&
+                    sealedThrough != null &&
+                    center.row.position <= sealedThrough
+                ) {
+                    center = checkNotNull(successor(center, HistoryIndexLocation.Level.Anchor))
+                    check(center.level == HistoryIndexLocation.Level.Anchor) {
+                        "Unexpected ${center.level} location from Anchor boundary probe at ${center.row}."
+                    }
+                    targetAnchor = center.row.position
                 }
-                val centerIndex = center.commitIndex
+                val centerIndex = center.row.commitIndex
                 val older = projection.scan(1L..centerIndex, query.olderSize, backward = true)
                 if (centerIndex == end) older else {
                     val newer = projection.scan((centerIndex + 1)..end, query.newerSize, backward = false)
@@ -167,21 +186,33 @@ private suspend fun KodexAgentStorage.projectHistoryWindow(
     )
 }
 
-private suspend fun KodexAgentStorage.resolveTarget(head: TimelineHead, target: Target): ChildMatch {
-    when (target) {
-        is Target.ByRow -> {
-            val index = target.commitIndex
-            val partIndex = target.partIndex
-            require(index > 0 && (partIndex == null || partIndex >= 0)) { "Invalid target row." }
-            if (index > head.headIndex) return ChildMatch.NotFound
-            val rows = readHistoryIndexDisplay(Span(index, index), 1, CommitGroupPageDirection.First, head.revertClock)
-            val row = rows.firstOrNull { partIndex == null || it.partIndex == partIndex }
-                ?: return ChildMatch.NotFound
-            return ChildMatch.Matched(row)
+private suspend fun KodexAgentStorage.resolveTarget(head: TimelineHead, target: Target): AroundTarget = when (target) {
+    is Target.ByRow -> {
+        val index = target.commitIndex
+        val partIndex = target.partIndex
+        require(index > 0 && (partIndex == null || partIndex >= 0)) { "Invalid target row." }
+        if (index > head.headIndex) {
+            AroundTarget.Miss()
+        } else {
+            val span = if (partIndex == null) {
+                PositionSpan.ofCommit(index)
+            } else {
+                val pos = HistoryPosition(index, partIndex)
+                PositionSpan(pos, pos)
+            }
+            firstIndexLocation(span, HistoryIndexLocation.Level.Subagent, head.revertClock)
+                ?.let(AroundTarget::Hit)
+                ?: AroundTarget.Miss()
         }
-        is Target.ByChild -> {
-            val before = target.beforeRowExclusive?.takeIf { it.commitIndex <= head.headIndex }
-            return childPage(head, target.childId, target.event, 0, before).toChildMatch()
+    }
+    is Target.ByChild -> {
+        val before = target.beforeRowExclusive?.takeIf { it.commitIndex <= head.headIndex }
+        val page = childPage(head, target.childId, target.event, 0, before)
+        val row = page.row
+        if (row != null) {
+            AroundTarget.Hit(HistoryIndexLocation(row.key, HistoryIndexLocation.Level.Subagent))
+        } else {
+            AroundTarget.Miss(page.resume)
         }
     }
 }

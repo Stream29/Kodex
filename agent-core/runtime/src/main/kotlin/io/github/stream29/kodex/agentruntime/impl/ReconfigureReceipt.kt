@@ -19,11 +19,19 @@ import io.github.stream29.kodex.provider.llm.ExecutionAdmission
 import io.github.stream29.kodex.provider.llm.RejectedControl
 import io.github.stream29.kodex.tool.spawnterminal.ScriptRunRef
 
+internal enum class ReconfigureReceiptOutcome {
+    Confirmed,
+    Conflict,
+    Malformed,
+}
+
 internal data class ReconfigureReceipt(
     val source: IndexedAgentCommit,
     val group: List<AgentCommit>,
-    val change: ConfirmedChange?, // Null for verified Unchanged/Rejected decisions and conflicts.
-    val decision: SwitchDecision? = null, // Null for legacy no-decision sources and conflicts/incomplete groups.
+    val change: ConfirmedChange?, // Null for verified Unchanged/Rejected decisions, conflicts, and malformed groups.
+    val decision: SwitchDecision? = null, // Null for legacy no-decision sources, conflicts, and malformed groups.
+    val outcome: ReconfigureReceiptOutcome = ReconfigureReceiptOutcome.Confirmed,
+    val diagnostic: String? = null,
 )
 
 internal data class ConfirmedChange(
@@ -53,26 +61,47 @@ internal suspend fun KodexAgentStorage.reconfigureReceipt(
     if (head.revertClock != revertClock) throw RevertClockMismatchException(revertClock, head.revertClock)
     val source = findSourceRow("control:${command.commandId}", head) ?: return null
     val index = source.commitIndex
-    check(index <= head.headIndex)
+    if (index > head.headIndex) {
+        return malformedReceipt(source, emptyList(), "Switch source index $index exceeds head ${head.headIndex}.")
+    }
     val rows = getCommitsIn(index..index, expectedRevertClock = revertClock)
-    check(rows.isNotEmpty() && rows.indices.all { rows[it].commitIndex == index && rows[it].partIndex == it })
-    check(rows.getOrNull(source.partIndex)?.commit == source.commit) { "Inconsistent switch source at ${source.position}" }
     val group = rows.map { it.commit }
+    if (rows.isEmpty() || rows.indices.any { rows[it].commitIndex != index || rows[it].partIndex != it } ||
+        rows.getOrNull(source.partIndex)?.commit != source.commit
+    ) {
+        return malformedReceipt(source, group, "Inconsistent switch source at ${source.position}.")
+    }
     val before = index - 1
     return when (val commit = source.commit) {
-        is ArchivedLog.SwitchEvidence -> ReconfigureReceipt(
-            source,
-            group,
-            change = null,
-            decision = confirmDecisionOnly(command, revertClock, source, group, commit, before),
-        )
-        is KodexAgentSettings -> {
-            val confirmed = confirmChange(command, revertClock, source, group, admitted, commit, before)
-            ReconfigureReceipt(source, group, change = confirmed?.first, decision = confirmed?.second)
-        }
-        else -> ReconfigureReceipt(source, group, change = null, decision = null)
+        is ArchivedLog.SwitchEvidence -> confirmDecisionOnly(command, revertClock, source, group, commit, before)
+        is KodexAgentSettings -> confirmChange(command, revertClock, source, group, admitted, commit, before)
+        else -> conflictReceipt(source, group)
     }
 }
+
+private fun malformedReceipt(
+    source: IndexedAgentCommit,
+    group: List<AgentCommit>,
+    diagnostic: String,
+): ReconfigureReceipt = ReconfigureReceipt(
+    source = source,
+    group = group,
+    change = null,
+    decision = null,
+    outcome = ReconfigureReceiptOutcome.Malformed,
+    diagnostic = diagnostic,
+)
+
+private fun conflictReceipt(
+    source: IndexedAgentCommit,
+    group: List<AgentCommit>,
+): ReconfigureReceipt = ReconfigureReceipt(
+    source = source,
+    group = group,
+    change = null,
+    decision = null,
+    outcome = ReconfigureReceiptOutcome.Conflict,
+)
 
 private suspend fun KodexAgentStorage.previousSettingsRow(
     before: Long,
@@ -90,18 +119,36 @@ private suspend fun KodexAgentStorage.confirmDecisionOnly(
     group: List<AgentCommit>,
     evidence: ArchivedLog.SwitchEvidence,
     before: Long,
-): SwitchDecision? {
-    if (source.partIndex != 0 || group.size != 1) return null
-    val decision = evidence.switchDecisionOrNull() ?: return null
-    if (decision.status != SwitchDecisionStatus.Unchanged && decision.status != SwitchDecisionStatus.Rejected) {
-        return null
+): ReconfigureReceipt {
+    if (source.partIndex != 0 || group.size != 1) {
+        return malformedReceipt(source, group, "Standalone switch decision must be a single-part group at part 0.")
     }
-    val owner = agentId ?: return null
-    if (!decision.matches(owner, revertClock, command)) return null
+    val decision = evidence.switchDecisionOrNull()
+        ?: return malformedReceipt(source, group, "SwitchEvidence failed schema validation.")
+    if (decision.status != SwitchDecisionStatus.Unchanged && decision.status != SwitchDecisionStatus.Rejected) {
+        return malformedReceipt(source, group, "Standalone switch decision has unexpected status ${decision.status}.")
+    }
+    val owner = agentId
+        ?: return malformedReceipt(source, group, "Storage is missing agentId for switch decision validation.")
+    if (decision.agentId != owner || decision.revertClock != revertClock || decision.commandId != command.commandId) {
+        return malformedReceipt(source, group, "Switch decision metadata does not match source owner, clock, or commandId.")
+    }
+    if (!decision.matches(owner, revertClock, command)) {
+        return conflictReceipt(source, group)
+    }
     val previousRow = previousSettingsRow(before, revertClock)
-    if (previousRow != null && previousRow.commit !is KodexAgentSettings) return null
+    if (previousRow != null && previousRow.commit !is KodexAgentSettings) {
+        return malformedReceipt(source, group, "Previous settings row before switch decision is not KodexAgentSettings.")
+    }
     val expectedSettingsIndex = previousRow?.commitIndex ?: 0L
-    return decision.takeIf { it.settingsIndex == expectedSettingsIndex }
+    if (decision.settingsIndex != expectedSettingsIndex) {
+        return malformedReceipt(
+            source,
+            group,
+            "Switch decision settingsIndex ${decision.settingsIndex} does not match expected $expectedSettingsIndex.",
+        )
+    }
+    return ReconfigureReceipt(source, group, change = null, decision = decision, outcome = ReconfigureReceiptOutcome.Confirmed)
 }
 
 private suspend fun KodexAgentStorage.confirmChange(
@@ -112,70 +159,107 @@ private suspend fun KodexAgentStorage.confirmChange(
     admitted: KodexAgentSettings?,
     applied: KodexAgentSettings,
     before: Long,
-): Pair<ConfirmedChange, SwitchDecision?>? {
-    if (before == 0L) return null
+): ReconfigureReceipt {
+    if (before == 0L) {
+        return malformedReceipt(source, group, "Settings switch source has no preceding commit.")
+    }
     val evidences = group.withIndex().filter { it.value is ArchivedLog.SwitchEvidence }
     val decision = if (evidences.isEmpty()) {
         null
     } else {
-        val evidenceEntry = evidences.singleOrNull() ?: return null
-        if (evidenceEntry.index != source.partIndex + 1) return null
-        val parsed = (evidenceEntry.value as ArchivedLog.SwitchEvidence).switchDecisionOrNull() ?: return null
-        if (parsed.status != SwitchDecisionStatus.Applied) return null
-        val owner = agentId ?: return null
-        if (!parsed.matches(owner, revertClock, command)) return null
+        val evidenceEntry = evidences.singleOrNull()
+            ?: return malformedReceipt(source, group, "Settings switch group contains ${evidences.size} SwitchEvidence parts.")
+        if (evidenceEntry.index != source.partIndex + 1) {
+            return malformedReceipt(source, group, "SwitchEvidence must immediately follow settings part.")
+        }
+        val parsed = (evidenceEntry.value as ArchivedLog.SwitchEvidence).switchDecisionOrNull()
+            ?: return malformedReceipt(source, group, "SwitchEvidence in settings switch group failed schema validation.")
+        if (parsed.status != SwitchDecisionStatus.Applied) {
+            return malformedReceipt(source, group, "SwitchEvidence in settings switch group has unexpected status ${parsed.status}.")
+        }
+        val owner = agentId
+            ?: return malformedReceipt(source, group, "Storage is missing agentId for switch group validation.")
+        if (parsed.agentId != owner || parsed.revertClock != revertClock || parsed.commandId != command.commandId) {
+            return malformedReceipt(source, group, "SwitchEvidence metadata does not match source owner, clock, or commandId.")
+        }
+        if (!parsed.matches(owner, revertClock, command)) {
+            return conflictReceipt(source, group)
+        }
         parsed
     }
-    val previousRow = previousSettingsRow(before, revertClock) ?: return null
-    val previous = previousRow.commit as? KodexAgentSettings ?: return null
-    if (decision != null && decision.settingsIndex != previousRow.commitIndex) return null
+    val previousRow = previousSettingsRow(before, revertClock)
+        ?: return malformedReceipt(source, group, "Missing previous settings before switch source.")
+    val previous = previousRow.commit as? KodexAgentSettings
+        ?: return malformedReceipt(source, group, "Previous settings row before switch source is not KodexAgentSettings.")
+    if (decision != null && decision.settingsIndex != previousRow.commitIndex) {
+        return malformedReceipt(
+            source,
+            group,
+            "Applied SwitchDecision settingsIndex ${decision.settingsIndex} does not match previous settings ${previousRow.commitIndex}.",
+        )
+    }
     val pending = (getEffectivePendingCommitAt(before, revertClock)?.commit as? Snapshot.PendingTools)?.items.orEmpty()
     val disable = mutableListOf<ScriptRunRef>()
     var part = 0
     if (pending.isNotEmpty()) {
-        if (group.getOrNull(part++) != Snapshot.PendingTools(emptyList())) return null
+        if (group.getOrNull(part++) != Snapshot.PendingTools(emptyList())) {
+            return malformedReceipt(source, group, "Switch group with pending tools is missing PendingTools clearing snapshot.")
+        }
         for (record in pending) {
             val item = group.getOrNull(part++)
             when (record) {
                 is PendingAwait -> if (item !is StableAwait || item.callId != record.callId || item.itemId != record.itemId ||
-                    item.arguments != record.arguments || item.result !is StableAwaitEventResult.Output) return null
+                    item.arguments != record.arguments || item.result !is StableAwaitEventResult.Output
+                ) return malformedReceipt(source, group, "Switch group failed PendingAwait settlement validation.")
                 is PendingSpawnTerminalAwait -> {
                     if (item !is StableSpawnTerminal || item.callId != record.callId || item.itemId != record.itemId ||
-                        item.arguments != record.arguments) return null
+                        item.arguments != record.arguments
+                    ) return malformedReceipt(source, group, "Switch group failed PendingSpawnTerminalAwait settlement validation.")
                     val output = (item.result as? StableSpawnTerminalResult.Output)?.value
                     if (!record.arguments.notifyOnExit && !output.isFinalExit) disable += record.terminalId
                 }
-                else -> return null
+                else -> return malformedReceipt(source, group, "Switch group cannot settle non-await pending record.")
             }
         }
     }
-    if (source.partIndex != part++) return null
+    if (source.partIndex != part++) {
+        return malformedReceipt(source, group, "Settings source part index ${source.partIndex} does not match expected ${part - 1}.")
+    }
     if (decision != null) part++
     val compaction = group.getOrNull(part) as? CompactionPoint
     val compacted = compaction != null
     if (compacted) {
-        if (applied.windowId.isBlank() || applied.windowId == previous.windowId) return null
+        if (applied.windowId.isBlank() || applied.windowId == previous.windowId) {
+            return malformedReceipt(source, group, "Compacted switch group did not advance to a valid windowId.")
+        }
         part++
     }
     val cursor = latestActiveContinuationWithIndex(revertClock.value, before)?.cursor
     val invalid = group.getOrNull(part) as? Continuation.Invalid
     if (invalid != null) {
         if (cursor == null || invalid != Continuation.Invalid(SwitchLlmInvalidationReason,
-                (cursor as? Continuation.Acp)?.lastDispatchedCommitIndex)) return null
+                (cursor as? Continuation.Acp)?.lastDispatchedCommitIndex)
+        ) return malformedReceipt(source, group, "Switch group contains an invalid Continuation.Invalid part.")
         part++
     }
     val reused = cursor != null && invalid == null
-    if (reused && (compacted || cursor is Continuation.Acp && pending.isNotEmpty())) return null
-    if (command.resume && group.getOrNull(part++) != Resume()) return null
-    if (!matchesSwitchGroup(before, revertClock, cursor, group.subList(0, part), group)) return null
+    if (reused && (compacted || cursor is Continuation.Acp && pending.isNotEmpty())) {
+        return malformedReceipt(source, group, "Switch group illegally reused continuation across compaction or ACP pending settlement.")
+    }
+    if (command.resume && group.getOrNull(part++) != Resume()) {
+        return malformedReceipt(source, group, "Switch group is missing required Resume commit.")
+    }
+    if (!matchesSwitchGroup(before, revertClock, cursor, group.subList(0, part), group)) {
+        return malformedReceipt(source, group, "Switch group parts do not match expected switch layout.")
+    }
 
     val prevBound = previous.privateInvalidThrough
     val bindingCompatible = privateBindingCompatible(previous, applied)
-    val expectedInvalidThrough = if (bindingCompatible) {
-        prevBound
+    val allowedInvalidThrough: Set<HistoryPosition?> = if (bindingCompatible) {
+        setOf(prevBound)
     } else {
         if (compaction?.containsPrivateContent() == true) {
-            return null
+            return malformedReceipt(source, group, "Cross-binding switch checkpoint cannot carry private content.")
         }
         val window = modelWindowAt(TimelineHead(revertClock, before), setOf(CommitType.WorkReasoning))
         val hasUnmaskedPrivate = window.checkpoint?.let {
@@ -184,7 +268,7 @@ private suspend fun KodexAgentStorage.confirmChange(
             (prevBound == null || row.position > prevBound) && row.commit.containsPrivateContent()
         }
         if (!hasUnmaskedPrivate) {
-            prevBound
+            setOf(prevBound)
         } else {
             val handoffThrough = if (pending.isEmpty()) {
                 readCommitParts(
@@ -193,18 +277,35 @@ private suspend fun KodexAgentStorage.confirmChange(
                     afterExclusive = window.checkpoint?.position,
                     limit = 1,
                     direction = CommitGroupPageDirection.Last,
-                ).singleOrNull()?.position ?: window.checkpoint?.position ?: return null
+                ).singleOrNull()?.position ?: window.checkpoint?.position
+                    ?: return malformedReceipt(source, group, "Missing handoff position for cross-binding switch.")
             } else {
                 HistoryPosition(source.commitIndex, pending.size)
             }
-            if (prevBound != null && prevBound >= handoffThrough) prevBound else handoffThrough
+            val advancedInvalidThrough = if (prevBound != null && prevBound >= handoffThrough) prevBound else handoffThrough
+            // Historical writeNewFormat=false kept prevBound (including null) on non-private replacement checkpoints.
+            if (compaction != null) {
+                setOf(prevBound, advancedInvalidThrough)
+            } else {
+                setOf(advancedInvalidThrough)
+            }
         }
     }
-    if (applied.privateInvalidThrough != expectedInvalidThrough) return null
+    if (applied.privateInvalidThrough !in allowedInvalidThrough) {
+        return malformedReceipt(
+            source,
+            group,
+            "Unexpected privateInvalidThrough ${applied.privateInvalidThrough}; allowed=$allowedInvalidThrough.",
+        )
+    }
 
     val change = ConfirmedChange(previous, applied, compacted, reused, disable)
     if (admitted != null) {
-        return (change to decision).takeIf { admitted == applied || change.matches(admitted, expectedInvalidThrough) }
+        return if (admitted == applied || change.matches(admitted, applied.privateInvalidThrough)) {
+            ReconfigureReceipt(source, group, change = change, decision = decision, outcome = ReconfigureReceiptOutcome.Confirmed)
+        } else {
+            malformedReceipt(source, group, "Switch settings do not match admitted target.")
+        }
     }
 
     // Replay only the pure admission rules. Defaults selected at execution belong to history, not today's catalog.
@@ -226,10 +327,12 @@ private suspend fun KodexAgentStorage.confirmChange(
     val target = try {
         historical.resolve(previous, command.intent)
     } catch (_: RejectedControl) {
-        return null
+        return malformedReceipt(source, group, "Historical execution admission rejected the recorded switch.")
     }
-    return (change to decision).takeIf {
-        !target.unchanged && change.matches(target.settings, expectedInvalidThrough)
+    return if (!target.unchanged && change.matches(target.settings, applied.privateInvalidThrough)) {
+        ReconfigureReceipt(source, group, change = change, decision = decision, outcome = ReconfigureReceiptOutcome.Confirmed)
+    } else {
+        malformedReceipt(source, group, "Recorded switch settings do not match historical admission target.")
     }
 }
 

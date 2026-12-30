@@ -333,7 +333,7 @@ public class RemoteSpawnTerminalClient(
                 }
             }
             BoundTerminalState.Frozen -> BoundTerminalRecoveryResult.UnknownOutcome(
-                "Terminal ${terminalId.value} was frozen before dispatch; the command was not re-dispatched.",
+                "Terminal ${terminalId.value} dispatch ticket is frozen; this check did not establish whether the command ran. The command was not re-dispatched.",
             )
             BoundTerminalState.ForeignTicket -> BoundTerminalRecoveryResult.UnknownOutcome(
                 "Terminal ${terminalId.value} dispatch ticket mismatch; the command was not re-dispatched and existing state was not modified.",

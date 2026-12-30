@@ -22,10 +22,40 @@ public interface TurnStore : AutoCloseable {
      * Atomically acquires the unique Agent slot, registers the Watchdog deadline and clears the
      * pending wakeup marker. A fresh turn starts running without a clock. Cancellation takeover
      * preserves the cancelling phase, any proposed clock and any issued work boundary.
+     *
+     * Implementations verify the store is open and complete start preparation before invoking
+     * [verifyBeforeStart] once; exceptions and cancellation from [verifyBeforeStart] propagate.
+     * After [verifyBeforeStart] returns, implementations call `ensureActive`, recheck that the
+     * store is still open, and then attempt lease acquisition.
+     *
      * @throws TurnAlreadyActiveException if the slot is owned by a live lease.
      * @throws TurnRecoveryPendingException if an unprocessed expired turn or active Watchdog claim holds recovery.
+     * @throws TurnStartInvalidatedException if start eligibility was confirmed invalidated before lease acquisition.
      */
-    public suspend fun startTurn(agentId: AgentId, leaseId: TurnLeaseId): TurnLease
+    public suspend fun startTurn(
+        agentId: AgentId,
+        leaseId: TurnLeaseId,
+        verifyBeforeStart: suspend () -> Unit,
+    ): TurnLease
+
+    /**
+     * Acquires the Agent slot on behalf of a wakeup consumer. Defaults to [startTurn] for stores
+     * without duplicate-wakeup gating; managed Redis returns `null` without touching
+     * `sealed_stream` or the wakeup marker when no turn key, retained state, Watchdog claim, or
+     * Watchdog membership exists.
+     *
+     * Preserves the [verifyBeforeStart] contract from [startTurn]: when a wakeup precondition
+     * fails before lease acquisition on managed Redis, returns `null` without throwing.
+     *
+     * @throws TurnAlreadyActiveException if the slot is owned by a live lease.
+     * @throws TurnRecoveryPendingException if an unprocessed expired turn or active Watchdog claim holds recovery.
+     * @throws TurnStartInvalidatedException if start eligibility was confirmed invalidated before lease acquisition.
+     */
+    public suspend fun startTurnForWakeup(
+        agentId: AgentId,
+        leaseId: TurnLeaseId,
+        verifyBeforeStart: suspend () -> Unit = {},
+    ): TurnLease? = startTurn(agentId, leaseId, verifyBeforeStart)
 
     /**
      * Atomically installs a short mutual-exclusion lease
@@ -38,11 +68,18 @@ public interface TurnStore : AutoCloseable {
      *
      * Callers must supply a [leaseId] in the dedicated parked-stop namespace
      * ([TurnLeaseId.isParkedStopLease]); implementations reject non-matching IDs via `require`.
+     * Implementations validate the prefix, verify the store is open, and complete start
+     * preparation before invoking [verifyBeforeStart] once; exceptions and cancellation from
+     * [verifyBeforeStart] propagate. After [verifyBeforeStart] returns, implementations call
+     * `ensureActive`, recheck that the store is still open, and then attempt lease acquisition.
+     *
+     * @throws TurnStartInvalidatedException if start eligibility was confirmed invalidated before lease acquisition.
      */
     public suspend fun acquireParkedStopLease(
         agentId: AgentId,
         leaseId: TurnLeaseId,
         expectedControlsVersion: Long? = null,
+        verifyBeforeStart: suspend () -> Unit,
     ): TurnLease?
 
     /**

@@ -16,7 +16,6 @@ import io.github.stream29.kodex.app.settings.contract.LlmBlockReason
 import io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry
 import io.github.stream29.kodex.app.settings.contract.admit
 import io.github.stream29.kodex.app.settings.contract.admitLegacyResponses
-import io.github.stream29.kodex.app.settings.contract.exactCatalogRow
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.identity.currentUser
 import io.github.stream29.kodex.identity.isVisibleTo
@@ -98,13 +97,17 @@ private fun resolveSelectedCreation(
     }
 
     var acpFrozenDefaultModel: String? = null
+    var resolvedRowSource: ModelCatalogRowSource? = null
     val provider: LlmConfig = when (input) {
         is CreationSelection.Rejected -> return AgentCreation.Rejected(input.reason)
         is CreationSelection.LegacySource -> {
             val legacy = input.legacy
             val entry = catalog ?: return AgentCreation.Rejected(Rejection.ProviderUnavailable)
             when (val admission = entry.admitLegacyResponses(legacy)) {
-                is LlmAdmission.Ready -> admission.config
+                is LlmAdmission.Ready -> {
+                    resolvedRowSource = admission.row.source
+                    admission.config
+                }
                 is LlmAdmission.Blocked -> return AgentCreation.Rejected(admission.reason.toCreationRejection())
                 LlmAdmission.Pending,
                 LlmAdmission.Unknown,
@@ -127,7 +130,10 @@ private fun resolveSelectedCreation(
             is LlmConfig.Structured -> {
                 val entry = catalog ?: return AgentCreation.Rejected(Rejection.ProviderUnavailable)
                 when (val admission = entry.admit(config)) {
-                    is LlmAdmission.Ready -> admission.config
+                    is LlmAdmission.Ready -> {
+                        resolvedRowSource = admission.row.source
+                        admission.config
+                    }
                     is LlmAdmission.Blocked -> return AgentCreation.Rejected(admission.reason.toCreationRejection())
                     LlmAdmission.Pending,
                     LlmAdmission.Unknown,
@@ -159,6 +165,9 @@ private fun resolveSelectedCreation(
             directoryPath,
             launchBaseDirectory,
         ),
+    ).withCatalogProvenance(
+        catalogIdentity = null,
+        rowSource = resolvedRowSource,
     )
 }
 
@@ -300,20 +309,13 @@ public class AgentCreationResolver private constructor(
             source, defaults.defaultWorkspace, cwd, input, acp, catalog,
         )
         if (decision !is AgentCreation.Ready) return decision
-        val resolvedRowSource = when (val bound = decision.settings.runner.providerConfig) {
-            is Recorded.Current -> when (val cfg = bound.value) {
-                is LlmConfig.Structured -> catalog?.exactCatalogRow(cfg.model)?.source
-                is LlmConfig.Acp -> null
-            }
-            is Recorded.Legacy -> null
-        }
         val target = decision.settings.cwd
         return when (val result = cwdValidator.validate(target.environmentId, decision.directory)) {
             is DirectoryValidationResult.Directory -> decision.copy(
                 settings = decision.settings.copy(cwd = target.copy(path = result.path)),
             ).withCatalogProvenance(
                 catalogIdentity = catalogHandle?.catalogIdentity,
-                rowSource = resolvedRowSource,
+                rowSource = decision.rowSource,
             )
             is DirectoryValidationResult.Failure -> AgentCreation.Rejected(result.reason.toSpawnRejection())
             null -> AgentCreation.Rejected(Rejection.EnvironmentOffline)

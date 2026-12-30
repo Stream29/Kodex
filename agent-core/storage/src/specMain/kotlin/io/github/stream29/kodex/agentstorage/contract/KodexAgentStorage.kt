@@ -115,6 +115,30 @@ public data class ChildEventPage(
     public val resume: Long?,
 )
 
+/**
+ * Result of reading one bounded history-index display page over a closed commit interval.
+ * [commits] contains every matching part of the selected groups in ascending position order;
+ * [hasMore] is true only when another matching group exists in the requested interval beyond
+ * the selected limit ([CommitGroupPageDirection.First] probes the newer side;
+ * [CommitGroupPageDirection.Last] probes the older side).
+ */
+public data class HistoryIndexDisplayPage(
+    public val commits: List<HistoryDisplayRow>,
+    public val hasMore: Boolean,
+)
+
+/** Key and classification of one History Index part without loading its body. */
+public data class HistoryIndexLocation(
+    public val row: Row,
+    public val level: Level,
+) {
+    public enum class Level {
+        Anchor,
+        ProgressNote,
+        Subagent,
+    }
+}
+
 public interface KodexAgentStorage {
     public val agentId: AgentId?
         get() = null
@@ -160,6 +184,23 @@ public interface KodexAgentStorage {
         limit: Int = Int.MAX_VALUE,
         expectedRevertClock: RevertClock? = null,
     ): List<IndexedAgentCommit>
+
+    /**
+     * Returns the greatest commit index in `1..head.headIndex` matching any type in [types] on
+     * the current timeline. Implementations may satisfy this from commit keys and types without
+     * validating commit payloads.
+     *
+     * The default implementation reuses [getLastCommitsIn] and may still fail while decoding a
+     * matching payload.
+     *
+     * @return The greatest matching commit index, or `null` only when no commit matches.
+     * @throws RevertClockMismatchException When [head.revertClock] does not match the current
+     *   timeline, even for an empty read.
+     */
+    public suspend fun readLastCommitIndexAt(
+        head: TimelineHead,
+        types: Set<CommitType>,
+    ): Long? = getLastCommitsIn(1L..head.headIndex, types, 1, head.revertClock).lastOrNull()?.commitIndex
 
     /**
      * Matching parts in (afterExclusive, (through.headIndex, throughPartIndex)], in timeline order.
@@ -255,12 +296,17 @@ public interface KodexAgentStorage {
      * Filters the closed commit interval [range] by all [CommitType.IndexCommitTypes], including
      * progress notes and child events, before selecting the first (oldest) or last (newest)
      * [limit] distinct commit indices according to [direction]. Returns every matching part of
-     * those groups in ascending position order. [limit] must be non-negative; zero still checks
-     * [expectedRevertClock] and [Int.MAX_VALUE] means unlimited.
+     * those groups in ascending position order together with [HistoryIndexDisplayPage.hasMore],
+     * which is true only when another matching group exists in [range] beyond [limit]
+     * ([CommitGroupPageDirection.First] checks the newer side; [CommitGroupPageDirection.Last]
+     * checks the older side). [limit] must be non-negative; zero still checks
+     * [expectedRevertClock], returns empty commits, and reports whether a matching group exists.
+     * [Int.MAX_VALUE] means unlimited and always returns `hasMore = false`.
      *
      * As in [readHistoryDisplay], only kind, exact Summary text or both Handoff coordinates
      * survive for checkpoints, never for replay, recomputation, writes or receipts. PostgreSQL
-     * validates only these display facts; the fallback may decode full records.
+     * fetches and validates display facts only for visible rows; the default fallback delegates
+     * to [readCommitGroupPage] and may decode an extra raw probe group.
      *
      * @throws IllegalArgumentException if [limit] is negative.
      * @throws RevertClockMismatchException if the generation differs from [expectedRevertClock].
@@ -271,7 +317,41 @@ public interface KodexAgentStorage {
         limit: Int,
         direction: CommitGroupPageDirection,
         expectedRevertClock: RevertClock,
-    ): List<HistoryDisplayRow> = readHistoryIndexDisplayDefault(range, limit, direction, expectedRevertClock)
+    ): HistoryIndexDisplayPage = readHistoryIndexDisplayDefault(range, limit, direction, expectedRevertClock)
+
+    /**
+     * Returns the first part in ascending `(commitIndex, partIndex)` order within the closed
+     * position interval [span] whose classification is allowed by [deepest] (not the first
+     * commit group):
+     * - [HistoryIndexLocation.Level.Subagent] searches all [CommitType.IndexCommitTypes];
+     * - [HistoryIndexLocation.Level.ProgressNote] searches [HistoryProjectionScope.HistoryBoundaries];
+     * - [HistoryIndexLocation.Level.Anchor] searches [HistoryProjectionScope.OuterAnchors].
+     *
+     * Within [CommitType.IndexCommitTypes], parts outside [HistoryProjectionScope.HistoryBoundaries]
+     * are classified as [HistoryIndexLocation.Level.Subagent] (subagent creation, completion, or ask),
+     * parts matching [HistoryProjectionScope.ProgressNotes] (non-system progress notes) as
+     * [HistoryIndexLocation.Level.ProgressNote], and the rest (including system notices and
+     * compaction cuts) as [HistoryIndexLocation.Level.Anchor].
+     *
+     * Checks [expectedRevertClock] even when the read produces no match (empty read).
+     *
+     * PostgreSQL filters and classifies inside the read transaction without fetching or validating
+     * unselected part payloads; malformed bodies in skipped parts (such as a folded progress note
+     * missing required fields when locating a valid outer anchor) no longer fail the probe. The
+     * default fallback delegates to [firstIndexLocationDefault] and may decode full commit groups,
+     * so skipped malformed payloads may still fail there.
+     *
+     * @return The first matching [HistoryIndexLocation], or `null` only when no part matches.
+     * @throws RevertClockMismatchException if the storage's current revert clock differs from
+     *   [expectedRevertClock], including for empty reads.
+     * @throws Exception propagates read failures, classification-result parse failures, decode
+     *   failures, and coroutine cancellations without turning them into `null`.
+     */
+    public suspend fun firstIndexLocation(
+        span: PositionSpan,
+        deepest: HistoryIndexLocation.Level,
+        expectedRevertClock: RevertClock,
+    ): HistoryIndexLocation? = firstIndexLocationDefault(span, deepest, expectedRevertClock)
 
     public suspend fun getFirstHistoryCommitsIn(
         range: LongRange,
@@ -543,6 +623,39 @@ public interface MutableKodexAgentStorage : KodexAgentStorage {
         sourceEventIds: Map<Int, String> = emptyMap(),
         expectedPending: List<PendingRecord>? = null,
     ): Long
+
+    /**
+     * Atomically commits a failure batch anchored by [FailureBatchInput.primarySourceEventId], or
+     * recognizes the already-committed `Completed.Failure` row carrying that primary source.
+     *
+     * Validation order under the storage write lock:
+     * 1. Check [revertClock] (else [RevertClockMismatchException]).
+     * 2. Check [turnClock], and if [expectedLeaseId] is non-null require the turn to still be open
+     *    (else [MainTrackFrontierMismatchException]).
+     * 3. Look up committed source IDs for [batch.sourceEventIds] values and run [prepareFailureBatch]:
+     *    - On [FailureBatchPlan.AlreadyCommitted]: require `mainTrackIndex <= actualMainTrackIndex`
+     *      (else [MainTrackFrontierMismatchException]), locate the exact row carrying
+     *      [FailureBatchInput.primarySourceEventId], require it to be `Completed.Failure`
+     *      (else [DuplicateSourceEventException]), and return [FailureBatchReceipt.AlreadyCommitted]
+     *      with that row's `commit_index` and [FailureBatchPlan.ackableSourceEventIds] without mutating.
+     *    - On [FailureBatchPlan.Write]: require `mainTrackIndex == actualMainTrackIndex`
+     *      (else [MainTrackFrontierMismatchException]), validate and transform the batch
+     *      ([validateCommitBatch], ACP native ask effects), resolve sources with
+     *      [resolveBatchSourceEventIds] (`RejectBatch` for explicit sources, `AbsorbInferredEvent`
+     *      for derived dynamic events), persist atomically (publishing completion where supported),
+     *      and return [FailureBatchReceipt.Written] with the allocated `commit_index`, actual stored
+     *      commits, and [FailureBatchPlan.ackableSourceEventIds].
+     *
+     * Unknown write outcomes must propagate as exceptions without fabricating a receipt.
+     */
+    public suspend fun commitFailureBatchIfAt(
+        revertClock: RevertClock,
+        turnClock: TurnClock,
+        mainTrackIndex: MainTrackCommitIndex,
+        batch: FailureBatchInput,
+        timestamp: Instant = Clock.System.now(),
+        expectedLeaseId: String? = null,
+    ): FailureBatchReceipt
 
     public suspend fun addPendingIfAt(
         revertClock: RevertClock,
@@ -905,7 +1018,13 @@ internal expect suspend fun KodexAgentStorage.readHistoryIndexDisplayDefault(
     limit: Int,
     direction: CommitGroupPageDirection,
     expectedRevertClock: RevertClock,
-): List<HistoryDisplayRow>
+): HistoryIndexDisplayPage
+
+internal expect suspend fun KodexAgentStorage.firstIndexLocationDefault(
+    span: PositionSpan,
+    deepest: HistoryIndexLocation.Level,
+    expectedRevertClock: RevertClock,
+): HistoryIndexLocation?
 
 internal expect suspend fun KodexAgentStorage.findAbsorbedTerminalRefsDefault(
     revertClock: RevertClock,

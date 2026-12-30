@@ -17,7 +17,6 @@ import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import io.github.stream29.kodex.tool.requestuserinput.requireValidRequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.requireValidRequestUserInputResponse
-import io.github.stream29.kodex.tool.spawnterminal.TerminalExecutionStatus
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -101,6 +100,15 @@ private class InMemoryTimeline(
             if (group.sourceEventIdsByPart.values.any { it == sourceEventId }) {
                 return group.index
             }
+        }
+        return null
+    }
+
+    fun findSourceRow(sourceEventId: String, throughIndex: Long = headIndex): IndexedAgentCommit? {
+        for (group in groups.asReversed()) {
+            if (group.index > throughIndex) continue
+            val part = group.sourceEventIdsByPart.entries.firstOrNull { it.value == sourceEventId }?.key ?: continue
+            return group.records.single { it.partIndex == part }
         }
         return null
     }
@@ -306,36 +314,21 @@ private class InMemoryTimeline(
 
     private fun terminalSource(eventId: String): String = if (owner == null) eventId else "event:$eventId:$owner"
 
+    private fun inferTerminalSource(commit: AgentCommit): InferredSourceCandidate? =
+        inferTerminalExitSource(commit) { ref -> terminalSource(DynamicEventId.Exited(ref).encode()) }
+
     private fun resolveSourceEventIds(
         commits: List<AgentCommit>,
         explicitSourceEventIds: Map<Int, String>,
     ): Map<Int, String> {
-        val candidatesByEvent = LinkedHashMap<String, MutableList<Pair<Int, Boolean>>>()
-        for ((partIndex, commit) in commits.withIndex()) {
-            val inferred = when (commit) {
-                is StableSpawnTerminal -> {
-                    val out = (commit.result as? StableSpawnTerminalResult.Output)?.value
-                    val ref = out?.terminalId
-                    if (ref != null && out.status != TerminalExecutionStatus.Running) {
-                        terminalSource(DynamicEventId.Exited(ref).encode()) to true
-                    } else null
-                }
-                is StableScriptRunExitedEvent -> commit.terminalId?.let { terminalSource(DynamicEventId.Exited(it).encode()) to false }
-                else -> null
-            }
-            val eventId = explicitSourceEventIds[partIndex] ?: inferred?.first ?: continue
-            val isTerminalToolAbsorber = inferred?.second == true && explicitSourceEventIds[partIndex] == null
-            candidatesByEvent.getOrPut(eventId) { mutableListOf() }.add(partIndex to isTerminalToolAbsorber)
-        }
-        if (candidatesByEvent.isEmpty()) return emptyMap()
-        val alreadyCommitted = committedSourceEventIds(candidatesByEvent.keys)
-        val assigned = LinkedHashMap<Int, String>()
-        for ((eventId, entries) in candidatesByEvent) {
-            if (eventId in alreadyCommitted) continue
-            val winner = entries.firstOrNull { it.second } ?: entries.first()
-            assigned[winner.first] = eventId
-        }
-        return assigned
+        val candidates = collectBatchSourceEventIdCandidates(commits, explicitSourceEventIds, ::inferTerminalSource)
+        if (candidates.isEmpty()) return emptyMap()
+        return resolveBatchSourceEventIds(
+            commits = commits,
+            explicitSourceEventIds = explicitSourceEventIds,
+            committedSourceEventIds = committedSourceEventIds(candidates),
+            inferSource = ::inferTerminalSource,
+        )
     }
 
     fun append(
@@ -411,15 +404,31 @@ private class InMemoryTimeline(
             decision?.let(::add)
             if (isEmpty() && commandId != null) add(IndexEvent.NoSteer.ProgressNote("History reverted.", systemNotice = true))
         }
+        val ids = if (commits.isEmpty()) emptyMap() else revertedControlSourceIds(commits, commandId, decision)
         if (commits.isNotEmpty()) {
             check((retained.firstOrNull()?.index ?: 0L) < Long.MAX_VALUE) { "Agent storage index is exhausted." }
             validateCommitBatch(commits) { retainedPending }
+            if (ids.isNotEmpty()) {
+                val seen = HashSet<String>(ids.size)
+                for (sourceEventId in ids.values) {
+                    if (!seen.add(sourceEventId)) {
+                        throw DuplicateSourceEventException(sourceEventId)
+                    }
+                }
+                for (group in groups.subList(0, end)) {
+                    if (group.index !in 1L..commitIndex) continue
+                    for (sourceEventId in group.sourceEventIdsByPart.values) {
+                        if (sourceEventId in seen) {
+                            throw DuplicateSourceEventException(sourceEventId)
+                        }
+                    }
+                }
+            }
         }
         groups.subList(end, groups.size).clear()
         mainIndex = lastMainIndex()
         syncExecution(latestSettings())
         if (commits.isNotEmpty()) {
-            val ids = revertedControlSourceIds(commits, commandId, decision)
             append(commits, timestamp, explicitSourceEventIds = ids)
         } else tail.value = headIndex
         revertClock.value = nextRevertClock.value
@@ -467,12 +476,7 @@ public actual class InMemoryKodexAgentStorage private constructor(
     public actual override suspend fun currentTurnStop(): TurnStopSnapshot = access { TurnStopSnapshot(turn, lastStopped) }
     public actual override suspend fun findSourceRow(sourceEventId: String, through: TimelineHead): IndexedAgentCommit? = access {
         requireRevertClock(through.revertClock)
-        for (group in groups.asReversed()) {
-            if (group.index > through.headIndex) continue
-            val part = group.sourceEventIdsByPart.entries.firstOrNull { it.value == sourceEventId }?.key ?: continue
-            return@access group.records.single { it.partIndex == part }
-        }
-        null
+        findSourceRow(sourceEventId, through.headIndex)
     }
     public actual override suspend fun findCommittedSourceEventIds(
         sourceEventIds: Set<String>,
@@ -715,15 +719,28 @@ public actual class InMemoryKodexAgentStorage private constructor(
         (if (newest) matchingGroups.asReversed() else matchingGroups).flatten()
     }
 
+    private fun InMemoryTimeline.applyAcpAskEffects(commits: List<AgentCommit>): List<AgentCommit> {
+        if (!commits.mayAffectAcpNativeAsks()) return commits
+        val effect = classifyAcpNativeAskBatchEffect(latestActiveAcpContinuation()?.cursor, commits)
+        return if (effect == AcpNativeAskBatchEffect.None) commits
+        else applyAcpNativeAskBatchEffect(commits, effect, askUsers())
+    }
+
+    private fun InMemoryTimeline.appendGroupNotifying(
+        commits: List<AgentCommit>,
+        timestamp: Instant,
+        explicitSourceEventIds: Map<Int, String> = emptyMap(),
+    ): CommitGroup {
+        val group = append(commits, timestamp, explicitSourceEventIds)
+        group.records.lastOrNull { it.commit is Snapshot.PendingTools }?.let(onUnstableChanged)
+        return group
+    }
+
     private fun InMemoryTimeline.appendNotifying(
         commits: List<AgentCommit>,
         timestamp: Instant,
         explicitSourceEventIds: Map<Int, String> = emptyMap(),
-    ): Long {
-        val group = append(commits, timestamp, explicitSourceEventIds)
-        group.records.lastOrNull { it.commit is Snapshot.PendingTools }?.let(onUnstableChanged)
-        return group.index
-    }
+    ): Long = appendGroupNotifying(commits, timestamp, explicitSourceEventIds).index
 
     public actual override suspend fun commitInitial(
         expectedRevertClock: RevertClock,
@@ -765,14 +782,51 @@ public actual class InMemoryKodexAgentStorage private constructor(
         } else {
             commits
         }
-        val finalCommits = if (effectiveCommits.mayAffectAcpNativeAsks()) {
-            val effect = classifyAcpNativeAskBatchEffect(latestActiveAcpContinuation()?.cursor, effectiveCommits)
-            if (effect == AcpNativeAskBatchEffect.None) effectiveCommits
-            else applyAcpNativeAskBatchEffect(effectiveCommits, effect, askUsers())
-        } else {
-            effectiveCommits
-        }
+        val finalCommits = applyAcpAskEffects(effectiveCommits)
         appendNotifying(finalCommits, timestamp, explicitSourceEventIds = sourceEventIds)
+    }
+
+    public actual override suspend fun commitFailureBatchIfAt(
+        revertClock: RevertClock,
+        turnClock: TurnClock,
+        mainTrackIndex: MainTrackCommitIndex,
+        batch: FailureBatchInput,
+        timestamp: Instant,
+        expectedLeaseId: String?,
+    ): FailureBatchReceipt = access {
+        requireFrontier(revertClock, turnClock, mainTrackIndex = null, expectedLeaseId = expectedLeaseId)
+        val committed = committedSourceEventIds(batch.sourceEventIds.values.toSet())
+        when (val plan = prepareFailureBatch(batch, committed)) {
+            is FailureBatchPlan.AlreadyCommitted -> {
+                if (mainTrackIndex > mainIndex) {
+                    throw MainTrackFrontierMismatchException(turnClock, mainTrackIndex, frontier())
+                }
+                val existing = findSourceRow(plan.primarySourceEventId)
+                if (existing == null || existing.commit !is Completed.Failure) {
+                    throw DuplicateSourceEventException(plan.primarySourceEventId)
+                }
+                FailureBatchReceipt.AlreadyCommitted(
+                    commitIndex = existing.commitIndex,
+                    ackableSourceEventIds = plan.ackableSourceEventIds,
+                )
+            }
+            is FailureBatchPlan.Write -> {
+                if (mainTrackIndex != mainIndex) {
+                    throw MainTrackFrontierMismatchException(turnClock, mainTrackIndex, frontier())
+                }
+                val finalCommits = applyAcpAskEffects(plan.commits)
+                val group = appendGroupNotifying(
+                    commits = finalCommits,
+                    timestamp = timestamp,
+                    explicitSourceEventIds = plan.sourceEventIds,
+                )
+                FailureBatchReceipt.Written(
+                    commitIndex = group.index,
+                    commits = group.records.map { it.commit },
+                    ackableSourceEventIds = plan.ackableSourceEventIds,
+                )
+            }
+        }
     }
 
     public actual override suspend fun addPendingIfAt(
@@ -941,7 +995,7 @@ public actual class InMemoryKodexAgentStorage private constructor(
             fence.revertClock,
             fence.turnClock,
             mainTrackIndex = null,
-            expectedLeaseId = fence.expectedLeaseId,
+            expectedLeaseId = null,
         )
         if (turn.value <= 0L || lastStopped == turn) {
             throw MainTrackFrontierMismatchException(

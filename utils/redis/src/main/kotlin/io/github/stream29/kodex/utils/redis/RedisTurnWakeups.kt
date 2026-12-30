@@ -50,6 +50,12 @@ public class RedisTurnWakeups(
     private val autoclaimIntervalMs: Long = DEFAULT_AUTOCLAIM_INTERVAL_MS,
     private val staleConsumerIdleMs: Long = DEFAULT_STALE_CONSUMER_IDLE_MS,
     private val staleConsumerSweepIntervalMs: Long = DEFAULT_STALE_CONSUMER_SWEEP_INTERVAL_MS,
+    /**
+     * Shared enablement fact from `KODEX_TURN_MANAGED_RETENTION`. When `true`, group setup,
+     * producer `XADD`, and periodic consumer sweeps refresh the 7-day stream TTL; when `false`,
+     * stream keys are left without TTL.
+     */
+    public val managedRetention: Boolean = false,
 ) : AutoCloseable {
     init {
         require(streamKey.isNotBlank()) { "streamKey must not be blank." }
@@ -77,10 +83,26 @@ public class RedisTurnWakeups(
     public val isReady: Boolean
         get() = readyFlag.get() && !closed.get()
 
-    /** Ensures the Redis Stream and consumer group exist (`MKSTREAM`, ignoring `BUSYGROUP`). */
+    /**
+     * Ensures the Redis Stream and consumer group exist (`MKSTREAM`, ignoring `BUSYGROUP`).
+     * In managed-retention mode, group creation (from `0-0`) and 7-day `PEXPIRE` run in one Lua
+     * script and only succeed when `PEXPIRE` applies to the stream key.
+     */
     public suspend fun ensureGroup() {
         checkNotClosed()
         val conn = sharedClient.connectStrings()
+        if (managedRetention) {
+            val result = conn.evalLuaScript<String, String, Long>(
+                ENSURE_GROUP_WITH_RETENTION,
+                ScriptOutputType.INTEGER,
+                arrayOf(streamKey),
+                arrayOf(consumerGroup, DEFAULT_STREAM_RETENTION_MS.toString()),
+            )
+            check(result == 1L) {
+                "Failed to ensure managed turn wakeup group $consumerGroup on $streamKey (result=$result)."
+            }
+            return
+        }
         try {
             conn.async().xgroupCreate(
                 StreamOffset.from(streamKey, "0-0"),
@@ -289,12 +311,22 @@ public class RedisTurnWakeups(
 
     private suspend fun cleanupConsumers(currentOnly: Boolean) {
         try {
+            val retentionArg = if (!currentOnly && managedRetention) {
+                DEFAULT_STREAM_RETENTION_MS.toString()
+            } else {
+                ""
+            }
             withTimeoutOrNull(CONSUMER_CLEANUP_TIMEOUT_MS) {
                 sharedClient.connectStrings().evalLuaScript<String, String, Long>(
                     DELETE_EMPTY_CONSUMERS,
                     ScriptOutputType.INTEGER,
                     arrayOf(streamKey),
-                    arrayOf(consumerGroup, consumerName, if (currentOnly) "" else staleConsumerIdleMs.toString()),
+                    arrayOf(
+                        consumerGroup,
+                        consumerName,
+                        if (currentOnly) "" else staleConsumerIdleMs.toString(),
+                        retentionArg,
+                    ),
                 )
             }
         } catch (e: CancellationException) {
@@ -354,14 +386,40 @@ public class RedisTurnWakeups(
         public const val DEFAULT_MAX_STREAM_LENGTH: Long = 10_000L
         public const val DEFAULT_STALE_CONSUMER_IDLE_MS: Long = 3_600_000L
         public const val DEFAULT_STALE_CONSUMER_SWEEP_INTERVAL_MS: Long = 60_000L
+        /** Shared 7-day retention TTL (ms) for managed turn wakeup streams. */
+        public const val DEFAULT_STREAM_RETENTION_MS: Long = 7L * 24L * 60L * 60L * 1_000L
         private const val RETRY_BACKOFF_MS: Long = 500L
         private const val CONSUMER_CLEANUP_TIMEOUT_MS: Long = 1_000L
 
+        // Single-RTT managed group bootstrap: only tolerate BUSYGROUP and require PEXPIRE to succeed.
+        private val ENSURE_GROUP_WITH_RETENTION = RedisLuaScript(
+            """
+            local res = redis.pcall('XGROUP', 'CREATE', KEYS[1], ARGV[1], '0-0', 'MKSTREAM')
+            if type(res) == 'table' and res.err ~= nil then
+              local msg = tostring(res.err)
+              if not string.find(string.upper(msg), 'BUSYGROUP', 1, true) then
+                return redis.error_reply(msg)
+              end
+            end
+            local renewed = redis.call('PEXPIRE', KEYS[1], ARGV[2])
+            if renewed ~= 1 then
+              return redis.error_reply('ERR Failed to set PEXPIRE on turn wakeup stream')
+            end
+            return 1
+            """.trimIndent(),
+        )
+
         // DELCONSUMER discards pending entries. Check and delete atomically so a concurrent
         // XREADGROUP or XAUTOCLAIM cannot assign entries to the consumer between the two commands.
+        // In managed periodic sweeps (ARGV[4] non-empty), refresh TTL only if the stream already exists.
         private val DELETE_EMPTY_CONSUMERS = RedisLuaScript(
             """
-            local group, current, minIdleMs = ARGV[1], ARGV[2], tonumber(ARGV[3])
+            local group, current, minIdleMs, retentionMs = ARGV[1], ARGV[2], tonumber(ARGV[3]), ARGV[4]
+            if retentionMs and retentionMs ~= '' then
+              if redis.call('PEXPIRE', KEYS[1], retentionMs) == 0 then
+                return 0
+              end
+            end
             local removed = 0
             for _, info in ipairs(redis.call('XINFO', 'CONSUMERS', KEYS[1], group)) do
               local consumer = {}

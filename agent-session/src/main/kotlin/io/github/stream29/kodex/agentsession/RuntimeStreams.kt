@@ -7,7 +7,10 @@ import io.github.stream29.kodex.agentstorage.contract.TimelineHead
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAtOrNull
 import io.github.stream29.kodex.agentturn.contract.ControlsSnapshot
 import io.github.stream29.kodex.agentturn.contract.TurnState
+import io.github.stream29.kodex.agentturn.contract.TurnAgentDeletedException
+import io.github.stream29.kodex.agentturn.contract.TurnNotAdmittedException
 import io.github.stream29.kodex.agentturn.contract.TurnStore
+import io.github.stream29.kodex.utils.rpcexception.AgentNotFound
 import io.github.stream29.kodex.eventbus.contract.TimelineHeadBus
 import io.github.stream29.kodex.identity.AgentAction
 import io.github.stream29.kodex.rpc.models.StreamingContentFrame
@@ -15,6 +18,7 @@ import io.github.stream29.kodex.rpc.models.StreamingCursor
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.conflate
@@ -57,7 +61,18 @@ internal class RuntimeStreams(
     }
 
     fun turnState(agentId: AgentId): Flow<TurnState> = observe(agentId) { turns.subscribeTurnState(agentId) }
-    fun controls(agentId: AgentId): Flow<ControlsSnapshot> = observe(agentId) { turns.subscribeControls(agentId) }
+    fun controls(agentId: AgentId): Flow<ControlsSnapshot> = observe(agentId) {
+        turns.subscribeControls(agentId).catch { failure ->
+            when (failure) {
+                is TurnAgentDeletedException -> throw AgentNotFound(failure)
+                is TurnNotAdmittedException -> throw AgentOperationRejected(
+                    SessionRejectionReason.UNAVAILABLE,
+                    failure.message ?: "Controls stream is unavailable.",
+                ).apply { initCause(failure) }
+                else -> throw failure
+            }
+        }
+    }
     fun content(agentId: AgentId, cursor: StreamingCursor): Flow<StreamingContentFrame> =
         observe(agentId) { streaming.follow(agentId, cursor) }
 

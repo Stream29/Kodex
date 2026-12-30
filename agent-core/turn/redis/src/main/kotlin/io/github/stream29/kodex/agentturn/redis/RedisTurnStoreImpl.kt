@@ -24,6 +24,7 @@ import io.github.stream29.kodex.agentturn.contract.TurnRecoveryPendingException
 import io.github.stream29.kodex.agentturn.contract.TurnRecoveryStatus
 import io.github.stream29.kodex.agentturn.contract.TurnReleasePhase
 import io.github.stream29.kodex.agentturn.contract.TurnState
+import io.github.stream29.kodex.agentturn.contract.TurnStartInvalidatedException
 import io.github.stream29.kodex.agentturn.contract.WatchdogEntry
 import io.github.stream29.kodex.identity.currentUser
 import io.github.stream29.kodex.utils.redis.RedisLuaScript
@@ -38,6 +39,8 @@ import io.lettuce.core.RedisCommandTimeoutException
 import io.lettuce.core.RedisConnectionException
 import io.lettuce.core.RedisException
 import io.lettuce.core.RedisLoadingException
+import io.lettuce.core.ScanArgs
+import io.lettuce.core.ScanCursor
 import io.lettuce.core.ScriptOutputType
 import io.lettuce.core.api.StatefulRedisConnection
 import kotlinx.coroutines.CancellationException
@@ -46,6 +49,7 @@ import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -59,11 +63,20 @@ import java.net.SocketTimeoutException
 import java.nio.channels.ClosedByInterruptException
 import java.nio.channels.ClosedChannelException
 import java.util.UUID
+import kotlin.random.Random
 import java.util.concurrent.CompletionException
 import java.util.concurrent.ExecutionException
+import kotlin.time.Duration.Companion.seconds
 
 private const val TURN_ERROR_CHANNEL_CAPACITY: Int = 16
 private const val MAX_ACTIVE_TURN_HINT_KEYS: Int = 256
+private const val COLD_RETRY_MIN_DELAY_MS: Long = 20L
+private const val COLD_RETRY_MAX_DELAY_MS: Long = 80L
+private const val COLD_TICKET_CLEANUP_TIMEOUT_MS: Long = 500L
+private const val DRAIN_ACTIVE_SCAN_LIMIT: Int = 256
+private const val LEASE_START_TTL_MS: Long = 60_000L
+private const val LEASE_START_INVALIDATION_BATCH_SIZE: Int = 256
+private val LEASE_START_INVALIDATION_BATCH_TIMEOUT = 5.seconds
 
 internal class RedisTurnStoreImpl(
     private val sharedClient: SharedRedisClient,
@@ -72,9 +85,13 @@ internal class RedisTurnStoreImpl(
     private val claimTtlMs: Long,
     private val dedupTtlMs: Long,
     private val nowMs: (() -> Long)?,
+    private val agentExists: (suspend (AgentId) -> Boolean)? = null,
 ) : RedisTurnStoreHandle {
     private val closed = CompletableDeferred<Unit>()
     private val pubSubBus = sharedClient.bus
+
+    override val managedRetention: Boolean
+        get() = agentExists != null
 
     override val deduplicationTtlMs: Long
         get() = dedupTtlMs
@@ -91,8 +108,41 @@ internal class RedisTurnStoreImpl(
         )
     }
 
-    override suspend fun startTurn(agentId: AgentId, leaseId: TurnLeaseId): TurnLease {
-        val deadline = runTurnScript<Long>(agentId, LUA_START_TURN, ScriptOutputType.INTEGER, encodeTurn(TurnState.Active(leaseId)))
+    override suspend fun startTurn(
+        agentId: AgentId,
+        leaseId: TurnLeaseId,
+        verifyBeforeStart: suspend () -> Unit,
+    ): TurnLease = checkNotNull(acquireTurn(agentId, leaseId, requireWatchdogMember = false, verifyBeforeStart = verifyBeforeStart))
+
+    override suspend fun startTurnForWakeup(
+        agentId: AgentId,
+        leaseId: TurnLeaseId,
+        verifyBeforeStart: suspend () -> Unit,
+    ): TurnLease? = acquireTurn(agentId, leaseId, requireWatchdogMember = managedRetention, verifyBeforeStart = verifyBeforeStart)
+
+    private suspend fun acquireTurn(
+        agentId: AgentId,
+        leaseId: TurnLeaseId,
+        requireWatchdogMember: Boolean,
+        verifyBeforeStart: suspend () -> Unit,
+    ): TurnLease? {
+        checkOpen()
+        val encodedState = encodeTurn(TurnState.Active(leaseId))
+        val token = prepareLeaseStart(agentId)
+        verifyBeforeStart()
+        currentCoroutineContext().ensureActive()
+        checkOpen()
+        val deadline = runTurnScript<Long>(
+            agentId,
+            LUA_START_TURN,
+            ScriptOutputType.INTEGER,
+            encodedState,
+            if (requireWatchdogMember) "1" else "0",
+            token,
+            includeLeaseStart = true,
+        )
+        if (deadline == -3L) throw TurnStartInvalidatedException()
+        if (deadline == -2L) return null
         if (deadline == 0L) throw TurnAlreadyActiveException()
         if (deadline == -1L) throw TurnRecoveryPendingException()
         return TurnLease(leaseId, deadline, leaseTtlMs)
@@ -102,20 +152,32 @@ internal class RedisTurnStoreImpl(
         agentId: AgentId,
         leaseId: TurnLeaseId,
         expectedControlsVersion: Long?,
+        verifyBeforeStart: suspend () -> Unit,
     ): TurnLease? {
         require(leaseId.isParkedStopLease()) {
             "Parked stop leaseId must start with '$ParkedStopLeasePrefix', got '${leaseId.value}'."
         }
+        checkOpen()
         val state = TurnState.Active(leaseId = leaseId, turnClock = null, phase = TurnPhase.Running)
+        val encodedState = encodeTurn(state)
+        val token = prepareLeaseStart(agentId)
+        verifyBeforeStart()
+        currentCoroutineContext().ensureActive()
+        checkOpen()
         val deadline = runTurnScript<Long>(
             agentId,
-            LUA_ACQUIRE_PARKED_STOP_LEASE,
+            if (managedRetention) LUA_ACQUIRE_PARKED_STOP_LEASE_MANAGED else LUA_ACQUIRE_PARKED_STOP_LEASE,
             ScriptOutputType.INTEGER,
-            encodeTurn(state),
+            encodedState,
             expectedControlsVersion?.toString().orEmpty(),
+            token,
+            includeLeaseStart = true,
         )
-        if (deadline == 0L) return null
-        return TurnLease(leaseId, deadline, leaseTtlMs)
+        return when (deadline) {
+            -2L -> throw TurnStartInvalidatedException()
+            0L -> null
+            else -> TurnLease(leaseId, deadline, leaseTtlMs)
+        }
     }
 
     override suspend fun heartbeatTurn(agentId: AgentId, leaseId: TurnLeaseId): TurnLease {
@@ -131,7 +193,7 @@ internal class RedisTurnStoreImpl(
         preserveSealedStream: Boolean,
     ): Boolean =
         when (val result = runTurnScript<String>(
-            agentId, LUA_RELEASE_TURN, ScriptOutputType.VALUE,
+            agentId, if (managedRetention) LUA_RELEASE_TURN_MANAGED else LUA_RELEASE_TURN, ScriptOutputType.VALUE,
             leaseId.value, "idle", expectedControlsVersion.toString(), if (preserveSealedStream) "1" else "0",
         )) {
             "OK_ACTIVE" -> true
@@ -149,7 +211,7 @@ internal class RedisTurnStoreImpl(
         preserveSealedStream: Boolean,
     ): TurnReleasePhase =
         when (val result = runTurnScript<String>(
-            agentId, LUA_RELEASE_TURN, ScriptOutputType.VALUE,
+            agentId, if (managedRetention) LUA_RELEASE_TURN_MANAGED else LUA_RELEASE_TURN, ScriptOutputType.VALUE,
             leaseId.value, "wake", if (stopSettled) "1" else "0", if (wakeEvenIfIdle) "1" else "0",
             if (preserveSealedStream) "1" else "0",
         )) {
@@ -369,6 +431,24 @@ internal class RedisTurnStoreImpl(
     override suspend fun hasAnyActiveAgent(agentIds: Collection<AgentId>): Boolean =
         readActiveAgents(agentIds, firstOnly = true).isNotEmpty()
 
+    internal suspend fun readActiveAgentsForDrain(targets: Set<AgentId>): Set<AgentId> {
+        checkOpen()
+        if (targets.size < 2 * DRAIN_ACTIVE_SCAN_LIMIT) return listActiveAgents(targets)
+        val raw = evalListActiveAgents(
+            arrayOf(clockOverride(), keys.prefix, DRAIN_ACTIVE_SCAN_LIMIT.toString()),
+        )
+        if (raw.size == 1 && raw[0] == ACTIVE_AGENTS_OVERFLOW_MARKER) {
+            currentCoroutineContext().ensureActive()
+            return listActiveAgents(targets)
+        }
+        val active = hashSetOf<AgentId>()
+        for (member in raw) {
+            val id = parseCanonicalAgentId(member) ?: continue
+            if (id in targets) active.add(id)
+        }
+        return active
+    }
+
     private suspend fun readActiveAgents(agentIds: Collection<AgentId>?, firstOnly: Boolean): List<String> {
         checkOpen()
         if (agentIds?.isEmpty() == true) return emptyList()
@@ -381,11 +461,20 @@ internal class RedisTurnStoreImpl(
                 targets.forEach { add(it.value.toString()) }
             }
         }.toTypedArray()
-        return requireNotNull(getConnection().evalLuaScript<String, String, List<String>>(
+        return evalListActiveAgents(args)
+    }
+
+    private suspend fun evalListActiveAgents(args: Array<String>): List<String> =
+        requireNotNull(getConnection().evalLuaScript<String, String, List<String>>(
             LUA_LIST_ACTIVE_AGENTS, ScriptOutputType.MULTI,
             arrayOf(keys.watchdogKey),
             args,
         ))
+
+    private fun parseCanonicalAgentId(member: String): AgentId? {
+        val value = member.toIntOrNull() ?: return null
+        if (value < 0 || value.toString() != member) return null
+        return AgentId(value)
     }
 
     override fun subscribeTurnState(agentId: AgentId): Flow<TurnState> =
@@ -406,7 +495,7 @@ internal class RedisTurnStoreImpl(
         agentId: AgentId, leaseId: TurnLeaseId, expectedVersion: Long?, vararg pairs: String,
     ): Int {
         val count = runTurnScript<Long>(
-            agentId, LUA_ACK_CONTROL, ScriptOutputType.INTEGER, leaseId.value, expectedVersion?.toString().orEmpty(), *pairs,
+            agentId, if (managedRetention) LUA_ACK_CONTROL_MANAGED else LUA_ACK_CONTROL, ScriptOutputType.INTEGER, leaseId.value, expectedVersion?.toString().orEmpty(), *pairs,
         )
         if (count < 0) throw TurnInvalidException()
         return count.toInt()
@@ -428,14 +517,113 @@ internal class RedisTurnStoreImpl(
         deduplicationScope: ControlDeduplicationScope,
         notAfterMs: Long?,
     ): ControlAdmission =
-        ControlAdmission.valueOf(
-            runTurnScript(
-                agentId, LUA_ENQUEUE_CONTROL, ScriptOutputType.VALUE,
-                encodeControl(control), controlFingerprint(control), notAfterMs?.toString().orEmpty(),
+        if (managedRetention) {
+            enqueueControlManaged(agentId, control, deduplicationScope, notAfterMs)
+        } else {
+            ControlAdmission.valueOf(
+                runTurnScript(
+                    agentId, LUA_ENQUEUE_CONTROL, ScriptOutputType.VALUE,
+                    encodeControl(control), controlFingerprint(control), notAfterMs?.toString().orEmpty(),
+                    commandId = control.commandId,
+                    deduplicationScope = deduplicationScope,
+                ),
+            )
+        }
+
+    private suspend fun enqueueControlManaged(
+        agentId: AgentId,
+        control: TurnControl,
+        deduplicationScope: ControlDeduplicationScope,
+        notAfterMs: Long?,
+    ): ControlAdmission {
+        val encoded = encodeControl(control)
+        val fingerprint = controlFingerprint(control)
+        val notAfterArg = notAfterMs?.toString().orEmpty()
+        val existsReader = checkNotNull(agentExists)
+        for (attempt in 0..1) {
+            currentCoroutineContext().ensureActive()
+            val ticketId = UUID.randomUUID().toString()
+            val first = runTurnScript<String>(
+                agentId,
+                LUA_ENQUEUE_CONTROL_MANAGED,
+                ScriptOutputType.VALUE,
+                encoded,
+                fingerprint,
+                notAfterArg,
+                "prepare",
+                ticketId,
                 commandId = control.commandId,
                 deduplicationScope = deduplicationScope,
-            ),
-        )
+            )
+            when (first) {
+                "Accepted", "AlreadyAccepted", "PayloadConflict", "WindowExpired" ->
+                    return ControlAdmission.valueOf(first)
+                COLD_TICKET_FULL, COLD_TICKET_LOST -> {
+                    if (attempt == 0) {
+                        delay(Random.nextLong(COLD_RETRY_MIN_DELAY_MS, COLD_RETRY_MAX_DELAY_MS + 1L))
+                        continue
+                    }
+                    throw TurnNotAdmittedException(
+                        "Cold control enqueue rejected ($first) after retry with no business write (agentId=${agentId.value}).",
+                    )
+                }
+                COLD_TICKET_ISSUED -> Unit
+                else -> error("Unexpected enqueueControl prepare result: $first")
+            }
+            val exists = try {
+                existsReader(agentId)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                releaseColdTicketBestEffort(agentId, ticketId)
+                throw failure
+            }
+            if (!exists) {
+                releaseColdTicketBestEffort(agentId, ticketId)
+                throw TurnAgentDeletedException("Agent ${agentId.value} has been deleted.")
+            }
+            currentCoroutineContext().ensureActive()
+            val second = runTurnScript<String>(
+                agentId,
+                LUA_ENQUEUE_CONTROL_MANAGED,
+                ScriptOutputType.VALUE,
+                encoded,
+                fingerprint,
+                notAfterArg,
+                "commit",
+                ticketId,
+                commandId = control.commandId,
+                deduplicationScope = deduplicationScope,
+            )
+            when (second) {
+                "Accepted", "AlreadyAccepted", "PayloadConflict", "WindowExpired" ->
+                    return ControlAdmission.valueOf(second)
+                COLD_TICKET_LOST -> {
+                    if (attempt == 0) {
+                        delay(Random.nextLong(COLD_RETRY_MIN_DELAY_MS, COLD_RETRY_MAX_DELAY_MS + 1L))
+                        continue
+                    }
+                    throw TurnNotAdmittedException(
+                        "Cold control enqueue lost ticket ($second) after retry with no business write (agentId=${agentId.value}).",
+                    )
+                }
+                else -> error("Unexpected enqueueControl commit result: $second")
+            }
+        }
+        error("Unreachable cold enqueue retry state for agentId=${agentId.value}.")
+    }
+
+    private suspend fun releaseColdTicketBestEffort(agentId: AgentId, ticketId: String) {
+        try {
+            withTimeoutOrNull(COLD_TICKET_CLEANUP_TIMEOUT_MS) {
+                commands().srem(keys.coldTicketsKey(agentId), ticketId).awaitRedisCancellable()
+            }
+        } catch (_: CancellationException) {
+            currentCoroutineContext().ensureActive()
+        } catch (_: Exception) {
+            // Best-effort cleanup only; the 30s PEXPIRE bounds ticket lifetime.
+        }
+    }
 
     override suspend fun ackControl(
         agentId: AgentId,
@@ -445,17 +633,37 @@ internal class RedisTurnStoreImpl(
         expectedIndex: Int?,
     ): Boolean = ackEntries(agentId, leaseId, expectedVersion, expectedIndex?.toString().orEmpty(), rawToken) == 1
 
+    private suspend fun listControlsWithGuard(agentId: AgentId): Pair<Long, List<String>> {
+        val script = if (managedRetention) LUA_LIST_CONTROLS_MANAGED else LUA_LIST_CONTROLS
+        val result = runTurnScript<List<String>>(agentId, script, ScriptOutputType.MULTI)
+        val versionRaw = result.firstOrNull()
+            ?: throw TurnNotAdmittedException("Controls list returned empty reply (agentId=${agentId.value}).")
+        val items = result.drop(1)
+        if (managedRetention && versionRaw.isEmpty()) {
+            if (items.isNotEmpty()) {
+                throw TurnNotAdmittedException("Controls version is missing for non-empty queue (agentId=${agentId.value}).")
+            }
+            val exists = checkNotNull(agentExists).invoke(agentId)
+            if (!exists) {
+                throw TurnAgentDeletedException("Agent ${agentId.value} has been deleted.")
+            }
+            return 0L to emptyList()
+        }
+        val version = versionRaw.toLongOrNull()?.takeIf { it >= 0L && it.toString() == versionRaw }
+            ?: throw TurnNotAdmittedException("Controls version is corrupted or non-canonical (agentId=${agentId.value}).")
+        return version to items
+    }
+
     override suspend fun listControlsWithVersion(agentId: AgentId): ControlsSnapshot {
-        val result = runTurnScript<List<String>>(agentId, LUA_LIST_CONTROLS, ScriptOutputType.MULTI)
+        val (version, items) = listControlsWithGuard(agentId)
         val key = keys.controlsKey(agentId)
-        return ControlsSnapshot(result.first().toLong(), result.drop(1).map { decodeControl(it, agentId, key) })
+        return ControlsSnapshot(version, items.map { decodeControl(it, agentId, key) })
     }
 
     override suspend fun listRawControlsWithVersion(agentId: AgentId): RawControlsSnapshot {
-        val result = runTurnScript<List<String>>(agentId, LUA_LIST_CONTROLS, ScriptOutputType.MULTI)
+        val (version, items) = listControlsWithGuard(agentId)
         val key = keys.controlsKey(agentId)
-        val version = result.first().toLong()
-        val entries = result.drop(1).mapIndexed { idx, raw -> decodeQueuedControlEntry(raw, idx, agentId, key) }
+        val entries = items.mapIndexed { idx, raw -> decodeQueuedControlEntry(raw, idx, agentId, key) }
         return RawControlsSnapshot(version = version, entries = entries)
     }
 
@@ -476,9 +684,9 @@ internal class RedisTurnStoreImpl(
     override suspend fun pruneControls(agentId: AgentId, oldRevertClock: RevertClock): List<TurnControl> {
         while (true) {
             currentCoroutineContext().ensureActive()
-            val raw = runTurnScript<List<String>>(agentId, LUA_LIST_CONTROLS, ScriptOutputType.MULTI)
+            val (version, items) = listControlsWithGuard(agentId)
             val key = keys.controlsKey(agentId)
-            val entries = raw.drop(1).mapIndexed { index, token -> decodeValidEntry(token, index, agentId, key) }
+            val entries = items.mapIndexed { index, token -> decodeValidEntry(token, index, agentId, key) }
             val removed = mutableListOf<TurnControl>()
             val keep = buildString(entries.size) {
                 for (entry in entries) {
@@ -494,7 +702,8 @@ internal class RedisTurnStoreImpl(
             }
             if (removed.isEmpty()) return emptyList()
             val applied = runTurnScript<Long>(
-                agentId, LUA_PRUNE_CONTROLS, ScriptOutputType.INTEGER, raw.first(), keep,
+                agentId, if (managedRetention) LUA_PRUNE_CONTROLS_MANAGED else LUA_PRUNE_CONTROLS, ScriptOutputType.INTEGER,
+                version.toString(), keep,
                 *entries.map { it.rawToken }.toTypedArray(),
             )
             if (applied == 1L) return removed
@@ -523,11 +732,96 @@ internal class RedisTurnStoreImpl(
     }
 
     override suspend fun publishHead(agentId: AgentId, head: TimelineHead) {
+        if (managedRetention) {
+            publishHeadManaged(agentId, head)
+            return
+        }
         getConnection().evalLuaScript<String, String, Long>(
             LUA_PUBLISH_HEAD, ScriptOutputType.INTEGER,
             arrayOf(keys.headKey(agentId), keys.headChannel(agentId)),
             arrayOf(head.revertClock.value.toString(), head.headIndex.toString()),
         )
+    }
+
+    private suspend fun publishHeadManaged(agentId: AgentId, head: TimelineHead) {
+        val revertClockArg = head.revertClock.value.toString()
+        val headIndexArg = head.headIndex.toString()
+        val headKeys = arrayOf(keys.headKey(agentId), keys.headChannel(agentId), keys.coldTicketsKey(agentId))
+        val existsReader = checkNotNull(agentExists)
+        for (attempt in 0..1) {
+            currentCoroutineContext().ensureActive()
+            val ticketId = UUID.randomUUID().toString()
+            val first = evalHeadManaged(agentId, headKeys, revertClockArg, headIndexArg, "prepare", ticketId)
+            when (first) {
+                HEAD_PUBLISHED, HEAD_SKIPPED -> return
+                COLD_TICKET_FULL, COLD_TICKET_LOST -> {
+                    if (attempt == 0) {
+                        delay(Random.nextLong(COLD_RETRY_MIN_DELAY_MS, COLD_RETRY_MAX_DELAY_MS + 1L))
+                        continue
+                    }
+                    throw TurnNotAdmittedException(
+                        "Cold head publish rejected ($first) after retry with no business write (agentId=${agentId.value}).",
+                    )
+                }
+                COLD_TICKET_ISSUED -> Unit
+                else -> error("Unexpected publishHead prepare result: $first")
+            }
+            val exists = try {
+                existsReader(agentId)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                releaseColdTicketBestEffort(agentId, ticketId)
+                throw failure
+            }
+            if (!exists) {
+                releaseColdTicketBestEffort(agentId, ticketId)
+                return
+            }
+            currentCoroutineContext().ensureActive()
+            val second = evalHeadManaged(agentId, headKeys, revertClockArg, headIndexArg, "commit", ticketId)
+            when (second) {
+                HEAD_PUBLISHED, HEAD_SKIPPED -> return
+                COLD_TICKET_LOST -> {
+                    if (attempt == 0) {
+                        delay(Random.nextLong(COLD_RETRY_MIN_DELAY_MS, COLD_RETRY_MAX_DELAY_MS + 1L))
+                        continue
+                    }
+                    throw TurnNotAdmittedException(
+                        "Cold head publish lost ticket ($second) after retry with no business write (agentId=${agentId.value}).",
+                    )
+                }
+                else -> error("Unexpected publishHead commit result: $second")
+            }
+        }
+        error("Unreachable cold head publish retry state for agentId=${agentId.value}.")
+    }
+
+    private suspend fun evalHeadManaged(
+        agentId: AgentId,
+        headKeys: Array<String>,
+        revertClockArg: String,
+        headIndexArg: String,
+        phase: String,
+        ticketId: String,
+    ): String = try {
+        requireNotNull(
+            getConnection().evalLuaScript<String, String, String>(
+                LUA_PUBLISH_HEAD_MANAGED,
+                ScriptOutputType.VALUE,
+                headKeys,
+                arrayOf(revertClockArg, headIndexArg, phase, ticketId),
+            ),
+        )
+    } catch (cause: RedisCommandExecutionException) {
+        val message = cause.message ?: throw cause
+        if (HEAD_INVALID_ERROR in message) {
+            throw TurnNotAdmittedException(
+                "Timeline head is corrupted or non-canonical (agentId=${agentId.value}).",
+                cause,
+            )
+        }
+        throw cause
     }
 
     override fun subscribeHead(agentId: AgentId): Flow<TimelineHead> =
@@ -581,7 +875,7 @@ internal class RedisTurnStoreImpl(
         wakeEvenIfIdle: Boolean,
     ): Boolean =
         runTurnScript<Long>(
-            entry.agentId, LUA_WAKE_WATCHDOG, ScriptOutputType.INTEGER, entry.claimId,
+            entry.agentId, if (managedRetention) LUA_WAKE_WATCHDOG_MANAGED else LUA_WAKE_WATCHDOG, ScriptOutputType.INTEGER, entry.claimId,
             entry.expectedDeadlineMs.toString(), recovery?.let(::encodeControl).orEmpty(),
             recovery?.let(::controlFingerprint).orEmpty(), if (wakeEvenIfIdle) "1" else "0",
             commandId = recovery?.commandId.orEmpty(),
@@ -595,12 +889,234 @@ internal class RedisTurnStoreImpl(
         resolveWatchdog(entry, "discard")
 
     override suspend fun clearDeletedAgentWork(agentId: AgentId) {
-        runTurnScript<Long>(agentId, LUA_CLEAR_DELETED_AGENT_WORK, ScriptOutputType.INTEGER)
+        val script = if (managedRetention) LUA_CLEAR_DELETED_AGENT_WORK_MANAGED else LUA_CLEAR_DELETED_AGENT_WORK
+        runTurnScript<Long>(agentId, script, ScriptOutputType.INTEGER, includeLeaseStart = true)
+    }
+
+    override suspend fun invalidateLeaseStarts(agentIds: Set<AgentId>) {
+        checkOpen()
+        if (agentIds.isEmpty()) return
+        val iterator = agentIds.iterator()
+        val batch = ArrayList<String>(LEASE_START_INVALIDATION_BATCH_SIZE)
+        while (iterator.hasNext()) {
+            currentCoroutineContext().ensureActive()
+            checkOpen()
+            batch.clear()
+            while (iterator.hasNext() && batch.size < LEASE_START_INVALIDATION_BATCH_SIZE) {
+                batch.add(keys.leaseStartKey(iterator.next()))
+            }
+            val batchKeys = batch.toTypedArray()
+            val deleted = withTimeoutOrNull(LEASE_START_INVALIDATION_BATCH_TIMEOUT) {
+                commands().del(*batchKeys).awaitRedisCancellable()
+            }
+            checkNotNull(deleted) {
+                "Timed out invalidating lease-start tokens for batch of ${batchKeys.size} agents."
+            }
+        }
+    }
+
+    override suspend fun scanManagedRetentionCandidates(
+        cursor: String,
+        countHint: Int,
+    ): ManagedRetentionCandidatePage {
+        checkOpen()
+        require(cursor.isNotBlank()) { "SCAN cursor must not be blank." }
+        require(countHint > 0) { "SCAN countHint must be positive, got $countHint." }
+        val scanCursor = if (cursor == "0") ScanCursor.INITIAL else ScanCursor.of(cursor)
+        val scanArgs = ScanArgs.Builder.matches(keys.managedRetentionScanPattern()).limit(countHint.toLong())
+        val page = commands().scan(scanCursor, scanArgs).awaitRedisCancellable()
+        val ids = LinkedHashSet<AgentId>()
+        var skipped = 0
+        for (rawKey in page.keys) {
+            val parsed = keys.parseManagedRetentionCandidate(rawKey)
+            if (parsed != null) {
+                ids.add(parsed)
+            } else {
+                skipped += 1
+            }
+        }
+        return ManagedRetentionCandidatePage(
+            nextCursor = page.cursor,
+            finished = page.isFinished,
+            agentIds = ids.toList(),
+            skippedKeys = skipped,
+        )
+    }
+
+    override suspend fun inspectManagedRetentionCandidate(
+        agentId: AgentId,
+    ): ManagedRetentionRedisSnapshot {
+        checkOpen()
+        val result = requireNotNull(
+            getConnection().evalLuaScript<String, String, List<String>>(
+                LUA_INSPECT_MANAGED_RETENTION,
+                ScriptOutputType.MULTI,
+                arrayOf(
+                    keys.turnKey(agentId),
+                    keys.controlsKey(agentId),
+                    keys.controlsVersionKey(agentId),
+                    keys.headKey(agentId),
+                    keys.watchdogKey,
+                    keys.watchdogStatesKey,
+                    keys.watchdogClaimsKey,
+                ),
+                arrayOf(agentId.value.toString()),
+            ),
+        )
+        check(result.size == 11) {
+            "Unexpected inspectManagedRetentionCandidate reply size ${result.size} for agentId=${agentId.value}."
+        }
+        return ManagedRetentionRedisSnapshot(
+            agentId = agentId,
+            typeMismatch = result[0] == "1",
+            hasTurnKey = result[1] == "1",
+            hasRetainedState = result[2] == "1",
+            hasActiveClaim = result[3] == "1",
+            hasWatchdogMember = result[4] == "1",
+            controlsLength = result[5].toLong(),
+            controlsVersion = if (result[6] == "1") result[7] else null,
+            versionCorrupt = result[8] == "1",
+            headValue = if (result[9] == "1") result[10] else null,
+        )
+    }
+
+    override suspend fun sliceManagedRetentionControls(
+        agentId: AgentId,
+        offset: Long,
+        limit: Int,
+        expectedVersion: String?,
+    ): ManagedRetentionControlsSlice {
+        checkOpen()
+        require(offset >= 0L) { "offset must be non-negative, got $offset." }
+        require(limit in 1..ManagedRetentionControlsSliceMaxLimit) {
+            "limit must be in 1..$ManagedRetentionControlsSliceMaxLimit, got $limit."
+        }
+        val result = requireNotNull(
+            getConnection().evalLuaScript<String, String, List<String>>(
+                LUA_SLICE_MANAGED_CONTROLS,
+                ScriptOutputType.MULTI,
+                arrayOf(keys.controlsKey(agentId), keys.controlsVersionKey(agentId)),
+                arrayOf(expectedVersion.orEmpty(), offset.toString(), limit.toString()),
+            ),
+        )
+        check(result.size >= 4) {
+            "Unexpected sliceManagedRetentionControls reply size ${result.size} for agentId=${agentId.value}."
+        }
+        val status = result[0]
+        val version = if (result[1] == "1") result[2] else null
+        val totalLength = result[3].toLong()
+        return when (status) {
+            "TYPE_MISMATCH" -> ManagedRetentionControlsSlice(
+                version = null,
+                totalLength = 0L,
+                nextOffset = offset,
+                entries = emptyList(),
+                typeMismatch = true,
+            )
+            "VERSION_CORRUPT" -> ManagedRetentionControlsSlice(
+                version = version,
+                totalLength = totalLength,
+                nextOffset = offset,
+                entries = emptyList(),
+                versionCorrupt = true,
+            )
+            "VERSION_CHANGED" -> ManagedRetentionControlsSlice(
+                version = version,
+                totalLength = totalLength,
+                nextOffset = offset,
+                entries = emptyList(),
+                versionChanged = true,
+            )
+            "OK" -> {
+                val key = keys.controlsKey(agentId)
+                val baseIndex = offset.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+                val rawItems = result.drop(4)
+                val entries = rawItems.mapIndexed { i, raw ->
+                    decodeQueuedControlEntry(raw, baseIndex + i, agentId, key)
+                }
+                ManagedRetentionControlsSlice(
+                    version = version,
+                    totalLength = totalLength,
+                    nextOffset = offset + rawItems.size,
+                    entries = entries,
+                )
+            }
+            else -> error("Unexpected sliceManagedRetentionControls status '$status' for agentId=${agentId.value}.")
+        }
+    }
+
+    override suspend fun wakeOrphanedControlsIfUnchanged(
+        agentId: AgentId,
+        expectedVersion: String,
+    ): ManagedRetentionWakeResult {
+        checkOpen()
+        val result = requireNotNull(
+            getConnection().evalLuaScript<String, String, String>(
+                LUA_WAKE_ORPHANED_CONTROLS,
+                ScriptOutputType.VALUE,
+                arrayOf(
+                    keys.turnKey(agentId),
+                    keys.controlsKey(agentId),
+                    keys.controlsVersionKey(agentId),
+                    keys.watchdogKey,
+                    keys.watchdogStatesKey,
+                    keys.watchdogClaimsKey,
+                ),
+                arrayOf(clockOverride(), agentId.value.toString(), expectedVersion),
+            ),
+        )
+        return when (result) {
+            "WOKEN" -> ManagedRetentionWakeResult.Woken
+            "SKIPPED" -> ManagedRetentionWakeResult.Skipped
+            "VERSION_CHANGED" -> ManagedRetentionWakeResult.VersionChanged
+            "TYPE_OR_VERSION_ERROR" -> ManagedRetentionWakeResult.TypeOrVersionError
+            else -> error("Unexpected wakeOrphanedControlsIfUnchanged result '$result' for agentId=${agentId.value}.")
+        }
+    }
+
+    override suspend fun retireDeletedWatermarksIfUnchanged(
+        agentId: AgentId,
+        expectedControlsVersion: String?,
+        expectedHead: String?,
+    ): ManagedRetentionRetireResult {
+        checkOpen()
+        val result = requireNotNull(
+            getConnection().evalLuaScript<String, String, String>(
+                LUA_RETIRE_DELETED_WATERMARKS,
+                ScriptOutputType.VALUE,
+                arrayOf(
+                    keys.turnKey(agentId),
+                    keys.controlsKey(agentId),
+                    keys.controlsVersionKey(agentId),
+                    keys.headKey(agentId),
+                    keys.coldTicketsKey(agentId),
+                    keys.watchdogKey,
+                    keys.watchdogStatesKey,
+                    keys.watchdogClaimsKey,
+                    keys.headChannel(agentId),
+                    keys.controlsChannel(agentId),
+                ),
+                arrayOf(
+                    agentId.value.toString(),
+                    if (expectedControlsVersion != null) "1" else "0",
+                    expectedControlsVersion.orEmpty(),
+                    if (expectedHead != null) "1" else "0",
+                    expectedHead.orEmpty(),
+                ),
+            ),
+        )
+        return when (result) {
+            "RETIRED" -> ManagedRetentionRetireResult.Retired
+            "SKIPPED" -> ManagedRetentionRetireResult.Skipped
+            "VALUE_CHANGED" -> ManagedRetentionRetireResult.ValueChanged
+            "TYPE_OR_VERSION_ERROR" -> ManagedRetentionRetireResult.TypeOrVersionError
+            else -> error("Unexpected retireDeletedWatermarksIfUnchanged result '$result' for agentId=${agentId.value}.")
+        }
     }
 
     private suspend fun resolveWatchdog(entry: WatchdogEntry, mode: String): Boolean =
         runTurnScript<Long>(
-            entry.agentId, LUA_RESOLVE_WATCHDOG, ScriptOutputType.INTEGER,
+            entry.agentId, if (managedRetention) LUA_RESOLVE_WATCHDOG_MANAGED else LUA_RESOLVE_WATCHDOG, ScriptOutputType.INTEGER,
             entry.claimId, entry.expectedDeadlineMs.toString(), mode,
         ) == 1L
 
@@ -854,6 +1370,18 @@ internal class RedisTurnStoreImpl(
 
     private fun clockOverride(): String = nowMs?.invoke()?.toString().orEmpty()
 
+    private suspend fun prepareLeaseStart(agentId: AgentId): String {
+        val connection = getConnection()
+        return requireNotNull(
+            connection.evalLuaScript<String, String, String>(
+                LUA_PREPARE_LEASE_START,
+                ScriptOutputType.VALUE,
+                arrayOf(keys.leaseStartKey(agentId), keys.leaseStartSeqKey),
+                arrayOf(UUID.randomUUID().toString(), LEASE_START_TTL_MS.toString()),
+            ),
+        )
+    }
+
     private suspend fun <T : Any> runTurnScript(
         agentId: AgentId,
         script: RedisLuaScript,
@@ -861,26 +1389,41 @@ internal class RedisTurnStoreImpl(
         vararg args: String,
         commandId: String = "",
         deduplicationScope: ControlDeduplicationScope = ControlDeduplicationScope.Client,
+        includeLeaseStart: Boolean = false,
     ): T = try {
+        val baseKeys = arrayOf(
+            keys.turnKey(agentId), keys.controlsKey(agentId), keys.controlsVersionKey(agentId),
+            keys.watchdogKey, keys.watchdogStatesKey, keys.watchdogClaimsKey,
+            keys.wakeupStreamKey, keys.wakeupQueuedKey(agentId), keys.turnChannel(agentId),
+            keys.controlsChannel(agentId), keys.admissionKey(agentId, deduplicationScope, commandId),
+            keys.activeTurnsChannel,
+            keys.sealedStreamKey(agentId),
+            keys.coldTicketsKey(agentId),
+        )
+        val scriptKeys = if (includeLeaseStart) baseKeys + keys.leaseStartKey(agentId) else baseKeys
         requireNotNull(getConnection().evalLuaScript<String, String, T>(
             script, outputType,
-            arrayOf(
-                keys.turnKey(agentId), keys.controlsKey(agentId), keys.controlsVersionKey(agentId),
-                keys.watchdogKey, keys.watchdogStatesKey, keys.watchdogClaimsKey,
-                keys.wakeupStreamKey, keys.wakeupQueuedKey(agentId), keys.turnChannel(agentId),
-                keys.controlsChannel(agentId), keys.admissionKey(agentId, deduplicationScope, commandId),
-                keys.activeTurnsChannel,
-                keys.sealedStreamKey(agentId),
-            ),
+            scriptKeys,
             arrayOf(
                 clockOverride(), agentId.value.toString(), leaseTtlMs.toString(), claimTtlMs.toString(),
                 RedisTurnWakeups.DEFAULT_MAX_STREAM_LENGTH.toString(), dedupTtlMs.toString(), *args,
             ),
         ))
     } catch (cause: RedisCommandExecutionException) {
-        val message = cause.message
-        if (message == null || STORED_JSON_DECODE_ERROR !in message) throw cause
-        throw IllegalStateException("Cannot decode Redis turn data for agentId=${agentId.value}: $message", cause)
+        val message = cause.message ?: throw cause
+        when {
+            STORED_JSON_DECODE_ERROR in message ->
+                throw IllegalStateException("Cannot decode Redis turn data for agentId=${agentId.value}: $message", cause)
+            CONTROLS_VER_MISSING_NONEMPTY_ERROR in message ->
+                throw TurnNotAdmittedException("Controls version is missing for non-empty queue (agentId=${agentId.value}).", cause)
+            CONTROLS_VER_MISSING_ERROR in message ->
+                throw TurnNotAdmittedException("Controls version is missing before queue mutation (agentId=${agentId.value}).", cause)
+            CONTROLS_VER_INVALID_ERROR in message ->
+                throw TurnNotAdmittedException("Controls version is corrupted or non-canonical (agentId=${agentId.value}).", cause)
+            CONTROLS_VER_OVERFLOW_ERROR in message ->
+                throw TurnNotAdmittedException("Controls version reached Long.MAX_VALUE and cannot increment (agentId=${agentId.value}).", cause)
+            else -> throw cause
+        }
     }
 
     private suspend fun commands() = getConnection().async()

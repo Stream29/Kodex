@@ -34,3 +34,33 @@ public class TurnCancellingException(
     message: String = "Turn is cancelling",
     cause: Throwable? = null,
 ) : TurnStoreException(message, cause)
+
+/**
+ * Thrown when an authoritative physical existence check confirms the target Agent has been
+ * deleted (for example, a missing `controls_ver` on an empty queue whose Agent row is gone).
+ * Callers must map this to `AgentNotFound` rather than fabricating version `0` or an empty EOF.
+ */
+public class TurnAgentDeletedException(
+    message: String = "Agent has been deleted",
+    cause: Throwable? = null,
+) : TurnStoreException(message, cause)
+
+/**
+ * Thrown only when the store proves this attempt performed no business write and rejected the
+ * request deterministically (such as missing version on a non-empty queue, non-canonical or
+ * corrupted version, or a version that cannot be incremented past `Long.MAX_VALUE`).
+ * Callers must map this to `UNAVAILABLE` / `NotApplied` without downgrading unknown transport errors.
+ */
+public class TurnNotAdmittedException(
+    message: String = "Turn control operation was not admitted",
+    cause: Throwable? = null,
+) : TurnStoreException(message, cause)
+
+/**
+ * Thrown by [TurnStore.startTurn] or [TurnStore.acquireParkedStopLease] when the store confirms
+ * that pre-verified start eligibility was invalidated before lease acquisition.
+ */
+public class TurnStartInvalidatedException(
+    message: String = "Turn start eligibility was invalidated before lease acquisition",
+    cause: Throwable? = null,
+) : TurnStoreException(message, cause)

@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.app.backend.persistence
 
 import io.github.stream29.kodex.agentschedule.postgres.SchedulesChanged
+import io.github.stream29.kodex.agentsession.closeBackendResources
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.eventbus.postgres.OutboxReady
 import io.github.stream29.kodex.eventbus.postgres.pendingEventKey
@@ -38,6 +39,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 
 internal enum class ConfigHint : CommitHint { Providers, Acp }
+internal data object MemberRemovalsPending : CommitHint
 
 private const val AllEvents = "*"
 private val eventKey = Regex("[0-9a-f]{24}:[0-9a-f]{24}")
@@ -88,6 +90,26 @@ public suspend fun bindCloudCommitHints(
     }
 }
 
+/** Binds publish-only commit hints for the Admin backend lifetime without subscribing to Redis topics. */
+public suspend fun <T> withAdminCommitHints(
+    database: PostgresDatabase,
+    redis: SharedRedisClient,
+    namespace: String,
+    block: suspend () -> T,
+): T {
+    val hints = CloudCommitHints(database, redis, namespace)
+    var primary: Throwable? = null
+    return try {
+        hints.startPublishing()
+        block()
+    } catch (failure: Throwable) {
+        primary = failure
+        throw failure
+    } finally {
+        closeBackendResources(primary, hints::closeAndJoin)
+    }
+}
+
 public class CloudCommitHints internal constructor(
     internal val database: PostgresDatabase,
     private val redis: SharedRedisClient?,
@@ -107,6 +129,7 @@ public class CloudCommitHints internal constructor(
         JobHint.Ready to "ready",
         OutboxReady to "outbox",
         SchedulesChanged to "schedules",
+        MemberRemovalsPending to "member-removals",
         ConfigHint.Acp to "acp",
         ConfigHint.Providers to "providers",
     )
@@ -116,6 +139,7 @@ public class CloudCommitHints internal constructor(
     internal val schedulerWakeups: Flow<Unit> get() = pulses.getValue(JobHint.Ready)
     public val outboxWakeups: Flow<Unit> get() = pulses.getValue(OutboxReady)
     internal val scheduleWakeups: Flow<Unit> get() = pulses.getValue(SchedulesChanged)
+    public val memberRemovalWakeups: Flow<Unit> get() = pulses.getValue(MemberRemovalsPending)
     internal val acpConfigWakeups: Flow<Unit> get() = pulses.getValue(ConfigHint.Acp)
     public val providerChanges: Flow<Unit> get() = pulses.getValue(ConfigHint.Providers)
 
@@ -173,11 +197,10 @@ public class CloudCommitHints internal constructor(
         }
     }
 
-    internal fun start(runsWorker: Boolean, runsApi: Boolean) {
+    internal fun startPublishing() {
         binding = database.bindCommitHints { batch ->
             if (!batch.empty() && lifetime.isActive) outgoing.offer { merge(batch) }
         }
-        scope.launch { incoming.drain(::dispatch) }
         scope.launch {
             outgoing.drain { batch ->
                 if (JobHint.Dead in batch.fixed) {
@@ -187,8 +210,13 @@ public class CloudCommitHints internal constructor(
                 if (redis == null) dispatch(batch) else publish(redis, batch)
             }
         }
+    }
+
+    internal fun start(runsWorker: Boolean, runsApi: Boolean) {
+        startPublishing()
+        scope.launch { incoming.drain(::dispatch) }
         if (redis != null) for ((topic, name) in topics) {
-            if (!runsWorker && (topic == JobHint.Ready || topic == OutboxReady)) continue
+            if (!runsWorker && (topic == JobHint.Ready || topic == OutboxReady || topic == MemberRemovalsPending)) continue
             if (!runsApi && topic == SchedulesChanged) continue
             scope.launch { subscribe(redis, name) { incoming.offer { add(topic) } } }
         }

@@ -422,6 +422,7 @@ public class PostgresKodexSessionRepository internal constructor(
         val remaining = if (target.initialPayload == null) admitTimeout
             else awaitInitialInput(agentId, target, admitTimeout) ?: return null
 
+        val rootRowLocked = target.isRoot && interactive
         currentCoroutineContext()[AgentCallerVerifier]?.verify?.invoke()
         val result = withContext(dispatcher) {
             requireOpen()
@@ -429,8 +430,9 @@ public class PostgresKodexSessionRepository internal constructor(
                 dispatcher = dispatcher,
                 prepare = prepare@{ jdbc ->
                     jdbc.autoCommit = false
+                    jdbc.transactionIsolation = Connection.TRANSACTION_READ_COMMITTED
                     jdbc.lockAgentAccess(agentId, action) ?: return@prepare null
-                    if (!target.isRoot || !interactive) return@prepare target.revertClock
+                    if (!rootRowLocked) return@prepare target.revertClock
                     jdbc.acquireSessionTreeSharedLock(agentId)
                     jdbc.prepareStatement(
                         "SELECT revert_clock FROM agents WHERE agent_id = ? AND parent_agent_id IS NULL FOR NO KEY UPDATE",
@@ -446,8 +448,16 @@ public class PostgresKodexSessionRepository internal constructor(
                     } else {
                         val currentRevertClock = control.targetRevertClock?.let { it.value == revertClock } ?: true
                         val admission = withTimeout(remaining) {
-                            currentCoroutineContext().ensureActive()
-                            admit()
+                            database.withInteractivePhysicalAgentExistence(
+                                agentId = agentId,
+                                remainingBudget = remaining,
+                                rootRowLocked = rootRowLocked,
+                                connection = jdbc,
+                                dispatcher = dispatcher,
+                            ) {
+                                currentCoroutineContext().ensureActive()
+                                admit()
+                            }
                         }
                         val unarchived = interactive && target.isRoot && admission == ControlAdmission.Accepted && currentRevertClock &&
                             jdbc.unarchiveAgentIfArchived(agentId)

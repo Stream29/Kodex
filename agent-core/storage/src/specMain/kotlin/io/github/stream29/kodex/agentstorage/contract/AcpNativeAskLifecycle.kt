@@ -22,7 +22,6 @@ public data class AcpNativeAskDispatchFence(
     public val cursorCommitIndex: Long,
     public val cursorPartIndex: Int,
     public val externalSessionId: String,
-    public val expectedLeaseId: String?,
 ) {
     init {
         require(cursorCommitIndex > 0L && cursorPartIndex >= 0) {

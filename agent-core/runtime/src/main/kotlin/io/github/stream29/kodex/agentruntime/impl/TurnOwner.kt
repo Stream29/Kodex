@@ -22,6 +22,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.EventOutcome
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AssistantMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Completed
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Resume
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSource
@@ -46,6 +47,8 @@ import io.github.stream29.kodex.agentstorage.contract.AcpNativeAskDispatchFence
 import io.github.stream29.kodex.agentstorage.contract.BoundPendingSpawnTerminal
 import io.github.stream29.kodex.agentstorage.contract.BuiltinAwaitBatchSettlementResult
 import io.github.stream29.kodex.agentstorage.contract.DynamicEventAgentStorage
+import io.github.stream29.kodex.agentstorage.contract.FailureBatchInput
+import io.github.stream29.kodex.agentstorage.contract.FailureBatchReceipt
 import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontierMismatchException
@@ -53,6 +56,7 @@ import io.github.stream29.kodex.agentstorage.contract.MutableKodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
 import io.github.stream29.kodex.agentstorage.contract.TerminalAwaitTransition
+import io.github.stream29.kodex.agentstorage.contract.getCommitsIn
 import io.github.stream29.kodex.agentstorage.contract.getPendingToolsAtOrNull
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAtOrNull
 import io.github.stream29.kodex.eventbus.contract.DynamicEventId
@@ -408,10 +412,48 @@ internal class TurnOwner(
             expected: MainTrackFrontier,
             commits: List<AgentCommit>,
             sourceEventIds: Map<Int, String>,
-        ): Long {
-            require(commits.lastOrNull()?.commitType == CommitType.CompletedFailure)
-            return commitStrict(expected, commits, null, cleanup, writeLeaseId = writeLeaseId,
-                explicitSourceEventIds = sourceEventIds)
+        ): FailureBatchReceipt {
+            require(commits.lastOrNull() is Completed.Failure)
+            require(sourceEventIds[commits.lastIndex] == expected.failureReceipt)
+            val batch = FailureBatchInput(
+                commits = commits,
+                sourceEventIds = sourceEventIds,
+                primarySourceEventId = expected.failureReceipt,
+            )
+            return writes.withLock {
+                val actual = ownedFrontier(cleanup)
+                if (expected.revertClock != actual.revertClock) {
+                    throw RevertClockMismatchException(expected.revertClock, actual.revertClock)
+                }
+                if (expected.turnClock != actual.turnClock || actual.mainTrackIndex < expected.mainTrackIndex) {
+                    throw MainTrackFrontierMismatchException(expected.turnClock, expected.mainTrackIndex, actual)
+                }
+                val receipt = runWrite {
+                    mutableStorage.commitFailureBatchIfAt(
+                        revertClock = expected.revertClock,
+                        turnClock = expected.turnClock,
+                        mainTrackIndex = expected.mainTrackIndex,
+                        batch = batch,
+                        timestamp = clock.now(),
+                        expectedLeaseId = writeLeaseId,
+                    )
+                }
+                withContext(NonCancellable) {
+                    when (receipt) {
+                        is FailureBatchReceipt.AlreadyCommitted -> {
+                            reconcileAfterWrite()
+                        }
+                        is FailureBatchReceipt.Written -> {
+                            if (receipt.commits.any { it.commitType !in CommitType.NonMainTrackCommitTypes }) {
+                                revokeSealedStreamBestEffort()
+                            }
+                            reconcileAfterWrite()
+                            onCommit(expected.revertClock, receipt.commitIndex, receipt.commits)
+                        }
+                    }
+                    receipt
+                }
+            }
         }
     }
 
@@ -494,6 +536,11 @@ internal class TurnOwner(
                     val shouldSeal = hasSealableOutput && commitIndex > expected.mainTrackIndex
                     output.finalizeTakenWriterLocked(commitIndex, commitIndex, shouldSeal = shouldSeal)
                 }
+                val committed = mutableStorage.getCommitsIn(
+                    commitIndex..commitIndex,
+                    expectedRevertClock = expected.revertClock,
+                ).map { it.commit }
+                onCommit(expected.revertClock, commitIndex, committed)
             }
         }
     }
@@ -1754,7 +1801,6 @@ internal class TurnOwner(
             cursorCommitIndex = expectedAcpCursor.commitIndex,
             cursorPartIndex = expectedAcpCursor.partIndex,
             externalSessionId = source.externalSessionId,
-            expectedLeaseId = leaseId.value,
         )
         val creation = mutableStorage.createAskUser(
             questions,
@@ -1792,7 +1838,6 @@ internal class TurnOwner(
             cursorCommitIndex = cursorPosition.commitIndex,
             cursorPartIndex = cursorPosition.partIndex,
             externalSessionId = externalSessionId,
-            expectedLeaseId = leaseId.value,
         )
         mutableStorage.withdrawPendingAcpNativeAsksIfAtCursor(fence, clock.now()).also { outcome ->
             if (outcome == AcpNativeAskCleanupOutcome.Withdrawn) {

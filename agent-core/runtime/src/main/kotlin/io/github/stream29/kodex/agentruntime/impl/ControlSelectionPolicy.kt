@@ -1,8 +1,10 @@
 package io.github.stream29.kodex.agentruntime.impl
 
+import io.github.stream29.kodex.agentruntime.contract.awaitsSpawnTerminal
+import io.github.stream29.kodex.agentruntime.contract.isCurrentProgressNote
+import io.github.stream29.kodex.agentruntime.contract.isStaleProgressNote
 import io.github.stream29.kodex.agentstate.contract.AgentState
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
-import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTerminalAwait
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentturn.contract.QueuedControlEntry
 import io.github.stream29.kodex.agentturn.contract.RawControlsSnapshot
@@ -37,7 +39,7 @@ internal fun selectRunnable(
     revertClock,
     when {
         phase is AgentState.ToolPending -> ControlSelectionMode.ToolPending
-        phase is AgentState.AwaitPending && pending.any { it is PendingSpawnTerminalAwait } ->
+        phase.awaitsSpawnTerminal() ->
             ControlSelectionMode.TerminalAwait
         else -> ControlSelectionMode.Ready
     },
@@ -59,9 +61,8 @@ internal fun selectRunnable(
     }
 
     for (i in entries.indices) {
-        val entry = entries[i] as QueuedControlEntry.Valid
-        val control = entry.control
-        if (control is TurnControl.ProgressNote && control.targetRevertClock != revertClock) {
+        val entry = entries[i]
+        if (entry.isStaleProgressNote(revertClock)) {
             return SelectedControlEntry(entry, i)
         }
     }
@@ -69,8 +70,8 @@ internal fun selectRunnable(
     var firstNonNoteIndex = -1
     var firstReadyNoteIndex = -1
     for (i in entries.indices) {
-        val entry = entries[i] as QueuedControlEntry.Valid
-        if (entry.control is TurnControl.ProgressNote) {
+        val entry = entries[i]
+        if (entry.isCurrentProgressNote(revertClock)) {
             if (firstReadyNoteIndex < 0) firstReadyNoteIndex = i
         } else {
             if (firstNonNoteIndex < 0) firstNonNoteIndex = i

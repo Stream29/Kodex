@@ -51,8 +51,11 @@ import io.github.stream29.kodex.agentturn.contract.QueuedControlEntry
 import io.github.stream29.kodex.agentturn.contract.StopResult
 import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
+import io.github.stream29.kodex.agentturn.contract.TurnStartInvalidatedException
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.agentturn.contract.TurnStopReason
+import io.github.stream29.kodex.agentturn.contract.TurnAgentDeletedException
+import io.github.stream29.kodex.agentturn.contract.TurnNotAdmittedException
 import io.github.stream29.kodex.agentturn.contract.TurnStore
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
@@ -198,7 +201,7 @@ public class AgentControlOperations(
         return readSnapshot(agentId) { current ->
             val head = query.atHead ?: current
             current.requireHistoryBoundary(head)
-            storage.readSettings(head, limit = 1)
+            storage.readLastCommitIndexAt(head, SettingsCommitTypes) ?: notInitialized()
             storage.readHistory(query, current)
         }
     }
@@ -312,7 +315,7 @@ public class AgentControlOperations(
     ): StopResult {
         val storage = sessions.mutableStorage(agentId)
         val owner = currentUser()
-        val snapshot = turnStore.listRawControlsWithVersion(agentId)
+        val snapshot = mapTurnControlErrors { turnStore.listRawControlsWithVersion(agentId) }
         val hasBlockingControl = snapshot.entries.any { entry ->
             entry !is QueuedControlEntry.Valid || entry.control !is TurnControl.ProgressNote
         }
@@ -331,13 +334,25 @@ public class AgentControlOperations(
         }
         val expectedTurnClock = turnStop.turnClock
         val leaseId = TurnLeaseId("$ParkedStopLeasePrefix${Uuid.random()}")
-        recheckAgentCaller()
-        access.require(agentId, AgentAction.Control)
-        val lease = turnStore.acquireParkedStopLease(
-            agentId = agentId,
-            leaseId = leaseId,
-            expectedControlsVersion = snapshot.version,
-        ) ?: return classifyParkedStopMiss(
+        val lease = try {
+            mapTurnControlErrors {
+                turnStore.acquireParkedStopLease(
+                    agentId = agentId,
+                    leaseId = leaseId,
+                    expectedControlsVersion = snapshot.version,
+                ) {
+                    recheckAgentCaller()
+                    access.require(agentId, AgentAction.Control)
+                }
+            }
+        } catch (invalidated: TurnStartInvalidatedException) {
+            recheckAgentCaller()
+            access.require(agentId, AgentAction.Control)
+            throw AgentOperationRejected(
+                SessionRejectionReason.UNAVAILABLE,
+                "Could not verify parked stop lease for agent $agentId.",
+            ).apply { initCause(invalidated) }
+        } ?: return classifyParkedStopMiss(
             agentId = agentId,
             storage = storage,
             targetRevertClock = revertClock,
@@ -442,7 +457,7 @@ public class AgentControlOperations(
             val hasLiveOrRecovery = recovery.liveTurn != null ||
                 recovery.retainedState != null ||
                 recovery.hasActiveClaim
-            if (hasLiveOrRecovery || turnStore.listRawControlsWithVersion(agentId).entries.isNotEmpty()) {
+            if (hasLiveOrRecovery || mapTurnControlErrors { turnStore.listRawControlsWithVersion(agentId) }.entries.isNotEmpty()) {
                 return StopResult.TargetChanged
             }
         }
@@ -570,9 +585,27 @@ public class AgentControlOperations(
         sessions.admitInteractiveControl(agentId, control) {
             controls.admitVerifiedControl(agentId, control, scope)
         } ?: throw AgentNotFound()
+    } catch (failure: TurnAgentDeletedException) {
+        throw AgentNotFound(failure)
+    } catch (failure: TurnNotAdmittedException) {
+        throw AgentOperationRejected(
+            SessionRejectionReason.UNAVAILABLE,
+            failure.message ?: "Control admission unavailable.",
+        ).apply { initCause(failure) }
     } catch (failure: InitialInputWaitTimeout) {
         throw AgentOperationRejected(SessionRejectionReason.UNAVAILABLE, "Initial input admission is still pending.")
             .apply { initCause(failure) }
+    }
+
+    private suspend inline fun <T> mapTurnControlErrors(block: () -> T): T = try {
+        block()
+    } catch (failure: TurnAgentDeletedException) {
+        throw AgentNotFound(failure)
+    } catch (failure: TurnNotAdmittedException) {
+        throw AgentOperationRejected(
+            SessionRejectionReason.UNAVAILABLE,
+            failure.message ?: "Turn control queue is unavailable.",
+        ).apply { initCause(failure) }
     }
 
     private fun toAccepted(control: TurnControl, admission: ControlAdmission): TurnControlAccepted = when (admission) {
@@ -632,9 +665,7 @@ public class AgentControlOperations(
 private fun notInitialized(): Nothing =
     throw AgentOperationRejected(SessionRejectionReason.AGENT_NOT_INITIALIZED, "Agent timeline is missing settings.")
 
-private suspend fun KodexAgentStorage.readSettings(head: TimelineHead, limit: Int): List<IndexedAgentCommit> =
-    getLastCommitsIn(1L..head.headIndex, setOf(CommitType.SnapshotLlmSettings), limit, head.revertClock)
-        .ifEmpty { notInitialized() }
+private val SettingsCommitTypes: Set<CommitType> = setOf(CommitType.SnapshotLlmSettings)
 
 /**
  * Callers must exclude pending AskUser snapshots before using this helper.
@@ -669,7 +700,7 @@ private suspend fun KodexAgentStorage.readCore(
     val index = head.headIndex
     suspend fun latest(types: Set<CommitType>) = getLastCommitsIn(1L..index, types, 1, clock).lastOrNull()
 
-    val settings = readSettings(head, limit = 2)
+    val settings = getLastCommitsIn(1L..index, SettingsCommitTypes, 2, clock).ifEmpty { notInitialized() }
     val current = settings.last()
     val frontier = getStateAndPendingAt(clock, index)
     val earliestPendingAsk = if (userAnswers && sameCutHasPendingAsk != false) {

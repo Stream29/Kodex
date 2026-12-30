@@ -14,6 +14,10 @@ import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputAnswer
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputQuestion
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
+import io.github.stream29.kodex.tool.spawnterminal.ScriptRunRef
+import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalArguments
+import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalOutput
+import io.github.stream29.kodex.tool.spawnterminal.TerminalExecutionStatus
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlin.test.*
@@ -421,6 +425,300 @@ val agentStorageContractExtTest by testSuite {
         assertFailsWith<RevertClockMismatchException> { wrapper.readEarliestPendingAskUserAt(wrongHead) }
         assertFailsWith<RevertClockMismatchException> { wrapper.hasPendingAskUserAt(wrongHead) }
         assertFailsWith<RevertClockMismatchException> { wrapper.readLatestCommitTimestampAt(wrongHead) }
+    }
+
+    test("explicit batch source policy rejects explicit duplicates without stripping and keeps inferred events out of explicit parts") {
+        val ref1 = ScriptRunRef.forAgent(1, 1L)
+        val ref2 = ScriptRunRef.forAgent(1, 2L)
+        val args = SpawnTerminalArguments(cmd = "echo ok", name = "job", timeout = 0)
+        fun terminalTool(ref: ScriptRunRef?, status: TerminalExecutionStatus): StableSpawnTerminal =
+            StableSpawnTerminal(
+                callId = "call-${ref?.value ?: "none"}-$status",
+                arguments = args,
+                result = StableSpawnTerminalResult.Output(
+                    SpawnTerminalOutput(
+                        chunkId = "c1",
+                        wallTimeSeconds = 0.1,
+                        exitCode = if (status == TerminalExecutionStatus.Running) null else 0,
+                        originalTokenCount = 1L,
+                        output = "ok",
+                        terminalId = ref,
+                        status = status,
+                    ),
+                ),
+            )
+        fun exitedEvent(ref: ScriptRunRef): StableScriptRunExitedEvent =
+            StableScriptRunExitedEvent(
+                terminalId = ref,
+                name = "job",
+                command = "echo ok",
+                status = StableScriptRunExitedEvent.Status.Exited,
+                exitCode = 0,
+            )
+        val infer: (AgentCommit) -> InferredSourceCandidate? = { commit ->
+            inferTerminalExitSource(commit) { ref -> "terminal:${ref.value}:exited" }
+        }
+        val id1 = "terminal:${ref1.value}:exited"
+        val id2 = "terminal:${ref2.value}:exited"
+
+        // Truth table for inferTerminalExitSource.
+        for (status in listOf(
+            TerminalExecutionStatus.Exited,
+            TerminalExecutionStatus.Killed,
+            TerminalExecutionStatus.Disconnected,
+        )) {
+            assertEquals(InferredSourceCandidate(id1, isTerminalToolAbsorber = true), infer(terminalTool(ref1, status)))
+        }
+        assertNull(infer(terminalTool(ref1, TerminalExecutionStatus.Running)))
+        assertNull(infer(terminalTool(null, TerminalExecutionStatus.Exited)))
+        assertNull(infer(StableSpawnTerminal(callId = "call-fail", arguments = args, result = StableSpawnTerminalResult.Failure("boom"))))
+        assertEquals(InferredSourceCandidate(id1, isTerminalToolAbsorber = false), infer(exitedEvent(ref1)))
+        assertNull(infer(StableScriptRunExitedEvent(sessionId = 7, name = "job", command = "echo ok", exitCode = 0)))
+        assertNull(infer(user("plain")))
+
+        // Bounds and blankness validation on explicit source maps.
+        for (bad in listOf(mapOf(-1 to "x"), mapOf(1 to "x"), mapOf(0 to ""), mapOf(0 to "   "))) {
+            assertFailsWith<IllegalArgumentException> {
+                collectBatchSourceEventIdCandidates(listOf(user("a")), bad, infer)
+            }
+            assertFailsWith<IllegalArgumentException> {
+                resolveBatchSourceEventIds(listOf(user("a")), bad, emptySet(), infer)
+            }
+        }
+
+        // In-batch explicit duplicates throw without stripping; exception message omits raw source ID.
+        val inBatchDup = assertFailsWith<DuplicateSourceEventException> {
+            collectBatchSourceEventIdCandidates(listOf(user("a"), user("b"), user("c")), mapOf(2 to "dup:secret", 0 to "dup:secret"), infer)
+        }
+        assertEquals("dup:secret", inBatchDup.sourceEventId)
+        assertFalse(inBatchDup.message.orEmpty().contains("dup:secret"))
+        val resolveDup = assertFailsWith<DuplicateSourceEventException> {
+            resolveBatchSourceEventIds(listOf(user("a"), user("b"), user("c")), mapOf(2 to "dup:secret", 0 to "dup:secret"), emptySet(), infer)
+        }
+        assertEquals("dup:secret", resolveDup.sourceEventId)
+
+        // Ascending partIndex wins when multiple explicit sources collide with committed IDs.
+        val orderedCollision = assertFailsWith<DuplicateSourceEventException> {
+            resolveBatchSourceEventIds(
+                commits = listOf(user("a"), user("b"), user("c")),
+                explicitSourceEventIds = mapOf(2 to "c-late", 0 to "c-first"),
+                committedSourceEventIds = setOf("c-late", "c-first"),
+                inferSource = infer,
+            )
+        }
+        assertEquals("c-first", orderedCollision.sourceEventId)
+
+        // collectBatchSourceEventIdCandidates skips inferSource on explicit parts.
+        val inspected = mutableListOf<AgentCommit>()
+        val collected = collectBatchSourceEventIdCandidates(
+            commits = listOf(exitedEvent(ref1), exitedEvent(ref2)),
+            explicitSourceEventIds = mapOf(0 to "manual:0"),
+            inferSource = { commit ->
+                inspected += commit
+                infer(commit)
+            },
+        )
+        assertEquals(setOf("manual:0", id2), collected)
+        assertEquals(listOf<AgentCommit>(exitedEvent(ref2)), inspected)
+
+        // Terminal tool absorber wins over exited event in either order; ties pick first part.
+        assertEquals(
+            mapOf(0 to id1),
+            resolveBatchSourceEventIds(listOf(terminalTool(ref1, TerminalExecutionStatus.Exited), exitedEvent(ref1)), emptyMap(), emptySet(), infer),
+        )
+        assertEquals(
+            mapOf(1 to id1),
+            resolveBatchSourceEventIds(listOf(exitedEvent(ref1), terminalTool(ref1, TerminalExecutionStatus.Exited)), emptyMap(), emptySet(), infer),
+        )
+        assertEquals(
+            mapOf(0 to id1),
+            resolveBatchSourceEventIds(
+                listOf(terminalTool(ref1, TerminalExecutionStatus.Exited), terminalTool(ref1, TerminalExecutionStatus.Killed)),
+                emptyMap(),
+                emptySet(),
+                infer,
+            ),
+        )
+        assertEquals(
+            mapOf(0 to id1),
+            resolveBatchSourceEventIds(listOf(exitedEvent(ref1), exitedEvent(ref1)), emptyMap(), emptySet(), infer),
+        )
+
+        // Explicit part is never polluted by inferred IDs, and explicit ID blocks inferred duplicate on another part.
+        assertEquals(
+            mapOf(0 to id1, 1 to "manual:evt"),
+            resolveBatchSourceEventIds(
+                listOf(terminalTool(ref1, TerminalExecutionStatus.Exited), exitedEvent(ref1)),
+                mapOf(1 to "manual:evt"),
+                emptySet(),
+                infer,
+            ),
+        )
+        assertEquals(
+            mapOf(0 to id1),
+            resolveBatchSourceEventIds(
+                listOf(exitedEvent(ref1), terminalTool(ref1, TerminalExecutionStatus.Exited)),
+                mapOf(0 to id1),
+                emptySet(),
+                infer,
+            ),
+        )
+
+        // Pre-committed inferred source is absorbed cleanly, whereas explicit reuse of the same ID rejects the batch.
+        assertEquals(
+            emptyMap(),
+            resolveBatchSourceEventIds(listOf(exitedEvent(ref1)), emptyMap(), setOf(id1), infer),
+        )
+        assertEquals(
+            id1,
+            assertFailsWith<DuplicateSourceEventException> {
+                resolveBatchSourceEventIds(listOf(exitedEvent(ref1)), mapOf(0 to id1), setOf(id1), infer)
+            }.sourceEventId,
+        )
+    }
+
+    test("prepareFailureBatch removes only duplicate user progress notes, re-indexes remaining sources, and keeps ackable sets exact") {
+        val failure = Completed.Failure("boom")
+        val sysNote = IndexEvent.NoSteer.ProgressNote("system", systemNotice = true)
+        val failNotice = IndexEvent.NoSteer.FailureNotice("notice")
+        val aborted = IndexEvent.Steer.TurnAborted(TurnAbortReason.Cancelled)
+
+        // FailureBatchInput validation guards.
+        assertFailsWith<IllegalArgumentException> { FailureBatchInput(emptyList(), emptyMap(), "fail:1") }
+        assertFailsWith<IllegalArgumentException> { FailureBatchInput(listOf(failure), mapOf(0 to "fail:1"), " ") }
+        assertFailsWith<IllegalArgumentException> { FailureBatchInput(listOf(failure), emptyMap(), "fail:1") }
+        assertFailsWith<IllegalArgumentException> { FailureBatchInput(listOf(note("u")), mapOf(0 to "fail:1"), "fail:1") }
+
+        // Cross-role and non-note in-batch duplicates reject the batch.
+        assertEquals(
+            "shared:1",
+            assertFailsWith<DuplicateSourceEventException> {
+                prepareFailureBatch(
+                    FailureBatchInput(listOf(note("u"), failNotice, failure), mapOf(0 to "shared:1", 1 to "shared:1", 2 to "fail:1"), "fail:1"),
+                    emptySet(),
+                )
+            }.sourceEventId,
+        )
+        assertEquals(
+            "fail:1",
+            assertFailsWith<DuplicateSourceEventException> {
+                prepareFailureBatch(
+                    FailureBatchInput(listOf(note("u"), failure), mapOf(0 to "fail:1", 1 to "fail:1"), "fail:1"),
+                    emptySet(),
+                )
+            }.sourceEventId,
+        )
+        assertEquals(
+            "sys:1",
+            assertFailsWith<DuplicateSourceEventException> {
+                prepareFailureBatch(
+                    FailureBatchInput(listOf(sysNote, note("u"), failure), mapOf(0 to "sys:1", 1 to "sys:1", 2 to "fail:1"), "fail:1"),
+                    emptySet(),
+                )
+            }.sourceEventId,
+        )
+        assertEquals(
+            "fail:1",
+            assertFailsWith<DuplicateSourceEventException> {
+                prepareFailureBatch(
+                    FailureBatchInput(listOf(failure, failure), mapOf(0 to "fail:1", 1 to "fail:1"), "fail:1"),
+                    emptySet(),
+                )
+            }.sourceEventId,
+        )
+
+        // Pre-committed non-note explicit IDs (including systemNotice = true) are never filtered as progress notes.
+        for (nonNoteId in listOf("fn:1", "sys:1")) {
+            assertEquals(
+                nonNoteId,
+                assertFailsWith<DuplicateSourceEventException> {
+                    prepareFailureBatch(
+                        FailureBatchInput(listOf(failNotice, sysNote, failure), mapOf(0 to "fn:1", 1 to "sys:1", 2 to "fail:1"), "fail:1"),
+                        setOf(nonNoteId),
+                    )
+                }.sourceEventId,
+            )
+        }
+
+        // Mixed batch: duplicate in-batch user note keeps first; pre-committed user note is removed and recorded
+        // as absorbed; unsourced TurnAborted stays unsourced; remaining explicit IDs re-index accurately.
+        val mixedInput = FailureBatchInput(
+            commits = listOf(note("dup-a"), note("dup-b"), note("old"), aborted, note("fresh"), failNotice, sysNote, failure),
+            sourceEventIds = mapOf(
+                0 to "pn:dup",
+                1 to "pn:dup",
+                2 to "pn:old",
+                4 to "pn:fresh",
+                5 to "fn:1",
+                6 to "sys:1",
+                7 to "fail:1",
+            ),
+            primarySourceEventId = "fail:1",
+        )
+        val written = assertIs<FailureBatchPlan.Write>(prepareFailureBatch(mixedInput, setOf("pn:old", "unrelated")))
+        assertEquals(listOf(note("dup-a"), aborted, note("fresh"), failNotice, sysNote, failure), written.commits)
+        assertEquals(
+            mapOf(0 to "pn:dup", 2 to "pn:fresh", 3 to "fn:1", 4 to "sys:1", 5 to "fail:1"),
+            written.sourceEventIds,
+        )
+        assertEquals(setOf("pn:old"), written.absorbedProgressNoteSourceEventIds)
+        assertEquals(setOf("pn:dup", "pn:old", "pn:fresh", "fn:1", "sys:1", "fail:1"), written.ackableSourceEventIds)
+
+        // When a repeated user note ID is already committed, every matching occurrence is dropped and absorbed.
+        val dropBoth = assertIs<FailureBatchPlan.Write>(
+            prepareFailureBatch(
+                FailureBatchInput(listOf(note("a"), note("b"), failure), mapOf(0 to "pn:dup", 1 to "pn:dup", 2 to "fail:1"), "fail:1"),
+                setOf("pn:dup"),
+            ),
+        )
+        assertEquals(listOf(failure), dropBoth.commits)
+        assertEquals(mapOf(0 to "fail:1"), dropBoth.sourceEventIds)
+        assertEquals(setOf("pn:dup"), dropBoth.absorbedProgressNoteSourceEventIds)
+        assertEquals(setOf("pn:dup", "fail:1"), dropBoth.ackableSourceEventIds)
+
+        // Committed primary source replays AlreadyCommitted with only the input's confirmed committed explicit IDs.
+        val replayed = assertIs<FailureBatchPlan.AlreadyCommitted>(
+            prepareFailureBatch(mixedInput, setOf("fail:1", "pn:old", "unrelated")),
+        )
+        assertEquals("fail:1", replayed.primarySourceEventId)
+        assertEquals(setOf("pn:old", "fail:1"), replayed.ackableSourceEventIds)
+
+        // Property sweep over committed subsets verifying exact ackable sets and preservation invariants.
+        val allIds = listOf("pn:a", "pn:b", "fn:1", "sys:1", "fail:1")
+        val sweepInput = FailureBatchInput(
+            commits = listOf(note("a"), aborted, note("b"), failNotice, sysNote, failure),
+            sourceEventIds = mapOf(0 to "pn:a", 2 to "pn:b", 3 to "fn:1", 4 to "sys:1", 5 to "fail:1"),
+            primarySourceEventId = "fail:1",
+        )
+        val nonNoteIds = setOf("fn:1", "sys:1", "fail:1")
+        val userNoteIds = setOf("pn:a", "pn:b")
+        for (mask in 0 until (1 shl allIds.size)) {
+            val committed = buildSet {
+                for (bit in allIds.indices) {
+                    if ((mask and (1 shl bit)) != 0) add(allIds[bit])
+                }
+            }
+            when {
+                "fail:1" in committed -> {
+                    val plan = assertIs<FailureBatchPlan.AlreadyCommitted>(prepareFailureBatch(sweepInput, committed))
+                    assertEquals(allIds.toSet() intersect committed, plan.ackableSourceEventIds)
+                }
+                (nonNoteIds intersect committed).isNotEmpty() -> {
+                    val err = assertFailsWith<DuplicateSourceEventException> { prepareFailureBatch(sweepInput, committed) }
+                    assertTrue(err.sourceEventId in (nonNoteIds intersect committed))
+                }
+                else -> {
+                    val plan = assertIs<FailureBatchPlan.Write>(prepareFailureBatch(sweepInput, committed))
+                    assertEquals(userNoteIds intersect committed, plan.absorbedProgressNoteSourceEventIds)
+                    assertEquals(allIds.toSet(), plan.ackableSourceEventIds)
+                    assertTrue(plan.sourceEventIds.values.none { it in committed })
+                    val keptIds = plan.sourceEventIds.entries.sortedBy { it.key }.map { it.value }
+                    assertEquals(allIds.filterNot { it in committed }, keptIds)
+                    assertEquals(plan.commits.size - 1, plan.sourceEventIds.entries.maxOf { it.key })
+                    assertEquals(failure, plan.commits[plan.sourceEventIds.entries.single { it.value == "fail:1" }.key])
+                }
+            }
+        }
     }
 
     test("finalAnswerBoundaryInGroup covers all CommitType three-state outcomes and exact records") {

@@ -50,9 +50,11 @@ import io.lettuce.core.ScanCursor
 import io.lettuce.core.ScriptOutputType
 import io.lettuce.core.api.StatefulRedisConnection
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.time.Clock
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.Duration.Companion.minutes
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.Instant
 import kotlin.time.TimeMark
@@ -112,6 +114,13 @@ private const val IndexZsetExpiryPaddingMillis: Long = 60_000L
 private const val FrozenTicketRetentionMillis: Long = 24L * 60L * 60L * 1000L
 private const val ReapBatchSize: Long = 64L
 private const val ReapDispatchConcurrency: Int = 16
+private const val ProvenanceScanCount: Int = 16
+private const val ProvenanceReapLagThresholdMs: Long = 5_000L
+private val ProvenanceScanStepInterval: Duration = 1.seconds
+private val ProvenanceScanRoundInterval: Duration = 60.seconds
+private val ProvenanceReportInterval: Duration = 5.minutes
+private const val KillConflictMarkerText: String = "__KODEX_KILL_CONFLICT__"
+private val KillConflictMarkerBytes: ByteArray = KillConflictMarkerText.encodeToByteArray()
 
 private val TerminalOutboxJson: Json = Json {
     ignoreUnknownKeys = true
@@ -447,6 +456,7 @@ public class RedisEnvironmentTerminalStore(
                 frozenTicketKey(ref),
                 leasesKey(),
                 hardDeadlinesKey(),
+                pendingEventsKey(),
             ),
             arrayOf(
                 ref.value.encodeToByteArray(),
@@ -764,7 +774,8 @@ public class RedisEnvironmentTerminalStore(
                         try {
                             drainTerminalExitOutbox(events)
                         } catch (cancelled: CancellationException) {
-                            throw cancelled
+                            currentCoroutineContext().ensureActive()
+                            terminalStoreLogger.warn(cancelled) { "Terminal outbox drain cancelled by downstream call" }
                         } catch (failure: Exception) {
                             terminalStoreLogger.warn(failure) { "Terminal outbox drain failed" }
                         }
@@ -777,14 +788,16 @@ public class RedisEnvironmentTerminalStore(
                     }
                 }
                 launch(CoroutineName("cloud-env-terminal-hard-deadline-reaper")) {
+                    var hardDeadlineRank = 0L
                     while (isActive) {
                         delay(1.seconds)
                         try {
-                            val due = reapHardDeadlines()
-                            if (due.isNotEmpty()) {
+                            val batch = reapHardDeadlines(hardDeadlineRank)
+                            hardDeadlineRank = batch.nextRank
+                            if (batch.killed.isNotEmpty()) {
                                 val semaphore = Semaphore(ReapDispatchConcurrency)
                                 coroutineScope {
-                                    for ((ref, env, caller) in due) {
+                                    for ((ref, env, caller) in batch.killed) {
                                         launch {
                                             semaphore.withPermit {
                                                 runBestEffortRevoke(ref)
@@ -795,23 +808,33 @@ public class RedisEnvironmentTerminalStore(
                                 }
                             }
                         } catch (cancelled: CancellationException) {
-                            throw cancelled
+                            currentCoroutineContext().ensureActive()
+                            terminalStoreLogger.warn(cancelled) {
+                                "Environment terminal hard-deadline reaper iteration cancelled by downstream call"
+                            }
                         } catch (failure: Exception) {
                             terminalStoreLogger.warn(failure) { "Environment terminal hard-deadline reaper failed" }
                         }
                     }
                 }
                 launch(CoroutineName("cloud-env-terminal-lease-reaper-loop")) {
+                    var leaseRank = 0L
                     while (isActive) {
                         delay(1.seconds)
                         try {
-                            reapExpiredTerminals(kill)
+                            leaseRank = reapExpiredTerminals(leaseRank, kill)
                         } catch (cancelled: CancellationException) {
-                            throw cancelled
+                            currentCoroutineContext().ensureActive()
+                            terminalStoreLogger.warn(cancelled) {
+                                "Environment terminal lease reaper iteration cancelled by downstream call"
+                            }
                         } catch (failure: Exception) {
                             terminalStoreLogger.warn(failure) { "Environment terminal lease reaper failed" }
                         }
                     }
+                }
+                launch(CoroutineName("cloud-env-terminal-provenance-sweeper")) {
+                    runProvenanceSweeperLoop()
                 }
             }
         } finally {
@@ -822,32 +845,84 @@ public class RedisEnvironmentTerminalStore(
 
     private data class KilledTerminal(val ref: ScriptRunRef, val environmentId: EnvironmentId, val caller: String)
 
-    private suspend fun reapHardDeadlines(): List<KilledTerminal> = killBatch(null, null, null)
+    private data class HardDeadlineBatch(val nextRank: Long, val killed: List<KilledTerminal>)
 
-    private suspend fun killBatch(
-        ref: ScriptRunRef?,
-        environment: EnvironmentId?,
-        agent: AgentId?,
-    ): List<KilledTerminal> {
-        val killed = conn().evalLuaScript<ByteArray, ByteArray, List<ByteArray>>(
+    private fun decodeKilledTuples(raw: List<ByteArray>): List<KilledTerminal> {
+        val out = ArrayList<KilledTerminal>(raw.size / 3)
+        var i = 0
+        while (i + 2 < raw.size) {
+            val idStr = runCatching { raw[i].decodeToString(throwOnInvalidSequence = true) }.getOrNull()
+            val envStr = runCatching { raw[i + 1].decodeToString(throwOnInvalidSequence = true) }.getOrNull()
+            val callerStr = runCatching { raw[i + 2].decodeToString(throwOnInvalidSequence = true) }.getOrNull()
+            if (idStr == null || !ScriptRunRef.isValid(idStr) || envStr.isNullOrEmpty() || callerStr == null) {
+                terminalStoreLogger.error { "Malformed killed terminal tuple at offset $i; skipping entry." }
+            } else {
+                out.add(KilledTerminal(ScriptRunRef(idStr), EnvironmentId(envStr), callerStr))
+            }
+            i += 3
+        }
+        if (i != raw.size) {
+            terminalStoreLogger.error { "Truncated killed terminal tuple tail (${raw.size - i} element(s)); ignoring tail." }
+        }
+        return out
+    }
+
+    private suspend fun reapHardDeadlines(rank: Long): HardDeadlineBatch {
+        val safeRank = rank.coerceAtLeast(0L)
+        val raw = conn().evalLuaScript<ByteArray, ByteArray, List<ByteArray>>(
             LUA_KILL,
             ScriptOutputType.MULTI,
             arrayOf(leasesKey(), hardDeadlinesKey(), pendingEventsKey(), provenanceKey()),
             arrayOf(
-                ref?.value.orEmpty().encodeToByteArray(),
+                byteArrayOf(),
                 clockOverrideArg(),
                 postTerminalRetention.inWholeMilliseconds.coerceAtLeast(1L).toString().encodeToByteArray(),
                 keyPrefix.encodeToByteArray(),
                 IndexZsetExpiryPaddingMillis.toString().encodeToByteArray(),
                 ReapBatchSize.toString().encodeToByteArray(),
-                environment?.value.orEmpty().encodeToByteArray(),
-                agent?.value?.toString().orEmpty().encodeToByteArray(),
+                byteArrayOf(),
+                byteArrayOf(),
+                safeRank.toString().encodeToByteArray(),
             ),
-        ).orEmpty()
+        ) ?: throw IllegalStateException("Missing Redis hard-deadline sweep result.")
+        if (raw.isEmpty()) throw IllegalStateException("Empty Redis hard-deadline sweep result.")
+        val nextRank = raw[0].decodeToString(throwOnInvalidSequence = true).toLongOrNull()
+            ?.takeIf { it >= 0L }
+            ?: throw IllegalStateException("Invalid nextRank in Redis hard-deadline sweep result.")
+        val killed = decodeKilledTuples(raw.subList(1, raw.size))
         if (killed.isNotEmpty()) triggerTerminalEventDrain()
-        return killed.chunked(3).map { (id, env, caller) ->
-            KilledTerminal(ScriptRunRef(id.decodeToString()), EnvironmentId(env.decodeToString()), caller.decodeToString())
+        return HardDeadlineBatch(nextRank = nextRank, killed = killed)
+    }
+
+    private suspend fun killBatch(
+        ref: ScriptRunRef,
+        environment: EnvironmentId,
+        agent: AgentId?,
+    ): List<KilledTerminal> {
+        val raw = conn().evalLuaScript<ByteArray, ByteArray, List<ByteArray>>(
+            LUA_KILL,
+            ScriptOutputType.MULTI,
+            arrayOf(leasesKey(), hardDeadlinesKey(), pendingEventsKey(), provenanceKey()),
+            arrayOf(
+                ref.value.encodeToByteArray(),
+                clockOverrideArg(),
+                postTerminalRetention.inWholeMilliseconds.coerceAtLeast(1L).toString().encodeToByteArray(),
+                keyPrefix.encodeToByteArray(),
+                IndexZsetExpiryPaddingMillis.toString().encodeToByteArray(),
+                ReapBatchSize.toString().encodeToByteArray(),
+                environment.value.encodeToByteArray(),
+                (agent?.value?.toString() ?: "").encodeToByteArray(),
+            ),
+        ) ?: throw IllegalStateException("Missing Redis kill result for ${ref.value}.")
+        if (raw.size == 1 && raw[0].contentEquals(KillConflictMarkerBytes)) {
+            throw TerminalRejected.Local(
+                TerminalReason.UNAVAILABLE,
+                "Terminal ${ref.value} could not be killed due to conflicting exit or corrupted provenance.",
+            )
         }
+        val killed = decodeKilledTuples(raw)
+        if (killed.isNotEmpty()) triggerTerminalEventDrain()
+        return killed
     }
 
     /** Suppress Owner notification without suppressing the exit fact or explicit listeners. */
@@ -916,10 +991,9 @@ public class RedisEnvironmentTerminalStore(
     /** Verify the frozen bytes and ticket before delivery, ACK only after PG commits. */
     private suspend fun drainTerminalExitOutbox(
         events: PostgresTerminalEvents,
-    ): Int = deliveryLock.withLock {
+    ): Unit = deliveryLock.withLock {
         val async = conn().async()
         var cursor: ScanCursor = ScanCursor.INITIAL
-        var drained = 0
         do {
             val page = async.hscan(pendingEventsKey(), cursor, ScanArgs.Builder.limit(64))
                 .awaitRedisCancellable() ?: break
@@ -949,39 +1023,42 @@ public class RedisEnvironmentTerminalStore(
                     )
                     if (verified != 1L) {
                         if (verified == -1L) {
-                            terminalStoreLogger.error { "Exit provenance mismatch for $rawRef; isolating entry." }
-                            ackTerminalOutbox(refBytes, payloadBytes, null)
+                            terminalStoreLogger.error { "Exit provenance mismatch for $rawRef; isolated atomically." }
                         }
                         continue
                     }
                     if (events.publish(event)) {
                         ackTerminalOutbox(refBytes, payloadBytes, event)
-                        drained++
                     }
                 } catch (cancelled: CancellationException) {
-                    throw cancelled
+                    currentCoroutineContext().ensureActive()
+                    terminalStoreLogger.warn(cancelled) { "Terminal exit delivery cancelled for $rawRef; remains pending in outbox" }
                 } catch (failure: Exception) {
                     terminalStoreLogger.warn(failure) { "Terminal exit event remains pending in outbox for $rawRef" }
                 }
             }
             cursor = page
         } while (!cursor.isFinished)
-        drained
     }
 
     private data class LeaseReapResult(
         val progressed: Boolean,
+        val skipped: Boolean,
         val disconnectedEnvironmentId: EnvironmentId?,
         val caller: String = "",
     )
 
-    private suspend fun scanExpiredLeases(): List<ByteArray> =
+    private suspend fun scanExpiredLeases(rank: Long): List<ByteArray> =
         conn().evalLuaScript<ByteArray, ByteArray, List<ByteArray>>(
             LUA_SCAN_EXPIRED_LEASES,
             ScriptOutputType.MULTI,
             arrayOf(leasesKey()),
-            arrayOf(clockOverrideArg(), ReapBatchSize.toString().encodeToByteArray()),
-        ).orEmpty()
+            arrayOf(
+                clockOverrideArg(),
+                ReapBatchSize.toString().encodeToByteArray(),
+                rank.coerceAtLeast(0L).toString().encodeToByteArray(),
+            ),
+        ) ?: throw IllegalStateException("Missing Redis expired-lease scan result.")
 
     private suspend fun reapLeaseOnce(ref: ScriptRunRef): LeaseReapResult {
         val raw = conn().evalLuaScript<ByteArray, ByteArray, List<Any?>>(
@@ -1003,50 +1080,62 @@ public class RedisEnvironmentTerminalStore(
                 envZsetPrefix().encodeToByteArray(),
                 FrozenTicketRetentionMillis.toString().encodeToByteArray(),
             ),
-        ) ?: return LeaseReapResult(progressed = false, disconnectedEnvironmentId = null)
-        val code = (raw.getOrNull(0) as? Number)?.toLong() ?: 0L
+        ) ?: return LeaseReapResult(progressed = false, skipped = true, disconnectedEnvironmentId = null)
+        val code = (raw.getOrNull(0) as? Number)?.toLong()
         return when (code) {
             2L -> {
                 val envStr = (raw.getOrNull(1) as? ByteArray)?.decodeToString().orEmpty()
                 LeaseReapResult(
                     progressed = true,
+                    skipped = false,
                     disconnectedEnvironmentId = envStr.takeIf(String::isNotEmpty)?.let(::EnvironmentId),
                     caller = (raw.getOrNull(2) as? ByteArray)?.decodeToString().orEmpty(),
                 )
             }
-            1L -> LeaseReapResult(progressed = true, disconnectedEnvironmentId = null)
-            else -> LeaseReapResult(progressed = false, disconnectedEnvironmentId = null)
+            1L -> LeaseReapResult(progressed = true, skipped = false, disconnectedEnvironmentId = null)
+            0L -> LeaseReapResult(progressed = false, skipped = false, disconnectedEnvironmentId = null)
+            -1L -> LeaseReapResult(progressed = false, skipped = true, disconnectedEnvironmentId = null)
+            else -> LeaseReapResult(progressed = false, skipped = true, disconnectedEnvironmentId = null)
         }
     }
 
     /**
-     * Reaps terminals whose rolling active lease in [leasesKey] has expired, acquiring bounded
-     * concurrency capacity before atomically re-verifying expiration, triggering outbox delivery
-     * immediately for winners, and isolating best-effort kill and credential revocation.
+     * Reaps terminals whose rolling active lease in [leasesKey] has expired, advancing an in-memory
+     * rank past still-due corrupted, conflicted, or unknown items so healthy entries behind them
+     * are still reached.
      */
     private suspend fun reapExpiredTerminals(
+        initialRank: Long,
         dispatchKill: suspend (EnvironmentId, ScriptRunRef) -> Unit,
-    ) {
+    ): Long {
         val async = conn().async()
+        var rank = initialRank.coerceAtLeast(0L)
         while (true) {
-            val due = scanExpiredLeases()
-            if (due.isEmpty()) break
+            val due = scanExpiredLeases(rank)
+            if (due.isEmpty()) return 0L
             val progressed = AtomicBoolean(false)
+            val skipped = AtomicLong(0L)
             val semaphore = Semaphore(ReapDispatchConcurrency)
             coroutineScope {
                 for (raw in due) {
-                    val rawStr = raw.decodeToString()
-                    val ref = runCatching { ScriptRunRef(rawStr) }.getOrNull()
+                    val rawStr = runCatching { raw.decodeToString(throwOnInvalidSequence = true) }.getOrNull()
+                    val ref = rawStr?.takeIf(ScriptRunRef::isValid)?.let(::ScriptRunRef)
                     if (ref == null) {
                         val removed = try {
-                            async.zrem(leasesKey(), raw).awaitRedisCancellable() ?: 0L
+                            async.zrem(leasesKey(), raw).awaitRedisCancellable()
                         } catch (cancelled: CancellationException) {
-                            throw cancelled
+                            currentCoroutineContext().ensureActive()
+                            terminalStoreLogger.warn(cancelled) { "Malformed lease entry removal cancelled by downstream call." }
+                            null
                         } catch (failure: Exception) {
-                            terminalStoreLogger.warn(failure) { "Failed to remove malformed lease entry '$rawStr'." }
-                            0L
+                            terminalStoreLogger.warn(failure) { "Failed to remove malformed lease entry." }
+                            null
                         }
-                        if (removed > 0L) progressed.set(true)
+                        when {
+                            removed == null -> skipped.incrementAndGet()
+                            removed > 0L -> progressed.set(true)
+                            else -> Unit
+                        }
                         continue
                     }
                     launch {
@@ -1054,12 +1143,19 @@ public class RedisEnvironmentTerminalStore(
                             val reaped = try {
                                 reapLeaseOnce(ref)
                             } catch (cancelled: CancellationException) {
-                                throw cancelled
+                                currentCoroutineContext().ensureActive()
+                                terminalStoreLogger.warn(cancelled) {
+                                    "Reap cancelled by downstream call for expired terminal lease ${ref.value}."
+                                }
+                                skipped.incrementAndGet()
+                                return@withPermit
                             } catch (failure: Exception) {
                                 terminalStoreLogger.warn(failure) { "Failed to reap expired terminal lease ${ref.value}." }
+                                skipped.incrementAndGet()
                                 return@withPermit
                             }
                             if (reaped.progressed) progressed.set(true)
+                            if (reaped.skipped) skipped.incrementAndGet()
                             val envId = reaped.disconnectedEnvironmentId
                             if (envId != null) {
                                 triggerTerminalEventDrain()
@@ -1070,7 +1166,192 @@ public class RedisEnvironmentTerminalStore(
                     }
                 }
             }
-            if (!progressed.get() || due.size < ReapBatchSize.toInt()) break
+            if (due.size < ReapBatchSize.toInt()) return 0L
+            val nextRank = rank + skipped.get()
+            if (!progressed.get()) return nextRank
+            rank = nextRank
+        }
+    }
+
+    private enum class ProvenanceAnomalyKind(val label: String) {
+        MalformedRef("malformed_ref"),
+        CorruptProvenance("corrupt_provenance"),
+        DispatchingNoLease("dispatching_no_lease"),
+        TerminatedNoOutbox("terminated_no_outbox"),
+        LegacyState("legacy_state"),
+        ReapLag("reap_lag"),
+    }
+
+    private suspend fun scanProvenancePage(cursor: ByteArray): Pair<ByteArray, List<ByteArray>> {
+        val raw = conn().evalLuaScript<ByteArray, ByteArray, List<ByteArray>>(
+            LUA_SCAN_PROVENANCE_PAGE,
+            ScriptOutputType.MULTI,
+            arrayOf(provenanceKey()),
+            arrayOf(cursor, ProvenanceScanCount.toString().encodeToByteArray()),
+        ) ?: throw IllegalStateException("Missing Redis provenance scan result.")
+        if (raw.isEmpty()) throw IllegalStateException("Empty Redis provenance scan result.")
+        return raw[0] to raw.subList(1, raw.size)
+    }
+
+    private suspend fun inspectProvenanceSlice(fields: List<ByteArray>): List<Pair<String, ProvenanceAnomalyKind>> {
+        if (fields.isEmpty()) return emptyList()
+        val raw = conn().evalLuaScript<ByteArray, ByteArray, List<ByteArray>>(
+            LUA_INSPECT_PROVENANCE_BATCH,
+            ScriptOutputType.MULTI,
+            arrayOf(provenanceKey(), leasesKey(), hardDeadlinesKey(), pendingEventsKey()),
+            fields.toTypedArray(),
+        ) ?: throw IllegalStateException("Missing Redis provenance inspection result.")
+        if (raw.size % 2 != 0) throw IllegalStateException("Odd Redis provenance inspection result arity: ${raw.size}.")
+        val out = ArrayList<Pair<String, ProvenanceAnomalyKind>>(raw.size / 2)
+        var i = 0
+        while (i + 1 < raw.size) {
+            val refStr = raw[i].decodeToString(throwOnInvalidSequence = true)
+            val code = raw[i + 1].decodeToString(throwOnInvalidSequence = true).toLongOrNull()
+            val kind = when (code) {
+                1L -> ProvenanceAnomalyKind.CorruptProvenance
+                2L -> ProvenanceAnomalyKind.DispatchingNoLease
+                3L -> ProvenanceAnomalyKind.TerminatedNoOutbox
+                4L -> ProvenanceAnomalyKind.LegacyState
+                5L -> ProvenanceAnomalyKind.ReapLag
+                else -> null
+            }
+            if (kind != null) out.add(refStr to kind)
+            i += 2
+        }
+        return out
+    }
+
+    /**
+     * Read-only direct sweep over [provenanceKey]. Never mutates Redis keys, holds [deliveryLock],
+     * or waits on PG/Kill; reports anomalies immediately on first detection and throttles ongoing
+     * summaries to once per [ProvenanceReportInterval] using a monotonic clock.
+     */
+    private suspend fun runProvenanceSweeperLoop() {
+        val zeroCursor = "0".encodeToByteArray()
+        var cursor = zeroCursor
+        var pendingFields: List<ByteArray> = emptyList()
+        var pageOffset = 0
+        var roundIncomplete = false
+        val roundCounts = linkedMapOf<ProvenanceAnomalyKind, Long>()
+        val roundSamples = linkedMapOf<ProvenanceAnomalyKind, String>()
+        var lastReportedAt: TimeMark? = null
+        var anomalyActive = false
+
+        fun resetRound() {
+            cursor = zeroCursor
+            pendingFields = emptyList()
+            pageOffset = 0
+            roundIncomplete = false
+            roundCounts.clear()
+            roundSamples.clear()
+        }
+
+        fun recordAnomaly(kind: ProvenanceAnomalyKind, validSample: String?) {
+            roundCounts[kind] = (roundCounts[kind] ?: 0L) + 1L
+            if (validSample != null && kind !in roundSamples) {
+                roundSamples[kind] = validSample
+            }
+        }
+
+        while (currentCoroutineContext().isActive) {
+            var completedRound = false
+            try {
+                if (pageOffset >= pendingFields.size) {
+                    val (nextCursor, fields) = try {
+                        scanProvenancePage(cursor)
+                    } catch (cancelled: CancellationException) {
+                        currentCoroutineContext().ensureActive()
+                        terminalStoreLogger.warn(cancelled) { "Provenance HSCAN step cancelled by downstream call; restarting round." }
+                        resetRound()
+                        delay(ProvenanceScanStepInterval)
+                        continue
+                    } catch (failure: Exception) {
+                        terminalStoreLogger.warn(failure) { "Provenance HSCAN step failed; discarding partial round and restarting from cursor 0." }
+                        resetRound()
+                        delay(ProvenanceScanStepInterval)
+                        continue
+                    }
+                    cursor = nextCursor
+                    pendingFields = fields
+                    pageOffset = 0
+                    if (pendingFields.isEmpty()) {
+                        if (cursor.contentEquals(zeroCursor)) {
+                            completedRound = true
+                        } else {
+                            delay(ProvenanceScanStepInterval)
+                            continue
+                        }
+                    }
+                }
+                if (!completedRound) {
+                    val end = minOf(pageOffset + ProvenanceScanCount, pendingFields.size)
+                    val slice = pendingFields.subList(pageOffset, end)
+                    pageOffset = end
+                    val validRefs = ArrayList<ByteArray>(slice.size)
+                    for (field in slice) {
+                        val refStr = runCatching { field.decodeToString(throwOnInvalidSequence = true) }.getOrNull()
+                        if (refStr == null || !ScriptRunRef.isValid(refStr)) {
+                            recordAnomaly(ProvenanceAnomalyKind.MalformedRef, null)
+                        } else {
+                            validRefs.add(field)
+                        }
+                    }
+                    if (validRefs.isNotEmpty()) {
+                        try {
+                            for ((refStr, kind) in inspectProvenanceSlice(validRefs)) {
+                                recordAnomaly(kind, refStr)
+                            }
+                        } catch (cancelled: CancellationException) {
+                            currentCoroutineContext().ensureActive()
+                            roundIncomplete = true
+                            terminalStoreLogger.warn(cancelled) { "Provenance inspect slice cancelled by downstream call; marking round incomplete." }
+                        } catch (failure: Exception) {
+                            roundIncomplete = true
+                            terminalStoreLogger.warn(failure) { "Provenance inspect slice failed; skipping slice and marking round incomplete." }
+                        }
+                    }
+                    if (cursor.contentEquals(zeroCursor) && pageOffset >= pendingFields.size) {
+                        completedRound = true
+                    }
+                }
+                if (completedRound) {
+                    val total = roundCounts.values.sum()
+                    val nowMark = TimeSource.Monotonic.markNow()
+                    if (total > 0L) {
+                        val shouldReport = !anomalyActive ||
+                            lastReportedAt == null ||
+                            lastReportedAt.elapsedNow() >= ProvenanceReportInterval
+                        if (shouldReport) {
+                            val summary = roundCounts.entries.joinToString(", ") { (kind, count) ->
+                                val sample = roundSamples[kind]
+                                if (sample != null) "${kind.label}=$count(sample=$sample)" else "${kind.label}=$count"
+                            }
+                            terminalStoreLogger.warn {
+                                "Terminal provenance sweep anomalies (incomplete=$roundIncomplete): $summary"
+                            }
+                            lastReportedAt = nowMark
+                            anomalyActive = true
+                        }
+                    } else if (!roundIncomplete && anomalyActive) {
+                        terminalStoreLogger.info { "Terminal provenance sweep returned clean with no anomalies." }
+                        anomalyActive = false
+                        lastReportedAt = null
+                    }
+                    resetRound()
+                    delay(ProvenanceScanRoundInterval)
+                } else {
+                    delay(ProvenanceScanStepInterval)
+                }
+            } catch (cancelled: CancellationException) {
+                currentCoroutineContext().ensureActive()
+                roundIncomplete = true
+                terminalStoreLogger.warn(cancelled) { "Provenance sweep step cancelled by downstream call." }
+                delay(ProvenanceScanStepInterval)
+            } catch (failure: Exception) {
+                terminalStoreLogger.warn(failure) { "Provenance sweep step failed unexpectedly; restarting round." }
+                resetRound()
+                delay(ProvenanceScanStepInterval)
+            }
         }
     }
 
@@ -2081,9 +2362,13 @@ public class RedisEnvironmentTerminalStore(
             local function isPresent(v)
                 return v ~= nil and v ~= cjson.null and v ~= ''
             end
-            local function buildOutboxPayload(ref, metaKey, provKey, finalStatus, finalExitCode)
-                local rawProv = redis.call('HGET', provKey, ref)
-                local p = rawProv and cjson.decode(rawProv) or nil
+            local function decodeProvenance(raw)
+                if not raw then return nil end
+                local ok, decoded = pcall(cjson.decode, raw)
+                if not ok or type(decoded) ~= 'table' then return nil end
+                return decoded
+            end
+            local function buildOutboxPayload(ref, metaKey, p, finalStatus, finalExitCode)
                 local dispatchTicket = (p and isPresent(p.dispatchTicket)) and p.dispatchTicket or redis.call('HGET', metaKey, 'dispatchTicket')
                 if not isPresent(dispatchTicket) then dispatchTicket = cjson.null end
                 local version = (p and tonumber(p.version)) or 1
@@ -2100,7 +2385,7 @@ public class RedisEnvironmentTerminalStore(
                 end
                 local name = (p and isPresent(p.name)) and tostring(p.name) or (redis.call('HGET', metaKey, 'name') or '')
                 local command = (p and isPresent(p.command)) and tostring(p.command) or (redis.call('HGET', metaKey, 'command') or '')
-                local payload = cjson.encode({
+                local okPay, payload = pcall(cjson.encode, {
                     ref = ref,
                     dispatchTicket = dispatchTicket,
                     version = version,
@@ -2113,12 +2398,31 @@ public class RedisEnvironmentTerminalStore(
                     status = finalStatus,
                     exitCode = finalExitCode ~= nil and finalExitCode or cjson.null,
                 })
+                if not okPay then return nil, nil end
+                local terminatedJson = nil
                 if p and p.ticketState == 'dispatching' then
-                    p.ticketState = 'terminated'
-                    p.exitPayload = payload
-                    redis.call('HSET', provKey, ref, cjson.encode(p))
+                    local nextProv = {}
+                    for k, v in pairs(p) do nextProv[k] = v end
+                    nextProv.ticketState = 'terminated'
+                    nextProv.exitPayload = payload
+                    local okProv, encodedProv = pcall(cjson.encode, nextProv)
+                    if not okProv then return nil, nil end
+                    terminatedJson = encodedProv
                 end
-                return payload
+                return payload, terminatedJson
+            end
+        """.trimIndent()
+
+        private val LUA_DUE_PAGE_HELPERS = """
+            local function readDuePage(key, rank, nowMs, limit)
+                local raw = redis.call('ZRANGE', key, rank, rank + limit - 1, 'WITHSCORES')
+                local due = {}
+                for i = 1, #raw, 2 do
+                    local score = tonumber(raw[i + 1])
+                    if not score or score > nowMs then break end
+                    due[#due + 1] = raw[i]
+                end
+                return due
             end
         """.trimIndent()
 
@@ -2130,6 +2434,7 @@ public class RedisEnvironmentTerminalStore(
             if ttlMs ~= nil and ttlMs <= 0 then return {-4, '', ''} end
             if redis.call('EXISTS', KEYS[4]) == 1 then return {-1, '', ''} end
             if redis.call('HGET', KEYS[3], ARGV[1]) then return {-2, '', ''} end
+            if redis.call('HEXISTS', KEYS[7], ARGV[1]) == 1 then return {-2, '', ''} end
             local activeLeaseMs = math.floor(tonumber(ARGV[11]))
             local leaseExpireAt = nowMs + activeLeaseMs
             local nowStr = formatInt(nowMs)
@@ -2156,11 +2461,11 @@ public class RedisEnvironmentTerminalStore(
                 shell = ARGV[9],
                 hardDeadlineMs = hardDeadline or cjson.null,
             })
-            redis.call('HSET', KEYS[3], ARGV[1], prov)
             redis.call('ZADD', KEYS[5], leaseExpireAt, ARGV[1])
             if hardDeadline ~= nil then
                 redis.call('ZADD', KEYS[6], hardDeadline, ARGV[1])
             end
+            redis.call('HSET', KEYS[3], ARGV[1], prov)
             redis.call('HSET', KEYS[1],
                 'ref', ARGV[1], 'dispatchTicket', ARGV[2],
                 'environmentId', ARGV[3],
@@ -2193,7 +2498,8 @@ public class RedisEnvironmentTerminalStore(
                 redis.call('SET', KEYS[2], ARGV[2], 'PX', frozenTtl)
                 return 1
             end
-            local p = cjson.decode(rawProv)
+            local p = decodeProvenance(rawProv)
+            if not p then return -1 end
             if p.dispatchTicket ~= ARGV[2] then return 0 end
             if p.ticketState == 'frozen' then
                 redis.call('SET', KEYS[2], ARGV[2], 'PX', frozenTtl)
@@ -2205,9 +2511,11 @@ public class RedisEnvironmentTerminalStore(
             -- Legacy compatibility for pre-convergence writers that could still leave `reserved` tickets;
             -- retire this branch only after all legacy writers have exited and existing `reserved` entries drained.
             if p.ticketState ~= 'reserved' then return -1 end
+            local envId = (type(p.environmentId) == 'string' and p.environmentId ~= '') and p.environmentId
+                or (redis.call('HGET', KEYS[3], 'environmentId') or '')
+            if envId == '' then return -1 end
             redis.call('SET', KEYS[2], ARGV[2], 'PX', frozenTtl)
             redis.call('HDEL', KEYS[1], ARGV[1])
-            local envId = isPresent(p.environmentId) and tostring(p.environmentId) or (redis.call('HGET', KEYS[3], 'environmentId') or '')
             local removed = redis.call('DEL', KEYS[3])
             if envId ~= '' then removed = removed + redis.call('ZREM', ARGV[6] .. envId .. ':terminals', ARGV[1]) end
             redis.call('ZREM', KEYS[4], ARGV[1])
@@ -2221,14 +2529,15 @@ public class RedisEnvironmentTerminalStore(
         )
 
         private val LUA_ROLLBACK = RedisLuaScript(
-            LUA_PUBLISH_CHANGES + "\n" + """
+            LUA_JSON_HELPERS + "\n" + LUA_PUBLISH_CHANGES + "\n" + """
             if redis.call('HEXISTS', KEYS[7], ARGV[1]) == 1 then return 0 end
             if redis.call('HGET', KEYS[1], 'environmentId') ~= ARGV[3] then return 0 end
             if redis.call('HGET', KEYS[1], 'agentId') ~= ARGV[4] then return 0 end
             if ARGV[6] ~= '' then
                 local raw = redis.call('HGET', KEYS[5], ARGV[1])
                 if not raw then return 0 end
-                local p = cjson.decode(raw)
+                local p = decodeProvenance(raw)
+                if not p then return 0 end
                 if p.dispatchTicket ~= ARGV[6] or (p.ticketState ~= 'dispatching' and p.ticketState ~= 'reserved') then
                     return 0
                 end
@@ -2270,8 +2579,10 @@ public class RedisEnvironmentTerminalStore(
                 return {200, 0}
             end
             local raw = redis.call('HGET', KEYS[6], ARGV[1])
-            local p = raw and cjson.decode(raw)
-            if not p or p.ticketState ~= 'dispatching' then return {410, 0} end
+            if not raw then return {410, 0} end
+            local p = decodeProvenance(raw)
+            if not p or type(p.ticketState) ~= 'string' then return {409, 0} end
+            if p.ticketState ~= 'dispatching' then return {410, 0} end
             if p.dispatchTicket ~= ticket or p.environmentId ~= envId or p.version ~= 2 then return {403, 0} end
             local lease = redis.call('ZSCORE', KEYS[3], ARGV[1])
             if status ~= 'running' or not lease or tonumber(lease) <= nowMs then return {410, 0} end
@@ -2286,10 +2597,13 @@ public class RedisEnvironmentTerminalStore(
                 redis.call('ZADD', KEYS[2], expireAtMs, ARGV[1])
                 if redis.call('PTTL', KEYS[2]) < keyTtl then redis.call('PEXPIRE', KEYS[2], keyTtl) end
             end
-            local function terminate(finalStatus, finalExitCode)
+            local function terminate(finalStatus, finalExitCode, newTotal)
                 local expireAt = nowMs + retentionMs
-                local payload = buildOutboxPayload(ARGV[1], KEYS[1], KEYS[6], finalStatus, finalExitCode)
-                redis.call('HSETNX', KEYS[5], ARGV[1], payload)
+                local payload, termJson = buildOutboxPayload(ARGV[1], KEYS[1], p, finalStatus, finalExitCode)
+                if not payload or not termJson then return false end
+                if redis.call('HSETNX', KEYS[5], ARGV[1], payload) ~= 1 then return false end
+                redis.call('HSET', KEYS[6], ARGV[1], termJson)
+                if newTotal ~= nil then redis.call('HSET', KEYS[1], 'totalByteCount', newTotal) end
                 redis.call('HSET', KEYS[1], 'status', finalStatus, 'exitCode', finalExitCode and ARGV[4] or '',
                     'updatedAtMs', nowStr, 'expiresAtMs', formatInt(expireAt))
                 retain(expireAt, retentionMs)
@@ -2297,10 +2611,11 @@ public class RedisEnvironmentTerminalStore(
                 redis.call('ZREM', KEYS[4], ARGV[1])
                 redis.call('PUBLISH', ARGV[8], finalStatus)
                 publishChanges(ARGV[9], envId)
+                return true
             end
             local hardDeadline = tonumber(row[8])
             if hardDeadline and nowMs >= hardDeadline then
-                terminate('killed', nil)
+                if not terminate('killed', nil, nil) then return {409, 0} end
                 return {410, 1}
             end
             local sample = ARGV[3]
@@ -2308,11 +2623,12 @@ public class RedisEnvironmentTerminalStore(
                 -- An overtaken heartbeat does not extend the lease. A smaller final N is inconsistent.
                 return {ARGV[4] == '' and 200 or 409, 0}
             end
-            if sample ~= total then redis.call('HSET', KEYS[1], 'totalByteCount', sample) end
+            local updatedTotal = sample ~= total and sample or nil
             if ARGV[4] ~= '' then
-                terminate('exited', tonumber(ARGV[4]))
+                if not terminate('exited', tonumber(ARGV[4]), updatedTotal) then return {409, 0} end
                 return {200, 1}
             else
+                if updatedTotal ~= nil then redis.call('HSET', KEYS[1], 'totalByteCount', updatedTotal) end
                 local leaseExpireAt = nowMs + activeLeaseMs
                 redis.call('HSET', KEYS[1], 'updatedAtMs', nowStr, 'expiresAtMs', formatInt(leaseExpireAt))
                 retain(leaseExpireAt, activeLeaseMs)
@@ -2325,7 +2641,7 @@ public class RedisEnvironmentTerminalStore(
         // Use one bounded transition for both explicit kills and the deadline sweep. Only winners
         // return routing identities; a stale index member cannot revive a missing terminal.
         private val LUA_KILL = RedisLuaScript(
-            LUA_CLOCK_HELPERS + "\n" + LUA_JSON_HELPERS + "\n" + LUA_PUBLISH_CHANGES + "\n" + """
+            LUA_CLOCK_HELPERS + "\n" + LUA_JSON_HELPERS + "\n" + LUA_PUBLISH_CHANGES + "\n" + LUA_DUE_PAGE_HELPERS + "\n" + """
             local nowMs = resolveNowMs(ARGV[2])
             local nowStr = formatInt(nowMs)
             local retentionMs = math.floor(tonumber(ARGV[3]))
@@ -2333,33 +2649,43 @@ public class RedisEnvironmentTerminalStore(
             local expireAt = nowMs + retentionMs
             local expireAtStr = formatInt(expireAt)
             local keyTtl = retentionMs + math.floor(tonumber(ARGV[5]))
-            local refs = ARGV[1] ~= '' and {ARGV[1]} or
-                redis.call('ZRANGEBYSCORE', KEYS[2], '-inf', nowMs, 'LIMIT', 0, math.floor(tonumber(ARGV[6])))
+            local explicit = ARGV[1] ~= ''
+            local limit = math.floor(tonumber(ARGV[6]))
+            local rank = explicit and 0 or math.floor(tonumber(ARGV[9] or '0'))
+            if rank < 0 then rank = 0 end
+            local refs = explicit and {ARGV[1]} or readDuePage(KEYS[2], rank, nowMs, limit)
             local function retain(key, ref)
                 redis.call('ZADD', key, expireAt, ref)
                 if redis.call('PTTL', key) < keyTtl then redis.call('PEXPIRE', key, keyTtl) end
             end
             local killed = {}
+            local skipped = 0
             for _, ref in ipairs(refs) do
                 local meta = prefix .. ':meta:' .. ref
                 local row = redis.call('HMGET', meta, 'status', 'environmentId', 'hardDeadlineMs')
                 local envId, deadline = row[2], tonumber(row[3])
                 local raw = redis.call('HGET', KEYS[4], ref)
-                local provenance = raw and cjson.decode(raw)
-                if ARGV[1] ~= '' then
+                local provenance = decodeProvenance(raw)
+                local badProv = (raw ~= false and raw ~= nil) and (not provenance or type(provenance.ticketState) ~= 'string')
+                if explicit then
                     local owner = ARGV[8] ~= '' and tonumber(ARGV[8]) or cjson.null
-                    if envId ~= ARGV[7] or redis.call('HGET', meta, 'agentId') ~= ARGV[8]
-                        or redis.call('HGET', meta, 'ref') ~= ref or not provenance
-                        or provenance.environmentId ~= envId or provenance.ownerAgentId ~= owner then return {} end
-                end
-                if row[1] ~= 'running' or not envId or not provenance or provenance.ticketState ~= 'dispatching'
-                    or (ARGV[1] == '' and not deadline) then
-                    redis.call('ZREM', KEYS[2], ref)
-                elseif ARGV[1] == '' and deadline > nowMs then
-                    redis.call('ZADD', KEYS[2], deadline, ref)
-                else
-                    local payload = buildOutboxPayload(ref, meta, KEYS[4], 'killed', nil)
-                    redis.call('HSETNX', KEYS[3], ref, payload)
+                    local targetMatches = (envId == ARGV[7]
+                        and redis.call('HGET', meta, 'agentId') == ARGV[8]
+                        and redis.call('HGET', meta, 'ref') == ref)
+                    if not targetMatches then return {} end
+                    if row[1] ~= 'running' then return {} end
+                    if not raw then return {} end
+                    if badProv then return {'$KillConflictMarkerText'} end
+                    if provenance.environmentId ~= envId or provenance.ownerAgentId ~= owner then return {} end
+                    if provenance.ticketState ~= 'dispatching' then return {} end
+                    if provenance.caller ~= nil and provenance.caller ~= cjson.null and type(provenance.caller) ~= 'string' then
+                        return {'$KillConflictMarkerText'}
+                    end
+                    if redis.call('HEXISTS', KEYS[3], ref) == 1 then return {'$KillConflictMarkerText'} end
+                    local payload, termJson = buildOutboxPayload(ref, meta, provenance, 'killed', nil)
+                    if not payload or not termJson then return {'$KillConflictMarkerText'} end
+                    if redis.call('HSETNX', KEYS[3], ref, payload) ~= 1 then return {'$KillConflictMarkerText'} end
+                    redis.call('HSET', KEYS[4], ref, termJson)
                     redis.call('HSET', meta, 'status', 'killed', 'exitCode', '',
                         'updatedAtMs', nowStr, 'expiresAtMs', expireAtStr)
                     redis.call('PEXPIRE', meta, retentionMs)
@@ -2371,8 +2697,38 @@ public class RedisEnvironmentTerminalStore(
                     table.insert(killed, ref)
                     table.insert(killed, envId)
                     table.insert(killed, provenance.caller or '')
+                elseif row[1] ~= 'running' or not envId or not raw or (not badProv and provenance.ticketState ~= 'dispatching')
+                    or not deadline then
+                    redis.call('ZREM', KEYS[2], ref)
+                elseif deadline > nowMs then
+                    redis.call('ZADD', KEYS[2], deadline, ref)
+                elseif badProv
+                    or (provenance.caller ~= nil and provenance.caller ~= cjson.null and type(provenance.caller) ~= 'string')
+                    or redis.call('HEXISTS', KEYS[3], ref) == 1 then
+                    skipped = skipped + 1
+                else
+                    local payload, termJson = buildOutboxPayload(ref, meta, provenance, 'killed', nil)
+                    if not payload or not termJson or redis.call('HSETNX', KEYS[3], ref, payload) ~= 1 then
+                        skipped = skipped + 1
+                    else
+                        redis.call('HSET', KEYS[4], ref, termJson)
+                        redis.call('HSET', meta, 'status', 'killed', 'exitCode', '',
+                            'updatedAtMs', nowStr, 'expiresAtMs', expireAtStr)
+                        redis.call('PEXPIRE', meta, retentionMs)
+                        retain(prefix .. ':env:' .. envId .. ':terminals', ref)
+                        redis.call('ZREM', KEYS[1], ref)
+                        redis.call('ZREM', KEYS[2], ref)
+                        redis.call('PUBLISH', prefix .. ':ch:' .. ref, 'killed')
+                        publishChanges(prefix .. ':changes:', envId)
+                        table.insert(killed, ref)
+                        table.insert(killed, envId)
+                        table.insert(killed, provenance.caller or '')
+                    end
                 end
             end
+            if explicit then return killed end
+            local nextRank = (#refs < limit) and 0 or (rank + skipped)
+            table.insert(killed, 1, formatInt(nextRank))
             return killed
             """.trimIndent(),
         )
@@ -2387,8 +2743,8 @@ public class RedisEnvironmentTerminalStore(
             end
             local rawProv = redis.call('HGET', KEYS[2], ARGV[1])
             if rawProv then
-                local p = cjson.decode(rawProv)
-                if p.ticketState ~= 'terminated' and p.notifyOnExit == true then
+                local p = decodeProvenance(rawProv)
+                if p and p.ticketState ~= 'terminated' and p.notifyOnExit == true then
                     p.notifyOnExit = false
                     redis.call('HSET', KEYS[2], ARGV[1], cjson.encode(p))
                     changed = 1
@@ -2399,9 +2755,12 @@ public class RedisEnvironmentTerminalStore(
         )
 
         private val LUA_SCAN_EXPIRED_LEASES = RedisLuaScript(
-            LUA_CLOCK_HELPERS + "\n" + """
+            LUA_CLOCK_HELPERS + "\n" + LUA_DUE_PAGE_HELPERS + "\n" + """
             local nowMs = resolveNowMs(ARGV[1])
-            return redis.call('ZRANGEBYSCORE', KEYS[1], '-inf', nowMs, 'LIMIT', 0, math.floor(tonumber(ARGV[2])))
+            local limit = math.floor(tonumber(ARGV[2]))
+            local rank = math.floor(tonumber(ARGV[3] or '0'))
+            if rank < 0 then rank = 0 end
+            return readDuePage(KEYS[1], rank, nowMs, limit)
             """.trimIndent(),
         )
 
@@ -2422,11 +2781,16 @@ public class RedisEnvironmentTerminalStore(
                 redis.call('ZREM', KEYS[3], ARGV[1])
                 return {1, ''}
             end
-            local p = cjson.decode(rawProv)
+            local p = decodeProvenance(rawProv)
+            if not p or type(p.ticketState) ~= 'string' then return {-1, ''} end
             if p.ticketState ~= 'dispatching' then
                 -- Legacy compatibility for pre-convergence writers that could still leave `reserved` tickets;
                 -- retire this branch only after all legacy writers have exited and existing `reserved` entries drained.
                 if p.ticketState == 'reserved' then
+                    if type(p.dispatchTicket) ~= 'string' or p.dispatchTicket == ''
+                        or type(p.environmentId) ~= 'string' or p.environmentId == '' then
+                        return {-1, ''}
+                    end
                     redis.call('SET', KEYS[6], p.dispatchTicket, 'PX', math.floor(tonumber(ARGV[6])))
                     redis.call('HDEL', KEYS[4], ARGV[1])
                     redis.call('DEL', KEYS[1])
@@ -2438,8 +2802,12 @@ public class RedisEnvironmentTerminalStore(
                 redis.call('ZREM', KEYS[3], ARGV[1])
                 return {1, ''}
             end
-            local payload = buildOutboxPayload(ARGV[1], KEYS[1], KEYS[4], 'disconnected', nil)
-            redis.call('HSETNX', KEYS[5], ARGV[1], payload)
+            if p.caller ~= nil and p.caller ~= cjson.null and type(p.caller) ~= 'string' then return {-1, ''} end
+            if redis.call('HEXISTS', KEYS[5], ARGV[1]) == 1 then return {-1, ''} end
+            local payload, termJson = buildOutboxPayload(ARGV[1], KEYS[1], p, 'disconnected', nil)
+            if not payload or not termJson then return {-1, ''} end
+            if redis.call('HSETNX', KEYS[5], ARGV[1], payload) ~= 1 then return {-1, ''} end
+            redis.call('HSET', KEYS[4], ARGV[1], termJson)
             redis.call('ZREM', KEYS[2], ARGV[1])
             redis.call('ZREM', KEYS[3], ARGV[1])
             local envId = isPresent(p.environmentId) and tostring(p.environmentId) or (redis.call('HGET', KEYS[1], 'environmentId') or '')
@@ -2488,6 +2856,7 @@ public class RedisEnvironmentTerminalStore(
             LUA_VERIFY_EXIT + "\n" + """
             if redis.call('HGET', KEYS[1], ARGV[1]) ~= ARGV[2] then return 0 end
             if verified() then return 1 end
+            redis.call('HDEL', KEYS[1], ARGV[1])
             return -1
             """.trimIndent(),
         )
@@ -2496,13 +2865,16 @@ public class RedisEnvironmentTerminalStore(
             LUA_VERIFY_EXIT + "\n" + """
             local current = redis.call('HGET', KEYS[1], ARGV[1])
             if current ~= ARGV[2] then return 0 end
-            redis.call('HDEL', KEYS[1], ARGV[1])
-            if ARGV[3] ~= '' and verified() then
-                redis.call('SET', KEYS[5], ARGV[3], 'PX', ARGV[5])
-                redis.call('HDEL', KEYS[2], ARGV[1])
-                redis.call('ZREM', KEYS[3], ARGV[1])
-                redis.call('ZREM', KEYS[4], ARGV[1])
+            if ARGV[3] == '' then
+                redis.call('HDEL', KEYS[1], ARGV[1])
+                return 1
             end
+            if not verified() then return 0 end
+            redis.call('SET', KEYS[5], ARGV[3], 'PX', ARGV[5])
+            redis.call('HDEL', KEYS[2], ARGV[1])
+            redis.call('ZREM', KEYS[3], ARGV[1])
+            redis.call('ZREM', KEYS[4], ARGV[1])
+            redis.call('HDEL', KEYS[1], ARGV[1])
             return 1
             """.trimIndent(),
         )
@@ -2546,6 +2918,62 @@ public class RedisEnvironmentTerminalStore(
             for _, key in ipairs(KEYS) do
                 local fields = redis.call('HMGET', key, unpack(ARGV))
                 for i = 1, #ARGV do out[#out + 1] = fields[i] end
+            end
+            return out
+            """.trimIndent(),
+        )
+ 
+        private val LUA_SCAN_PROVENANCE_PAGE = RedisLuaScript(
+            """
+            local limit = math.floor(tonumber(ARGV[2]))
+            local page = redis.call('HSCAN', KEYS[1], ARGV[1], 'COUNT', limit)
+            local out = {page[1]}
+            local entries = page[2]
+            for i = 1, #entries, 2 do
+                out[#out + 1] = entries[i]
+            end
+            return out
+            """.trimIndent(),
+        )
+
+        private val LUA_INSPECT_PROVENANCE_BATCH = RedisLuaScript(
+            LUA_JSON_HELPERS + "\n" + """
+            local t = redis.call('TIME')
+            local nowMs = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
+            local lagMs = $ProvenanceReapLagThresholdMs
+            local out = {}
+            for _, ref in ipairs(ARGV) do
+                local raw = redis.call('HGET', KEYS[1], ref)
+                if raw then
+                    local leaseScore = redis.call('ZSCORE', KEYS[2], ref)
+                    local hardScore = redis.call('ZSCORE', KEYS[3], ref)
+                    local hasOutbox = (redis.call('HEXISTS', KEYS[4], ref) == 1)
+                    local leaseNum = leaseScore and tonumber(leaseScore) or nil
+                    local hardNum = hardScore and tonumber(hardScore) or nil
+                    local missingTakeover = (leaseNum == nil and not hasOutbox)
+                    local leaseExpired = (leaseNum ~= nil and leaseNum <= nowMs)
+                    local hardExpired = (hardNum ~= nil and hardNum <= nowMs)
+                    if missingTakeover or leaseExpired or hardExpired then
+                        local p = decodeProvenance(raw)
+                        if not p or type(p.ticketState) ~= 'string' then
+                            out[#out + 1] = ref
+                            out[#out + 1] = '1'
+                        elseif missingTakeover then
+                            out[#out + 1] = ref
+                            if p.ticketState == 'dispatching' then
+                                out[#out + 1] = '2'
+                            elseif p.ticketState == 'terminated' then
+                                out[#out + 1] = '3'
+                            else
+                                out[#out + 1] = '4'
+                            end
+                        elseif (leaseNum ~= nil and (nowMs - leaseNum) >= lagMs)
+                            or (hardNum ~= nil and (nowMs - hardNum) >= lagMs) then
+                            out[#out + 1] = ref
+                            out[#out + 1] = '5'
+                        end
+                    end
+                end
             end
             return out
             """.trimIndent(),

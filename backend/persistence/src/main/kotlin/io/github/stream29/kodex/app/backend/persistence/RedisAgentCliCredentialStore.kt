@@ -39,7 +39,7 @@ public suspend fun monitorCloudCredentialRevocations(
     reverifyUser: suspend (UserId) -> Unit,
     reverifySubscriptions: suspend (AuthRevocationScope) -> Unit,
 ): Unit = monitorAuthRevocations(
-    { notify -> listenForAuthRevocations(bus, namespace, notify, reverifyUser) },
+    { notify, wakeSockets -> listenForAuthRevocations(bus, namespace, notify, wakeSockets, reverifyUser) },
     authReverifyIntervalMs.coerceAtMost(5_000L), reverifyConnections, reverifySubscriptions,
 )
 

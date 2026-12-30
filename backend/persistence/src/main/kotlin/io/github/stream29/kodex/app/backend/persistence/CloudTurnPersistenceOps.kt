@@ -2,6 +2,7 @@ package io.github.stream29.kodex.app.backend.persistence
 
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.agentruntime.contract.TurnReportedFailures
+import io.github.stream29.kodex.agentruntime.contract.wakesWithoutControls
 import io.github.stream29.kodex.agentsession.contract.KodexSessionRepository
 import io.github.stream29.kodex.agentstate.contract.AgentState
 import io.github.stream29.kodex.agentstate.contract.hasImmediateOutcome
@@ -13,6 +14,7 @@ import io.github.stream29.kodex.agentstorage.contract.TimelineHead
 import io.github.stream29.kodex.agentstorage.contract.TurnClock
 import io.github.stream29.kodex.agentstorage.postgres.AgentTurnSettlement
 import io.github.stream29.kodex.agentstorage.postgres.AgentsTable
+import io.github.stream29.kodex.agentstorage.postgres.PhysicalAgentSnapshot
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentstorage.postgres.agentState
 import io.github.stream29.kodex.agentstorage.postgres.tenantAgent
@@ -21,7 +23,9 @@ import io.github.stream29.kodex.identity.userContextElement
 import io.github.stream29.kodex.agentstorage.postgres.agentStateJoinSql
 import io.github.stream29.kodex.agentstorage.postgres.correlatedLatestCommitIndexExpression
 import io.github.stream29.kodex.agentstorage.postgres.lockSingleAgentInTree
+import io.github.stream29.kodex.agentstorage.postgres.physicalAgentSnapshot
 import io.github.stream29.kodex.agentstorage.postgres.settleAgentStopWithHead
+import io.github.stream29.kodex.agentturn.contract.TurnAgentDeletedException
 import io.github.stream29.kodex.agentturn.contract.TurnAlreadyActiveException
 import io.github.stream29.kodex.agentturn.contract.TurnRecoveryPendingException
 import io.github.stream29.kodex.agentturn.contract.TurnPhase
@@ -47,14 +51,11 @@ private val NonMainTrackWireTypes = CommitType.NonMainTrackCommitTypes.map { it.
 
 private fun AgentState.toWatchdogAgentPhase(): WatchdogAgentPhase = when (this) {
     AgentState.Empty, is AgentState.Completed -> WatchdogAgentPhase.Parked
-    is AgentState.AwaitPending -> if (hasImmediateOutcome) WatchdogAgentPhase.NeedsResume else WatchdogAgentPhase.Parked
+    is AgentState.AwaitPending -> if (hasImmediateOutcome) WatchdogAgentPhase.AwaitPendingImmediate else WatchdogAgentPhase.Parked
     is AgentState.ToolPending -> WatchdogAgentPhase.ToolPending
     AgentState.UserMessage, AgentState.AssistantCommentary, AgentState.ToolCompleted -> WatchdogAgentPhase.NeedsResume
     AgentState.Resuming -> WatchdogAgentPhase.Resuming
 }
-
-private fun AgentState.wakesWithoutControls(): Boolean =
-    this == AgentState.Resuming || this is AgentState.AwaitPending && hasImmediateOutcome
 
 public suspend fun readCloudAgentFrontier(
     database: PostgresDatabase,
@@ -73,6 +74,17 @@ public suspend fun readCloudAgentFrontier(
         )
     }
 }
+
+/**
+ * Reads the same-snapshot physical retention classification (active `owner`, `revert_clock`, and
+ * durable [io.github.stream29.kodex.agentstate.contract.AgentState] via `agentStateJoinSql`) for
+ * one orphaned non-empty managed-retention candidate using an independent short primary-pool query.
+ */
+public suspend fun inspectManagedRetentionAgentSnapshot(
+    database: PostgresDatabase,
+    agentId: AgentId,
+    dispatcher: CoroutineDispatcher = database.ioDispatcher,
+): PhysicalAgentSnapshot = database.physicalAgentSnapshot(agentId, dispatcher)
 
 /**
  * Reads the current frontier and history for [agentId] without loading a resident session.
@@ -202,9 +214,12 @@ public suspend fun handleCloudTurnWakeup(
         val recovery = turnStore.inspectTurnRecoveryState(agentId)
         if (recovery.liveTurn != null) return
         // A released Stop is work even when no control was queued.
-        if (recovery.retainedState?.phase !is TurnPhase.Cancelling &&
+        val controlsEmpty = try {
             turnStore.listRawControlsWithVersion(agentId).entries.isEmpty()
-        ) {
+        } catch (_: TurnAgentDeletedException) {
+            return
+        }
+        if (recovery.retainedState?.phase !is TurnPhase.Cancelling && controlsEmpty) {
             val state = sessionRepository.readAgentState(agentId) ?: return
             if (!state.wakesWithoutControls()) return
         }

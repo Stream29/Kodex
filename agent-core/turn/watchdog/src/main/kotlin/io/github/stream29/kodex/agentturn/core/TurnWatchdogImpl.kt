@@ -83,18 +83,22 @@ private class TurnWatchdogImpl(
             turnStore.discardWatchdogWorkIfClaimed(entry)
         } else {
             val expired = entry.expiredTurn
+            val parkedStop = expired?.leaseId?.isParkedStopLease() == true
             val cancelling = expired?.phase is TurnPhase.Cancelling
-            val wakeContinuation = cancelling || snapshot.phase == WatchdogAgentPhase.Resuming
-            val recovery = if (expired != null && !expired.leaseId.isParkedStopLease() &&
+            val immediateAwait = snapshot.phase == WatchdogAgentPhase.AwaitPendingImmediate
+            val resumingHandoff = !parkedStop && snapshot.phase == WatchdogAgentPhase.Resuming
+            val wakeContinuation = cancelling || resumingHandoff
+            val recovery = if (expired != null && !parkedStop &&
                 !wakeContinuation && !snapshot.isError &&
                 (expired.turnClock == null || expired.turnClock == snapshot.frontier.turnClock) &&
                 snapshot.phase != WatchdogAgentPhase.Parked
             ) snapshot.recoveryResume() else null
-            if (turnStore.wakeWatchdogWorkIfClaimed(entry, recovery, wakeEvenIfIdle = wakeContinuation)) {
+            val wakeEvenIfIdle = wakeContinuation || (recovery == null && immediateAwait)
+            if (turnStore.wakeWatchdogWorkIfClaimed(entry, recovery, wakeEvenIfIdle = wakeEvenIfIdle)) {
                 watchdogLogger.info { "Watchdog woke work for agent=${entry.agentId.value}${expired.diagnosticSuffix()}" }
                 return true
             }
-            if (recovery != null || wakeContinuation) return false
+            if (recovery != null || wakeEvenIfIdle) return false
             turnStore.removeWatchdogIfClaimed(entry)
         }
         if (removed) {

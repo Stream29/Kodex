@@ -23,6 +23,8 @@ import io.github.stream29.kodex.agentstorage.contract.AskUserCreation
 import io.github.stream29.kodex.agentstorage.contract.CommitGroupPage
 import io.github.stream29.kodex.agentstorage.contract.CommitGroupPageDirection
 import io.github.stream29.kodex.agentstorage.contract.DeferredProgressNote
+import io.github.stream29.kodex.agentstorage.contract.FailureBatchInput
+import io.github.stream29.kodex.agentstorage.contract.FailureBatchReceipt
 import io.github.stream29.kodex.agentstorage.contract.HistoryProjectionScope
 import io.github.stream29.kodex.agentstorage.contract.MainTrackCommitIndex
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
@@ -131,6 +133,14 @@ public expect class InMemoryKodexAgentStorage(
         sourceEventIds: Map<Int, String>,
         expectedPending: List<PendingRecord>?,
     ): Long
+    override suspend fun commitFailureBatchIfAt(
+        revertClock: RevertClock,
+        turnClock: TurnClock,
+        mainTrackIndex: MainTrackCommitIndex,
+        batch: FailureBatchInput,
+        timestamp: Instant,
+        expectedLeaseId: String?,
+    ): FailureBatchReceipt
     override suspend fun addPendingIfAt(
         revertClock: RevertClock,
         turnClock: TurnClock,

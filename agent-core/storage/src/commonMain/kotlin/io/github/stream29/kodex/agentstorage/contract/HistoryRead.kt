@@ -39,6 +39,15 @@ public actual suspend fun KodexAgentStorage.lastStreamInvalidatingIndex(head: Ti
         1L..head.headIndex, CommitType.DisplayStreamInvalidatingTypes, 1, head.revertClock,
     ).lastOrNull()?.commitIndex
 
+internal suspend fun KodexAgentStorage.readWindowResult(
+    head: TimelineHead,
+    window: WindowView,
+): AgentHistoryResult.Window = AgentHistoryResult.Window(
+    head,
+    window,
+    readLastCommitIndexAt(head, CommitType.DisplayStreamInvalidatingTypes),
+)
+
 public actual suspend fun KodexAgentStorage.readHistory(
     query: AgentHistoryQuery, currentHead: TimelineHead,
 ): AgentHistoryResult {
@@ -48,9 +57,7 @@ public actual suspend fun KodexAgentStorage.readHistory(
     }
     val clock = head.revertClock
     return when (query) {
-        is AgentHistoryQuery.Window -> AgentHistoryResult.Window(
-            head, readHistoryWindow(query.query, currentHead), lastStreamInvalidatingIndex(head),
-        )
+        is AgentHistoryQuery.Window -> readWindowResult(head, readHistoryWindow(query.query, currentHead))
         is InitialWindow.Around -> readNavigationAround(query, currentHead)
         is AgentHistoryQuery.Group -> {
             head.checkIndex(query.groupRange.lastInclusive.commitIndex)
@@ -86,9 +93,8 @@ public actual suspend fun KodexAgentStorage.readHistory(
             head.checkIndex(query.range.lastInclusive)
             val limit = query.limit
             require(limit == null || limit in 1..HistoryPaging.MaxSize) { "Invalid index limit: $limit." }
-            AgentHistoryResult.IndexPage(
-                head, readHistoryIndexDisplay(query.range, limit ?: Int.MAX_VALUE, CommitGroupPageDirection.Last, clock),
-            )
+            val page = readHistoryIndexDisplay(query.range, limit ?: Int.MAX_VALUE, CommitGroupPageDirection.Last, clock)
+            AgentHistoryResult.IndexPage(head, page.commits, page.hasMore)
         }
     }
 }
@@ -143,12 +149,48 @@ internal actual suspend fun KodexAgentStorage.readHistoryIndexDisplayDefault(
     limit: Int,
     direction: CommitGroupPageDirection,
     expectedRevertClock: RevertClock,
-): List<HistoryDisplayRow> = when (direction) {
-    CommitGroupPageDirection.First ->
-        getFirstCommitsIn(range.toLongRange(), CommitType.IndexCommitTypes, limit, expectedRevertClock)
-    CommitGroupPageDirection.Last ->
-        getLastCommitsIn(range.toLongRange(), CommitType.IndexCommitTypes, limit, expectedRevertClock)
-}.map { it.forHistoryDisplay() }
+): HistoryIndexDisplayPage {
+    val page = readCommitGroupPage(
+        range = range.toLongRange(),
+        types = CommitType.IndexCommitTypes,
+        limit = limit,
+        direction = direction,
+        expectedRevertClock = expectedRevertClock,
+    )
+    val commits = page.groups.flatMap { group -> group.map { it.forHistoryDisplay() } }
+    return HistoryIndexDisplayPage(commits, page.hasMore)
+}
+
+internal fun IndexedAgentCommit.historyIndexLocationOrNull(): HistoryIndexLocation? {
+    if (commit.commitType !in CommitType.IndexCommitTypes) return null
+    val level = when {
+        !HistoryProjectionScope.HistoryBoundaries.matches(commit) -> HistoryIndexLocation.Level.Subagent
+        HistoryProjectionScope.ProgressNotes.matches(commit) -> HistoryIndexLocation.Level.ProgressNote
+        else -> HistoryIndexLocation.Level.Anchor
+    }
+    return HistoryIndexLocation(key, level)
+}
+
+internal actual suspend fun KodexAgentStorage.firstIndexLocationDefault(
+    span: PositionSpan,
+    deepest: HistoryIndexLocation.Level,
+    expectedRevertClock: RevertClock,
+): HistoryIndexLocation? {
+    val candidate = when (deepest) {
+        HistoryIndexLocation.Level.Anchor ->
+            getFirstHistoryCommitsIn(span, HistoryProjectionScope.OuterAnchors, 1, expectedRevertClock)
+                .firstOrNull()
+        HistoryIndexLocation.Level.ProgressNote ->
+            getFirstHistoryCommitsIn(span, HistoryProjectionScope.HistoryBoundaries, 1, expectedRevertClock)
+                .firstOrNull()
+        HistoryIndexLocation.Level.Subagent ->
+            getFirstCommitsIn(span.commitSpan.toLongRange(), CommitType.IndexCommitTypes, 2, expectedRevertClock)
+                .firstOrNull { it.position in span }
+    } ?: return null
+    return checkNotNull(candidate.historyIndexLocationOrNull()) {
+        "Unexpected non-index commit ${candidate.commit.commitType} at ${candidate.key}."
+    }
+}
 
 internal val IndexedAgentCommit.key: Row get() = Row(commitIndex, partIndex)
 internal val HistoryDisplayRow.key: Row get() = Row(commitIndex, partIndex)

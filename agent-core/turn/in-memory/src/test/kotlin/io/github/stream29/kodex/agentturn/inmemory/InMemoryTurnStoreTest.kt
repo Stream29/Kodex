@@ -56,9 +56,9 @@ val inMemoryTurnStoreTest by testSuite(
             val expired = ids.first()
             val running = ids.last()
             val lease = TurnLeaseId("lease")
-            val deadline = store.startTurn(expired, lease).deadlineEpochMs
+            val deadline = store.startTurn(expired, lease, verifyBeforeStart = {}).deadlineEpochMs
             clock.advance(1)
-            store.startTurn(running, lease)
+            store.startTurn(running, lease, verifyBeforeStart = {})
             store.signalCancel(running, lease)
             clock.currentMs = deadline
             assertEquals(setOf(running), ids.filter { store.getTurnState(it) is TurnState.Active }.toSet())
@@ -244,14 +244,14 @@ val inMemoryTurnStoreTest by testSuite(
             assertEquals(ControlAdmission.Accepted, store.enqueueControl(agent, TurnControl.Resume("fresh")))
             assertEquals(listOf(agent), wakes.toList().also { wakes.clear() }, "a fresh control wakes after clearWakeup")
 
-            val firstLease = store.startTurn(agent, TurnLeaseId("running")).leaseId
+            val firstLease = store.startTurn(agent, TurnLeaseId("running"), verifyBeforeStart = {}).leaseId
             assertEquals(ControlAdmission.Accepted, store.enqueueControl(agent, TurnControl.Resume("second")))
             assertTrue(wakes.isEmpty(), "queued work does not wake an active turn")
             assertEquals(TurnReleasePhase.Active, store.releaseAndWake(agent, firstLease))
             assertEquals(listOf(agent), wakes.toList().also { wakes.clear() })
             assertFailsWith<TurnInvalidException> { store.releaseAndWake(agent, firstLease) }
 
-            val stopped = store.startTurn(agent, TurnLeaseId("stopped")).leaseId
+            val stopped = store.startTurn(agent, TurnLeaseId("stopped"), verifyBeforeStart = {}).leaseId
             store.signalCancel(agent, stopped)
             assertFailsWith<TurnCancellingException> { store.releaseAndWake(agent, stopped, stopSettled = false) }
             assertEquals(TurnReleasePhase.Cancelling, store.releaseAndWake(agent, stopped, stopSettled = true))
@@ -260,11 +260,11 @@ val inMemoryTurnStoreTest by testSuite(
             clock.advance(claimTtlMs)
             val queuedOnly = store.claimExpiredWatchdog().single()
             assertEquals(null, queuedOnly.expiredTurn, "Stop release re-armed Watchdog for remaining queued work")
-            assertFailsWith<TurnRecoveryPendingException> { store.startTurn(agent, TurnLeaseId("queued-claim")) }
+            assertFailsWith<TurnRecoveryPendingException> { store.startTurn(agent, TurnLeaseId("queued-claim"), verifyBeforeStart = {}) }
             assertTrue(store.wakeWatchdogWorkIfClaimed(queuedOnly))
             assertEquals(listOf(agent), wakes.toList().also { wakes.clear() })
 
-            val cleanup = store.startTurn(agent, TurnLeaseId("cleanup")).leaseId
+            val cleanup = store.startTurn(agent, TurnLeaseId("cleanup"), verifyBeforeStart = {}).leaseId
             repeat(3) {
                 val snap = store.listRawControlsWithVersion(agent)
                 val head = assertIs<QueuedControlEntry.Valid>(snap.entries.first())
@@ -311,7 +311,7 @@ val inMemoryTurnStoreTest by testSuite(
             store.close()
             withTimeout(5_000L) { collectors.forEach { it.await() } }
             assertFailsWith<IllegalStateException> { store.getTurnState(agent) }
-            assertFailsWith<IllegalStateException> { store.startTurn(agent, TurnLeaseId("closed")) }
+            assertFailsWith<IllegalStateException> { store.startTurn(agent, TurnLeaseId("closed"), verifyBeforeStart = {}) }
         }
     }
 

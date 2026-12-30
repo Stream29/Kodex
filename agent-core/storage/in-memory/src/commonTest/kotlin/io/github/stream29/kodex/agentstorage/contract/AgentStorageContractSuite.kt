@@ -131,7 +131,6 @@ internal fun TestSuiteScope.registerAgentStorageContract(
                 cursorCommitIndex = cursorIndex,
                 cursorPartIndex = 0,
                 externalSessionId = sourceA.externalSessionId,
-                expectedLeaseId = null,
             )
             val createdA = db.createAskUser(
                 questions,
@@ -245,5 +244,270 @@ internal fun TestSuiteScope.registerAgentStorageContract(
             for (record in pending) db.settlePendingIfAt(f.revertClock, f.turnClock, record, null)
             assertTrue(db.getPendingToolsAtOrNull(db.latestIndex())?.isEmpty() == true)
         } finally { fixture.close() }
+    }
+
+    test("explicit main sources reject replay and in-batch duplicates atomically without writing null rows") {
+        val fixture = fixtureFactory().invoke()
+        try {
+            val db = fixture.primary
+            val userA = StableUserMessage(listOf(ContentItem.InputText("a")))
+            val userB = StableUserMessage(listOf(ContentItem.InputText("b")))
+            val (_, f) = db.beginTurn()
+            val committedIdx = db.commitIfAt(
+                f.revertClock,
+                f.turnClock,
+                f.mainTrackIndex,
+                listOf(userA, userB),
+                sourceEventIds = mapOf(0 to "cmd:a"),
+            )
+            val pending = contractPending("keep-pending")
+            val headAfterPending = db.addPendingIfAt(f.revertClock, f.turnClock, pending, Clock.System.now())
+            val headBefore = db.currentHead()
+            val frontierBefore = db.currentMainTrackFrontier()
+            val rowsBefore = db.getCommitsIn(1L..headBefore.headIndex)
+
+            assertEquals(userA, db.findSourceRow("cmd:a", headBefore)?.commit)
+            assertEquals(
+                "cmd:a",
+                assertFailsWith<DuplicateSourceEventException> {
+                    db.commitIfAt(
+                        frontierBefore.revertClock,
+                        frontierBefore.turnClock,
+                        frontierBefore.mainTrackIndex,
+                        listOf(userB),
+                        sourceEventIds = mapOf(0 to "cmd:a"),
+                    )
+                }.sourceEventId,
+            )
+            assertEquals(
+                "cmd:a",
+                assertFailsWith<DuplicateSourceEventException> {
+                    db.commitIfAt(
+                        frontierBefore.revertClock,
+                        frontierBefore.turnClock,
+                        frontierBefore.mainTrackIndex,
+                        listOf(userA, userB),
+                        sourceEventIds = mapOf(0 to "cmd:fresh", 1 to "cmd:a"),
+                    )
+                }.sourceEventId,
+            )
+            assertEquals(
+                "cmd:dup",
+                assertFailsWith<DuplicateSourceEventException> {
+                    db.commitIfAt(
+                        frontierBefore.revertClock,
+                        frontierBefore.turnClock,
+                        frontierBefore.mainTrackIndex,
+                        listOf(userA, userB),
+                        sourceEventIds = mapOf(0 to "cmd:dup", 1 to "cmd:dup"),
+                    )
+                }.sourceEventId,
+            )
+            assertEquals(
+                "cmd:a",
+                assertFailsWith<DuplicateSourceEventException> {
+                    db.settlePendingIfAt(
+                        frontierBefore.revertClock,
+                        frontierBefore.turnClock,
+                        pending,
+                        completed = null,
+                        trailingCommits = listOf(userA),
+                        sourceEventIds = mapOf(0 to "cmd:a"),
+                    )
+                }.sourceEventId,
+            )
+
+            assertEquals(1L, committedIdx)
+            assertEquals(headAfterPending, frontierBefore.mainTrackIndex)
+            assertEquals(headAfterPending, headBefore.headIndex)
+            assertEquals(headBefore, db.currentHead())
+            assertEquals(frontierBefore, db.currentMainTrackFrontier())
+            assertEquals(rowsBefore, db.getCommitsIn(1L..db.latestIndex()))
+            assertEquals(listOf(pending), db.getPendingToolsAtOrNull(db.latestIndex()))
+            assertEquals(setOf("cmd:a"), db.findCommittedSourceEventIds(setOf("cmd:a", "cmd:fresh", "cmd:dup")))
+        } finally { fixture.close() }
+    }
+
+    test("commitFailureBatchIfAt absorbs duplicate user notes, checks primary receipt type, and preserves exact ackable sets") {
+        val fixture = fixtureFactory().invoke()
+        try {
+            val db = fixture.primary
+            db.commitInitial(RevertClock(0), listOf(contractSettings()), Clock.System.now())
+            val (_, f) = db.beginTurn()
+            val oldNote = IndexEvent.NoSteer.ProgressNote("old")
+            val oldNoteIdx = db.appendProgressNoteIfAt(f.revertClock, f.turnClock, "old", "pn:old")
+            val existingSys = IndexEvent.NoSteer.ProgressNote("existing-sys", systemNotice = true)
+            db.commitIfAt(f.revertClock, f.turnClock, f.mainTrackIndex, listOf(existingSys), sourceEventIds = mapOf(0 to "sys:1"))
+            db.commitIfAt(f.revertClock, f.turnClock, db.currentMainTrackFrontier().mainTrackIndex, listOf(Resume()), sourceEventIds = mapOf(0 to "res:1"))
+            val pending = contractPending("fail-pending")
+            db.addPendingIfAt(f.revertClock, f.turnClock, pending, Clock.System.now())
+            val headBefore = db.currentHead()
+            val frontierBefore = db.currentMainTrackFrontier()
+            val rowsBefore = db.getCommitsIn(1L..headBefore.headIndex)
+            val failure = Completed.Failure("boom")
+            val freshNote = IndexEvent.NoSteer.ProgressNote("fresh")
+            val newSys = IndexEvent.NoSteer.ProgressNote("new-sys", systemNotice = true)
+            val failNotice = IndexEvent.NoSteer.FailureNotice("fn")
+            val aborted = IndexEvent.Steer.TurnAborted(TurnAbortReason.Cancelled)
+
+            // Pre-committed system notice and non-failure primary source receipts are rejected without mutating state.
+            assertEquals(
+                "sys:1",
+                assertFailsWith<DuplicateSourceEventException> {
+                    db.commitFailureBatchIfAt(
+                        frontierBefore.revertClock,
+                        frontierBefore.turnClock,
+                        frontierBefore.mainTrackIndex,
+                        FailureBatchInput(listOf(existingSys, failure), mapOf(0 to "sys:1", 1 to "fail:sys"), "fail:sys"),
+                    )
+                }.sourceEventId,
+            )
+            for (wrongPrimary in listOf("pn:old", "res:1")) {
+                assertEquals(
+                    wrongPrimary,
+                    assertFailsWith<DuplicateSourceEventException> {
+                        db.commitFailureBatchIfAt(
+                            frontierBefore.revertClock,
+                            frontierBefore.turnClock,
+                            frontierBefore.mainTrackIndex,
+                            FailureBatchInput(listOf(failure), mapOf(0 to wrongPrimary), wrongPrimary),
+                        )
+                    }.sourceEventId,
+                )
+            }
+            val validBatch = FailureBatchInput(
+                commits = listOf(oldNote, aborted, freshNote, failNotice, newSys, failure),
+                sourceEventIds = mapOf(0 to "pn:old", 2 to "pn:fresh", 3 to "fn:1", 4 to "sys:new", 5 to "fail:1"),
+                primarySourceEventId = "fail:1",
+            )
+            assertFailsWith<MainTrackFrontierMismatchException> {
+                db.commitFailureBatchIfAt(
+                    frontierBefore.revertClock,
+                    frontierBefore.turnClock,
+                    frontierBefore.mainTrackIndex - 1L,
+                    validBatch,
+                )
+            }
+            assertEquals(headBefore, db.currentHead())
+            assertEquals(rowsBefore, db.getCommitsIn(1L..db.latestIndex()))
+            assertEquals(listOf(pending), db.getPendingToolsAtOrNull(db.latestIndex()))
+
+            val written = assertIs<FailureBatchReceipt.Written>(
+                db.commitFailureBatchIfAt(
+                    frontierBefore.revertClock,
+                    frontierBefore.turnClock,
+                    frontierBefore.mainTrackIndex,
+                    validBatch,
+                ),
+            )
+            val failureIndex = written.commitIndex
+            assertEquals(listOf(aborted, freshNote, failNotice, newSys, failure, Snapshot.PendingTools(emptyList())), written.commits)
+            assertEquals(setOf("pn:old", "pn:fresh", "fn:1", "sys:new", "fail:1"), written.ackableSourceEventIds)
+            val headAfterWrite = db.currentHead()
+            assertEquals(oldNoteIdx, db.findSourceRow("pn:old", headAfterWrite)?.commitIndex)
+            assertEquals(freshNote, db.findSourceRow("pn:fresh", headAfterWrite)?.commit)
+            assertEquals(failNotice, db.findSourceRow("fn:1", headAfterWrite)?.commit)
+            assertEquals(newSys, db.findSourceRow("sys:new", headAfterWrite)?.commit)
+            assertEquals(failure, db.findSourceRow("fail:1", headAfterWrite)?.commit)
+            assertEquals(emptyList(), db.getPendingToolsAtOrNull(failureIndex))
+
+            // Replay remains valid after a later main-track commit, acks only confirmed IDs, and rejects future mainTrackIndex.
+            val afterIdx = db.commitIfAt(f.revertClock, f.turnClock, db.currentMainTrackFrontier().mainTrackIndex, listOf(Resume()))
+            val replayBatch = FailureBatchInput(
+                commits = listOf(oldNote, IndexEvent.NoSteer.ProgressNote("late"), freshNote, failure),
+                sourceEventIds = mapOf(0 to "pn:old", 1 to "pn:late", 2 to "pn:fresh", 3 to "fail:1"),
+                primarySourceEventId = "fail:1",
+            )
+            val replayed = assertIs<FailureBatchReceipt.AlreadyCommitted>(
+                db.commitFailureBatchIfAt(f.revertClock, f.turnClock, frontierBefore.mainTrackIndex, replayBatch),
+            )
+            assertEquals(failureIndex, replayed.commitIndex)
+            assertEquals(setOf("pn:old", "pn:fresh", "fail:1"), replayed.ackableSourceEventIds)
+            assertFailsWith<MainTrackFrontierMismatchException> {
+                db.commitFailureBatchIfAt(f.revertClock, f.turnClock, afterIdx + 1L, replayBatch)
+            }
+        } finally { fixture.close() }
+    }
+
+    test("revertTo rejects retained-prefix source conflicts atomically while allowing deleted-suffix source reuse") {
+        val fixture = fixtureFactory().invoke()
+        try {
+            val db = fixture.primary
+            db.commitInitial(RevertClock(0), listOf(contractSettings()), Clock.System.now())
+            val (_, f) = db.beginTurn()
+            val user2 = StableUserMessage(listOf(ContentItem.InputText("u2")))
+            val user3 = StableUserMessage(listOf(ContentItem.InputText("u3")))
+            val user4 = StableUserMessage(listOf(ContentItem.InputText("u4")))
+            val pending = contractPending("rev-pending")
+            val idx2 = db.commitIfAt(f.revertClock, f.turnClock, 1L, listOf(user2), sourceEventIds = mapOf(0 to "control:cmd-2"))
+            val idx3 = db.commitIfAt(
+                f.revertClock,
+                f.turnClock,
+                idx2,
+                listOf(user3, Snapshot.PendingTools(listOf(pending))),
+                sourceEventIds = mapOf(0 to "control:cmd-3"),
+            )
+            val idx4 = db.commitIfAt(f.revertClock, f.turnClock, idx3, listOf(user4), sourceEventIds = mapOf(0 to "control:cmd-4"))
+            val headBefore = db.currentHead()
+            val frontierBefore = db.currentMainTrackFrontier()
+            val rowsBefore = db.getCommitsIn(1L..idx4)
+
+            // Both strict prefix (cmd-2) and inclusive boundary (cmd-3) reject without truncating or advancing revertClock.
+            for (resume in listOf(false, true)) {
+                for (conflictId in listOf("cmd-2", "cmd-3")) {
+                    assertEquals(
+                        "control:$conflictId",
+                        assertFailsWith<DuplicateSourceEventException> {
+                            db.revertTo(f.revertClock, f.turnClock, idx3, resume = resume, commandId = conflictId)
+                        }.sourceEventId,
+                    )
+                    assertEquals(headBefore, db.currentHead())
+                    assertEquals(frontierBefore, db.currentMainTrackFrontier())
+                    assertEquals(rowsBefore, db.getCommitsIn(1L..db.latestIndex()))
+                    assertEquals(listOf(pending), db.getPendingToolsAtOrNull(db.latestIndex()))
+                }
+            }
+
+            // Source present only in the deleted suffix (idx4 = idx3 + 1) succeeds and lands on the revert decision part.
+            val rewound = db.revertTo(f.revertClock, f.turnClock, idx3, resume = false, commandId = "cmd-4")
+            assertEquals(RevertClock(f.revertClock.value + 1L), rewound.revertClock)
+            assertEquals(Completed.Success, db.findSourceRow("control:cmd-4", rewound)?.commit)
+            assertEquals(emptyList(), db.getPendingToolsAtOrNull(rewound.headIndex))
+        } finally { fixture.close() }
+
+        // When revert emits decision == null (retained state is terminal), retained-prefix conflict still rejects
+        // atomically and deleted-suffix reuse attaches control:<commandId> to the system notice.
+        val terminalFixture = fixtureFactory().invoke()
+        try {
+            val db = terminalFixture.primary
+            db.commitInitial(RevertClock(0), listOf(contractSettings()), Clock.System.now())
+            val (_, f) = db.beginTurn()
+            val finalIdx = db.commitIfAt(
+                f.revertClock,
+                f.turnClock,
+                1L,
+                listOf(AssistantMessage.Final(listOf(ContentItem.OutputText("done")))),
+                sourceEventIds = mapOf(0 to "control:keep-final"),
+            )
+            val noteIdx = db.appendProgressNoteIfAt(f.revertClock, f.turnClock, "suffix", "control:drop-suffix")
+            val headBefore = db.currentHead()
+            val rowsBefore = db.getCommitsIn(1L..noteIdx)
+
+            assertEquals(
+                "control:keep-final",
+                assertFailsWith<DuplicateSourceEventException> {
+                    db.revertTo(f.revertClock, f.turnClock, finalIdx, resume = false, commandId = "keep-final")
+                }.sourceEventId,
+            )
+            assertEquals(headBefore, db.currentHead())
+            assertEquals(rowsBefore, db.getCommitsIn(1L..db.latestIndex()))
+
+            val rewound = db.revertTo(f.revertClock, f.turnClock, finalIdx, resume = false, commandId = "drop-suffix")
+            assertEquals(RevertClock(f.revertClock.value + 1L), rewound.revertClock)
+            assertEquals(
+                IndexEvent.NoSteer.ProgressNote("History reverted.", systemNotice = true),
+                db.findSourceRow("control:drop-suffix", rewound)?.commit,
+            )
+        } finally { terminalFixture.close() }
     }
 }

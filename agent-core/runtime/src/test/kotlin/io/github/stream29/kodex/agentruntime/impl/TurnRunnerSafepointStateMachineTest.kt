@@ -32,6 +32,8 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingReadMedia
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingToolDraft
+import io.github.stream29.kodex.agentstorage.contract.FailureBatchInput
+import io.github.stream29.kodex.agentstorage.contract.FailureBatchReceipt
 import io.github.stream29.kodex.agentstorage.contract.MainTrackCommitIndex
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
 import io.github.stream29.kodex.agentstorage.contract.MutableKodexAgentStorage
@@ -289,13 +291,11 @@ val turnRunnerSafepointStateMachineTest by testSuite {
         memory.stopTurn(seed.turnClock)
         var injected = false
         val storage = object : MutableKodexAgentStorage by memory {
-            override suspend fun commitIfAt(
-                revertClock: RevertClock, turnClock: TurnClock, mainTrackIndex: MainTrackCommitIndex?,
-                commits: List<AgentCommit>, timestamp: Instant, replayThrough: Long?, expectedLeaseId: String?,
-                pendingDrafts: List<PendingToolDraft>?, sourceEventIds: Map<Int, String>,
-                expectedPending: List<PendingRecord>?,
-            ): Long {
-                if (!injected && commits.any { it is Completed.Failure }) {
+            override suspend fun commitFailureBatchIfAt(
+                revertClock: RevertClock, turnClock: TurnClock, mainTrackIndex: MainTrackCommitIndex,
+                batch: FailureBatchInput, timestamp: Instant, expectedLeaseId: String?,
+            ): FailureBatchReceipt {
+                if (!injected && batch.commits.any { it is Completed.Failure }) {
                     injected = true
                     val at = memory.currentMainTrackFrontier()
                     memory.commitIfAt(
@@ -303,9 +303,8 @@ val turnRunnerSafepointStateMachineTest by testSuite {
                         listOf(AssistantMessage.Final(listOf(ContentItem.OutputText("won")), phase = MessagePhase.FinalAnswer)),
                     )
                 }
-                return memory.commitIfAt(
-                    revertClock, turnClock, mainTrackIndex, commits, timestamp, replayThrough,
-                    expectedLeaseId, pendingDrafts, sourceEventIds, expectedPending,
+                return memory.commitFailureBatchIfAt(
+                    revertClock, turnClock, mainTrackIndex, batch, timestamp, expectedLeaseId,
                 )
             }
         }

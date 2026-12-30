@@ -18,6 +18,8 @@ import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputQuestion
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import io.github.stream29.kodex.tool.spawnterminal.ScriptRunRef
 import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalArguments
+import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalOutput
+import io.github.stream29.kodex.tool.spawnterminal.TerminalExecutionStatus
 import kotlin.test.*
 import kotlin.time.Clock
 import kotlin.time.Instant
@@ -599,7 +601,6 @@ val inMemoryKodexAgentStorageTest by testSuite {
             cursorCommitIndex = acpCursorIndex,
             cursorPartIndex = 1,
             externalSessionId = acpSource.externalSessionId,
-            expectedLeaseId = null,
         )
         val acpAsk = db.createAskUser(
             askArgs,
@@ -825,5 +826,135 @@ val inMemoryKodexAgentStorageTest by testSuite {
                 db.readCommitGroupPage(1L..6L, emptySet(), limit = 1, direction, wrongClock)
             }
         }
+    }
+
+    test("commitIfAt resolves inferred terminal exit sources with tool priority without polluting explicit parts or firing callbacks on rejection") {
+        val args = SpawnTerminalArguments(cmd = "echo ok", name = "job", timeout = 0)
+        fun terminalTool(ref: ScriptRunRef): StableSpawnTerminal =
+            StableSpawnTerminal(
+                callId = "call-${ref.value}",
+                arguments = args,
+                result = StableSpawnTerminalResult.Output(
+                    SpawnTerminalOutput(
+                        chunkId = "c1",
+                        wallTimeSeconds = 0.1,
+                        exitCode = 0,
+                        originalTokenCount = 1L,
+                        output = "ok",
+                        terminalId = ref,
+                        status = TerminalExecutionStatus.Exited,
+                    ),
+                ),
+            )
+        fun exitedEvent(ref: ScriptRunRef): StableScriptRunExitedEvent =
+            StableScriptRunExitedEvent(
+                terminalId = ref,
+                name = "job",
+                command = "echo ok",
+                status = StableScriptRunExitedEvent.Status.Exited,
+                exitCode = 0,
+            )
+
+        for (owner in listOf(null, AgentId(7))) {
+            val callbacks = mutableListOf<IndexedAgentCommit?>()
+            val db = InMemoryKodexAgentStorage(settings(), agentId = owner)
+                .withAccess(requireAccess = {}, onUnstableChanged = callbacks::add)
+            val (_, f) = db.beginTurn()
+            val ref1 = ScriptRunRef.forAgent(7, 1L)
+            val ref2 = ScriptRunRef.forAgent(7, 2L)
+            val ref3 = ScriptRunRef.forAgent(7, 3L)
+            fun expectedId(ref: ScriptRunRef): String {
+                val base = "terminal:${ref.value}:exited"
+                return if (owner == null) base else "event:$base:${owner.value}"
+            }
+
+            // Tool result absorber wins even when the exited event precedes it.
+            val g1 = db.commitIfAt(f.revertClock, f.turnClock, f.mainTrackIndex, listOf(exitedEvent(ref1), terminalTool(ref1)))
+            val head1 = db.currentHead()
+            val row1 = assertNotNull(db.findSourceRow(expectedId(ref1), head1))
+            assertEquals(HistoryPosition(g1, 1), row1.position)
+            assertIs<StableSpawnTerminal>(row1.commit)
+
+            // Explicit source on the event part is preserved; inferred ID attaches to the tool absorber.
+            val g2 = db.commitIfAt(
+                f.revertClock,
+                f.turnClock,
+                g1,
+                listOf(terminalTool(ref2), exitedEvent(ref2)),
+                sourceEventIds = mapOf(1 to "manual:evt-2"),
+            )
+            val head2 = db.currentHead()
+            assertEquals(HistoryPosition(g2, 0), db.findSourceRow(expectedId(ref2), head2)?.position)
+            assertEquals(HistoryPosition(g2, 1), db.findSourceRow("manual:evt-2", head2)?.position)
+
+            // Explicit use of the inferred ID suppresses the inferred duplicate on the sibling part.
+            val g3 = db.commitIfAt(
+                f.revertClock,
+                f.turnClock,
+                g2,
+                listOf(exitedEvent(ref3), terminalTool(ref3)),
+                sourceEventIds = mapOf(0 to expectedId(ref3)),
+            )
+            assertEquals(HistoryPosition(g3, 0), db.findSourceRow(expectedId(ref3), db.currentHead())?.position)
+
+            // Re-emitting the exited event without an explicit ID is absorbed without overwriting row1.
+            val g4 = db.commitIfAt(f.revertClock, f.turnClock, g3, listOf(exitedEvent(ref1)))
+            assertEquals(HistoryPosition(g1, 1), db.findSourceRow(expectedId(ref1), db.currentHead())?.position)
+
+            // Reusing that same ID explicitly rejects the whole batch and suppresses onUnstableChanged.
+            callbacks.clear()
+            assertEquals(
+                expectedId(ref1),
+                assertFailsWith<DuplicateSourceEventException> {
+                    db.commitIfAt(
+                        f.revertClock,
+                        f.turnClock,
+                        g4,
+                        listOf(exitedEvent(ref1), Snapshot.PendingTools(emptyList())),
+                        sourceEventIds = mapOf(0 to expectedId(ref1)),
+                    )
+                }.sourceEventId,
+            )
+            assertEquals(g4, db.latestIndexFlow.value)
+            assertTrue(callbacks.isEmpty())
+        }
+    }
+
+    test("revertTo retained-prefix conflict preserves reactive flows, binding, and suppresses unstable notifications") {
+        val callbacks = mutableListOf<IndexedAgentCommit?>()
+        val db = storage().withAccess(requireAccess = {}, onUnstableChanged = callbacks::add)
+        val (_, f) = db.beginTurn()
+        val midSettings = settings("mid-model")
+        val pending = PendingAcpToolCall("acp-1", "read")
+        val idx2 = db.commitIfAt(f.revertClock, f.turnClock, 1L, listOf(midSettings), sourceEventIds = mapOf(0 to "control:keep-2"))
+        val idx3 = db.commitIfAt(
+            f.revertClock,
+            f.turnClock,
+            idx2,
+            listOf(userMessage("u3"), Snapshot.PendingTools(listOf(pending))),
+            sourceEventIds = mapOf(0 to "control:keep-3"),
+        )
+        val idx4 = db.commitIfAt(f.revertClock, f.turnClock, idx3, listOf(userMessage("u4")), sourceEventIds = mapOf(0 to "control:drop-4"))
+        val expectedBinding = midSettings.cwd to midSettings.runner.providerConfig
+        callbacks.clear()
+
+        assertEquals(
+            "control:keep-3",
+            assertFailsWith<DuplicateSourceEventException> {
+                db.revertTo(f.revertClock, f.turnClock, idx3, resume = false, commandId = "keep-3")
+            }.sourceEventId,
+        )
+        assertTrue(callbacks.isEmpty())
+        assertEquals(0L, db.revertClockFlow.value)
+        assertEquals(idx4, db.latestIndexFlow.value)
+        assertEquals(expectedBinding, db.getExecutionBinding())
+        assertEquals(listOf(1L, idx2, idx3, idx4), db.getCommitsIn(1L..idx4).map { it.commitIndex }.distinct())
+
+        val rewound = db.revertTo(f.revertClock, f.turnClock, idx3, resume = false, commandId = "drop-4")
+        assertEquals(1L, db.revertClockFlow.value)
+        assertEquals(rewound.headIndex, db.latestIndexFlow.value)
+        assertEquals(expectedBinding, db.getExecutionBinding())
+        assertEquals(Completed.Success, db.findSourceRow("control:drop-4", rewound)?.commit)
+        assertEquals(Snapshot.PendingTools(emptyList()), callbacks.single()?.commit)
     }
 }

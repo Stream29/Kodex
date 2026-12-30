@@ -110,6 +110,7 @@ internal fun runtimeForTest(
         override suspend fun onEnvironmentReverted(agentId: AgentId) = Unit
     },
     turnNotificationCallbacks = turnNotificationCallbacks,
+    verifyBeforeStart = {},
 )
 
 internal val scriptedAdmission = ExecutionAdmission(

@@ -33,6 +33,7 @@ internal class RedisTurnKeys(
     fun turnKey(agentId: AgentId): String = "${agentPrefix(agentId)}:turn"
     fun controlsKey(agentId: AgentId): String = "${agentPrefix(agentId)}:controls"
     fun controlsVersionKey(agentId: AgentId): String = "${agentPrefix(agentId)}:controls_ver"
+    fun coldTicketsKey(agentId: AgentId): String = "${agentPrefix(agentId)}:cold_tickets"
     fun admissionKey(
         agentId: AgentId,
         deduplicationScope: ControlDeduplicationScope,
@@ -44,15 +45,64 @@ internal class RedisTurnKeys(
     fun headChannel(agentId: AgentId): String = "${agentPrefix(agentId)}:events:head"
     fun headKey(agentId: AgentId): String = "${agentPrefix(agentId)}:head"
     fun sealedStreamKey(agentId: AgentId): String = "${agentPrefix(agentId)}:sealed_stream"
+    fun leaseStartKey(agentId: AgentId): String = "${agentPrefix(agentId)}:lease_start"
     // Tenant and user IDs can both contain separators. Role changes must not move the subscription.
     fun errorChannel(user: UserContext): String {
         val tenant = user.tenantId.value
         return "$prefix:events:error:${tenant.length}:$tenant:${user.userId.value}"
     }
+    val leaseStartSeqKey: String = "$prefix:lease_start_seq"
     val activeTurnsChannel: String = "$prefix:events:active_turns"
     val watchdogKey: String = "$prefix:watchdog:active_turns"
     val watchdogStatesKey: String = "$prefix:watchdog:turn_states"
     val watchdogClaimsKey: String = "$prefix:watchdog:claims"
+
+    fun managedRetentionScanPattern(): String = "${escapeRedisGlob(prefix)}:{*}:*"
+
+    /**
+     * Strictly parses a scanned Redis key as `{canonicalNonNegativeInt}:head|controls_ver|controls`
+     * and validates exact UTF-8 byte round-trip equality against the key built by this instance.
+     */
+    fun parseManagedRetentionCandidate(rawKey: String): AgentId? {
+        val openMarker = "$prefix:{"
+        if (!rawKey.startsWith(openMarker)) return null
+        val closeIndex = rawKey.indexOf('}', startIndex = openMarker.length)
+        if (closeIndex <= openMarker.length) return null
+        val idText = rawKey.substring(openMarker.length, closeIndex)
+        if (!isCanonicalNonNegativeInt(idText)) return null
+        val parsedId = idText.toIntOrNull() ?: return null
+        val agentId = AgentId(parsedId)
+        val suffix = rawKey.substring(closeIndex + 1)
+        val expectedKey = when (suffix) {
+            ":head" -> headKey(agentId)
+            ":controls_ver" -> controlsVersionKey(agentId)
+            ":controls" -> controlsKey(agentId)
+            else -> return null
+        }
+        return if (expectedKey.encodeToByteArray().contentEquals(rawKey.encodeToByteArray())) {
+            agentId
+        } else {
+            null
+        }
+    }
+}
+
+internal fun escapeRedisGlob(literal: String): String = buildString(literal.length) {
+    for (ch in literal) {
+        when (ch) {
+            '\\', '*', '?', '[', ']' -> {
+                append('\\')
+                append(ch)
+            }
+            else -> append(ch)
+        }
+    }
+}
+
+private fun isCanonicalNonNegativeInt(text: String): Boolean {
+    if (text == "0") return true
+    if (text.isEmpty() || text[0] !in '1'..'9') return false
+    return text.all { it in '0'..'9' }
 }
 
 // Lua reads these top-level Int64 fields without rounding through cjson's double representation.

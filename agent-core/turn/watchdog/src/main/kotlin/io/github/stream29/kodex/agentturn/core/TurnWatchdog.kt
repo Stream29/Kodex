@@ -4,11 +4,14 @@ import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
 
 /** Durable Agent state as seen by Watchdog recovery. */
 public enum class WatchdogAgentPhase {
-    /** Empty, AssistantFinal, AwaitPending, or Compacted. */
+    /** Empty, AssistantFinal, parked AwaitPending without immediate outcomes, or Compacted. */
     Parked,
 
     /** Ordinary tools are still pending. */
     ToolPending,
+
+    /** AwaitPending with at least one immediate outcome ready for recovery or wake handoff. */
+    AwaitPendingImmediate,
 
     /** UserMessage, AssistantCommentary, or ToolCompleted. */
     NeedsResume,

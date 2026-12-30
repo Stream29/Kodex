@@ -169,10 +169,16 @@ public sealed interface AgentHistoryResult {
         override val head: TimelineHead, public val match: ChildMatch, public val checkedThrough: Long,
     ) : AgentHistoryResult
 
-    /** All matching index parts in selected groups, with display-only cuts as in [HistoryDisplayRow]. */
-    @Serializable @SerialName("index_page")
+    /**
+     * All matching index parts in selected groups, with display-only cuts as in [HistoryDisplayRow].
+     * [hasMore] is true only when another older matching group exists inside the requested interval
+     * (always `false` for unlimited requests). Encodes as type `"idx"` with `"rows"` and required `"m"`.
+     */
+    @Serializable @SerialName("idx")
     public data class IndexPage(
-        override val head: TimelineHead, public val commits: List<HistoryDisplayRow>,
+        override val head: TimelineHead,
+        @SerialName("rows") public val commits: List<HistoryDisplayRow>,
+        @SerialName("m") public val hasMore: Boolean,
     ) : AgentHistoryResult
 
     /**
@@ -382,7 +388,14 @@ public class InvalidHistoryBoundaryException(index: Long, head: TimelineHead) :
 
 public expect fun TimelineHead.requireHistoryBoundary(atHead: TimelineHead)
 
-/** Reads the selected history projection. Checkpoints follow [HistoryDisplayRow], not self-contained recovery semantics. */
+/**
+ * Reads the selected history projection. Checkpoints follow [HistoryDisplayRow], not self-contained
+ * recovery semantics.
+ *
+ * For window results, [AgentHistoryResult.Window.lastStreamInvalidatingIndex] is obtained via
+ * [KodexAgentStorage.readLastCommitIndexAt] and does not guarantee payload validation on storage
+ * backends that read keys and types only (such as PostgreSQL).
+ */
 public expect suspend fun KodexAgentStorage.readHistory(query: AgentHistoryQuery, currentHead: TimelineHead): AgentHistoryResult
 
 /**
@@ -397,6 +410,15 @@ public expect suspend fun KodexAgentStorage.readHistoryWindow(
     knownPendingCount: Int? = null,
 ): WindowView
 
+/**
+ * Returns the commit index of the latest display-stream-invalidating group in `1..head.headIndex`,
+ * still reading all matching parts of that last group via [KodexAgentStorage.getLastCommitsIn]
+ * (so matching payloads remain decoded and validated).
+ *
+ * @return The latest matching commit index, or `null` only when no matching commit exists.
+ * @throws RevertClockMismatchException When [head.revertClock] does not match the current timeline,
+ *   even for an empty read.
+ */
 public expect suspend fun KodexAgentStorage.lastStreamInvalidatingIndex(head: TimelineHead): Long?
 
 public expect suspend fun KodexAgentStorage.findTurnStartCommit(upperInclusive: Long, clock: RevertClock): IndexedAgentCommit?

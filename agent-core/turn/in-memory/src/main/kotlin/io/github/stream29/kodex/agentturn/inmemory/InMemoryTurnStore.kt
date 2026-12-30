@@ -34,6 +34,8 @@ import io.github.stream29.kodex.identity.currentUser
 import io.github.stream29.kodex.identity.currentUserOrNull
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
@@ -265,35 +267,48 @@ public class InMemoryTurnStore(
         }
     }
 
-    override suspend fun startTurn(agentId: AgentId, leaseId: TurnLeaseId): TurnLease = access {
-        val now = nowMs()
-        if (liveState(agentId, now) != null) throw TurnAlreadyActiveException()
-        val slot = slotFor(agentId)
-        val retained = slot.retainedState
-        if (slot.claim != null || (retained != null &&
-                (slot.active != null || retained.phase !is TurnPhase.Cancelling))) {
-            throw TurnRecoveryPendingException()
+    override suspend fun startTurn(
+        agentId: AgentId,
+        leaseId: TurnLeaseId,
+        verifyBeforeStart: suspend () -> Unit,
+    ): TurnLease {
+        access {}
+        verifyBeforeStart()
+        currentCoroutineContext().ensureActive()
+        return access {
+            val now = nowMs()
+            if (liveState(agentId, now) != null) throw TurnAlreadyActiveException()
+            val slot = slotFor(agentId)
+            val retained = slot.retainedState
+            if (slot.claim != null || (retained != null &&
+                    (slot.active != null || retained.phase !is TurnPhase.Cancelling))) {
+                throw TurnRecoveryPendingException()
+            }
+            val state = retained?.copy(leaseId = leaseId) ?: TurnState.Active(leaseId)
+            val deadline = now + leaseTtlMs
+            slot.active = state
+            slot.retainedState = state
+            slot.claim = null
+            slot.wakeupUntil = null
+            watchdog[agentId] = deadline
+            slot.states.publish(state)
+            activeAgentChanges.publish(listOf(agentId))
+            TurnLease(leaseId, deadline, leaseTtlMs)
         }
-        val state = retained?.copy(leaseId = leaseId) ?: TurnState.Active(leaseId)
-        val deadline = now + leaseTtlMs
-        slot.active = state
-        slot.retainedState = state
-        slot.claim = null
-        slot.wakeupUntil = null
-        watchdog[agentId] = deadline
-        slot.states.publish(state)
-        activeAgentChanges.publish(listOf(agentId))
-        TurnLease(leaseId, deadline, leaseTtlMs)
     }
 
     override suspend fun acquireParkedStopLease(
         agentId: AgentId,
         leaseId: TurnLeaseId,
         expectedControlsVersion: Long?,
+        verifyBeforeStart: suspend () -> Unit,
     ): TurnLease? {
         require(leaseId.isParkedStopLease()) {
             "Parked stop leaseId must start with '$ParkedStopLeasePrefix', got '${leaseId.value}'."
         }
+        access {}
+        verifyBeforeStart()
+        currentCoroutineContext().ensureActive()
         return access {
             val now = nowMs()
             if (liveState(agentId, now) != null) return@access null
@@ -307,6 +322,10 @@ public class InMemoryTurnStore(
                 val actualVersion = existing?.version ?: 0L
                 if (actualVersion != expectedControlsVersion) return@access null
             } else if (existing != null && existing.controls.isNotEmpty()) {
+                return@access null
+            }
+            val queueEmpty = existing == null || existing.controls.isEmpty()
+            if (queueEmpty && agentId in watchdog) {
                 return@access null
             }
             val slot = existing ?: slotFor(agentId)
