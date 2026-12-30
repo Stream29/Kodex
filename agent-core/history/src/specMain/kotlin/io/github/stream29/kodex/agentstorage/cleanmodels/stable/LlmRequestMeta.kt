@@ -2,6 +2,8 @@ package io.github.stream29.kodex.agentstorage.cleanmodels.stable
 
 import io.github.stream29.kodex.openai.TokenUsage
 import io.github.stream29.kodex.openai.ResponsesAttemptDiagnostics
+import kotlinx.serialization.EncodeDefault
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
@@ -72,6 +74,7 @@ public sealed interface LlmRequestMeta : AgentCommit {
      * first meaningful inbound event, or `null` when unavailable.
      */
     @Serializable
+    @OptIn(ExperimentalSerializationApi::class)
     @SerialName("Log.ProviderRequest.Response")
     public data class Response(
         @SerialName("total_tokens")
@@ -95,6 +98,10 @@ public sealed interface LlmRequestMeta : AgentCommit {
         /** Successful attempt: send invocation to completion, independent of progress and creation events. */
         @SerialName("total_elapsed_ns")
         public val totalElapsedNanoseconds: Long? = null,
+        /** Optional trusted binding provenance recorded with this response when new format writes are enabled. */
+        @EncodeDefault(EncodeDefault.Mode.NEVER)
+        @SerialName("private_binding")
+        public val privateBinding: CompactionPrivateBinding? = null,
     ) : LlmRequestMeta {
         init {
             require(totalTokens == null || totalTokens >= 0) {

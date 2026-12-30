@@ -16,6 +16,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTerminal
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingInvalidToolCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingInvalidToolInvocation
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PatchDispatchState
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingPatch
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingReadMedia
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
@@ -84,6 +85,104 @@ public actual fun PendingToolCall.toFailedToolEvent(message: String): AgentCommi
                 message = message,
             )
     }
+
+public actual fun PendingRecord.toInterruptedCommitOrNull(reason: String?): AgentCommit? =
+    when (this) {
+        is PendingToolCall -> toInterruptedToolEvent(reason)
+        is PendingAcpToolCall -> toFailedStableToolCall(
+            withDetail(
+                "UNKNOWN_OUTCOME: ACP tool call interrupted; external side effects may have occurred and will not be re-dispatched.",
+                reason,
+            ),
+        )
+        is PendingServerToolSearch -> null
+    }
+
+public actual fun PendingToolCall.toInterruptedToolEvent(reason: String?): AgentCommit.CompletedTool =
+    when (this) {
+        is PendingPatch -> StablePatch(
+            callId = callId,
+            itemId = itemId,
+            diff = diff,
+            result = StablePatchToolExecutionResult.Failure(
+                when (val state = dispatchState) {
+                    PatchDispatchState.NotDispatched -> withDetail(
+                        "CANCELLED_NOT_DISPATCHED: Patch cancelled before dispatch. No patch was sent.",
+                        reason,
+                    )
+                    is PatchDispatchState.MayHaveRun -> withDetail(
+                        "UNKNOWN_OUTCOME: Patch dispatch (attempt=${state.originalAttemptId}) was interrupted and may have taken effect. Do not retry automatically; inspect the files before proceeding.",
+                        reason,
+                    )
+                    PatchDispatchState.LegacyUnknown -> withDetail(
+                        "UNKNOWN_OUTCOME: Patch dispatch state is unknown (legacy record) and may have taken effect. Do not retry automatically; inspect the files before proceeding.",
+                        reason,
+                    )
+                },
+            ),
+        )
+
+        is PendingSpawnTerminal -> StableSpawnTerminal(
+            callId = callId,
+            itemId = itemId,
+            arguments = arguments,
+            result = StableSpawnTerminalResult.Failure(
+                if (terminalId == null) {
+                    withDetail(
+                        "CANCELLED_NOT_DISPATCHED: Terminal command cancelled before dispatch. No command was sent.",
+                        reason,
+                    )
+                } else {
+                    withDetail(
+                        "UNKNOWN_OUTCOME: Terminal ${terminalId.value} (ticket=$dispatchTicket) may have been dispatched and was not killed or re-dispatched.",
+                        reason,
+                    )
+                },
+            ),
+        )
+
+        is PendingSpawnTerminalAwait -> StableSpawnTerminal(
+            callId = callId,
+            itemId = itemId,
+            arguments = arguments,
+            result = StableSpawnTerminalResult.Failure(
+                withDetail(
+                    "INTERRUPTED: Wait for terminal ${terminalId.value} was interrupted; terminal may still be running in the background and was not killed or re-dispatched.",
+                    reason,
+                ),
+            ),
+        )
+
+        is PendingAwait -> StableAwait(
+            callId = callId,
+            itemId = itemId,
+            arguments = arguments,
+            result = StableAwaitEventResult.Failure(
+                withDetail("INTERRUPTED: Wait interrupted before completion.", reason),
+            ),
+        )
+
+        is PendingReadMedia -> StableReadMedia(
+            callId = callId,
+            itemId = itemId,
+            arguments = arguments,
+            result = StableReadMediaResult.Failure(
+                withDetail("CANCELLED_INTERRUPTED: Media read interrupted before completion.", reason),
+            ),
+        )
+
+        is PendingInvalidToolCall -> StableInvalidToolCall(
+            callId = callId,
+            itemId = itemId,
+            invocation = invocation.toStableInvocation(),
+            message = message,
+        )
+    }
+
+private fun withDetail(base: String, reason: String?): String {
+    val detail = reason?.trim()?.takeIf { it.isNotEmpty() } ?: return base
+    return "$base ($detail)"
+}
 
 private fun PendingInvalidToolInvocation.toStableInvocation(): InvalidToolInvocation =
     when (this) {

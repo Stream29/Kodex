@@ -57,6 +57,10 @@ public data class KodexAgentSettings(
     /** Derived inclusive bound for private content, not part of the user's provider selection. */
     @EncodeDefault(EncodeDefault.Mode.NEVER)
     public val privateInvalidThrough: HistoryPosition? = null,
+    /** Derived inclusive commit bound suppressing older `Resume` entries; excluded from user config equality. */
+    @SerialName("paused_through")
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    public val pausedThrough: Long? = null,
 ) : Snapshot
 
 /** Stable environment identity and directory for an Agent's working location. */

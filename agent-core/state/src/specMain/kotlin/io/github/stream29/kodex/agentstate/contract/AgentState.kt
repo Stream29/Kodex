@@ -5,6 +5,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionPoint
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Completed
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ResumeReason
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Snapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwaitRecord
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
@@ -51,11 +52,63 @@ public val AgentState.AwaitPending.hasImmediateOutcome: Boolean
 public val AgentState.canPark: Boolean
     get() = this is AgentState.Completed || (this is AgentState.AwaitPending && !hasImmediateOutcome)
 
+/**
+ * Legacy non-interrupting phase check: reports whether the current durable position itself is
+ * non-empty and free of pending tools/waits (equivalent to [ManualCompactionHandling.Direct]).
+ *
+ * This does NOT determine whether manual Compact is admissible under U-R3 totality, where
+ * [AgentState.Empty], [AgentState.ToolPending], and [AgentState.AwaitPending] are all valid
+ * requests handled via `Unchanged` or local interruption/settlement.
+ */
 public val AgentState.allowsCompactionPhase: Boolean
     get() = this != AgentState.Empty && this !is AgentState.ToolPending && this !is AgentState.AwaitPending
 
+/** How a manual Compact request interacts with the current durable safe-point position. */
+public enum class ManualCompactionHandling {
+    /** History is empty; manual Compact is admissible and resolves to `Unchanged` without writing a checkpoint. */
+    UnchangedEmpty,
+
+    /** Pending tools or waits exist; manual Compact is admissible after interrupting/settling pending work locally. */
+    InterruptPendingAndCompact,
+
+    /** History is non-empty with no pending work; manual Compact may proceed directly (or resolve to `Unchanged`). */
+    Direct,
+}
+
 public val AgentState.canResume: Boolean
     get() = canRequestLlm || this is AgentState.ToolPending || this is AgentState.Completed
+
+/** Ragdoll `CanPark(controlsEmpty)`: true only when no runnable control remains and the position can park. */
+public expect fun AgentState.canPark(controlsEmpty: Boolean): Boolean
+
+/**
+ * Ragdoll `ResumesAfter(resume)`: resolves whether inference continues once a control is applied
+ * to this projected durable state. `null` keeps the current execution intent (`canRequestLlm`);
+ * explicit `true` / `false` override it.
+ *
+ * Evaluates the projected position alone; pre-interruption `ToolPending` obligations,
+ * `pausedThrough` bounds, and lock-time wait-settlement outcomes are resolved separately by the
+ * runtime when executing `Compact` or `ReconfigureExecution`.
+ */
+public expect fun AgentState.resumesAfter(resume: Boolean?): Boolean
+
+/**
+ * Ragdoll `CanResume(reason)`: inference-ready states and [AgentState.ToolPending] accept any
+ * resume; terminal [AgentState.Completed] states accept only [ResumeReason.UserRequest] and
+ * [ResumeReason.Handoff] (recovery never retries terminal states).
+ */
+public expect fun AgentState.canResume(reason: ResumeReason?): Boolean
+
+/**
+ * Ragdoll `MergeResumeReason`: lattice join over `null < Recovery < UserRequest < Handoff`.
+ */
+public expect fun mergeResumeReason(current: ResumeReason?, incoming: ResumeReason): ResumeReason
+
+/**
+ * Classifies how manual Compact handles the current durable position without rejecting
+ * [AgentState.Empty], [AgentState.ToolPending], or [AgentState.AwaitPending] as invalid.
+ */
+public expect fun AgentState.manualCompactionHandling(): ManualCompactionHandling
 
 private fun AgentCommit.isTransparentSwitchCheckpoint(): Boolean =
     this is CompactionPoint.Repaired || this is CompactionPoint.Pruned || this is CompactionPoint.Handoff
@@ -163,9 +216,39 @@ public suspend fun KodexAgentStorage.getStateAndPendingAt(revertClock: RevertClo
  * storage's current revert clock differs from [revertClock].
  * @throws Exception propagates storage read/decode failures and cancellation.
  */
+/**
+ * Legacy manual-compaction admissibility check (equivalent to calling the 3-arg overload with
+ * `allowInterruptAndUnchanged = false`). Preserved for callers not yet switched to U-R3 manual
+ * Compact totality.
+ */
 public expect suspend fun KodexAgentStorage.canManuallyCompact(
     position: AgentStateAndPending,
     revertClock: RevertClock,
+): Boolean
+
+/**
+ * Returns whether manual compaction is admissible for [position] in [revertClock].
+ *
+ * When [allowInterruptAndUnchanged] is `true` (U-R3 totality), verifies that storage is still at
+ * [revertClock] and accepts all durable phases (including [AgentState.Empty],
+ * [AgentState.ToolPending], and [AgentState.AwaitPending]); callers inspect
+ * [AgentState.manualCompactionHandling] to decide between direct compaction, pending interruption,
+ * or returning `Unchanged`.
+ *
+ * When [allowInterruptAndUnchanged] is `false` (legacy pre-U6 mode), [AgentState.Empty],
+ * [AgentState.ToolPending], and [AgentState.AwaitPending] reject, and lifecycle decisions require
+ * at least one conversation commit or non-transparent checkpoint at or before the selected group.
+ *
+ * Reads are fenced to [revertClock]; results are not cached and failures propagate.
+ *
+ * @throws io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException if the
+ * storage's current revert clock differs from [revertClock].
+ * @throws Exception propagates storage read/decode failures and cancellation.
+ */
+public expect suspend fun KodexAgentStorage.canManuallyCompact(
+    position: AgentStateAndPending,
+    revertClock: RevertClock,
+    allowInterruptAndUnchanged: Boolean,
 ): Boolean
 
 /** Batch readers need no assistant text, media or tool output to identify those phases. */

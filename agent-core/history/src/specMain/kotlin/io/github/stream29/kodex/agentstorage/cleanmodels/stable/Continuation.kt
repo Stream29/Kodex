@@ -19,6 +19,13 @@ public const val ExternalSessionMissingInvalidationReason: String = "external_se
 /** Shared `Continuation.Invalid.reason` written when summary compaction drops an ACP cursor. */
 public const val CompactionSummaryInvalidationReason: String = "compaction_summary"
 
+/**
+ * Shared `Continuation.Invalid.reason` written when local compaction or safe window replacement
+ * detaches an ACP cursor while keeping handed-over native asks answerable (`Unbind`) and
+ * withdrawing non-handed-over asks (diff from cursor `C`).
+ */
+public const val CompactionDetachInvalidationReason: String = "compaction_detach"
+
 /** Only the last continuation strictly after the last compaction can be reused. */
 @Serializable
 public sealed interface Continuation : AgentCommit {

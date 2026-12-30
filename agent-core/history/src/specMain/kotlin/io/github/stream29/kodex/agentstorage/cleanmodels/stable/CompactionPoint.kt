@@ -94,9 +94,16 @@ public data class CompactionPrivateBinding(
     public val model: String,
     public val cwd: AgentCwd,
     public val generation: String,
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    @SerialName("agent_id")
+    public val agentId: AgentId? = null,
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    @SerialName("revert_clock")
+    public val revertClock: Long? = null,
 ) {
     init {
         require(protocol.isNotBlank() && providerId.isNotBlank() && model.isNotBlank() && generation.isNotBlank())
+        require(revertClock == null || revertClock >= 0L)
     }
 }
 

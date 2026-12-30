@@ -23,8 +23,11 @@ private val AllowedSwitchDecisionKeys: Set<String> = setOf(
     "v",
 )
 
-public actual fun TurnControl.ReconfigureExecution.switchIdentity(): String =
+internal fun TurnControl.canonicalIdentityDigest(): String =
     SHA256().digest(canonicalIdentity().encodeToByteArray()).toHexString()
+
+public actual fun TurnControl.ReconfigureExecution.switchIdentity(): String =
+    canonicalIdentityDigest()
 
 public actual fun SwitchDecision.asEvidence(): ArchivedLog.SwitchEvidence =
     ArchivedLog.SwitchEvidence(

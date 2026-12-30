@@ -114,23 +114,33 @@ public sealed interface TurnControl {
         init { require(targetRevertClock.value == anchor.revertClock) }
     }
 
+    /**
+     * Three-valued execution intent: `null` (omitted) preserves current execution intent at the
+     * execution head, `true` explicitly resumes when legally supported, `false` explicitly parks
+     * after settlement without discarding unfinished work.
+     */
     @Serializable
     @SerialName("reconfigure_execution")
     public data class ReconfigureExecution(
         override val commandId: String,
         override val targetRevertClock: RevertClock?,
         public val intent: ExecutionConfigurationIntent,
-        public val resume: Boolean,
+        public val resume: Boolean? = null,
         override val traceparent: String? = null,
         override val enqueuedAtEpochMs: Long? = null,
     ) : TurnControl
 
+    /**
+     * Three-valued execution intent: `null` (omitted) preserves current execution intent at the
+     * execution head, `true` explicitly resumes when legally supported, `false` explicitly parks
+     * after settlement without discarding unfinished work.
+     */
     @Serializable
     @SerialName("compact")
     public data class Compact(
         override val commandId: String,
         override val targetRevertClock: RevertClock?,
-        public val resume: Boolean,
+        public val resume: Boolean? = null,
         override val traceparent: String? = null,
         override val enqueuedAtEpochMs: Long? = null,
     ) : TurnControl

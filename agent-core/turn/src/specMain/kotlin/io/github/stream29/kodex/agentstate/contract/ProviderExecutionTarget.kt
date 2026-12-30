@@ -32,6 +32,8 @@ public data class ProviderExecutionTarget(
     /** Only ordinary sampling with an unsatisfied bound model may join the initial fetch once. */
     public val awaitInitial: (suspend () -> ProviderExecutionTarget?)? = null,
     public val extraModelMetadata: Map<OpenAiModelId, ExtraModelMetadata> = emptyMap(),
+    /** Optional persistent binding generation token used to authenticate private replay content. */
+    public val privateBindingGeneration: String? = null,
 ) {
     public val protocol: OpenAiResponsesProtocol get() = target.protocol
 
@@ -53,6 +55,8 @@ public class GeminiExecutionTarget(
     /** Only ordinary sampling with a missing bound model may join the initial attempt. Never starts a refresh. */
     public val awaitInitial: (suspend () -> GeminiExecutionTarget?)? = null,
     public val extraModelMetadata: Map<OpenAiModelId, ExtraModelMetadata> = emptyMap(),
+    /** Optional persistent binding generation token used to authenticate private replay content. */
+    public val privateBindingGeneration: String? = null,
 ) {
     public fun catalogRow(model: OpenAiModelId): CatalogModelRow? = exactCatalogModelOrNull(
         baseModels.orEmpty(), effectiveExtraModelIds, model, null, extraModelMetadata, modelOverrides,
