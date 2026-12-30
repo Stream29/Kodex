@@ -109,6 +109,11 @@ private val resumeChoice = opt(
     "true|false",
     "Continue inference after success (false stops the turn immediately).",
 )
+private val optionalResumeChoice = opt(
+    "resume",
+    "true|false",
+    "Execution intent after settlement: true resumes when legally supported, false parks without dropping unfinished work, omit to preserve current execution intent.",
+)
 private val agent = opt("agent", "ID", "Target Agent ID (may be in another session); does not change the caller.", "a")
 private val requiredAgent = agent.copy(description = "Required target Agent ID (may be in another session); does not change the caller.")
 private val agentOrCaller = agent.copy(description = "Target Agent ID. Defaults to the calling Agent.")
@@ -326,15 +331,31 @@ internal val remoteCliLeaves: List<CliLeaf> = listOf(
     CliLeaf(
         AgentStatus,
         "Show agent status, configuration, and context budget.",
-        listOf(requiredAgent, opt("compact-command", "ID", "Read only this compaction result. Unknown does not mean failed; do not resubmit.")),
+        listOf(
+            requiredAgent,
+            opt("compact-command", "ID", "Read only this compaction result. Unknown does not mean failed; do not resubmit."),
+            opt("revert-clock", "CLOCK", "Optional target revert_clock for --compact-command; distinguishes superseded generations."),
+        ),
         epilog = "Reports runner_kind and a single tagged llm_config object (current or legacy). " +
             "In context_window, effective_window_tokens is usable capacity. " +
             "remaining_tokens = max(compaction threshold - used_tokens, 0). " +
             "remaining_percent = floor(100 * remaining_tokens / effective_window_tokens). " +
             "Zero does not guarantee compaction. Null means unavailable. Without known capacity, Responses can still " +
-            "report usage and remaining_tokens, but Gemini returns a null context_window. ACP always returns null for context_window.",
+            "report usage and remaining_tokens, but Gemini returns a null context_window. ACP always returns null for context_window. " +
+            "With --compact-command, reports compacted, unchanged (with reason), queued, superseded (when --revert-clock differs from current head without a receipt), rejected, or unknown.",
     ) {
         required("--agent")
+        option("--compact-command")?.let { raw ->
+            requireSyntax(raw.isNotBlank() && '\u0000' !in raw) {
+                "--compact-command must not be blank or contain NUL."
+            }
+        }
+        option("--revert-clock")?.let { raw ->
+            requireSyntax(flag("--compact-command")) { "--revert-clock requires --compact-command." }
+            requireSyntax(raw.toLongOrNull()?.let { it >= 0L } == true) {
+                "--revert-clock must be a non-negative integer."
+            }
+        }
         ParsedStaticArgs.None
     },
     CliLeaf(
@@ -368,16 +389,16 @@ internal val remoteCliLeaves: List<CliLeaf> = listOf(
             spawn.filterNot { it.name == cwd.name } +
             listOf(
                 llmKind,
-                resumeChoice,
+                optionalResumeChoice,
                 cwd.copy(description = "$cwdSyntax A name fixes the environment now; a path uses the target Agent's workspace when the change runs."),
             ),
-        epilog = "Requires --cwd or a complete model/ACP configuration group, plus --resume true|false. --cwd alone keeps the current configuration. " +
+        epilog = "Requires --cwd or a complete model/ACP configuration group, with optional --resume true|false (omit to preserve current execution intent). --cwd alone keeps the current configuration. " +
             "Built-in groups require --provider and --model; Codex and DeepSeek also require --reasoning-effort (only Codex allows --service-tier priority|flex|ultrafast; omit for standard routing); Gemini allows omitting --reasoning-effort for server default. " +
             "ACP requires --acp-client and the complete --acp-config set (may be empty; duplicate keys rejected; --unset-acp-config is removed). 'default' placeholders, partial groups, and mixing built-in with ACP options are rejected. " +
             "For delegated edits when the provider ID is not visible in the caller's catalog, pass --llm-kind codex|deepseek|gemini; protocol is never guessed and the target owner independently revalidates at the safepoint. " +
-            "Accepted means queued, not applied; check agent config get --command-id COMMAND_ID for that command's local decision (agent config get without --command-id shows the current configuration). Changes preempt active work and restart ACP when workspace or runner changes; --resume true continues, while --resume false on an unchanged configuration does not interrupt ongoing work.",
+            "Accepted means queued, not applied; check agent config get --command-id COMMAND_ID for that command's local decision (agent config get without --command-id shows the current configuration). Changes preempt active work and restart ACP when workspace or runner changes; omitting --resume preserves execution intent, --resume true continues when legally supported, and --resume false parks after settlement.",
     ) {
-        val resume = requireResume()
+        val resume = optionalResume()
         val acpOverrides = validateConfigSetOptions()
         requireSyntax(flag(cwd.name) || hasModelOrAcpOptions(allowLlmKind = true)) {
             "Provide --cwd or a complete model/ACP configuration."
@@ -426,11 +447,11 @@ internal val remoteCliLeaves: List<CliLeaf> = listOf(
     CliLeaf(
         AgentCompact,
         "Enqueue a manual compaction.",
-        listOf(requiredAgent, resumeChoice),
-        epilog = "Check the receipt with kodex agent status --agent ID --compact-command COMMAND_ID.",
+        listOf(requiredAgent, optionalResumeChoice),
+        epilog = "Binds to the Agent's current revert_clock on admission. Omit --resume to preserve execution intent, or pass true/false to override. Check the receipt with kodex agent status --agent ID --compact-command COMMAND_ID [--revert-clock CLOCK].",
     ) {
         required("--agent")
-        ParsedStaticArgs.Resume(requireResume())
+        ParsedStaticArgs.Resume(optionalResume())
     },
     CliLeaf(AgentRevert, "Enqueue a history truncation at the current revert_clock.", listOf(
         requiredAgent, resumeChoice,
@@ -931,6 +952,11 @@ internal fun CliArguments.nonBlank(option: String) {
 
 private fun CliArguments.boolOption(name: String): Boolean? =
     option(name)?.let { it.toBooleanStrictOrNull() ?: throw UsageError("$name must be true or false.") }
+
+private fun CliArguments.optionalResume(): Boolean? {
+    if (!flag("--resume")) return null
+    return requireResume()
+}
 
 private fun CliArguments.requireResume(): Boolean =
     when (option("--resume")) {

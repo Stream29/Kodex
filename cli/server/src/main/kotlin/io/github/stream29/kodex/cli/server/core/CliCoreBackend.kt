@@ -68,7 +68,7 @@ public data class CliAgentSnapshot(
     public val pendingSnapshotIndex: Long? = null,
 )
 
-public data class CliCompactionStatus(public val receipt: IndexedAgentCommit? = null, public val queued: Boolean = false)
+public data class CliCompactionStatus(public val result: CompactResult)
 
 /**
  * Decoupled server-side port backing `POST /cli` core commands and dynamic MCP dispatch.
@@ -172,7 +172,7 @@ public interface CliCoreBackend : CliResourceBackend {
         commandId: String,
         cwd: String?,
         providerConfig: LlmConfig?,
-        resume: Boolean,
+        resume: Boolean?,
     ): TurnControlAccepted
     public suspend fun commitProgress(agentId: AgentId, commandId: String, message: String): TurnControlAccepted
     public suspend fun spawnSubagent(request: SubagentSpawnRequest, conditions: CreationConditions?): SubagentSpawnResult
@@ -183,8 +183,12 @@ public interface CliCoreBackend : CliResourceBackend {
         expectedInvocationId: String? = null,
     ): TurnControlAccepted
     public suspend fun resumeAgent(agentId: AgentId, commandId: String): TurnControlAccepted
-    public suspend fun compactAgent(agentId: AgentId, commandId: String, resume: Boolean): TurnControlAccepted
-    public suspend fun readCompactionStatus(agentId: AgentId, commandId: String): CliCompactionStatus
+    public suspend fun compactAgent(agentId: AgentId, commandId: String, resume: Boolean?): TurnControlAccepted
+    public suspend fun readCompactionStatus(
+        agentId: AgentId,
+        commandId: String,
+        targetRevertClock: RevertClock? = null,
+    ): CliCompactionStatus
     public suspend fun readAgentSwitchResult(agentId: AgentId, commandId: String): SwitchResult
     public suspend fun revertAgent(agentId: AgentId, commandId: String, untilExclusive: Long, resume: Boolean): TurnControlAccepted
     public suspend fun getActiveTurnLeaseId(agentId: AgentId): TurnLeaseId?

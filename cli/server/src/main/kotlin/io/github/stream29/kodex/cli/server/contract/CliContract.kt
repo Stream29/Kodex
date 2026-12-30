@@ -69,9 +69,9 @@ internal sealed interface ParsedStaticArgs {
         val last: Int?,
     ) : ParsedStaticArgs
     data class Name(val value: String) : ParsedStaticArgs
-    data class Resume(val value: Boolean) : ParsedStaticArgs
+    data class Resume(val value: Boolean?) : ParsedStaticArgs
     data class ConfigSet(
-        val resume: Boolean,
+        val resume: Boolean?,
         val acpOverrides: List<Pair<String, String>>,
     ) : ParsedStaticArgs
     data class AgentRevert(

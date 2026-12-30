@@ -9,6 +9,7 @@ import io.github.stream29.kodex.agentsession.contract.AgentCatalogQuery
 import io.github.stream29.kodex.agentsession.toAgentStateValue
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
+import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentturn.contract.StopResult
 import io.github.stream29.kodex.app.settings.contract.LlmAdmission
 import io.github.stream29.kodex.app.settings.contract.ProviderCapability
@@ -23,6 +24,7 @@ import io.github.stream29.kodex.eventbus.contract.encode
 import io.github.stream29.kodex.openai.*
 import io.github.stream29.kodex.rpc.models.AgentControlStopRequest
 import io.github.stream29.kodex.rpc.models.AgentStateValue
+import io.github.stream29.kodex.rpc.models.CompactResultStatus
 import io.github.stream29.kodex.rpc.models.SubagentSpawnRequest
 import io.github.stream29.kodex.rpc.models.SubagentSpawnResult
 import io.github.stream29.kodex.rpc.models.SwitchResultStatus
@@ -150,22 +152,51 @@ internal fun CliHandlers.registerAgentCommands(backend: CliCoreBackend) {
         val target = args.requiredAgentId()
         executeSessionAgentEnvelope(agentId = target, initialPhase = "status") {
             args.option("--compact-command")?.let { commandId ->
-                if (commandId.isBlank()) cliUsage("--compact-command requires a command ID.")
-                val result = backend.readCompactionStatus(target, commandId)
-                val receipt = result.receipt
+                if (commandId.isBlank() || '\u0000' in commandId) {
+                    cliUsage("--compact-command must not be blank or contain NUL.")
+                }
+                val targetRevertClock = args.option("--revert-clock")?.let { raw ->
+                    raw.toLongOrNull()?.takeIf { it >= 0L }?.let(::RevertClock)
+                        ?: cliUsage("--revert-clock must be a non-negative integer.")
+                }
+                val result = backend.readCompactionStatus(target, commandId, targetRevertClock).result
                 return@executeSessionAgentEnvelope buildJsonObject {
                     put("agent_id", target.value)
-                    put("command_id", commandId)
-                    if (receipt == null) {
-                        put("status", if (result.queued) "queued" else "unknown")
-                    } else {
-                        val rejection = receipt.commit as? IndexEvent.NoSteer.CompactionRejected
-                        val status = rejection?.compaction?.status ?: ManualCompactionResult.Status.Committed
-                        put("status", CliJson.encodeToJsonElement(ManualCompactionResult.Status.serializer(), status))
-                        put("message", rejection?.message ?: "Compaction committed.")
-                        rejection?.compaction?.reason?.let { put("reason", it) }
-                        if (receipt.commit is CompactionPoint) put("commit_index", receipt.commitIndex)
+                    put("command_id", result.commandId)
+                    put("observed_revert_clock", result.observedRevertClock.value)
+                    result.targetRevertClock?.let { put("target_revert_clock", it.value) }
+                    result.executedRevertClock?.let { put("executed_revert_clock", it.value) }
+                    result.resumeIntent?.let { put("resume_intent", it.wireName) }
+                    result.executionFollowup?.let { put("execution_followup", it.wireName) }
+                    result.createdAt?.let { put("created_at", it.toString()) }
+                    val statusToken = when (result.status) {
+                        CompactResultStatus.Compacted -> "compacted"
+                        CompactResultStatus.Unchanged -> "unchanged"
+                        CompactResultStatus.Queued -> "queued"
+                        CompactResultStatus.Superseded -> "superseded"
+                        CompactResultStatus.Rejected -> "rejected"
+                        CompactResultStatus.Unknown -> "unknown"
                     }
+                    put("status", statusToken)
+                    result.checkpointIndex?.let {
+                        put("checkpoint_index", it)
+                        put("commit_index", it)
+                    }
+                    result.reason?.let { put("reason", it) }
+                    put(
+                        "message",
+                        when (result.status) {
+                            CompactResultStatus.Compacted -> "Compaction committed."
+                            CompactResultStatus.Unchanged ->
+                                result.reason?.let { "Compaction unchanged: $it" } ?: "Compaction unchanged."
+                            CompactResultStatus.Queued -> "Compaction is queued."
+                            CompactResultStatus.Superseded ->
+                                "Compaction target revert_clock was superseded without a recorded receipt."
+                            CompactResultStatus.Rejected ->
+                                result.reason?.let { "Compaction rejected: $it" } ?: "Compaction rejected."
+                            CompactResultStatus.Unknown -> "Compaction outcome is unknown."
+                        },
+                    )
                 }
             }
             val status = buildAgentStatus(backend, target)
