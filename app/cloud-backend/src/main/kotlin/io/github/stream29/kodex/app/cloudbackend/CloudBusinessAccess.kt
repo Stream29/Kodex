@@ -8,10 +8,12 @@ import io.github.stream29.kodex.identity.AgentScope
 import io.github.stream29.kodex.identity.originalAgentCaller
 import io.github.stream29.kodex.identity.reviewAgentAccess
 import io.github.stream29.kodex.rpc.contract.http.BusinessHttpRoute
+import io.github.stream29.kodex.rpc.contract.http.BusinessParameters
 import io.github.stream29.kodex.rpc.contract.http.BusinessRoutes
 import io.github.stream29.kodex.rpc.contract.http.BusinessScope
 import io.github.stream29.kodex.rpc.contract.http.BusinessScope.*
 import io.github.stream29.kodex.rpc.contract.http.BusinessToken
+import io.github.stream29.kodex.rpc.models.OrchestratedSpawnRequest
 import io.github.stream29.kodex.rpc.models.SessionSpawnRequest
 
 /** Scope is the target binding on the route, not an inference from its HTTP verb or name. */
@@ -28,6 +30,9 @@ private val BusinessScope.agentAction: AgentAction?
         LiveAgent, ActiveOutput, PersonalCatalog, PersonalTabs,
         PersonalTurnErrors, PersonalSchedules -> AgentAction.Personal
         EnvironmentTerminal, TerminalList -> AgentAction.Terminal
+        AgentSql -> AgentAction.Sql
+        EventObserve -> AgentAction.Observe
+        AgentMedia -> AgentAction.Media
     }
 
 internal data class BusinessAccessBinding(val target: BusinessScope, val action: AgentAction?)
@@ -35,7 +40,8 @@ internal data class BusinessAccessBinding(val target: BusinessScope, val action:
 internal val businessAccessBindings: Map<String, BusinessAccessBinding> = BusinessRoutes.all.associate { route ->
     val fields = route.url.path + route.url.query
     check(route.scope.agentAction != null || fields.none {
-        it.token == BusinessToken.AgentId || it.token == BusinessToken.AskId || it.token == BusinessToken.TerminalRef
+        it.token == BusinessToken.AgentId || it.token == BusinessToken.AgentIdOrSelf ||
+            it.token == BusinessToken.AskId || it.token == BusinessToken.TerminalRef
     }) { "Unclassified business target: ${route.id}" }
     route.id to BusinessAccessBinding(route.scope, route.scope.agentAction)
 }.also { check(it.size == BusinessRoutes.all.size) { "Duplicate business operation ID" } }
@@ -50,7 +56,13 @@ internal suspend fun PostgresDatabase.reviewBusinessAccess(
     if (binding.target == SpawnSource) {
         // SessionOperations validates the source and invocation together, returning the typed
         // InvalidSource result. A separate URL-style lookup would turn that result into a 404.
-        check(body is SessionSpawnRequest)
+        check(body is SessionSpawnRequest || body is OrchestratedSpawnRequest)
+        return
+    }
+    if (parameters is BusinessParameters.AgentOrSelf) {
+        // Numeric targets are verified here; literal "self" is resolved to its real AgentId and
+        // verified with requireAgentOwner(resolvedAgentId, action) inside the route handler.
+        parameters.agentId.agentIdOrNull?.let { requireAgentOwner(it, action) }
         return
     }
     // Never turn a collection into N point reads. Schedules and terminals resolve their trusted

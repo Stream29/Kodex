@@ -35,9 +35,12 @@ import io.github.stream29.kodex.identity.originalAgentCallerElement
 import io.github.stream29.kodex.identity.userContextElement
 import io.github.stream29.kodex.rpc.contract.http.BusinessFrontendErrorMaxTextBytes
 import io.github.stream29.kodex.rpc.contract.http.BusinessHttpRoute
+import io.github.stream29.kodex.rpc.contract.http.BusinessInputRejectionReason
 import io.github.stream29.kodex.rpc.contract.http.BusinessRecovery
+import io.github.stream29.kodex.rpc.contract.http.BusinessRejectionDetail
 import io.github.stream29.kodex.rpc.contract.http.BusinessRequests
 import io.github.stream29.kodex.rpc.contract.http.BusinessRoutes
+import io.github.stream29.kodex.rpc.contract.http.BusinessTargetRejectionReason
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes as G
 import io.github.stream29.kodex.rpc.contract.http.StatelessAgentRoutes
 import io.github.stream29.kodex.rpc.contract.http.SubjectHeader
@@ -45,7 +48,9 @@ import io.github.stream29.kodex.rpc.contract.http.acceptsRequestBytes
 import io.github.stream29.kodex.rpc.contract.http.decode
 import io.github.stream29.kodex.rpc.contract.http.encodeExpectedSubject
 import io.github.stream29.kodex.rpc.contract.http.encodeValue
+import io.github.stream29.kodex.rpc.contract.http.isWriteWait
 import io.github.stream29.kodex.rpc.contract.http.requestBytesFor
+import io.github.stream29.kodex.rpc.contract.http.requiresCommandNonce
 import io.github.stream29.kodex.rpc.contract.http.requiresExpectedSubject
 import io.github.stream29.kodex.rpc.models.AccessPasswordChangeResult
 import io.github.stream29.kodex.terminal.TerminalCallerVerifier
@@ -89,6 +94,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 
@@ -165,16 +171,19 @@ internal class CloudBusinessRoutes(
 
     /**
      * Cancel the HTTP wait, never launch or detach the work here. Use the original owner/admission
-     * boundary for accepted commands. Turn controls deduplicate by command ID, not transport nonce.
+     * boundary for accepted commands. `A57`/`A61`/`A62`/`A74` and all `NeverReplay` routes (including
+     * `POST + Snapshot + NeverReplay` write-waits) enforce one-attempt pre-evaluation command-nonce
+     * admission; `A59` and `A60` remain on command-ID deduplication only.
      */
     fun <P, B, R> unary(
         spec: BusinessHttpRoute<P, B, R>,
         operatorOnly: Boolean = false,
         handle: suspend CloudBusinessCall.(P, B) -> R,
     ) {
-        require(spec.response.event == null)
+        require(spec.response.event == null || spec.isWriteWait)
         endpoint(spec) { observation ->
-            serveUnary(spec, observation, operatorOnly, handle)
+            if (spec.isWriteWait) serveWriteWait(spec, observation, operatorOnly, handle)
+            else serveUnary(spec, observation, operatorOnly, handle)
         }
     }
 
@@ -221,7 +230,7 @@ internal class CloudBusinessRoutes(
         val finished = withTimeoutOrNull(spec.wait) {
             val (context, parameters, body) = prepare(spec, observation, operatorOnly)
             val value = withContext(context.callerContext()) {
-                if (spec.recovery == BusinessRecovery.NeverReplay) admitCommand(observation)
+                if (spec.requiresCommandNonce) admitCommand(observation)
                 context.identity.recheckProcessCredential()
                 observation.measure(BusinessStage.Handler) {
                     withClientDisconnectCancellation {
@@ -260,12 +269,66 @@ internal class CloudBusinessRoutes(
         if (finished == null) throw BusinessRejected(BusinessErrorCode.DEADLINE_EXCEEDED, message = "Request exceeded its ${spec.wait} deadline.")
     }
 
+    private suspend fun <P, B, R> RoutingCall.serveWriteWait(
+        spec: BusinessHttpRoute<P, B, R>,
+        observation: BusinessObservation,
+        operatorOnly: Boolean,
+        handle: suspend CloudBusinessCall.(P, B) -> R,
+    ) {
+        val prepared = withTimeoutOrNull(observation.remaining(spec.wait)) {
+            prepare(spec, observation, operatorOnly)
+        } ?: throw BusinessRejected(BusinessErrorCode.DEADLINE_EXCEEDED)
+        val (context, parameters, body) = prepared
+        withContext(context.callerContext()) {
+            val authorized = withTimeoutOrNull(observation.remaining(spec.wait)) {
+                context.identity.recheckProcessCredential()
+                database.reviewBusinessAccess(spec, parameters, body)
+                true
+            }
+            if (authorized == null) throw BusinessRejected(BusinessErrorCode.DEADLINE_EXCEEDED)
+            subscriptions.registered(
+                context.user,
+                checkNotNull(context.identity.credential),
+                observation.remaining(spec.wait),
+                writeWait = true,
+            ) { lease ->
+                writeBusinessWriteWait(
+                    spec = spec,
+                    observation = observation,
+                    subscriptions = subscriptions,
+                    lease = lease,
+                    timing = timing,
+                    admit = { admitCommand(observation) },
+                    execute = {
+                        val result = observation.measure(BusinessStage.Handler) {
+                            context.handle(parameters, body)
+                        }
+                        try {
+                            context.verifyCredential()
+                        } catch (failure: BusinessRejected) {
+                            // Loss of the credential after an admitted command cannot prove it wasn't applied.
+                            throw BusinessRejected(
+                                failure.code,
+                                BusinessEffect.Unknown,
+                                message = failure.message,
+                                cause = failure.cause,
+                            )
+                        }
+                        result
+                    },
+                )
+            }
+        }
+    }
+
     /**
      * Prepare the exact resource (including text cursor validation) before returning its Flow.
      * Use the owner's existing cold/bounded view. This layer adds no conflation or event bus.
      */
     fun <P, B, R> stream(spec: BusinessHttpRoute<P, B, R>, open: suspend CloudBusinessCall.(P, B) -> Flow<R>) {
-        require(spec.response.event != null)
+        require(spec.response.event != null && !spec.isWriteWait) {
+            "Write-wait route ${spec.id} must be registered with unary()."
+        }
         endpoint(spec) { observation ->
             val prepared = withTimeoutOrNull(observation.remaining(spec.wait)) { prepare(spec, observation) }
                 ?: throw BusinessRejected(BusinessErrorCode.DEADLINE_EXCEEDED)
@@ -288,8 +351,16 @@ internal class CloudBusinessRoutes(
 
     private fun endpoint(spec: BusinessHttpRoute<*, *, *>, serve: suspend RoutingCall.(BusinessObservation) -> Unit) {
         check(spec in BusinessRoutes.all) { "Unknown business route: ${spec.id}" }
-        endpoint(spec.id, spec.relativePath, HttpMethod.parse(spec.method.name), spec.response.event != null,
-            spec.recovery == BusinessRecovery.NeverReplay, serve = serve)
+        endpoint(
+            id = spec.id,
+            path = spec.relativePath,
+            method = HttpMethod.parse(spec.method.name),
+            sse = spec.response.event != null,
+            requiresCommandNonce = spec.requiresCommandNonce,
+            writeWait = spec.isWriteWait,
+            commandRoute = spec.requiresCommandNonce || spec.recovery == BusinessRecovery.TurnControl,
+            serve = serve,
+        )
     }
 
     private fun endpoint(
@@ -300,6 +371,8 @@ internal class CloudBusinessRoutes(
         requiresCommandNonce: Boolean,
         preserveBinaryPreflightRejection: Boolean = false,
         requestClass: HttpRequestClass = HttpRequestClass.Business,
+        writeWait: Boolean = false,
+        commandRoute: Boolean = requiresCommandNonce,
         serve: suspend RoutingCall.(BusinessObservation) -> Unit,
     ) {
         check(registered.add(id)) { "Duplicate business route: $id" }
@@ -311,7 +384,7 @@ internal class CloudBusinessRoutes(
                 call.response.header(HttpHeaders.CacheControl, BusinessCacheControl)
                 val observation = BusinessObservation(
                     id, BusinessHttpPrefix + path, requestId, call.request.httpMethod.value, sse, requiresCommandNonce, observe,
-                    preserveBinaryPreflightRejection,
+                    preserveBinaryPreflightRejection, writeWait, commandRoute,
                 )
                 call.trackBusinessDisconnect()
                 try {
@@ -654,6 +727,8 @@ internal class BusinessObservation(
     private val requiresCommandNonce: Boolean,
     private val observe: (BusinessObservationEvent) -> Unit,
     private val preserveBinaryPreflightRejection: Boolean = false,
+    private val writeWait: Boolean = false,
+    private val commandRoute: Boolean = requiresCommandNonce,
 ) {
     val start: TimeMark = TimeSource.Monotonic.markNow()
     private var terminal = false
@@ -888,7 +963,13 @@ internal class BusinessObservation(
                 BusinessErrorCode.INVALID_REQUEST, BusinessErrorCode.UNAUTHENTICATED,
                 BusinessErrorCode.FORBIDDEN, BusinessErrorCode.UPGRADE_REQUIRED,
             )
-        return classifyBusinessException(failure, requestId, requiresCommandNonce && !admitted && !provedPreflightRejection)
+        return classifyBusinessException(
+            failure = failure,
+            requestId = requestId,
+            unconfirmedCommand = requiresCommandNonce && !admitted && !provedPreflightRejection,
+            writeWait = writeWait,
+            commandRoute = commandRoute,
+        )
     }
 
     private fun record(
@@ -956,29 +1037,112 @@ private fun logInternalBusinessFailure(
     }
 }
 
+private val ReservedBusinessErrorDetailKeys = setOf("message", "cause", "limit", "phase", "type", "reason", "field")
+
+/**
+ * Carries structured safe rejection metadata through existing [BusinessRejected] boundaries
+ * (including `agentUnary`) without expanding `:rpc-protocol` or leaking raw input values.
+ */
+internal class BusinessStructuredDetailsCause(
+    val rejectionDetail: BusinessRejectionDetail? = null,
+    val phase: String? = null,
+    val knownIds: Map<String, String> = emptyMap(),
+    cause: Throwable? = null,
+) : Exception(null, cause) {
+    init {
+        require(phase == null || phase.isNotBlank()) { "Structured rejection phase must not be blank." }
+        require(rejectionDetail == null || (phase == null && knownIds.isEmpty())) {
+            "Structured rejection detail cannot mix top-level phase/knownIds with BusinessRejectionDetail."
+        }
+        knownIds.forEach { (key, value) ->
+            require(key.isNotBlank() && key !in ReservedBusinessErrorDetailKeys) {
+                "Invalid structured rejection detail key: $key"
+            }
+            require(value.isNotBlank()) { "Structured rejection detail value for '$key' must not be blank." }
+        }
+    }
+}
+
+internal fun rejectBusinessDetail(detail: BusinessRejectionDetail, cause: Throwable? = null): Nothing =
+    throw BusinessRejected(
+        code = detail.errorCode,
+        effect = BusinessEffect.NotApplied,
+        cause = BusinessStructuredDetailsCause(rejectionDetail = detail, cause = cause),
+    )
+
+internal fun rejectBusinessInput(
+    reason: BusinessInputRejectionReason,
+    field: String? = null,
+    phase: String? = null,
+    cause: Throwable? = null,
+): Nothing = rejectBusinessDetail(BusinessRejectionDetail.Input(reason, field, phase), cause)
+
+internal fun rejectBusinessTarget(
+    reason: BusinessTargetRejectionReason,
+    phase: String? = null,
+    cause: Throwable? = null,
+): Nothing = rejectBusinessDetail(BusinessRejectionDetail.Target(reason, phase), cause)
+
+internal fun rejectBusinessOutcome(
+    code: BusinessErrorCode,
+    effect: BusinessEffect,
+    phase: String? = null,
+    knownIds: Map<String, String> = emptyMap(),
+    message: String? = null,
+    cause: Throwable? = null,
+): Nothing {
+    require(code != BusinessErrorCode.INPUT_REJECTED && code != BusinessErrorCode.TARGET_REJECTED) {
+        "Use rejectBusinessDetail/rejectBusinessInput/rejectBusinessTarget for $code."
+    }
+    throw BusinessRejected(
+        code = code,
+        effect = effect,
+        message = message,
+        cause = BusinessStructuredDetailsCause(phase = phase, knownIds = knownIds, cause = cause),
+    )
+}
+
 internal fun classifyBusinessException(
     failure: Exception,
     requestId: String,
     unconfirmedCommand: Boolean = false,
+    writeWait: Boolean = false,
+    commandRoute: Boolean = unconfirmedCommand || writeWait,
 ): BusinessError {
     val rejection = if (failure is IllegalArgumentException) failure.cause as? GlobalOperationRejected else null
     val (code, domainEffect) = when (failure) {
         is BackendStopping -> BusinessErrorCode.UNAVAILABLE to
             if (failure.operationNotStarted) BusinessEffect.NotApplied else BusinessEffect.Unknown
         is BusinessRejected -> failure.code to failure.effect
-        is BusinessSubscriptionStopped -> failure.reason.code to null
-        is PostgresFailure -> BusinessErrorCode.UNAVAILABLE to null
-        is AskUserUnavailable -> BusinessErrorCode.ASK_UNAVAILABLE to BusinessEffect.NotApplied
+        is BusinessSubscriptionStopped -> failure.reason.code to if (writeWait) BusinessEffect.Unknown else null
+        is PostgresFailure -> BusinessErrorCode.UNAVAILABLE to if (writeWait) BusinessEffect.Unknown else null
+        is AskUserUnavailable -> BusinessErrorCode.ASK_UNAVAILABLE to
+            if (writeWait) BusinessEffect.Unknown else BusinessEffect.NotApplied
         is AskUserAlreadyAnswered -> BusinessErrorCode.ASK_ALREADY_ANSWERED to BusinessEffect.NotApplied
         is DynamicEventException -> if (failure.code == DynamicEventErrorCode.GenerationExhausted) {
             BusinessErrorCode.GENERATION_EXHAUSTED to BusinessEffect.NotApplied
         } else {
-            BusinessErrorCode.INTERNAL to null
+            BusinessErrorCode.INTERNAL to if (writeWait) BusinessEffect.Unknown else null
         }
-        else -> (rejection?.code ?: BusinessErrorCode.INTERNAL) to rejection?.effect
+        else -> (rejection?.code ?: BusinessErrorCode.INTERNAL) to
+            (rejection?.effect ?: if (writeWait) BusinessEffect.Unknown else null)
     }
-    val effect = if (unconfirmedCommand) BusinessEffect.Unknown else domainEffect
+    val deterministicRejection = code == BusinessErrorCode.INPUT_REJECTED || code == BusinessErrorCode.TARGET_REJECTED
+    val effect = when {
+        unconfirmedCommand -> BusinessEffect.Unknown
+        deterministicRejection && commandRoute && domainEffect != BusinessEffect.NotApplied -> BusinessEffect.Unknown
+        else -> domainEffect
+    }
     val rejected = failure as? BusinessRejected
+    val structured = rejected?.cause as? BusinessStructuredDetailsCause
+    val structuredDetail = structured?.rejectionDetail?.takeIf { it.errorCode == code }
+    if (structuredDetail != null) {
+        val encodedDetail = BusinessJson.decode(
+            JsonObject.serializer(),
+            BusinessJson.encode(BusinessRejectionDetail.serializer(), structuredDetail),
+        )
+        return BusinessError(code, requestId, effect, encodedDetail)
+    }
     val wireFailure = (rejected?.cause ?: failure) as? BusinessWireException
     val message = (rejected?.details ?: failure.message ?: code.name.lowercase().replace('_', ' '))
         .protectDiagnosticCredentials().boundDiagnostic(512)
@@ -986,8 +1150,13 @@ internal fun classifyBusinessException(
         wireFailure?.details?.forEach { (key, value) -> put(key, value) }
         // Never use the original message of an exception that may quote input.
         if (wireFailure == null) {
+            structured?.phase?.let { put("phase", it.protectDiagnosticCredentials().boundDiagnostic(128)) }
+            structured?.knownIds?.forEach { (key, value) ->
+                put(key, value.protectDiagnosticCredentials().boundDiagnostic(128))
+            }
             put("message", if (rejected == null) failure.businessDiagnostic() else message)
-            if (rejected != null && failure.cause != null) put("cause", failure.cause!!.businessDiagnostic())
+            val diagnosticCause = if (structured != null) structured.cause else failure.cause
+            if (rejected != null && diagnosticCause != null) put("cause", diagnosticCause.businessDiagnostic())
         }
         rejected?.sseLimit?.let { put("limit", it.name) }
     })

@@ -9,10 +9,12 @@ import io.github.stream29.kodex.backend.http.BusinessControlAcceptedStatus
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.BusinessErrorCode.*
 import io.github.stream29.kodex.rpc.models.AgentControlStopRequest
+import io.github.stream29.kodex.rpc.models.CommitProgressRequest
 import io.github.stream29.kodex.rpc.models.CompactResult
 import io.github.stream29.kodex.rpc.models.CompactResultQuery
 import io.github.stream29.kodex.rpc.models.StreamingContentFrame
 import io.github.stream29.kodex.rpc.models.StreamingCursor
+import io.github.stream29.kodex.rpc.models.ThrowTurnRequest
 import io.github.stream29.kodex.rpc.models.TurnControlAccepted
 import io.github.stream29.kodex.rpc.models.TurnControlRequests
 import kotlinx.serialization.KSerializer
@@ -43,8 +45,18 @@ public object StatelessAgentRoutes {
         listOf(headChanges, turnState, controlsSnapshot, streamingContent)
 
     public val submit: BusinessHttpRoute<BusinessParameters.Agent, TurnControlRequests.Submit, TurnControlAccepted> =
-        agent("A57", AgentBusiness::submit, "/messages", BusinessScope.AgentInvocation, CONTROL_PAYLOAD_CONFLICT)
-            .accept(agentUrl, TurnControlRequests.Submit.serializer(), BusinessBudget.WX)
+        agent(
+            "A57",
+            AgentBusiness::submit,
+            "/messages",
+            BusinessScope.AgentInvocation,
+            CONTROL_PAYLOAD_CONFLICT,
+            COMMAND_ATTEMPT_UNCONFIRMED,
+            INVALID_ENVIRONMENT_OR_DIRECTORY,
+            UNAVAILABLE,
+            INPUT_REJECTED,
+            TARGET_REJECTED,
+        ).accept(agentUrl, TurnControlRequests.Submit.serializer(), BusinessBudget.WX)
 
     /** Returns the entry persisted under the supplied revert clock, not a command acceptance. */
     public val submitAskUserAnswer: BusinessHttpRoute<BusinessParameters.Ask, BusinessRequests.SubmitAnswer, AskUserEntry> =
@@ -58,6 +70,10 @@ public object StatelessAgentRoutes {
             ASK_ALREADY_ANSWERED,
             REVERT_CLOCK_MISMATCH,
             GENERATION_EXHAUSTED,
+            INVALID_ENVIRONMENT_OR_DIRECTORY,
+            UNAVAILABLE,
+            INPUT_REJECTED,
+            TARGET_REJECTED,
         ).post(askUrl, BusinessRequests.SubmitAnswer.serializer(), AskUserEntry.serializer(), BusinessBudget.WX)
 
     public val resume: BusinessHttpRoute<BusinessParameters.Agent, TurnControlRequests.AtRevertClock, TurnControlAccepted> =
@@ -77,23 +93,69 @@ public object StatelessAgentRoutes {
                 recovery = BusinessRecovery.RetrySameQuery,
             )
 
-    public val switchLlm: BusinessHttpRoute<BusinessParameters.Agent, TurnControlRequests.SwitchLlm, TurnControlAccepted> =
-        agent("A61", AgentBusiness::switchLlm, "/execution/reconfigure", BusinessScope.AgentConfiguration, CONTROL_PAYLOAD_CONFLICT)
-            .accept(agentUrl, TurnControlRequests.SwitchLlm.serializer(), BusinessBudget.WX)
+    public val switchLlm: BusinessHttpRoute<BusinessParameters.AgentOrSelf, TurnControlRequests.SwitchLlm, TurnControlAccepted> =
+        agent(
+            "A61",
+            AgentBusiness::switchLlm,
+            "/execution/reconfigure",
+            BusinessScope.AgentConfiguration,
+            CONTROL_PAYLOAD_CONFLICT,
+            COMMAND_ATTEMPT_UNCONFIRMED,
+            INVALID_ENVIRONMENT_OR_DIRECTORY,
+            UNAVAILABLE,
+            INPUT_REJECTED,
+            TARGET_REJECTED,
+        ).accept(agentOrSelfUrl, TurnControlRequests.SwitchLlm.serializer(), BusinessBudget.WX)
 
     public val revertTo: BusinessHttpRoute<BusinessParameters.Agent, TurnControlRequests.RevertTo, TurnControlAccepted> =
-        turnControl("A62", AgentBusiness::revertTo, "/history/revert").accept(agentUrl, TurnControlRequests.RevertTo.serializer())
+        agent(
+            "A62",
+            AgentBusiness::revertTo,
+            "/history/revert",
+            BusinessScope.PersistentAgent,
+            CONTROL_PAYLOAD_CONFLICT,
+            COMMAND_ATTEMPT_UNCONFIRMED,
+            INPUT_REJECTED,
+            TARGET_REJECTED,
+        ).accept(agentUrl, TurnControlRequests.RevertTo.serializer())
 
+    public val commitProgress: BusinessHttpRoute<Unit, CommitProgressRequest, TurnControlAccepted> =
+        agentDirect(
+            "A74",
+            AgentBusiness::commitProgress,
+            "/agents/progress",
+            BusinessScope.PersistentAgent,
+            CONTROL_PAYLOAD_CONFLICT,
+            COMMAND_ATTEMPT_UNCONFIRMED,
+            INVALID_REQUEST,
+            FORBIDDEN,
+            INPUT_REJECTED,
+            TARGET_REJECTED,
+        ).accept(noUrl, CommitProgressRequest.serializer(), BusinessBudget.W)
 
     public val controls: List<BusinessHttpRoute<*, *, TurnControlAccepted>> =
-        listOf(submit, resume, compact, switchLlm, revertTo)
+        listOf(submit, resume, compact, switchLlm, revertTo, commitProgress)
 
     public val stop: BusinessHttpRoute<BusinessParameters.Agent, AgentControlStopRequest, StopResult> =
-        agent("A65", AgentBusiness::stop, "/controls/stop", BusinessScope.CurrentTurn)
+        agent("A65", AgentBusiness::stop, "/controls/stop", BusinessScope.CurrentTurn, TARGET_REJECTED)
             .post(agentUrl, AgentControlStopRequest.serializer(), StopResult.serializer(), BusinessBudget.W)
 
+    public val throwTurn: BusinessHttpRoute<Unit, ThrowTurnRequest, StopResult> =
+        agentDirect(
+            "A75",
+            AgentBusiness::throwTurn,
+            "/agents/throw",
+            BusinessScope.CurrentTurn,
+            INVALID_REQUEST,
+            FORBIDDEN,
+            INVALID_ENVIRONMENT_OR_DIRECTORY,
+            UNAVAILABLE,
+            INPUT_REJECTED,
+            TARGET_REJECTED,
+        ).post(noUrl, ThrowTurnRequest.serializer(), StopResult.serializer(), BusinessBudget.WX)
+
     public val routes: List<BusinessHttpRoute<*, *, *>> =
-        listOf(submitAskUserAnswer, compactResult, stop) + subscriptions + controls
+        listOf(submitAskUserAnswer, compactResult, stop, throwTurn) + subscriptions + controls
 }
 
 private fun agent(
@@ -104,6 +166,16 @@ private fun agent(
     vararg errors: BusinessErrorCode,
 ): BusinessOperation = BusinessOperation(
     BusinessFamily.Agent, id, method.name, "/agents/{agentId}$path", scope, setOf(AGENT_NOT_FOUND, *errors),
+)
+
+private fun agentDirect(
+    id: String,
+    method: KFunction<*>,
+    path: String,
+    scope: BusinessScope,
+    vararg errors: BusinessErrorCode,
+): BusinessOperation = BusinessOperation(
+    BusinessFamily.Agent, id, method.name, path, scope, setOf(AGENT_NOT_FOUND, *errors),
 )
 
 private fun turnControl(id: String, method: KFunction<*>, path: String): BusinessOperation =

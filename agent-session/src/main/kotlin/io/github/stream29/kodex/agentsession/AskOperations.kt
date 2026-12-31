@@ -62,6 +62,24 @@ public class AskOperations(
         return creation.entry to creation.revertClock
     }
 
+    /** Verifies AskUser creation authority before evaluating any remote file input. */
+    public suspend fun requireCanCreate(agentId: AgentId) {
+        val caller = verifiedCaller()
+        val record = access.record(agentId, AgentAction.Ask)
+        if (if (caller == null) record.parentAgentId != null else caller != record.agentId) {
+            forbidden("An Agent may only create questions for itself; users may only target a root Agent.")
+        }
+    }
+
+    /** Verifies AskUser answer authority before evaluating any remote file input. */
+    public suspend fun requireCanAnswer(agentId: AgentId) {
+        val caller = verifiedCaller()
+        val record = access.record(agentId, AgentAction.Ask)
+        if (!record.isAnsweredBy(caller)) {
+            forbidden("Only the user may answer a root Agent, and only the direct parent may answer a subagent.")
+        }
+    }
+
     /** Only the creator receives this local handle. No address can be supplied at disconnect. */
     public class SynchronousAsk internal constructor(
         public val askId: AskId,

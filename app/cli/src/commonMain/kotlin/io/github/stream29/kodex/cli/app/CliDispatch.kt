@@ -30,7 +30,9 @@ internal suspend fun dispatchCli(
             null
         }
         if (status == 0 && help.isNotBlank()) {
-            remoteOutput("${help.trimEnd()}\n\n${LocalCliContract.renderLocalCommands()}\n", false)
+            if (!remoteOutput("${help.trimEnd()}\n\n${LocalCliContract.renderLocalCommands()}\n", false)) {
+                return 1
+            }
         } else output(LocalCliContract.renderOfflineRootHelp(), false)
         return 0
     }

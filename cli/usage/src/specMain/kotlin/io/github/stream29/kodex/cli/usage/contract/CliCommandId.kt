@@ -2,8 +2,8 @@ package io.github.stream29.kodex.cli.usage.contract
 
 import io.github.stream29.kodex.identity.ResourceScope
 
-private const val messageInput = "--message TEXT | --file PATH"
-private const val jsonInput = "--json JSON | --file PATH"
+private const val messageInput = "--message TEXT | --file PATH | --stdin"
+private const val jsonInput = "--json JSON | --file PATH | --stdin"
 private const val codex = "--provider CODEX_ID --model MODEL --reasoning-effort EFFORT [--service-tier priority|flex|ultrafast]"
 private const val deepSeek = "--provider DEEPSEEK_ID --model MODEL --reasoning-effort EFFORT"
 private const val gemini = "--provider GEMINI_ID --model MODEL [--reasoning-effort LEVEL]"
@@ -80,7 +80,7 @@ public enum class CliCommandId(
     AgentFork("agent fork", "--agent ID"),
     AgentCompact("agent compact", "--agent ID [--resume true|false]"),
     AgentRevert("agent revert", "--agent ID --until-exclusive INDEX --resume true|false"),
-    AgentSql("agent sql", "(--query SQL | --file PATH | --schema)"),
+    AgentSql("agent sql", "(--query SQL | --file PATH | --stdin | --schema)"),
     AskCreate("ask create", "[--agent ID] ($jsonInput) [--wait]"),
     AskList("ask list", "[--agent ID]"),
     AskGet("ask get", "ASK-ID"),
@@ -97,10 +97,10 @@ public enum class CliCommandId(
     HookRemove("hook remove", "--name NAME [--scope ${CliHookSection.writeChoices}]"),
     Image("image", "--prompt PROMPT [--image PATH]... [--env ENV_NAME] [--agent ID] [--gif]"),
     ProviderList("llm list"),
-    ProviderAddCodexApi("llm add-codex-api", "--label LABEL --base-url URL (--api-key KEY | --file PATH) [--capability CAP]... $providerModelOverrides"),
-    ProviderAddDeepSeekResponses("llm add-deepseek-responses", "--label LABEL --file PATH [--base-url URL] [--capability CAP]... $providerModelOverrides"),
-    ProviderAddGeminiInteractions("llm add-gemini-interactions", "--label LABEL --file PATH [--store true|false] $providerModelOverrides"),
-    ProviderUpdate("llm update", "ID [--label LABEL] [--base-url URL] [--api-key KEY | --file PATH] [--capability CAP]... [--extra-model ID... | --clear-extra-models] [--model-override PATTERN:SPEC... | --model-override-json JSON | --clear-model-overrides]"),
+    ProviderAddCodexApi("llm add-codex-api", "--label LABEL --base-url URL (--api-key KEY | --file PATH | --stdin) [--capability CAP]... $providerModelOverrides"),
+    ProviderAddDeepSeekResponses("llm add-deepseek-responses", "--label LABEL (--file PATH | --stdin) [--base-url URL] [--capability CAP]... $providerModelOverrides"),
+    ProviderAddGeminiInteractions("llm add-gemini-interactions", "--label LABEL (--file PATH | --stdin) [--store true|false] $providerModelOverrides"),
+    ProviderUpdate("llm update", "ID [--label LABEL] [--base-url URL] [--api-key KEY | --file PATH | --stdin] [--capability CAP]... [--extra-model ID... | --clear-extra-models] [--model-override PATTERN:SPEC... | --model-override-json JSON | --clear-model-overrides]"),
     ProviderDelete("llm delete", "ID"),
     ProviderTest("llm test", "ID"),
     ProviderRouting("llm routing", "[--web-search ID|none|default] [--image ID|none|default]"),
@@ -124,14 +124,14 @@ public enum class CliCommandId(
     ScheduleDelete("schedule delete", "SCHEDULE-ID"),
     ScriptList("script list", "[--env ENV_NAME]"),
     ScriptRefresh("script refresh", "[--env ENV_NAME]"),
-    ScriptAdd("script add", "NAME [--env ENV_NAME] --base BUILT_IN_INTERPRETER (--script SCRIPT | --file PATH) [--description TEXT]"),
-    ScriptUpdate("script update", "NAME [--env ENV_NAME] [--base BUILT_IN_INTERPRETER] [--script SCRIPT | --file PATH] [--description TEXT]"),
+    ScriptAdd("script add", "NAME [--env ENV_NAME] --base BUILT_IN_INTERPRETER (--script SCRIPT | --file PATH | --stdin) [--description TEXT]"),
+    ScriptUpdate("script update", "NAME [--env ENV_NAME] [--base BUILT_IN_INTERPRETER] [--script SCRIPT | --file PATH | --stdin] [--description TEXT]"),
     ScriptRemove("script remove", "NAME [--env ENV_NAME]"),
-    ScriptSpawn("script spawn", "[--env ENV_NAME] [--cwd DIR] [--interpreter NAME] [--timeout SECONDS] (SCRIPT | --file PATH)"),
+    ScriptSpawn("script spawn", "[--env ENV_NAME] [--cwd DIR] [--interpreter NAME] [--timeout SECONDS] (SCRIPT | --file PATH | --stdin)"),
     ScriptRuns("script runs", "[--env ENV_NAME]"),
     ScriptDetails("script details", "RUN-ID"),
     ScriptRead("script read", "RUN-ID [--offset BYTES] [--limit BYTES | --follow]"),
-    ScriptWrite("script write", "RUN-ID [CHARS | --file PATH] [--eof]"),
+    ScriptWrite("script write", "RUN-ID [CHARS | --file PATH | --stdin] [--eof]"),
     ScriptKill("script kill", "RUN-ID"),
     Search("search", "[--agent ID] (--query QUERY [--domain DOMAIN]... [--recency DAYS] | $jsonInput)"),
     SessionList("session list", "[--include-archived]"),

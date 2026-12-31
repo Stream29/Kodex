@@ -4,16 +4,19 @@ import io.github.stream29.kodex.agentstorage.postgres.PostgresErrorKind
 import io.github.stream29.kodex.agentstorage.postgres.PostgresFailure
 import io.github.stream29.kodex.app.backend.persistence.PostgresUnifiedSettingsStore
 import io.github.stream29.kodex.app.backend.persistence.PostgresUserNotificationHookStore
+import io.github.stream29.kodex.app.backend.persistence.SaveUserNotificationHookOutcome
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.BusinessJson
 import io.github.stream29.kodex.backend.http.BusinessSse
 import io.github.stream29.kodex.backend.http.BusinessStringPrefix
 import io.github.stream29.kodex.backend.http.rejectBusiness
-import io.github.stream29.kodex.backend.http.requireWriteOwner
-import io.github.stream29.kodex.identity.ResourceScope
+import io.github.stream29.kodex.environment.host.EnvironmentInventory
 import io.github.stream29.kodex.identity.UserContext
+import io.github.stream29.kodex.rpc.contract.http.BusinessInputRejectionReason
+import io.github.stream29.kodex.rpc.contract.http.BusinessRequests
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes as G
 import io.github.stream29.kodex.rpc.models.HookListFrame
+import io.github.stream29.kodex.rpc.models.SaveUserNotificationHookReceipt
 import io.github.stream29.kodex.rpc.models.SaveUserNotificationHookRequest
 import io.github.stream29.kodex.rpc.models.UserNotificationHook
 import io.github.stream29.kodex.rpc.models.UserNotificationHookKind
@@ -28,6 +31,8 @@ internal fun CloudBusinessRoutes.registerSettingsDomains(
     admission: CloudAdmission,
     unified: PostgresUnifiedSettingsStore,
     hooks: PostgresUserNotificationHookStore,
+    inventory: EnvironmentInventory? = null,
+    environmentBridge: CloudEnvironmentRuntimeBridge? = null,
 ) {
     unary(G.getSharedSettings) { _, _ -> admission.read { unified.read(identity.user) } }
     stream(G.getSharedSettingsFlow) { _, _ ->
@@ -45,38 +50,72 @@ internal fun CloudBusinessRoutes.registerSettingsDomains(
         }
     }
     unary(G.compareAndSetUserSettings) { _, b ->
-        admission.run {
-            settingsOutcome {
-                unified.compareAndSetUser(
-                    identity.user, b.expectedRevision, b.patch, b.rejectedTenantContextDirs, b.userCustomContextDirs,
-                )
-            }
-        }
+        handleCompareAndSetUserSettings(admission, unified, inventory, environmentBridge, b)
     }
     unary(G.compareAndSetTenantSettings) { _, b ->
-        identity.user.requireWriteOwner(ResourceScope.Tenant)
-        admission.run {
-            settingsOutcome { unified.compareAndSetTenant(identity.user, b.expectedRevision, b.patch, b.tenantContextDirs) }
-        }
+        handleCompareAndSetTenantSettings(admission, unified, inventory, environmentBridge, b)
     }
     stream(G.listUserNotificationHooks) { _, b ->
         val snapshot = admission.read { hooks.list(identity.user, b.kind) }
         hookListFrames(b.kind, snapshot)
     }
     unary(G.saveUserNotificationHook) { _, b ->
-        admission.run { executeUserNotificationHookSave(hooks, identity.user, b) }
+        admission.run { executeUserNotificationHookSaveWithReceipt(hooks, identity.user, b) }
     }
-    unary(G.deleteUserNotificationHook) { _, b -> admission.run { hooks.delete(identity.user, b.hookId) } }
+    unary(G.deleteUserNotificationHook) { _, b ->
+        executeUserNotificationHookDelete(admission, hooks, identity.user, b)
+    }
 }
 
-internal suspend fun executeUserNotificationHookSave(
+internal suspend fun executeUserNotificationHookDelete(
+    admission: CloudAdmission,
+    hooks: PostgresUserNotificationHookStore,
+    caller: UserContext,
+    request: BusinessRequests.DeleteHook,
+): Boolean {
+    val explicitId = request.hookId
+    return if (explicitId != null) {
+        if ('\u0000' in explicitId) {
+            rejectBusinessInput(BusinessInputRejectionReason.InvalidArguments, field = "hookId", phase = "remove")
+        }
+        admission.run { hooks.delete(caller, explicitId) }
+    } else {
+        val kind = checkNotNull(request.kind)
+        val name = checkNotNull(request.name)
+        if ('\u0000' in name) {
+            rejectBusinessInput(BusinessInputRejectionReason.InvalidArguments, field = "name", phase = "remove")
+        }
+        admission.run { hooks.deleteByName(caller, kind, name) }
+    }
+}
+
+internal suspend fun executeUserNotificationHookSaveWithReceipt(
     hooks: PostgresUserNotificationHookStore,
     caller: UserContext,
     request: SaveUserNotificationHookRequest,
-): UserNotificationHook {
-    if (request.name.isBlank() || request.command.isBlank()) rejectBusiness(BusinessErrorCode.INVALID_REQUEST)
-    return settingsOutcome(BusinessErrorCode.INVALID_ENVIRONMENT_OR_DIRECTORY) {
-        hooks.save(caller, request)
+): SaveUserNotificationHookReceipt {
+    if (request.name.isBlank() || '\u0000' in request.name) {
+        rejectBusinessInput(BusinessInputRejectionReason.InvalidArguments, field = "name", phase = "save")
+    }
+    if (request.command.isBlank() || '\u0000' in request.command) {
+        rejectBusinessInput(BusinessInputRejectionReason.InvalidArguments, field = "command", phase = "save")
+    }
+    val requestedName = request.environmentName
+    if (requestedName != null && '\u0000' in requestedName) {
+        rejectBusinessInput(
+            BusinessInputRejectionReason.InvalidArguments,
+            field = "environmentName",
+            phase = "resolve_environment",
+        )
+    }
+    return when (val outcome = settingsOutcome(BusinessErrorCode.INVALID_ENVIRONMENT_OR_DIRECTORY) {
+        hooks.saveOutcome(caller, request)
+    }) {
+        is SaveUserNotificationHookOutcome.Saved -> outcome.receipt
+        is SaveUserNotificationHookOutcome.EnvironmentRejected -> {
+            resolveAuthoritativeEnvironmentMatch(outcome.match, phase = "resolve_environment")
+            error("Expected rejected environment match for '${request.environmentName}'.")
+        }
     }
 }
 

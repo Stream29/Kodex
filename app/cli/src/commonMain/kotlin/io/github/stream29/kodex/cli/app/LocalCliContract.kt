@@ -13,6 +13,7 @@ import com.github.ajalt.clikt.parameters.options.option
 import com.github.ajalt.clikt.parsers.CommandInvocation
 import com.github.ajalt.clikt.parsers.CommandLineParser
 import com.github.ajalt.clikt.parsers.flatten
+import io.github.stream29.kodex.cli.contract.CliContract
 import io.github.stream29.kodex.cli.usage.contract.CliCommandOutputMode
 import io.github.stream29.kodex.cli.usage.contract.CliScope
 import io.github.stream29.kodex.cli.usage.contract.LocalCliCommandId
@@ -86,11 +87,7 @@ internal object LocalCliContract {
         LocalCliCommandId.entries.joinToString("\n", prefix = "Local commands:\n") { "  ${it.commandLine}" }
 
     fun renderOfflineRootHelp(): String =
-        LocalCliSyntax(
-            name = "kodex",
-            summary = LocalRootSummary,
-            epilog = OfflineRootHelpEpilog,
-        ).getFormattedHelp().orEmpty()
+        "${CliContract.renderRootHelp(dynamicCommands = null).trimEnd()}\n\n${renderLocalCommands()}"
 }
 
 private data class LocalCliOption(
@@ -111,7 +108,6 @@ private class LocalCliSyntax(
     private val summary: String,
     val leaf: LocalCliLeaf? = null,
     children: List<LocalCliSyntax> = emptyList(),
-    private val epilog: String = "",
 ) : BaseCliktCommand<LocalCliSyntax>(name) {
     val optionSpecs: List<LocalCliOption> = leaf?.options.orEmpty()
     val group: Boolean = leaf == null
@@ -138,7 +134,6 @@ private class LocalCliSyntax(
     }
 
     override fun help(context: Context): String = summary
-    override fun helpEpilog(context: Context): String = epilog
 
     override fun allHelpParams(): List<ParameterHelp> {
         val params = super.allHelpParams()
@@ -152,11 +147,6 @@ private class LocalCliSyntax(
 
 private const val LocalRootSummary: String =
     "Common forms only. Run 'kodex <command> --help' for all options and requirements."
-
-private const val OfflineRootHelpEpilog: String =
-    "Remote Commands & MCP Servers:\n" +
-        "  Unable to load remote commands offline or without Backend credentials.\n" +
-        "  Run 'kodex config login --backend-url <url>' or check backend connectivity."
 
 private val localGroupHelp: Map<List<String>, String> = mapOf(
     listOf("config") to "Manage persistent Cloud Backend client credentials (~/.kodex/auth.yml).",
@@ -208,9 +198,10 @@ private val daemonAutoUpdateHandoffOption = LocalCliOption(
     description = "Syntax-compatibility flag retained for existing scripts and service definitions; managed single-binary daemon runs always auto-update and hand off after drain.",
 )
 private val loginOptions = listOf(
-    LocalCliOption("--password", description = "Sign in by entering a password with terminal echo disabled."),
-    LocalCliOption("--file", "PATH", "Read the password from a local regular file (requires --login)."),
-    LocalCliOption("--login", "USERNAME_OR_EMAIL", "Username or email address for password sign-in."),
+    LocalCliOption("--password", description = "Sign in by entering a password with terminal echo disabled (mutually exclusive with --file, --stdin, and --token)."),
+    LocalCliOption("--file", "PATH", "Read the password from a local regular file (requires --login; mutually exclusive with --password, --stdin, and --token)."),
+    LocalCliOption("--stdin", description = "Read the UTF-8 password from standard input once to EOF (maximum 64 KiB; strips one trailing LF or CRLF; requires --login; mutually exclusive with --password, --file, and --token; '-' is not an alias)."),
+    LocalCliOption("--login", "USERNAME_OR_EMAIL", "Username or email address for password sign-in (mutually exclusive with --token)."),
 )
 private val daemonOptions = listOf(
     LocalCliOption("--env-id", "ID", "Registered environment identifier."),
@@ -380,13 +371,14 @@ private fun LocalCliArguments.validateBootstrapBackend() {
 }
 
 private fun LocalCliArguments.validateLogin() {
-    exclusive("--password", "--file")
+    exclusive("--password", "--file", "--stdin")
     option("--login")?.let {
         requireSyntax(parseLoginIdentity(it) != null) { "Invalid --login. Enter a valid username or email address." }
     }
     nonBlank("--file")
     requireSyntax(!flag("--file") || option("--login") != null) { "--file requires --login." }
-    requireSyntax(!flag("--token") || !(flag("--password") || flag("--file") || flag("--login"))) {
+    requireSyntax(!flag("--stdin") || option("--login") != null) { "--stdin requires --login." }
+    requireSyntax(!flag("--token") || !(flag("--password") || flag("--file") || flag("--stdin") || flag("--login"))) {
         "Password options cannot be combined with --token."
     }
 }

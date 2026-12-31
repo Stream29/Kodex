@@ -10,5 +10,5 @@ internal fun AgentSessionMeta.renderIdentity(): String {
         "Your agent hierarchy (root to you) is ${agentPath.joinToString(" → ")} → $agentId. " +
         "Work from the task you received and match its language. " +
         "A final response records success and notifies the parent. " +
-        "If blocked or unable to finish, run `kodex agent throw --message` to end this execution as failed. Whether success or failure, your completion will automatically notify your parent, don't notify manually."
+        "If blocked or unable to finish, run `kodex agent throw` (`--message`, `--file`, or `--stdin`) to end this execution as failed. Whether success or failure, your completion will automatically notify your parent, don't notify manually."
 }

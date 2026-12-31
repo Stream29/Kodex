@@ -15,6 +15,35 @@ public enum class BusinessHttpMethod { GET, POST }
 public const val SubjectHeader: String = "X-Kodex-Expected-Subject"
 public expect val BusinessHttpRoute<*, *, *>.requiresExpectedSubject: Boolean
 
+/**
+ * Whether this route uses the single-result `POST + Snapshot + NeverReplay` write-wait transport
+ * over the existing SSE frame envelope (small requests on [BusinessBudget.S], large requests on
+ * [BusinessBudget.SX]). Keepalives and HTTP 200 never prove the write succeeded; the first
+ * business value or error frame terminates the wait, and premature EOF is unconfirmed.
+ */
+public expect val BusinessHttpRoute<*, *, *>.isWriteWait: Boolean
+
+/**
+ * Whether the server must produce and frame the initial snapshot before committing HTTP 200.
+ * True for [BusinessRecovery.RefreshSnapshot] streams plus `A53` and `G136`; false for
+ * `FiniteStream` waits and `POST + Snapshot + NeverReplay` write-wait routes, which may emit
+ * keepalives before the first business frame.
+ */
+public expect val BusinessHttpRoute<*, *, *>.awaitsFirstSnapshot: Boolean
+
+/**
+ * Whether this route requires a one-attempt pre-evaluation
+ * [io.github.stream29.kodex.backend.http.BusinessCommandNonceHeader], derived statically from the
+ * route identity without inspecting the request body.
+ *
+ * Covers every [BusinessRecovery.NeverReplay] route (including `POST + Snapshot + NeverReplay`
+ * write-wait routes) plus `A57` ([StatelessAgentRoutes.submit]), `A61`
+ * ([StatelessAgentRoutes.switchLlm]), `A62` ([StatelessAgentRoutes.revertTo]), and `A74`
+ * ([StatelessAgentRoutes.commitProgress]). Leaves `A59` (`resume`) and `A60` (`compact`) on
+ * command-ID deduplication only.
+ */
+public expect val BusinessHttpRoute<*, *, *>.requiresCommandNonce: Boolean
+
 /** Concatenate the three padded Base64URL UTF-8 strings, each prefixed by its decimal encoded length and ':'. */
 public expect fun encodeExpectedSubject(backendInstanceId: String, userId: UserId, tenantId: TenantId): String
 
@@ -34,6 +63,7 @@ public enum class BusinessScope {
     SessionRoot, SpawnSource, ForkSource, PersistentAgent, AgentConfiguration, AgentInvocation,
     HistoryWindow, CurrentTurn, LiveAgent, ActiveOutput, Ask, ScheduleRecord, PersonalSchedules,
     PersonalCatalog, PersonalTabs, Subagents, PersonalTurnErrors, EnvironmentTerminal, TerminalList,
+    AgentSql, EventObserve, AgentMedia,
 }
 
 public enum class BusinessRecovery {
@@ -69,10 +99,12 @@ public enum class BusinessBudget(
     W(256 * 1024, 4 * 1024 * 1024, 30.seconds, BusinessCancellation.AcceptedWorkOwned, BusinessRecovery.NeverReplay),
     WX(16 * 1024 * 1024, 16 * 1024 * 1024, 30.seconds, BusinessCancellation.AcceptedWorkOwned, BusinessRecovery.NeverReplay),
     S(256 * 1024, 16 * 1024 * 1024, 15.seconds, BusinessCancellation.SubscriptionOnly, BusinessRecovery.RefreshSnapshot, 45.seconds),
+    /** Large-request write-wait stream budget (16 MiB request/frame, 15s handshake, 45s idle). */
+    SX(16 * 1024 * 1024, 16 * 1024 * 1024, 15.seconds, BusinessCancellation.AcceptedWorkOwned, BusinessRecovery.NeverReplay, 45.seconds),
 }
 
 public enum class BusinessFamily { Global, Agent, Auth }
-public enum class BusinessToken { AgentId, AskId, ProviderId, EnvironmentId, Int, Long, ULong, Opaque128, TerminalRef }
+public enum class BusinessToken { AgentId, AgentIdOrSelf, AskId, ProviderId, EnvironmentId, Int, Long, ULong, Opaque128, TerminalRef }
 
 public data class BusinessUrlField(public val name: String, public val token: BusinessToken)
 

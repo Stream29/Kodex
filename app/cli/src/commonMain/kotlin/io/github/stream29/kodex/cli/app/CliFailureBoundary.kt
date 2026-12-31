@@ -10,6 +10,11 @@ internal inline fun runCliSafely(
     execute()
 } catch (_: CancellationException) {
     130
+} catch (usage: CliStdinUsageException) {
+    val detail = usage.message?.takeIf(String::isNotBlank)?.redactCliDiagnostic()
+        ?: "Invalid standard input usage."
+    output("Error: $detail")
+    2
 } catch (failure: Throwable) {
     try {
         reportFailure(failure)

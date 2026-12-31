@@ -32,7 +32,7 @@ internal fun CloudBusinessRoutes.registerOAuthDomains(
             McpOAuthRedirectUriResolution.NotReady ->
                 rejectBusiness(BusinessErrorCode.UNAVAILABLE, "MCP OAuth callback URL is not ready yet.")
             is McpOAuthRedirectUriResolution.Invalid ->
-                rejectBusiness(BusinessErrorCode.UNAVAILABLE, resolved.reason)
+                rejectBusiness(BusinessErrorCode.INVALID_OAUTH_TARGET, resolved.reason)
         }
     }
     unary(G.startOAuthAttempt) { _, body ->

@@ -20,12 +20,10 @@ import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 
-/** Wire metadata for single-receipt CLI operation responses, shared by server and transport adapters. */
+/** Shared content-type metadata for single-receipt CLI operation envelopes. */
 public object CliOperationProtocol {
-    public const val ResultKindHeader: String = "X-Kodex-Cli-Result"
     public const val OperationContentType: String = "application/json; charset=utf-8"
     public const val RawContentType: String = "text/plain; charset=utf-8"
-    public const val MaxFailureBodyBytes: Int = 8 * 1024 * 1024
 }
 
 /** Explicit transport classification for HTTP results and SSE terminal frames. */

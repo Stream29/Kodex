@@ -6,6 +6,7 @@ import io.github.stream29.kodex.backend.http.BusinessUtf8
 import io.github.stream29.kodex.backend.http.isBusinessOpaqueReference
 import io.github.stream29.kodex.identity.TenantId
 import io.github.stream29.kodex.identity.UserId
+import io.github.stream29.kodex.rpc.models.AgentTargetToken
 import io.github.stream29.kodex.rpc.models.SaveUserNotificationHookRequest
 import io.github.stream29.kodex.tool.spawnterminal.ScriptRunRef
 import kotlinx.serialization.SerializationException
@@ -22,6 +23,23 @@ public actual val BusinessHttpRoute<*, *, *>.requiresExpectedSubject: Boolean
         this === GlobalBusinessRoutes.confirmAccountEmail ||
         this === AgentBusinessRoutes.snapshot || this === AgentBusinessRoutes.history ||
         this === AgentBusinessRoutes.contextSources
+
+public actual val BusinessHttpRoute<*, *, *>.isWriteWait: Boolean
+    get() = method == BusinessHttpMethod.POST &&
+        response == BusinessHttpResponse.Snapshot &&
+        recovery == BusinessRecovery.NeverReplay
+
+public actual val BusinessHttpRoute<*, *, *>.awaitsFirstSnapshot: Boolean
+    get() = this === StatelessAgentRoutes.streamingContent ||
+        this === GlobalBusinessRoutes.listUserNotificationHooks ||
+        (response == BusinessHttpResponse.Snapshot && recovery == BusinessRecovery.RefreshSnapshot)
+
+public actual val BusinessHttpRoute<*, *, *>.requiresCommandNonce: Boolean
+    get() = recovery == BusinessRecovery.NeverReplay ||
+        this === StatelessAgentRoutes.submit ||
+        this === StatelessAgentRoutes.switchLlm ||
+        this === StatelessAgentRoutes.revertTo ||
+        this === StatelessAgentRoutes.commitProgress
 
 public actual fun encodeExpectedSubject(backendInstanceId: String, userId: UserId, tenantId: TenantId): String =
     listOf(backendInstanceId, userId.value, tenantId.value).joinToString("") { field ->
@@ -52,7 +70,7 @@ public actual fun <B> BusinessHttpRoute<*, B, *>.acceptsRequestBytes(body: B, by
     @Suppress("UNCHECKED_CAST")
     val createForm = hook.copy(hookId = null, expectedSha256 = null, enabled = true) as B
     val canonicalBytes = BusinessUtf8.byteCount(BusinessJson.encode(serializer, createForm)).toLong()
-    val formFeedCount = hook.name.countFormFeeds() + hook.environmentId.countFormFeeds() + hook.command.countFormFeeds()
+    val formFeedCount = hook.name.countFormFeeds() + hook.environmentId.orEmpty().countFormFeeds() + hook.command.countFormFeeds()
     val shortestCreateBytes = canonicalBytes - HookNullIdMemberBytes - formFeedCount * HookFormFeedExpansionBytes
     return shortestCreateBytes <= limit.toLong()
 }
@@ -79,6 +97,10 @@ private fun urlFields(
             BusinessToken.Int -> JsonPrimitive(BusinessDecimal.intOrNull(raw) ?: invalidUrl())
             BusinessToken.AgentId ->
                 JsonPrimitive(BusinessDecimal.intOrNull(raw)?.takeIf { it >= 0 } ?: invalidUrl())
+            BusinessToken.AgentIdOrSelf -> JsonPrimitive(
+                raw.takeIf { it == AgentTargetToken.SelfLiteral || BusinessDecimal.intOrNull(it)?.let { id -> id >= 0 } == true }
+                    ?: invalidUrl(),
+            )
             BusinessToken.AskId ->
                 JsonPrimitive(BusinessDecimal.longOrNull(raw)?.takeIf { it >= 0L }?.toString() ?: invalidUrl())
             BusinessToken.ProviderId, BusinessToken.EnvironmentId ->

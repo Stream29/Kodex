@@ -52,6 +52,7 @@ private fun StringBuilder.appendAgentInstructions() {
     appendLine("- `kodex agent config set` interrupts the target agent's turn. Pass `--resume true` if the agent still needs to work or reply.")
     appendLine("- Delegate work to subagents with `kodex agent spawn` in the conversation's language.")
     appendLine("- Use `kodex session spawn` for independent, user-facing sessions. ALWAYS tell the new session when to archive itself.")
+    appendLine("- For commands listing `--stdin`, pipe strict UTF-8 input instead of inline values or `--file` (mutually exclusive; `-` is not an alias; max 64 KiB for `agent sql` and local passwords, 1 MiB otherwise; ordinary text is not trimmed). `kodex agent commit` accepts only `-m`/`--message`, and `kodex script write --eof` is independent of local stdin EOF.")
 }
 
 private fun StringBuilder.appendWaitTargets(eventArgument: String) {
@@ -64,7 +65,7 @@ private fun StringBuilder.appendWaitTargets(eventArgument: String) {
 private fun StringBuilder.appendQuestionInstructions(waitCommand: String) {
     appendLine("- Use `kodex ask create` to ask the user (root) or your direct parent (subagent). Wait for `resolved_event_id` with `$waitCommand`, then read the answer with `kodex ask get`.")
     appendLine("  Use `kodex ask create --wait` for a direct reply if you do not need to handle child questions while waiting.")
-    appendLine("- `kodex ask list` shows your children's pending questions. Use `--agent YOUR_ID` for your own. Read with `kodex ask get CHILD:LOCAL` if needed. Use the full `ask_id` to answer with `kodex ask answer CHILD:LOCAL (--json JSON | --file PATH)`. This answers the question pending at write time, even after a revert.")
+    appendLine("- `kodex ask list` shows your children's pending questions. Use `--agent YOUR_ID` for your own. Read with `kodex ask get CHILD:LOCAL` if needed. Use the full `ask_id` to answer with `kodex ask answer CHILD:LOCAL (--json JSON | --file PATH | --stdin)`. This answers the question pending at write time, even after a revert.")
 }
 
 private fun StringBuilder.appendSessionInstructions() {

@@ -6,8 +6,18 @@ import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.BusinessErrorCode.*
 import io.github.stream29.kodex.rpc.contract.http.BusinessBudget.*
 import io.github.stream29.kodex.rpc.contract.http.BusinessScope.*
+import io.github.stream29.kodex.rpc.models.AgentCommitsPage
+import io.github.stream29.kodex.rpc.models.AgentCommitsQuery
 import io.github.stream29.kodex.rpc.models.AgentSnapshotQuery
 import io.github.stream29.kodex.rpc.models.AgentSnapshotResult
+import io.github.stream29.kodex.rpc.models.AgentStatusSnapshotProjection
+import io.github.stream29.kodex.rpc.models.AgentStatusSnapshotQuery
+import io.github.stream29.kodex.rpc.models.AskUserReceipt
+import io.github.stream29.kodex.rpc.models.CreateAskUserRequest
+import io.github.stream29.kodex.rpc.models.ListAskUsersQuery
+import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
+import kotlinx.serialization.builtins.ListSerializer
+import kotlinx.serialization.builtins.nullable
 import kotlin.reflect.KFunction
 
 private val projectionErrors = arrayOf(
@@ -29,11 +39,50 @@ public object AgentBusinessRoutes {
 
     public val renameAgent: BusinessHttpRoute<BusinessParameters.Agent, BusinessRequests.RenameAgent, Unit> =
         a("A43", AgentBusiness::renameAgent, "/agents/{agentId}/rename", AgentConfiguration,
-        errors = arrayOf(AGENT_NOT_FOUND, INVALID_REQUEST))
+        errors = arrayOf(AGENT_NOT_FOUND, SESSION_NOT_FOUND, INVALID_REQUEST, INPUT_REJECTED, TARGET_REJECTED))
         .command(agentUrl, BusinessRequests.RenameAgent.serializer(), W)
+
+    public val readCommits: BusinessHttpRoute<BusinessParameters.Agent, AgentCommitsQuery, AgentCommitsPage> =
+        a("A76", AgentBusiness::readCommits, "/agents/{agentId}/commits/read", HistoryWindow,
+            AGENT_NOT_FOUND, INVALID_REQUEST, INPUT_REJECTED)
+            .post(agentUrl, AgentCommitsQuery.serializer(), AgentCommitsPage.serializer(), QX,
+                recovery = BusinessRecovery.RetrySameQuery)
+
+    public val statusSnapshot: BusinessHttpRoute<Unit, AgentStatusSnapshotQuery, AgentStatusSnapshotProjection> =
+        a("A77", AgentBusiness::statusSnapshot, "/agents/status-snapshot", HistoryWindow,
+            AGENT_NOT_FOUND, AGENT_NOT_INITIALIZED, INVALID_REQUEST, TARGET_REJECTED)
+            .post(AgentStatusSnapshotQuery.serializer(), AgentStatusSnapshotProjection.serializer(), QX)
+
+    public val createAskUser: BusinessHttpRoute<Unit, CreateAskUserRequest, AskUserReceipt> =
+        a("A78", AgentBusiness::createAskUser, "/agents/asks/create", Ask,
+            AGENT_NOT_FOUND, FORBIDDEN, INVALID_REQUEST, GENERATION_EXHAUSTED, INVALID_ENVIRONMENT_OR_DIRECTORY, UNAVAILABLE,
+            INPUT_REJECTED, TARGET_REJECTED)
+            .post(CreateAskUserRequest.serializer(), AskUserReceipt.serializer(), WX)
+
+    public val createAskAndWait: BusinessHttpRoute<Unit, CreateAskUserRequest, RequestUserInputResponse> =
+        a("A79", AgentBusiness::createAskAndWait, "/agents/asks/create-and-wait", Ask,
+            AGENT_NOT_FOUND, FORBIDDEN, INVALID_REQUEST, ASK_UNAVAILABLE, GENERATION_EXHAUSTED, INVALID_ENVIRONMENT_OR_DIRECTORY, UNAVAILABLE,
+            INPUT_REJECTED, TARGET_REJECTED)
+            .writeWait(CreateAskUserRequest.serializer(), RequestUserInputResponse.serializer(), SX)
+
+    public val readAskUser: BusinessHttpRoute<BusinessParameters.Ask, Unit, AskUserReceipt?> =
+        a("A80", AgentBusiness::readAskUser, "/agents/{agentId}/asks/{askId}", Ask,
+            AGENT_NOT_FOUND, ASK_UNAVAILABLE, INVALID_REQUEST, TARGET_REJECTED)
+            .get(askUrl, AskUserReceipt.serializer().nullable, QX)
+
+    public val listAskUsers: BusinessHttpRoute<Unit, ListAskUsersQuery, List<AskUserReceipt>> =
+        a("A81", AgentBusiness::listAskUsers, "/agents/asks/list", Ask,
+            AGENT_NOT_FOUND, INVALID_REQUEST, TARGET_REJECTED)
+            .post(ListAskUsersQuery.serializer(), ListSerializer(AskUserReceipt.serializer()), QX)
+
+    public val awaitAskUserAnswer: BusinessHttpRoute<BusinessParameters.Ask, Unit, RequestUserInputResponse> =
+        a("A82", AgentBusiness::awaitAskUserAnswer, "/agents/{agentId}/asks/{askId}/wait", Ask,
+            AGENT_NOT_FOUND, ASK_UNAVAILABLE, FORBIDDEN, INVALID_REQUEST, TARGET_REJECTED)
+            .watch(askUrl, RequestUserInputResponse.serializer(), BusinessRecovery.FiniteStream)
 
     public val all: List<BusinessHttpRoute<*, *, *>> = listOf(
         snapshot, history, contextSources, renameAgent,
+        readCommits, statusSnapshot, createAskUser, createAskAndWait, readAskUser, listAskUsers, awaitAskUserAnswer,
     ) + StatelessAgentRoutes.routes
 }
 

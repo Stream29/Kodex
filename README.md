@@ -15,15 +15,15 @@ Give your coding agent this prompt:
 ## Command-line entry points
 
 - `kodex tui` opens the terminal interface and offers sign-in if credentials are missing or rejected. For the graphical interface, open your `kodex-cloud-backend` URL directly in a browser.
-- `kodex config login --backend-url <url>` uses browser approval, a hidden password prompt (`--login <USERNAME_OR_EMAIL> --password`), or a regular password file (`--login <USERNAME_OR_EMAIL> --file <path>`) and saves the client token to unified `~/.kodex/auth.yml` (`0600`, shared across CLI and TUI). `--token` accepts a preissued credential and cannot be combined with `--login`, `--password`, or `--file`. `kodex config status` reports the effective configuration (`display_name`, `username`, `tenant_name`, `role`) without printing tokens or internal UUIDs; `kodex config logout` clears the client token (deleting `auth.yml` when no daemon section is present).
+- `kodex config login --backend-url <url>` uses browser approval, a hidden password prompt (`--login <USERNAME_OR_EMAIL> --password`), a regular password file (`--login <USERNAME_OR_EMAIL> --file <path>`), or standard input (`--login <USERNAME_OR_EMAIL> --stdin`, strict UTF-8 up to 64 KiB, stripping at most one trailing LF or CRLF; `-` is not an alias) and saves the client token to unified `~/.kodex/auth.yml` (`0600`, shared across CLI and TUI). `--password`, `--file`, and `--stdin` are mutually exclusive; `--file` and `--stdin` require `--login`. `--token` accepts a preissued credential and cannot be combined with `--login`, `--password`, `--file`, or `--stdin`. `kodex config status` reports the effective configuration (`display_name`, `username`, `tenant_name`, `role`) without printing tokens or internal UUIDs; `kodex config logout` clears the client token (deleting `auth.yml` when no daemon section is present).
 - Each supported platform (Linux x64/arm64, macOS arm64, Windows x64) ships a single self-updating `kodex` (`kodex.exe` on Windows) binary containing the CLI, Daemon, TUI, and updater—with no separate thin launcher, resident updater, or cached `kodex-core` selection.
   - Installation ownership and binding: automatic updates replace only a local, user-writable, non-shared, non-elevated real entry (`$HOME/.local/bin/kodex`, `%LOCALAPPDATA%\kodex\bin\kodex.exe`, or an equivalent user-owned private directory; Windows requires Windows 10 1809+ local NTFS supporting hardlinks and `FileRenameInfoEx`). On read-only or unsupported paths/hosts, ordinary CLI commands and offline diagnostics remain available, updates fail, and managed `daemon run` / `daemon enroll` reject before connecting or redeeming. Official installations bind to `https://kodex.stream0.top` (static assets `https://assets.kodex.stream0.top`); self-hosted installations require an explicit separate private directory bound to their canonical release origin (`--backend-url` never rebinds an installation). Ordinary CLI and TUI commands may still connect to other backends without overwriting the installation, while managed `daemon run` and `daemon enroll` targets must match the bound release origin. An unbound user binary at the official default path can be claimed only when it matches the current official manifest v2 with no unsettled transaction; otherwise reinstall from a trusted connect script.
-  - Local maintenance and ordinary CLI/TUI updates: `kodex launcher status`, `kodex launcher update [--backend-url <url>]` (printing `<version> <sha256>` on a verified update or up-to-date match without rebinding), and `kodex launcher clean` operate strictly on the current single installation (preserving the live entry, last rescue backup, receipt, lock, and any legacy caches outside the installation). Ordinary CLI commands and `kodex tui` auto-update by default on an initial unexecuted `426` or pre-dispatch protocol mismatch against the bound release origin (at most one re-entry after verifying startup image and immutable request/credential or pre-login bindings; never replaying `Resume`, started streams, login writes, password-file reads, enrollment redemption, or unknown outcomes). Set `KODEX_NO_AUTO_UPDATE=1` to explicitly disable automatic updates for ordinary CLI and TUI commands; manual `kodex launcher update` and managed daemons ignore `KODEX_NO_AUTO_UPDATE`.
-- `kodex daemon register --backend-url <url> --env-id <id> --name <name>` (supporting the same `--login`/`--password`/`--file` or `--token` options; writes registration only) or `kodex daemon enroll` (redeeming a single-use `--token`, with optional `--scope`) saves the `daemon` section (and for `enroll`, its paired 1:1 `client_token`) into `~/.kodex/auth.yml` (`0600`). `kodex daemon run` connects the outbound local execution daemon to its bound `kodex-cloud-backend`.
+  - Local maintenance and ordinary CLI/TUI updates: `kodex launcher status`, `kodex launcher update [--backend-url <url>]` (printing `<version> <sha256>` on a verified update or up-to-date match without rebinding), and `kodex launcher clean` operate strictly on the current single installation (preserving the live entry, last rescue backup, receipt, lock, and any legacy caches outside the installation). Ordinary CLI commands and `kodex tui` auto-update by default on an initial unexecuted `426` or pre-dispatch protocol mismatch against the bound release origin (at most one re-entry after verifying startup image and immutable request/credential or pre-login bindings). Remote commands selecting `--stdin` run a protocol check before reading standard input so a pre-read `426` can re-enter once before fd 0 is consumed; the CLI never replays after standard input has been read, after started streams or writes, login writes, password-file reads, enrollment redemption, partial writes, or unknown outcomes. Set `KODEX_NO_AUTO_UPDATE=1` to explicitly disable automatic updates for ordinary CLI and TUI commands; manual `kodex launcher update` and managed daemons ignore `KODEX_NO_AUTO_UPDATE`.
+- `kodex daemon register --backend-url <url> --env-id <id> --name <name>` (supporting the same `--login`/`--password`/`--file`/`--stdin` or `--token` options and mutual-exclusion rules; writes registration only) or `kodex daemon enroll` (redeeming a single-use `--token`, with optional `--scope`) saves the `daemon` section (and for `enroll`, its paired 1:1 `client_token`) into `~/.kodex/auth.yml` (`0600`). `kodex daemon run` connects the outbound local execution daemon to its bound `kodex-cloud-backend`.
 - Managed `kodex daemon run` checks for bound-origin updates while online, before reconnecting, and on protocol rejections (`UNSUPPORTED_PROTOCOL` / `426` / `INVALID_HELLO`). No opt-in flag is needed, and `KODEX_NO_AUTO_UPDATE` never disables managed daemon updates.
   - After a verified update, `daemon run` drains work, completes cleanup, unregisters signal handlers, verifies the committed receipt and installed entry on disk, and releases its instance lock before handing off once for the same backend and environment. POSIX replaces the process in place via same-PID `exec` (without a login shell); Windows uses the same `kodex.exe` as a waiting parent that spawns the child and restarts only on clean exit `85` (never replaying on spawn failure or unknown wait status). A stop signal, cancellation, or failed cleanup prevents automatic restart. `--auto-update-handoff` is accepted for syntax compatibility only.
   - `daemon enroll` checks for a bound-origin update before redeeming the token (re-entering at most once before redemption; any pre-redeem failure stops without redeeming). Token redemption and `~/.kodex/auth.yml` persistence happen once each. Foreground enrollment continues into `daemon run` using only the verified installed entry path, the actual saved configuration path, and the saved non-secret run target (POSIX same-PID `exec`; Windows transitions directly into the `run` waiting parent, capped at two waiting layers when a pre-redeem update occurred)—never forwarding the enrollment token or original `enroll` arguments. Background enrollment preserves explicit `--kodex-bin <PATH>` wrapper paths, exact path encoding, `systemd`/`launchd`/Windows logon task/`nohup`/`Start-Process` 20-second per-stage budgets, pre-run-only fallback, and no retry after an unconfirmed launch submission. A launch receipt does not prove the daemon is online; check `kodex daemon status --config <path>` (offline; does not infer the running version from the entry or lock file) and `kodex environment list`. Existing legacy two-file installations are not migrated automatically.
-- `kodex --help` shows the command tree (bounding remote help reads to 1.75s, handling `426` update recovery outside that read budget, and falling back to local offline help with exit `0` on failure).
+- `kodex --help` renders the local static command tree and adds mounted MCP servers from the first catalog snapshot (bounding remote MCP discovery to 1.75s, handling initial `426` update recovery outside that budget, and falling back offline with exit `0` while still listing all static remote and local commands). Static subcommand `--help` and pure syntax errors resolve locally without network calls (exit `0` and exit `2` respectively).
 
 The next release changes the terminal entry point: update scripts and aliases from
 `kodex` to `kodex tui`, and replace `kodex help` with `kodex --help`. Running
@@ -50,15 +50,44 @@ kodex agent fork --agent 12
 ```
 
 `agent spawn [--root]` creates a direct child when called inside an Agent invocation
-(`--name` and `--message`/`--file` required), or an independent root Session when
-`--root` is passed or outside an Agent invocation (`--name` and `--message`/`--file`
+(`--name` and one of `--message`, `--file`, or `--stdin` required), or an independent root Session when
+`--root` is passed or outside an Agent invocation (`--name` and `--message`/`--file`/`--stdin`
 optional). `session spawn` remains the root-only compatibility entry point. Its receipt
 includes `agent_id`, `root_agent_id`, `parent_agent_id`, and `session_type`. Use the
 Agent ID with `--agent` to manage the Session or Agent.
-Commands that accept `--file [<env>:]<path>` read a regular UTF-8 file from the Daemon
-(inside an Agent invocation, relative paths resolve against the CLI working directory on
-the calling Agent's environment; outside an Agent, pass an absolute path, `~/path`, or
-`<env>:<path>`). Pipes, `/dev/fd`, and process substitution are unsupported.
+
+The native CLI parses remote commands locally once and calls shared business HTTP APIs directly
+(legacy `POST /api/cli` command forwarding is retired). Commands that accept
+`--file [<env>:]<path>` read a regular UTF-8 file from the Daemon (inside an Agent invocation,
+relative paths resolve against the CLI working directory on the calling Agent's environment;
+outside an Agent, pass an absolute path, `~/path`, or `<env>:<path>`). Pipes, `/dev/fd`,
+and process substitution are unsupported for `--file`.
+
+To pipe text, JSON, SQL, or credentials directly from the local CLI process, pass explicit
+`--stdin` on any supported command:
+
+- Supported commands: 19 remote static commands (`agent spawn/submit/throw/sql`, `session spawn`,
+  `ask create/answer`, `llm add-codex-api/add-deepseek-responses/add-gemini-interactions/update`,
+  `schedule create/update`, `search`, `settings set`, `script add/update/spawn/write`), dynamic
+  MCP tool JSON arguments, and local password sign-in (`config login`, `daemon register`).
+- Mutual exclusion: `--stdin` cannot be combined with `--file` or the same slot's inline option
+  or operand (`--message`, `--query`, `--json`, `--api-key`, `--script`, positional `SCRIPT` or
+  `CHARS`). `agent sql` also excludes `--schema`; `search` also excludes `--query`, `--domain`,
+  and `--recency`; `llm add-deepseek-responses` and `llm add-gemini-interactions` accept only
+  `--file` or `--stdin` (never `--api-key`); `config login` and `daemon register` accept at most
+  one of `--password`, `--file`, or `--stdin`, require `--login` with `--file`/`--stdin`, and
+  reject combining any of them with `--token`.
+- Read timing, limits, and encoding: standard input (fd 0) is read once to EOF only after full
+  syntax validation passes (and after the pre-read protocol probe on remote commands). Help flags,
+  syntax errors, literal `--stdin` used as another option's value, and commands not selecting
+  `--stdin` never read fd 0. `-` is never an alias for `--stdin`. Input must be strict UTF-8,
+  capped at 64 KiB for `agent sql` and local passwords (`config login`, `daemon register`) and
+  1 MiB for all other `--stdin` commands. Ordinary text is never trimmed; local passwords strip
+  at most one trailing LF or CRLF; provider secrets follow existing consumer validation. Read
+  payloads are never copied into argv, environment variables, replay files, or diagnostics.
+- Exclusions: `agent commit` remains `-m`/`--message` only; `image` does not accept binary stdin;
+  `script write --eof` closes the remote script run's stdin independently of local CLI stdin EOF.
+
 `submit` and `resume` return when the backend accepts the work, not when it
 finishes. Inside an Agent shell, `spawn` inherits the calling Session's model
 configuration and, if the execution environment is unchanged, its working directory.
@@ -113,7 +142,7 @@ history into a new independent Session. The JSON result contains the new
 `session fork` in a script, pass the source Agent ID to `--agent`, not the old
 `--session` value. There is no `session fork` alias.
 
-Remote CLI commands are classified by deliverable (`X-Kodex-Cli-Result: operation` or `raw`):
+Remote CLI commands are formatted locally over shared business HTTP APIs and classified by deliverable:
 
 - Operation (single JSON envelope on stdout): `session`, `agent` (including `config get/set` and all `sql` modes), `environment`, `schedule`, `script` (`list/refresh/add/update/remove`, `spawn/runs/details/write/kill` in the unreleased Script R1 candidate `3494b467`; currently released builds still expose `shell` and `terminal`), `acp`, static `mcp`, `llm` (replacing retired `provider` in the local `0.23.2` candidate), `settings`, `hook`, and `ask create` (without `--wait`), `ask get`, `ask list`, `ask answer`.
 - Content (raw text or empty output): single `script read` (released builds: `terminal read`), `tool list`, `search`, `image`; local `launcher status/update/clean`, `daemon register`, default `daemon status`, non-foreground `daemon enroll`.
@@ -127,7 +156,7 @@ Operation responses emit one UTF-8 JSON line with mutually exclusive `result` or
 {"ok":false,"error":{"code":"already_answered","message":"The question has already been answered.","phase":"answer","outcome":"rejected"}}
 ```
 
-`error` always contains `code`, `message`, `phase`, and `outcome` (`rejected`, `failed`, or `unknown`), and omits unset optional `agent_id`, `root_agent_id`, `parent_agent_id`, and non-empty `details[]` (`{"type":...,"data":{...}}`, such as `acp_probe`, `acp_usage`, `mcp_oauth`, `provider_test`, or `sql`). Exit code `0` matches `ok:true` on HTTP 2xx; exit code `1` matches `ok:false` on HTTP 2xx/4xx/5xx (failure bodies are capped at 8 MiB; 2xx `agent read` payloads are not). Syntax and usage errors return raw diagnostics on stderr with exit code `2`. If `outcome` is `unknown`, check what happened before retrying. `session delete --agent ID` is permanent and does not ask for confirmation. Run `kodex session --help` and `kodex agent --help` for the full argument lists.
+`error` always contains `code`, `message`, `phase`, and `outcome` (`rejected`, `failed`, or `unknown`), and omits unset optional `agent_id`, `root_agent_id`, `parent_agent_id`, and non-empty `details[]` (`{"type":...,"data":{...}}`, such as `acp_probe`, `acp_usage`, `mcp_oauth`, `provider_test`, or `sql`). Exit code `0` matches `ok:true`; exit code `1` matches `ok:false` (as well as output write failures or unconfirmed remote errors). Syntax and usage errors—including invalid local `--stdin` reads or input conflicts—return raw diagnostics on stderr with exit code `2` without issuing a business request. If `outcome` is `unknown`, check what happened before retrying; the CLI never replays an unconfirmed write or started stream. `session delete --agent ID` is permanent and does not ask for confirmation. Run `kodex session --help` and `kodex agent --help` for the full argument lists.
 
 ### Structured questions
 
@@ -152,11 +181,12 @@ kodex ask answer 42:7 --json '{"answers":{"q":{"answers":[],"user_note":"Either 
 kodex ask answer 42:7 --json '{"answers":{"q":{"answers":[],"skipped":true}}}'
 ```
 
-Instead of `--json`, users can pass `--file workstation:/tmp/answer.json`
+Instead of `--json`, callers can pass `--stdin` (strict UTF-8 JSON up to 1 MiB,
+mutually exclusive with `--json` and `--file`) or `--file workstation:/tmp/answer.json`
 on an online environment. Without an environment name, users need exactly
 one online environment and an absolute or `~/` path. A parent Agent can
 use `--file answer.json` relative to the calling process's working directory
-on its host. The Daemon reads a regular UTF-8 file; the CLI does not upload it.
+on its host. With `--file`, the Daemon reads a regular UTF-8 file; the CLI does not upload it.
 
 #### Which version receives the answer?
 
@@ -206,8 +236,11 @@ also returns only the answer and can recover a retained answer.
 
 #### Upgrading Ask integrations
 
-The backend parses remote commands. Updating the local CLI alone does not
-switch formats. Only the following structural fields change, never user keys:
+The native CLI parses remote commands locally and calls shared business HTTP APIs;
+legacy `POST /api/cli` command forwarding is retired (mismatched protocol versions
+return `426`, matching versions return `404` without reading the body). Coordinate
+CLI and backend upgrades together rather than mixing versions. Only the following
+structural fields change, never user keys:
 
 | Location | Previous | Current |
 | --- | --- | --- |
@@ -268,10 +301,13 @@ In the local Script R1 candidate (`3494b467`, `version.txt`: `0.21.2`, PG schema
 > `test`, `routing`, `models list`, `models refresh`, `login`,
 > `transfer-scope`; `llm invoke` is not included in this change). There is no
 > `kodex provider` alias: bare `kodex provider`, subcommands, and `--help` exit
-> with code `2` at the remote syntax entry point and point to `kodex llm`
-> (auth, network, or protocol-version checks may reject earlier). Options such
+> with code `2` locally at the CLI syntax entry point without network calls and
+> point to `kodex llm`. Options such
 > as `--provider` and `--llm-kind`, response fields, and failure `phase` values
-> (`provider_*`) are unchanged. Both `llm` and retired `provider` are reserved
+> (`provider_*`) are unchanged. For provider API keys, `llm add-codex-api` and
+> `llm update` accept `--api-key`, `--file`, or `--stdin` (mutually exclusive),
+> while `llm add-deepseek-responses` and `llm add-gemini-interactions` accept
+> only `--file` or `--stdin` (never `--api-key`). Both `llm` and retired `provider` are reserved
 > top-level CLI names: neither mounts as a dynamic MCP domain or can be newly
 > added/renamed as an MCP server, while existing `llm`/`provider` MCP entries
 > remain inspectable, editable in place, manually renamable, and removable and
@@ -341,10 +377,10 @@ kodex schedule delete 42
 schedules (enabled schedules sorted by trigger time, followed by paused schedules)
 with session metadata. It cannot be combined with `--agent`.
 For `create` and `list`, pass `--agent` (a non-archived root Session) or use the current Agent.
-`create` requires `--description`, `--message` (or `--file`), and one trigger.
+`create` requires `--description`, one message source (`--message`, `--file`, or `--stdin`, mutually exclusive), and one trigger.
 An Operator may edit or delete any schedule; a scoped CLI credential may only
 edit or delete schedules for its bound Agent. `schedule update`
-needs at least one field (`--description`, `--message`/`--file`, `--enabled true|false`,
+needs at least one field (`--description`, `--message`/`--file`/`--stdin`, `--enabled true|false`,
 or a trigger) and leaves omitted fields unchanged. Use exactly one of `--at`
 (an ISO-8601 instant), `--delay-seconds` (a positive number of seconds), and
 `--cron` to replace the trigger. Cron triggers require an explicit timezone prefix
@@ -392,11 +428,13 @@ Built-in Agents should use the `await_event` model tool (where `message` and
 kodex agent sql --schema
 kodex agent sql --query 'SELECT root_agent_id, name, cwd_environment, cwd_path FROM session_catalog_view LIMIT 20'
 kodex agent sql --file 'workstation:~/query.sql'
+kodex agent sql --stdin < query.sql
 ```
 
 SQL uses the selected backend and does not take an Agent ID. `--schema`
 lists the public relations, indexes, and example queries. Pass one read-only
-statement via `--query` or `--file [<env>:]<path>` (up to 64 KiB, regular file only),
+statement via `--query`, `--file [<env>:]<path>` (regular file only), or `--stdin`
+(each up to 64 KiB UTF-8, mutually exclusive with each other and with `--schema`),
 with a one-second execution budget and bounded output.
 Check `truncated` before treating a successful result as complete. Browser
 frontend credentials do not grant SQL access.

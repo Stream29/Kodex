@@ -71,8 +71,6 @@ import io.github.stream29.kodex.app.backend.persistence.monitorCloudCredentialRe
 import io.github.stream29.kodex.app.backend.persistence.openCloudStorage
 import io.github.stream29.kodex.app.backend.persistence.resolveMcpOAuthRedirectUri
 import io.github.stream29.kodex.app.backend.persistence.inspectClaimedPostgresAgentSnapshot
-import io.github.stream29.kodex.app.cloudbackend.cli.core.CliDrain
-import io.github.stream29.kodex.app.cloudbackend.cli.core.installCloudCliRoute
 import io.github.stream29.kodex.auth.AgentPrincipal
 import io.github.stream29.kodex.auth.AuthService
 import io.github.stream29.kodex.auth.AuthenticatedAgentCaller
@@ -80,18 +78,9 @@ import io.github.stream29.kodex.auth.EmailVerificationMode
 import io.github.stream29.kodex.auth.EmailVerificationPolicy
 import io.github.stream29.kodex.auth.EmailVerificationService
 import io.github.stream29.kodex.backend.http.BusinessHttpPrefix
-import io.github.stream29.kodex.cli.server.core.CliMediaGateway
-import io.github.stream29.kodex.cli.server.core.DaemonCliMediaFiles
-import io.github.stream29.kodex.cli.server.core.createCliCoreEngine
 import io.github.stream29.kodex.app.backend.persistence.PostgresEventWaits
 import io.github.stream29.kodex.app.backend.persistence.PostgresTerminalEvents
 import io.github.stream29.kodex.app.backend.persistence.terminalAuthFloor
-import io.github.stream29.kodex.cli.server.streaming.registerCliAgentSqlCommand
-import io.github.stream29.kodex.cli.server.streaming.registerCliAskWaitCommands
-import io.github.stream29.kodex.cli.server.streaming.registerCliEventAwaitCommand
-import io.github.stream29.kodex.cli.server.streaming.registerCliImageCommand
-import io.github.stream29.kodex.cli.server.streaming.registerCliOAuthCommands
-import io.github.stream29.kodex.cli.server.streaming.registerCliTerminalFollowCommand
 import io.github.stream29.kodex.env.protocol.AgentConnectWebSocketPath
 import io.github.stream29.kodex.env.protocol.DefaultEnvironmentMaxFrameBytes
 import io.github.stream29.kodex.env.protocol.EnvironmentControlJson
@@ -741,7 +730,6 @@ internal class CloudBackendAssembly(
                     HubTerminalEnvironment(activeHub), TerminalShellPort(shellCatalog.resolver::lowerLaunch),
                     environmentTerminalStore, terminalEvents,
                 )
-                val cliDrain = CliDrain()
                 val businessSubscriptions = CloudBusinessSubscriptions(owner, config).also {
                     subscriptionsRef.set(it)
                 }
@@ -759,29 +747,6 @@ internal class CloudBackendAssembly(
                     checkAdmission = persistence::ensureAdmission,
                     onMcpLiveChanged = mcpAuthorizing::notifyChanged,
                 )
-                val cliBackend = CloudCliBackend(
-                    database, admission, sessions, persistence.scheduleService, providers, unified, hookStore, configurations, acpClientConfigService,
-                    acpUsage, shellCatalog, mcp, mcpLogin, agent, asks, sessionStore, remote, api,
-                    turnStore, terminalOperations, environmentConnectStore, oauth,
-                    resolvedBackendUrl::get, activeHub.clock,
-                    environmentBridge, executionAdmission,
-                    refreshMcpAuthorizing = { mcpAuthorizing.refresh() },
-                )
-                val cliMedia = CliMediaGateway(cliBackend, DaemonCliMediaFiles(activeHub.channel))
-                val cliEngine = createCliCoreEngine(cliBackend, reviewer = database::reviewAgentTarget, media = cliMedia, configureStreaming = {
-                    registerCliEventAwaitCommand(
-                        isAcpRunner = waits::isAcpRunner,
-                        awaitExternal = waits::await,
-                        awaitManaged = { agent, targets, timeout, message ->
-                            waits.awaitManaged(agent, targets, timeout, message, turnStore)
-                        },
-                    )
-                    registerCliTerminalFollowCommand(terminalOperations)
-                    registerCliAskWaitCommands(asks)
-                    registerCliOAuthCommands(cliBackend)
-                    registerCliImageCommand(cliMedia, cliBackend)
-                    registerCliAgentSqlCommand({ sql -> admission.read { persistence.agentSql.query(sql) } }, { admission.read { persistence.agentSql.schema() } })
-                })
 
                 effectiveRegistry.setRevocationListener { revokedIds ->
                     if (revokedIds.isEmpty()) return@setRevocationListener
@@ -877,7 +842,13 @@ internal class CloudBackendAssembly(
                                 this, businessAuthentication, businessSubscriptions, commandAdmission, database,
                                 backendInstanceId = activeHub.channel.backendInstanceId.value,
                             )
-                            business.registerAccountAccessDomains(auth, tokenStore, environmentConnectStore, config, trustedProxies, membership, invitations, emailVerification, admission) { id ->
+                            val remoteFiles = CloudCliRemoteFileGateway(environmentBridge, admission)
+                            val refreshMcpAuthorizing: suspend () -> Unit = { mcpAuthorizing.refresh() }
+                            business.registerAccountAccessDomains(
+                                auth, tokenStore, environmentConnectStore, config, trustedProxies,
+                                membership, invitations, emailVerification, admission,
+                                backendBaseUrl = resolvedBackendUrl::get,
+                            ) { id ->
                                 businessSubscriptions.revokeDevice(id)
                                 backgroundScope.launch(CoroutineName("device-token-revocation-close")) {
                                     activeHub.channel.disconnectRevokedToken(id)
@@ -891,14 +862,64 @@ internal class CloudBackendAssembly(
                                 { persistence.observeOwnerCatalog(it) },
                                 { persistence.observeOwnerCatalogInvalidations(it) },
                                 persistence.catalog,
+                                database = database,
+                                agent = agent,
+                                backendInstanceId = activeHub.channel.backendInstanceId.value,
+                                refreshMcpAuthorizing = refreshMcpAuthorizing,
                             )
                             business.registerEnvironmentFileContent { activeHub }
-                            business.registerAgentDomains(agent, sessions, asks, contextSources)
+                            business.registerAgentDomains(
+                                agent, sessions, asks, contextSources,
+                                CloudAgentCliSupport(
+                                    database = database,
+                                    admission = admission,
+                                    environments = environmentConnectStore,
+                                    environmentBridge = environmentBridge,
+                                    providers = providers,
+                                    executionAdmission = executionAdmission,
+                                    readRootLifecycle = sessionStore::readRootLifecycle,
+                                ),
+                            )
                             business.registerOAuthDomains(oauth, configurations) {
                                 resolveMcpOAuthRedirectUri(resolvedBackendUrl.get())
                             }
-                            business.registerEnvironmentTerminalDomains(terminalOperations)
-                            installCloudCliRoute(businessAuthentication, cliEngine, protocolVersion, cliDrain)
+                            business.registerEnvironmentTerminalDomains(terminalOperations, remoteFiles)
+                            business.registerMcpToolDomains(
+                                admission = admission,
+                                store = configurations,
+                                mcp = mcp,
+                                remote = remote,
+                                database = database,
+                                repository = sessionStore,
+                                environmentBridge = environmentBridge,
+                                connectStore = environmentConnectStore,
+                                remoteFiles = remoteFiles,
+                                refreshMcpAuthorizing = refreshMcpAuthorizing,
+                            )
+                            business.registerCliToolDomains(
+                                admission = admission,
+                                database = database,
+                                sessions = sessions,
+                                repository = sessionStore,
+                                providers = providers,
+                                client = api,
+                                environmentBridge = environmentBridge,
+                                remoteFiles = remoteFiles,
+                            )
+                            business.registerCliPersonalDomains(
+                                database = database,
+                                admission = admission,
+                                agentSql = persistence.agentSql,
+                                waits = waits,
+                                turnStore = turnStore,
+                                sessions = sessions,
+                                agents = repository,
+                                providers = providers,
+                                openAiClient = api,
+                                environmentInventory = environmentConnectStore,
+                                environmentBridge = environmentBridge,
+                            )
+                            // Legacy /api/cli is retired; unmatched /api/* falls through to installCloudStaticWebRoutes (426 before 404, no body read).
                         }
 
                         route(AgentConnectWebSocketPath) {
@@ -931,9 +952,8 @@ internal class CloudBackendAssembly(
                 drainApi = {
                     // In all mode the mounted workspace still needs the live channel until turns finish.
                     if (!role.runsWorker) activeHub.channel.closeAdmission()
-                    businessSubscriptions.stop()
                     coroutineScope {
-                        launch { cliDrain.drain() }
+                        launch { businessSubscriptions.drain() }
                         smtpDelivery?.let { delivery -> launch { delivery.drain() } }
                     }
                 }

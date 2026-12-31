@@ -8,6 +8,7 @@ import io.github.stream29.kodex.agentschedule.contract.ManagedScheduleEntry
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRecord
 import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.contract.AgentSqlQueryResult
 import io.github.stream29.kodex.app.sessioncatalog.contract.CatalogInvalidation
 import io.github.stream29.kodex.app.sessioncatalog.contract.CatalogReadQuery
 import io.github.stream29.kodex.app.sessioncatalog.contract.CatalogReadResult
@@ -26,10 +27,14 @@ import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.identity.ResourceOwner
 import io.github.stream29.kodex.identity.ResourceScope
+import io.github.stream29.kodex.mcp.contract.McpCatalogTool
 import io.github.stream29.kodex.mcp.contract.McpManagedServerState
+import io.github.stream29.kodex.openai.CallToolResult
 import io.github.stream29.kodex.openai.ModelCatalogRefreshResult
+import io.github.stream29.kodex.openai.SearchResponse
 import io.github.stream29.kodex.openai.accountusage.CodexRateLimitResetOutcome
 import io.github.stream29.kodex.rpc.models.*
+import io.github.stream29.kodex.utils.shellclient.StdoutSlice
 import kotlinx.coroutines.flow.Flow
 
 /** Service ports borrow backend capabilities. There is no shared connection or generic invocation in this API. */
@@ -194,4 +199,125 @@ public interface GlobalBusiness {
         offset: ULong = 0uL,
     ): Flow<EnvironmentTerminalOutputFrame>
     public suspend fun killEnvironmentTerminal(ref: ScriptRunRef)
+
+    // --- CLI R5 Shared Business Ports ---
+
+    /** Projects the caller's authenticated subject (`G150`) only when an expected-subject binding is missing before settings access. */
+    public suspend fun currentSubject(): CurrentSubjectReceipt
+
+    /** Orchestrated root or invoked-subagent creation (`G151`) without altering `G45`. */
+    public suspend fun orchestratedSpawn(request: OrchestratedSpawnRequest): OrchestratedSpawnResult
+
+    /** Durable session catalog summaries (`G152`), including archived sessions when requested. */
+    public suspend fun listSessionSummaries(query: SessionSummaryListQuery = SessionSummaryListQuery()): List<SessionSummaryItem>
+
+    /** Filtered, paginated Agent directory (`G153`) with display-ready environment facts. */
+    public suspend fun listAgents(query: AgentListQuery = AgentListQuery()): AgentListPage
+
+    /** Authoritative live environment read (`G154`) refreshing current online leases. */
+    public suspend fun listEnvironmentsLive(): List<EnvironmentDescriptor>
+
+    /** Lists schedules belonging to a target root session (`G155`). */
+    public suspend fun listAgentSchedules(query: AgentScheduleListQuery): List<ScheduleRecord>
+
+    /** Creates a schedule on a target root session (`G156`), supporting remote file message slots. */
+    public suspend fun createSchedule(request: CreateScheduleRequest): ScheduleRecord
+
+    /** Updates a schedule via the full `G74` request envelope, including optional remote file slots. */
+    public suspend fun updateScheduleRequest(request: BusinessRequests.UpdateSchedule): ScheduleRecord
+
+    /** Spawns a script run over `POST + Snapshot + NeverReplay` (`G157`, `SX`). */
+    public suspend fun spawnEnvironmentTerminal(request: SpawnScriptRunRequest): EnvironmentTerminalOutputResult
+
+    /** Reads point-in-time script run details (`G158`). */
+    public suspend fun getEnvironmentTerminalDetails(ref: ScriptRunRef): EnvironmentTerminalDetails
+
+    /** Reads an immediate bounded output slice (`G159`) without waiting for new output. */
+    public suspend fun readEnvironmentTerminalOutput(ref: ScriptRunRef, query: ScriptRunReadQuery): StdoutSlice
+
+    /** Writes stdin bytes and/or closes input on a script run (`G160`, `WX`). */
+    public suspend fun writeEnvironmentTerminal(ref: ScriptRunRef, request: WriteScriptRunRequest): EnvironmentTerminalOutputResult
+
+    /** Lists live tools and schemas published by a configured MCP server (`G161`). */
+    public suspend fun listMcpTools(request: ListMcpToolsRequest): List<McpCatalogTool>
+
+    /** Invokes one dynamic MCP tool over `POST + Snapshot + NeverReplay` (`G162`, `SX`). */
+    public suspend fun callMcpTool(request: CallMcpToolRequest): CallToolResult
+
+    /** Executes hosted web search over `POST + Snapshot + NeverReplay` (`G163`, `SX`), reviewing `AgentAction.History`. */
+    public suspend fun runWebSearch(request: RunWebSearchRequest): SearchResponse
+
+    /** Whole-history Agent fork over `G56` (`AgentForkSelection.Whole`) without fake indices or a parallel route. */
+    public suspend fun forkAgent(agentId: AgentId): AgentId
+
+    /** By-name authoritative environment revoke over `G37`, returning initial selected ID and display name. */
+    public suspend fun revokeEnvironmentByName(environmentName: String, scope: ResourceScope? = null): EnvironmentRevokeReceipt
+
+    /** By-name authoritative environment rename over `G61`. */
+    public suspend fun renameEnvironmentByName(
+        environmentName: String,
+        displayName: String,
+        scope: ResourceScope? = null,
+    ): EnvironmentDescriptor
+
+    /** By-name authoritative environment scope transfer over `G145`, returning ref, actual owner, and initial display name. */
+    public suspend fun transferEnvironmentScopeByName(
+        environmentName: String,
+        targetScope: ResourceScope,
+    ): ResourceScopeTransferReceipt
+
+    /** Saves a user notification hook over `G137` (by environment ID or name) and returns the initial selected environment name. */
+    public suspend fun saveUserNotificationHookWithReceipt(request: SaveUserNotificationHookRequest): SaveUserNotificationHookReceipt
+
+    /** Deletes a user notification hook by `(kind, name)` over `G138` in one request. */
+    public suspend fun deleteUserNotificationHookByName(kind: UserNotificationHookKind, name: String): Boolean
+
+    /** Upserts an ACP client profile over `G103` using either `environmentId` or `environmentName`. */
+    public suspend fun upsertAcpClientConfigRequest(request: BusinessRequests.UpsertAcpClientConfig): AcpClientConfig
+
+    /** Deletes an MCP server by name within [scope] over `G141`. */
+    public suspend fun deleteMcpServerByName(serverName: String, scope: ResourceScope? = null)
+
+    /** Toggles an MCP server by name within [scope] over `G142` and confirms the post-write state on the selected server ID. */
+    public suspend fun setMcpServerEnabledByName(
+        serverName: String,
+        enabled: Boolean,
+        scope: ResourceScope? = null,
+    ): McpManagedServerState
+
+    /** Reconnects an MCP server by name within [scope] over `G32` and returns the post-write state on the selected server ID. */
+    public suspend fun reconnectMcpServerByName(
+        serverName: String,
+        scope: ResourceScope? = null,
+    ): McpManagedServerState
+
+    /** Read-only Agent SQL schema discovery (`G164`, `BusinessScope.AgentSql`). */
+    public suspend fun readAgentSqlSchema(): AgentSqlSchemaWireOutcome
+
+    /** Read-only Agent SQL query (`G165`, `BusinessScope.AgentSql`, `BusinessBudget.QI`). */
+    public suspend fun queryAgentSql(request: AgentSqlQueryRequest): AgentSqlQueryResult
+
+    /** `FiniteStream` event wait (`G166`, `BusinessScope.EventObserve`, `POST + Snapshot + FiniteStream`). */
+    public fun awaitEvents(request: AwaitEventsRequest): Flow<AwaitEventWaitResult>
+
+    /** Image generation/editing (`G167`, `BusinessScope.AgentMedia`, `POST + Snapshot + NeverReplay`). */
+    public suspend fun generateImage(request: GenerateImageRequest): GenerateImageResult
+
+    /** Upserts an API-key provider over `G90` (`WX`, `NeverReplay`), including optional remote `apiKeyFile` slots. */
+    public suspend fun upsertApiKeyProviderRequest(request: UpsertApiKeyProviderWireRequest): ProviderSummary
+
+    /** Updates a provider over `G91` (`WX`, `NeverReplay`), including optional remote `apiKeyFile` slots. */
+    public suspend fun updateProviderRequest(request: UpdateProviderWireRequest): ProviderSummary
+
+    /** Reads an environment shell catalog over `G110` (`Q`, read-only) by ID, authoritative name, or implicit caller context. */
+    public suspend fun listEnvironmentShellsRequest(request: ListEnvironmentShellsRequest): EnvironmentShellCatalog
+
+    /** Upserts an environment shell over `G111` (`WX`, `NeverReplay`) by ID, name, or implicit context, including optional remote `scriptFile`. */
+    public suspend fun upsertEnvironmentShellRequest(request: UpsertEnvironmentShellWireRequest): EnvironmentShellCatalog
+
+    /** Deletes a derived environment shell over `G112` (`W`, `NeverReplay`) by ID, authoritative name, or implicit caller context. */
+    public suspend fun deleteEnvironmentShellRequest(request: DeleteEnvironmentShellWireRequest): EnvironmentShellCatalog
+
+    /** Refreshes environment shells over `G114` (`W`, `NeverReplay`) by ID, authoritative name, or implicit caller context. */
+    public suspend fun refreshEnvironmentShellsRequest(request: RefreshEnvironmentShellsRequest): EnvironmentShellCatalog
 }

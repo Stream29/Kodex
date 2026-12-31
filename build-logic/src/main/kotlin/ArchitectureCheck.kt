@@ -91,7 +91,6 @@ internal fun forbidden(from: String, to: String): List<Int> = buildList {
     if (from == "mcp-contract" && to in setOf("openai-models", "openai-client")) add(5)
     if (from == "agent-core-history" && (to.family("rpc") || to in setOf("provider-catalog", "environment-protocol"))) add(6)
     if (from == "rpc-routes" && (client || to == "rpc-rejections") || from == "app-cloud-backend" && client) add(7)
-    if (from == "cli-server" && to in setOf("eventing-postgres", "agent-core-storage-postgres", "provider", "agent-schedule")) add(8)
     if (from == "agent-core-storage-postgres" && to in setOf("backend-persistence", "agent-session-postgres", "agent-schedule-postgres")) add(9)
     if (!from.family("app", "frontend") && to.family("app", "frontend")) add(10)
 }

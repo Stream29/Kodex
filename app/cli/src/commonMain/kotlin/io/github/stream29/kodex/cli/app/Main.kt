@@ -258,7 +258,13 @@ private suspend fun runLocalCommand(
     }
     return when (command.id) {
         LocalCliCommandId.Tui -> CliLocalExecutionOutcome.Exited(runLocalTui(KodexHome, cliReentryState))
-        LocalCliCommandId.ConfigLogin, LocalCliCommandId.ConfigStatus, LocalCliCommandId.ConfigLogout ->
+        LocalCliCommandId.ConfigLogin ->
+            CliLocalExecutionOutcome.Exited(
+                withCliInterrupt {
+                    executeCliConfigCommand(command, writeStdout = { writeResult("$it\n", false) })
+                },
+            )
+        LocalCliCommandId.ConfigStatus, LocalCliCommandId.ConfigLogout ->
             CliLocalExecutionOutcome.Exited(
                 executeCliConfigCommand(command, writeStdout = { writeResult("$it\n", false) }),
             )
@@ -268,7 +274,11 @@ private suspend fun runLocalCommand(
                 printCliMessage("Error: Daemon handoff environment is not permitted for 'daemon register'.", true)
                 return CliLocalExecutionOutcome.Exited(1)
             }
-            CliLocalExecutionOutcome.Exited(executeCliDaemonRegisterCommand(command, output = daemonOutput))
+            CliLocalExecutionOutcome.Exited(
+                withCliInterrupt {
+                    executeCliDaemonRegisterCommand(command, output = daemonOutput)
+                },
+            )
         }
         LocalCliCommandId.DaemonRun -> runLocalDaemonRun(
             command = command,

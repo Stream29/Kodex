@@ -5,6 +5,7 @@ import io.github.stream29.kodex.acp.backend.AcpClientConfigService
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.rejectBusiness
 import io.github.stream29.kodex.backend.http.requireWriteOwner
+import io.github.stream29.kodex.environment.host.EnvironmentInventory
 import io.github.stream29.kodex.identity.ResourceOwner
 import io.github.stream29.kodex.identity.ResourceScope
 import io.github.stream29.kodex.identity.UserContext
@@ -31,6 +32,8 @@ internal fun CloudBusinessRoutes.registerResourceDomains(
     providers: ProviderManager,
     acp: AcpClientConfigService,
     usage: AcpAccountUsageStore,
+    inventory: EnvironmentInventory? = null,
+    environmentBridge: CloudEnvironmentRuntimeBridge? = null,
 ) {
     suspend fun <T> CloudBusinessCall.providerWrite(
         id: String,
@@ -46,12 +49,10 @@ internal fun CloudBusinessRoutes.registerResourceDomains(
 
     stream(G.getProvidersFlow) { _, _ -> admission.read { providers.providersFlow(identity.user) } }
     unary(G.upsertApiKeyProvider) { _, b ->
-        identity.user.requireWriteOwner(b.scope)
-        globalOutcome { admission.run { providers.upsertApiKey(identity.user, b) } }
+        handleUpsertApiKeyProvider(admission, providers, environmentBridge, b)
     }
     unary(G.updateProvider) { _, b ->
-        identity.user.requireWriteOwner(b.scope)
-        globalOutcome { admission.run { providers.update(identity.user, b) } }
+        handleUpdateProvider(admission, providers, environmentBridge, b)
     }
     unary(G.deleteProvider) { _, b ->
         providerWrite(b.providerId, b.scope) { user, owner -> providers.delete(user, owner, b.providerId) }
@@ -83,11 +84,7 @@ internal fun CloudBusinessRoutes.registerResourceDomains(
 
     unary(G.listAcpClientConfigs) { _, _ -> admission.read { acp.listClientConfigs(identity.user) } }
     unary(G.upsertAcpClientConfig) { _, b ->
-        val user = identity.user
-        val owner = user.requireWriteOwner(b.scope)
-        globalOutcome {
-            admission.run { acp.upsertChecked(user, owner, b.id, b.name, b.environmentId, b.command, b.args, b.defaults) }
-        }
+        handleUpsertAcpClientConfig(admission, acp, inventory, environmentBridge, b)
     }
     unary(G.deleteAcpClientConfig) { _, b ->
         val user = identity.user

@@ -10,6 +10,7 @@ import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.BusinessRejected
 import io.github.stream29.kodex.backend.http.BusinessSseInFlightBytes
 import io.github.stream29.kodex.backend.http.BusinessSseLimitReason
+import io.github.stream29.kodex.backend.http.BusinessSseWriteTimeout
 import io.github.stream29.kodex.backend.http.rejectBusiness
 import io.github.stream29.kodex.identity.UserContext
 import io.github.stream29.kodex.identity.UserId
@@ -22,6 +23,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -79,7 +81,10 @@ internal class CloudBusinessSubscriptions(
     private var peakOpen = 0
     private var peakTotal = 0
     private var peakInFlightBytes = 0
+    private var draining = false
     private var stopping = false
+    private val drainStarted = CompletableDeferred<Unit>()
+    private val activeWriteWaits = mutableSetOf<CompletableDeferred<Unit>>()
 
     fun snapshot(): BusinessSseCapacity = synchronized(lock) {
         synchronized(frameLock) {
@@ -95,8 +100,13 @@ internal class CloudBusinessSubscriptions(
         var expiry: Job? = null
     }
 
-    internal inner class Lease(private val credential: BusinessCredential) {
+    internal inner class Lease(
+        private val credential: BusinessCredential,
+        val isWriteWait: Boolean = false,
+    ) {
         val ended = CompletableDeferred<BusinessSubscriptionStopped>()
+        val draining: Deferred<Unit> get() = drainStarted
+        val isDraining: Boolean get() = drainStarted.isCompleted
         private var opened = false
 
         fun firstFrameWritten() = synchronized(lock) {
@@ -138,13 +148,18 @@ internal class CloudBusinessSubscriptions(
     }
 
     suspend fun <T> registered(
-        user: UserContext, credential: BusinessCredential, wait: Duration, use: suspend (Lease) -> T,
+        user: UserContext,
+        credential: BusinessCredential,
+        wait: Duration,
+        writeWait: Boolean = false,
+        use: suspend (Lease) -> T,
     ): T {
         val key = ReaderKey(user, credential.key)
-        val lease = Lease(credential)
+        val lease = Lease(credential, isWriteWait = writeWait)
+        val writeWaitDone = if (writeWait) CompletableDeferred<Unit>() else null
         val registration: Long
         val group = synchronized(lock) {
-            if (stopping) rejectBusiness(BusinessErrorCode.UNAVAILABLE)
+            if (stopping || draining) rejectBusiness(BusinessErrorCode.UNAVAILABLE)
             // Role changes split verification groups, not the credential's capacity allowance.
             val limit = when {
                 pending + open >= perInstance -> BusinessSseLimitReason.InstanceFull
@@ -157,6 +172,7 @@ internal class CloudBusinessSubscriptions(
             val existing = groups[key]
             val group = existing ?: Group(credential).also { groups[key] = it }
             group.leases.add(lease)
+            if (writeWaitDone != null) activeWriteWaits.add(writeWaitDone)
             registration = ++group.registeredThrough
             pending++
             peakPending = maxOf(peakPending, pending)
@@ -181,12 +197,14 @@ internal class CloudBusinessSubscriptions(
             return use(lease)
         } finally {
             synchronized(lock) {
+                if (writeWaitDone != null) activeWriteWaits.remove(writeWaitDone)
                 if (group.leases.remove(lease)) lease.releaseCapacity()
                 if (group.leases.isEmpty()) {
                     groups.remove(key, group)
                     group.expiry?.cancel()
                 }
             }
+            writeWaitDone?.complete(Unit)
         }
     }
 
@@ -211,9 +229,33 @@ internal class CloudBusinessSubscriptions(
         synchronized(lock) { group.leases.forEach { it.ended.complete(BusinessSubscriptionStopped(reason, cause)) } }
     }
 
+    /**
+     * Drain in-flight write-waits before stopping all subscriptions: reject new admissions first,
+     * let already-ready or in-flight terminal frames finish within [writeTimeout] while their lease
+     * remains valid, let unready waits cancel and complete cleanup, then stop remaining leases.
+     */
+    suspend fun drain(writeTimeout: Duration = BusinessSseWriteTimeout) {
+        val pending = synchronized(lock) {
+            draining = true
+            drainStarted.complete(Unit)
+            activeWriteWaits.toList()
+        }
+        try {
+            if (pending.isNotEmpty()) {
+                withTimeoutOrNull(writeTimeout) {
+                    pending.forEach { it.await() }
+                }
+            }
+        } finally {
+            stop()
+        }
+    }
+
     fun stop() {
         synchronized(lock) {
+            draining = true
             stopping = true
+            drainStarted.complete(Unit)
             groups.values.forEach { endGroup(it, BusinessSubscriptionEnd.Stopping) }
         }
     }

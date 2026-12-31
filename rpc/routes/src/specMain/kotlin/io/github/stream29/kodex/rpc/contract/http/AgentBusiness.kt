@@ -9,18 +9,29 @@ import io.github.stream29.kodex.agentstorage.contract.TimelineHead
 import io.github.stream29.kodex.agentturn.contract.ControlsSnapshot
 import io.github.stream29.kodex.agentturn.contract.StopResult
 import io.github.stream29.kodex.agentturn.contract.TurnState
+import io.github.stream29.kodex.rpc.models.AgentCommitsPage
+import io.github.stream29.kodex.rpc.models.AgentCommitsQuery
 import io.github.stream29.kodex.rpc.models.AgentControlStopRequest
 import io.github.stream29.kodex.rpc.models.AgentSnapshotQuery
 import io.github.stream29.kodex.rpc.models.AgentSnapshotResult
+import io.github.stream29.kodex.rpc.models.AgentStatusSnapshotProjection
+import io.github.stream29.kodex.rpc.models.AgentStatusSnapshotQuery
+import io.github.stream29.kodex.rpc.models.AgentTargetToken
+import io.github.stream29.kodex.rpc.models.AskUserReceipt
+import io.github.stream29.kodex.rpc.models.CommitProgressRequest
 import io.github.stream29.kodex.rpc.models.CompactResult
 import io.github.stream29.kodex.rpc.models.CompactResultQuery
+import io.github.stream29.kodex.rpc.models.CreateAskUserRequest
+import io.github.stream29.kodex.rpc.models.ListAskUsersQuery
 import io.github.stream29.kodex.rpc.models.SessionArchiveReceipt
 import io.github.stream29.kodex.rpc.models.SessionSpawnRequest
 import io.github.stream29.kodex.rpc.models.SessionSpawnResult
 import io.github.stream29.kodex.rpc.models.StreamingContentFrame
 import io.github.stream29.kodex.rpc.models.StreamingCursor
+import io.github.stream29.kodex.rpc.models.ThrowTurnRequest
 import io.github.stream29.kodex.rpc.models.TurnControlAccepted
 import io.github.stream29.kodex.rpc.models.TurnControlRequests
+import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import kotlinx.coroutines.flow.Flow
 
 /**
@@ -42,6 +53,15 @@ public interface AgentBusiness {
         throw UnsupportedOperationException("Context sources are not available.")
 
     public suspend fun renameAgent(agentId: AgentId, name: String)
+
+    /** Root-only rename over `A43` (`requireRoot = true`), rejecting non-root targets without mutating. */
+    public suspend fun renameSession(rootAgentId: AgentId, name: String)
+
+    /** Filtered, paginated timeline commit read (`A76`) returning grouped commit parts without JVM storage objects. */
+    public suspend fun readCommits(agentId: AgentId, query: AgentCommitsQuery): AgentCommitsPage
+
+    /** Durable/live status and configuration projection (`A77`); compaction status stays on `A71` (`compactResult`). */
+    public suspend fun statusSnapshot(query: AgentStatusSnapshotQuery = AgentStatusSnapshotQuery()): AgentStatusSnapshotProjection
 
     /** The first three streams send a current snapshot before live changes. An equal head invalidates live ACP options. */
     public fun observeHead(agentId: AgentId): Flow<TimelineHead>
@@ -83,11 +103,37 @@ public interface AgentBusiness {
     public suspend fun compactResult(agentId: AgentId, request: CompactResultQuery): CompactResult
     /** See [submit] for the HTTP 202 matching-`commandId` admission guarantee and `Unconfirmed` failure semantics. */
     public suspend fun switchLlm(agentId: AgentId, request: TurnControlRequests.SwitchLlm): TurnControlAccepted
+    /**
+     * Target-addressed reconfiguration over `A61` accepting either a numeric Agent ID or literal `"self"`.
+     * See [submit] for the HTTP 202 matching-`commandId` admission guarantee and pre-evaluation nonce requirement.
+     */
+    public suspend fun switchLlmTarget(target: AgentTargetToken, request: TurnControlRequests.SwitchLlm): TurnControlAccepted
     /** See [submit] for the HTTP 202 matching-`commandId` admission guarantee and `Unconfirmed` failure semantics. */
     public suspend fun revertTo(agentId: AgentId, request: TurnControlRequests.RevertTo): TurnControlAccepted
 
     /** Bypasses the queue, targets only the observed live lease or parked AwaitPending, and never clears queued commands. */
     public suspend fun stop(agentId: AgentId, request: AgentControlStopRequest): StopResult
+
+    /** Records an agent progress note (`A74`, HTTP 202, pre-evaluation nonce required). Agents may target only themselves. */
+    public suspend fun commitProgress(request: CommitProgressRequest): TurnControlAccepted
+
+    /** Fails the caller's own active invocation turn (`A75`); fixes lease before reading any remote file and never chases the next turn. */
+    public suspend fun throwTurn(request: ThrowTurnRequest): StopResult
+
+    /** Creates an asynchronous `SteerTurn` AskUser entry (`A78`) returning agent, entry, and revert clock. */
+    public suspend fun createAskUser(request: CreateAskUserRequest): AskUserReceipt
+
+    /** Synchronous create-and-wait (`A79`) over `POST + Snapshot + NeverReplay`; withdraws only this creator's ask on disconnect before answer. */
+    public suspend fun createAskAndWait(request: CreateAskUserRequest): RequestUserInputResponse
+
+    /** Reads one AskUser entry at the current revert clock (`A80`). */
+    public suspend fun readAskUser(agentId: AgentId, askId: AskId): AskUserReceipt?
+
+    /** Lists AskUser entries for an explicit target or pending direct-child asks when omitted (`A81`). */
+    public suspend fun listAskUsers(query: ListAskUsersQuery = ListAskUsersQuery()): List<AskUserReceipt>
+
+    /** Read-only `FiniteStream` wait for one AskUser answer (`A82`); binds initial revert clock without withdrawing. */
+    public fun awaitAskUserAnswer(agentId: AgentId, askId: AskId): Flow<RequestUserInputResponse>
 }
 
 /** Session lifecycle and catalog operations remain independent of the session kernel. */

@@ -53,8 +53,9 @@ object ArchitectureRegistry {
         )
         register(Domain, shared, "agent-core/storage/in-memory")
         register(Wire, shared, "rpc/protocol", "rpc/routes")
+        register(Wire, desktop, "cli/contract")
         register(Adapter, jvm,
-            "acp/backend", "agent-core/runtime", "agent-core/turn/in-memory", "agent-core/turn/test", "cli/server",
+            "acp/backend", "agent-core/runtime", "agent-core/turn/in-memory", "agent-core/turn/test",
             "environment/host", "mcp/cloud", "openai/account-usage/backend", "openai/client", "openai/model-catalog",
             "provider", "provider/llm", "provider/llm/test", "rpc/rejections", "scheduler/in-memory", "terminal",
             "tool/apply-patch/backend", "tool/read-media/backend", "tool/spawn-terminal/backend",
@@ -96,6 +97,6 @@ object ArchitectureRegistry {
     }
     val byId = modules.associateBy { it.id }.also { index ->
         require(index.size == 126 && modules.size == index.size)
-        require(ArchitectureRole.entries.map { role -> modules.count { it.role == role } } == listOf(21, 3, 35, 2, 53, 12))
+        require(ArchitectureRole.entries.map { role -> modules.count { it.role == role } } == listOf(21, 3, 35, 3, 52, 12))
     }
 }

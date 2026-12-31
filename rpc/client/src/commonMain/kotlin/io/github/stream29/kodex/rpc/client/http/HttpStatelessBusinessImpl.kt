@@ -9,8 +9,7 @@ public actual fun httpStatelessSessionBusiness(client: BusinessHttpClient): Stat
     val global = httpGlobalBusiness(client)
     return object : StatelessSessionBusiness {
         override suspend fun spawnSession(request: SessionSpawnRequest) = global.spawnSession(request)
-        override suspend fun forkAgent(agentId: AgentId): Nothing =
-            throw UnsupportedOperationException("Forking an agent is available through POST /api/cli.")
+        override suspend fun forkAgent(agentId: AgentId): AgentId = global.forkAgent(agentId)
         override suspend fun forkAgentHistory(agentId: AgentId, boundary: B.HistoryBoundary) =
             global.forkAgentHistory(agentId, boundary.untilExclusive, boundary.expectedRevertClock)
         override suspend fun archiveSession(rootAgentId: AgentId) = global.archiveSession(rootAgentId)

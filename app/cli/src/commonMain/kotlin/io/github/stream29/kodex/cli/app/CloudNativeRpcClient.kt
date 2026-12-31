@@ -119,6 +119,24 @@ internal suspend fun <R> withCloudNativeBusinessClient(
     )
 }
 
+/**
+ * Opens a short-lived native business HTTP client for one CLI command without pre-wrapping
+ * [BusinessCallException] or [CliStdinUsageException] before [CliBusinessDriver] classifies them.
+ */
+internal suspend fun <R> withCliBusinessHttpClient(
+    config: CloudBackendConfig,
+    protocolVersion: String = GeneratedKodexApplicationVersion,
+    allowInsecureLoopback: Boolean = allowCliLoopback(),
+    block: suspend CoroutineScope.(BusinessHttpClient) -> R,
+): R = withBearerBusinessHttpClient(
+    normalizeCloudBackendUrl(config.backendUrl),
+    validateBackendTokenValue(config.token),
+    protocolVersion = protocolVersion,
+    createClient = ::createPlatformHttpClient,
+    allowInsecureLoopback = allowInsecureLoopback,
+    block = block,
+)
+
 private suspend fun <T> withPreflightHttpClient(block: suspend (HttpClient) -> T): T {
     return createPlatformHttpClient {
         followRedirects = false

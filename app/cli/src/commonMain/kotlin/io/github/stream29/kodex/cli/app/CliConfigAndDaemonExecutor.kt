@@ -23,6 +23,7 @@ import io.github.stream29.kodex.env.protocol.validateBackendEndpoint
 import io.github.stream29.kodex.frontend.rpc.cache.ClientCacheAccountScope
 import io.github.stream29.kodex.identity.ResourceScope
 import io.github.stream29.kodex.rpc.client.http.httpGlobalBusiness
+import io.github.stream29.kodex.rpc.models.parseLoginIdentity
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.CoroutineFileSystem
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem
 import io.github.stream29.kodex.utils.osenvironment.environmentVariable
@@ -119,21 +120,41 @@ internal suspend fun executeCliConfigCommand(
             val token = command.arguments.option("--token")
             val noVerify = command.arguments.flag("--no-verify")
             val hasPasswordOrFileOptions = command.arguments.option("--file") != null ||
+                command.arguments.flag("--stdin") ||
                 command.arguments.flag("--password") ||
                 command.arguments.option("--login") != null
             if (token == null || noVerify || hasPasswordOrFileOptions) {
                 currentCoroutineContext()[CliLauncherRecovery]?.ensureNotExpectingCredentialReentry()
             }
-            val options = command.loginOptions()
-            val normalizedUrl = resolveClientLoginBackendUrl(command.arguments.option("--backend-url"), configPath, env, fileSystem)
-                ?: login.promptForBackendUrl(options)
-            val allowLoopback = allowCliLoopback(env)
-            val validatedToken = token?.also { validateBackendEndpoint(normalizedUrl, allowLoopback) } ?: login.login(
-                normalizedUrl,
-                CloudDeviceLoginTarget(CloudDeviceLoginRole.Frontend, "Kodex CLI"),
-                options,
-                allowInsecureLoopback = allowLoopback,
+            val passwordSelection = selectCliTextInputSlot(
+                checkNotNull(CliTextInputCatalog.localPasswordSlot(command.id)),
+                command.arguments.toLoginTextSlotArguments(),
             )
+            val nonInteractivePassword = passwordSelection is CliTextSlotSelection.File ||
+                passwordSelection is CliTextSlotSelection.Stdin
+            val normalizedUrl = resolveClientLoginBackendUrl(command.arguments.option("--backend-url"), configPath, env, fileSystem)
+                ?: run {
+                    check(!nonInteractivePassword) {
+                        "Missing cloud backend URL. Pass --backend-url or set $KodexBackendUrlEnvironmentVariable."
+                    }
+                    login.promptForBackendUrl()
+                }
+            val allowLoopback = allowCliLoopback(env)
+            validateBackendEndpoint(normalizedUrl, allowLoopback)
+            val validatedToken = if (token != null) {
+                token
+            } else {
+                command.arguments.option("--login")?.let {
+                    require(parseLoginIdentity(it) != null) { "Enter a valid username or email address." }
+                }
+                val options = resolveCliLocalPasswordOptions(command)
+                login.login(
+                    normalizedUrl,
+                    CloudDeviceLoginTarget(CloudDeviceLoginRole.Frontend, "Kodex CLI"),
+                    options,
+                    allowInsecureLoopback = allowLoopback,
+                )
+            }
             if (!noVerify) {
                 if (token != null) {
                     val target = CliReentryPreflightTarget.Credential(
@@ -146,7 +167,7 @@ internal suspend fun executeCliConfigCommand(
                     )
                     withLauncherPreflight(target) { verifyConnection(normalizedUrl, validatedToken) }
                 } else {
-                    // Do not replay device/password sign-in or re-read a password file.
+                    // Do not replay device/password sign-in or re-read a password file or stdin.
                     verifyConnection(normalizedUrl, validatedToken)
                 }
             }
@@ -322,14 +343,27 @@ internal suspend fun executeCliDaemonRegisterCommand(
     require(command.id == LocalCliCommandId.DaemonRegister) { "Not a daemon register command: ${command.id}" }
     val args = command.arguments
     val options = buildCliDaemonOptions(command, managedLaunch = null)
-    val loginOptions = command.loginOptions()
+    val passwordSelection = selectCliTextInputSlot(
+        checkNotNull(CliTextInputCatalog.localPasswordSlot(command.id)),
+        args.toLoginTextSlotArguments(),
+    )
+    val requestsPassword = args.flag("--password") ||
+        args.option("--login") != null ||
+        passwordSelection !is CliTextSlotSelection.Absent
     val effectiveEnv = env ?: ::environmentVariable
     val envHasToken = !effectiveEnv("KODEX_AGENT_TOKEN").isNullOrBlank()
-    val registration = if (options.token != null || (envHasToken && !loginOptions.requestsPassword)) {
+    val registration = if (options.token != null || (envHasToken && !requestsPassword)) {
         require(!args.flag("--scope")) { "Cannot select an owner for an existing daemon token." }
         options
     } else {
-        authorizeDaemonRegistration(options, loginOptions, effectiveEnv, login, args.requestedScope())
+        authorizeDaemonRegistration(
+            options = options,
+            rawLogin = args.option("--login"),
+            resolveLoginOptions = { resolveCliLocalPasswordOptions(command) },
+            env = effectiveEnv,
+            login = login,
+            scope = args.requestedScope(),
+        )
     }
     return executeClientAgentRegister(registration, output = output, env = env)
 }
@@ -364,16 +398,10 @@ internal suspend fun executeCliDaemonEnrollWithOutcome(
     )
 }
 
-private suspend fun LocalCliCommand.loginOptions(): CliDeviceLoginOptions =
-    CliDeviceLoginOptions(
-        password = arguments.flag("--password"),
-        login = arguments.option("--login"),
-        filePassword = arguments.option("--file")?.let { readPasswordFile(it) },
-    )
-
 private suspend fun authorizeDaemonRegistration(
     options: ClientAgentDaemonOptions,
-    loginOptions: CliDeviceLoginOptions,
+    rawLogin: String?,
+    resolveLoginOptions: suspend () -> CliDeviceLoginOptions,
     env: (String) -> String?,
     login: CliCloudLogin,
     scope: ResourceScope?,
@@ -399,7 +427,9 @@ private suspend fun authorizeDaemonRegistration(
     require(displayName.isNotBlank()) { "Environment display name must not be blank." }
     options.hostname?.let { require(it.isNotBlank()) { "Hostname must not be blank." } }
     options.expectedBackendInstanceId?.let(::BackendInstanceId)
+    rawLogin?.let { require(parseLoginIdentity(it) != null) { "Enter a valid username or email address." } }
     val label = displayName.trim().takeIf { it.length <= 128 && it.none(Char::isISOControl) } ?: id.value
+    val loginOptions = resolveLoginOptions()
     val token = login.login(
         authUrl,
         CloudDeviceLoginTarget(CloudDeviceLoginRole.Agent, label, id.value, options.hostname ?: sameTarget?.hostname, scope),

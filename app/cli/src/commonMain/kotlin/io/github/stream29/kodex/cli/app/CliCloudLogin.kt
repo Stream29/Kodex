@@ -85,12 +85,19 @@ private suspend fun readCliHiddenPassword(): String? = withContext(CliLoginInput
     }
 }
 
-private fun <T> withCliStdinEchoDisabled(read: () -> T): T {
+internal inline fun <T> withCliStdinEchoDisabled(read: () -> T): T {
     check(kodex_password_begin() != 0) { "Could not disable terminal echo. Use --file instead." }
+    var failure: Throwable? = null
     try {
         return read()
+    } catch (thrown: Throwable) {
+        failure = thrown
+        throw thrown
     } finally {
-        check(kodex_password_end() != 0) { "Could not restore terminal input mode." }
+        if (kodex_password_end() == 0) {
+            val restoreFailure = IllegalStateException("Could not restore terminal input mode.")
+            if (failure != null) failure.addSuppressed(restoreFailure) else throw restoreFailure
+        }
     }
 }
 

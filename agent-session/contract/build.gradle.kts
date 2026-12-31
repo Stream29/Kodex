@@ -11,5 +11,6 @@ dependencies {
     api(project(":openai-models"))
     api(project(":tool-request-user-input"))
     api(libs.kotlinx.coroutines.core)
+    implementation(project(":cli-usage"))
     implementation(project(":utils-coroutines"))
 }

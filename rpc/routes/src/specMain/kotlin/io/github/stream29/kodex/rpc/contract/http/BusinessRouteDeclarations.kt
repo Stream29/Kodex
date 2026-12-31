@@ -17,6 +17,10 @@ internal data class BusinessOperation(
 internal val noUrl = BusinessUrl(Unit.serializer())
 private val agentField = BusinessUrlField("agentId", BusinessToken.AgentId)
 internal val agentUrl = BusinessUrl(BusinessParameters.Agent.serializer(), path = listOf(agentField))
+internal val agentOrSelfUrl = BusinessUrl(
+    BusinessParameters.AgentOrSelf.serializer(),
+    path = listOf(BusinessUrlField("agentId", BusinessToken.AgentIdOrSelf)),
+)
 internal val rootUrl = BusinessUrl(
     BusinessParameters.Root.serializer(), path = listOf(BusinessUrlField("rootAgentId", BusinessToken.AgentId)),
 )
@@ -94,3 +98,30 @@ internal fun <P> BusinessOperation.command(url: BusinessUrl<P>, budget: Business
 internal fun <P, R> BusinessOperation.watch(
     url: BusinessUrl<P>, result: KSerializer<R>, recovery: BusinessRecovery = BusinessRecovery.RefreshSnapshot,
 ): BusinessHttpRoute<P, Unit, R> = get(url, result, BusinessBudget.S, BusinessHttpResponse.Snapshot, recovery)
+
+internal fun <P, B, R> BusinessOperation.writeWait(
+    url: BusinessUrl<P>,
+    body: KSerializer<B>,
+    result: KSerializer<R>,
+    budget: BusinessBudget = BusinessBudget.S,
+): BusinessHttpRoute<P, B, R> {
+    require(budget == BusinessBudget.S || budget == BusinessBudget.SX) {
+        "Write-wait route $id must use S or SX stream budget."
+    }
+    return route(
+        BusinessHttpMethod.POST,
+        url,
+        body,
+        result,
+        BusinessHttpResponse.Snapshot,
+        budget,
+        wait = budget.wait,
+        recovery = BusinessRecovery.NeverReplay,
+    )
+}
+
+internal fun <B, R> BusinessOperation.writeWait(
+    body: KSerializer<B>,
+    result: KSerializer<R>,
+    budget: BusinessBudget = BusinessBudget.S,
+): BusinessHttpRoute<Unit, B, R> = writeWait(noUrl, body, result, budget)

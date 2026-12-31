@@ -2,6 +2,7 @@ package io.github.stream29.kodex.rpc.client.http
 
 import io.github.stream29.kodex.backend.http.*
 import io.github.stream29.kodex.rpc.contract.http.*
+import io.github.stream29.kodex.rpc.models.AgentForkSelection
 import io.github.stream29.kodex.rpc.models.AttemptRef
 import io.github.stream29.kodex.rpc.models.HookListFrame
 import io.github.stream29.kodex.rpc.models.OAuthAttemptState
@@ -32,7 +33,7 @@ private class HttpBusinessClient(
     override suspend fun <P, B, R> unary(
         route: BusinessHttpRoute<P, B, R>, parameters: P, body: B, mayRetry: () -> Boolean,
     ): R {
-        require(route.response.event == null)
+        require(route.response.event == null || route.isWriteWait)
         val prepared = prepare(protocolVersion, route, parameters, body)
         fun finalFailure(reply: RejectedReply): BusinessCallException {
             val target = operationTarget(prepared.target, body) ?: return reply.publicFailure()
@@ -42,9 +43,10 @@ private class HttpBusinessClient(
                 reply.originalCause, reply.rejection, reply.status, reply.mediaType, reply.sample,
             )
         }
-        val canRetry = route.recovery == BusinessRecovery.RetrySameQuery
+        val canRetry = route.recovery == BusinessRecovery.RetrySameQuery && !route.requiresCommandNonce
         return retryReadOnce(route.id, canRetry, mayRetry, ::finalFailure) {
-            send(route, prepared.request())
+            val request = prepared.request()
+            if (route.isWriteWait) sendWriteWait(route, request) else send(route, request)
         }
     }
 
@@ -58,8 +60,10 @@ private class HttpBusinessClient(
         val failure = try {
             return attempt()
         } catch (failure: BusinessTransportUnavailable) {
+            currentCoroutineContext().ensureActive()
             unconfirmedReply(routeId, failure)
         } catch (failure: RejectedReply) {
+            currentCoroutineContext().ensureActive()
             failure
         }
         if (!canRetry || !failure.transient || !mayRetry()) throw finalFailure(failure)
@@ -68,8 +72,10 @@ private class HttpBusinessClient(
         return try {
             attempt()
         } catch (failure: BusinessTransportUnavailable) {
+            currentCoroutineContext().ensureActive()
             throw finalFailure(unconfirmedReply(routeId, failure))
         } catch (failure: RejectedReply) {
+            currentCoroutineContext().ensureActive()
             throw finalFailure(failure)
         }
     }
@@ -95,6 +101,31 @@ private class HttpBusinessClient(
             }
           }
         }
+
+    private suspend fun <P, B, R> sendWriteWait(route: BusinessHttpRoute<P, B, R>, request: BusinessHttpRequest): R {
+        var received = false
+        var result: R? = null
+        stream(
+            route = route,
+            request = request,
+            onEof = {
+                if (!received) {
+                    throw BusinessTransportUnavailable(
+                        "Unexpected EOF before ${route.id} write-wait result (HTTP ${route.successStatus})",
+                    )
+                }
+            },
+        ) { value ->
+            result = value
+            received = true
+            false
+        }
+        if (!received) {
+            throw BusinessTransportUnavailable("Write-wait stream ${route.id} ended without a result")
+        }
+        @Suppress("UNCHECKED_CAST")
+        return result as R
+    }
 
     override fun <P, B, R> snapshots(route: BusinessHttpRoute<P, B, R>, parameters: P, body: B): Flow<R> {
         val finite = route.recovery == BusinessRecovery.FiniteStream
@@ -229,7 +260,7 @@ private class HttpBusinessClient(
             }
             val reader = SseReader(reply)
             val finite = route.recovery == BusinessRecovery.FiniteStream
-            var ready = finite
+            var ready = finite || !route.awaitsFirstSnapshot
             var eof = false
             while (true) {
                 val frame = reader.frame(
@@ -432,6 +463,9 @@ private val proxyCredentialMarker = Regex(
     """(?i)\b(?:authorization|bearer|cookie|kodex_session|api[_-]?key|password|token|secret|verifier|email(?:[_-]?code)?|x-kodex-command-nonce|x-kodex-expected-subject)\b|sk-[a-z0-9_-]+|eyJ[a-z0-9_-]+|@[a-z0-9.-]+\.[a-z]{2,}""",
 )
 
+private fun BusinessErrorCode.isDeterministicRejection(): Boolean =
+    this == BusinessErrorCode.INPUT_REJECTED || this == BusinessErrorCode.TARGET_REJECTED
+
 private fun reportedError(
     route: BusinessHttpRoute<*, *, *>, request: BusinessHttpRequest, reply: BusinessHttpReply, error: BusinessError,
     committed: Boolean,
@@ -440,6 +474,8 @@ private fun reportedError(
         request.requestId != reply.requestId -> "response header request ID did not match this request"
         error.requestId != request.requestId -> "error request ID did not match this request"
         !committed && error.code.status != reply.status -> "error code ${error.code} requires HTTP ${error.code.status}"
+        error.code.isDeterministicRejection() && error.code.status != BusinessRejectionContract.RejectionStatus ->
+            "error code ${error.code} requires HTTP ${BusinessRejectionContract.RejectionStatus}"
         error.code !in CommonErrors && error.code !in route.domainErrors &&
             !(request.nonReplayable && error.code == BusinessErrorCode.COMMAND_ATTEMPT_UNCONFIRMED) ->
             "error code ${error.code} is not declared for this route"
@@ -448,7 +484,12 @@ private fun reportedError(
     if (invalid != null) invalidReply("Inconsistent HTTP ${reply.status} ${if (committed) "SSE error frame" else "error response"}: $invalid")
     val detail = if (committed) "SSE terminal error (HTTP ${reply.status})" else null
     val command = request.nonReplayable || route.recovery == BusinessRecovery.TurnControl
-    if (command && (error.effect == BusinessEffect.Unknown || error.code in CommandUnconfirmedCodes)) {
+    if (command && (
+            error.effect == BusinessEffect.Unknown ||
+                error.code in CommandUnconfirmedCodes ||
+                (error.code.isDeterministicRejection() && error.effect != BusinessEffect.NotApplied)
+            )
+    ) {
         // An intermediary/engine might have resent the request after its first admission. Even a
         // validated 401 (e.g. after changing the password) cannot establish that it did not run.
         return RejectedReply(null, transient = false, ambiguousCommandError = error, routeId = route.id, detail = detail)
@@ -538,9 +579,12 @@ private fun prefixMatches(buffer: Buffer, bytes: ByteArray, start: Int, end: Int
         (start until end).all { bytes[it] == prefix[previous.size + it - start].code.toByte() }
 }
 
-private suspend fun <T> timed(wait: Duration, label: String, block: suspend () -> T): T =
-    (withTimeoutOrNull(wait) { TimedResult(block()) }
-        ?: throw BusinessTransportUnavailable("Timed out after ${wait.coerceAtLeast(Duration.ZERO)} $label")).value
+private suspend fun <T> timed(wait: Duration, label: String, block: suspend () -> T): T {
+    val result = withTimeoutOrNull(wait) { TimedResult(block()) }
+    if (result != null) return result.value
+    currentCoroutineContext().ensureActive()
+    throw BusinessTransportUnavailable("Timed out after ${wait.coerceAtLeast(Duration.ZERO)} $label")
+}
 
 private class TimedResult<T>(val value: T)
 
@@ -585,11 +629,11 @@ private suspend fun <P, B, R> prepare(
     PreparedRequest(
         route.method, target, payload, if (route.response.event == null) BusinessJsonContentType else "text/event-stream",
         protocolVersion,
-        if (route.recovery == BusinessRecovery.NeverReplay) "${Clock.System.now().toEpochMilliseconds()}.${Uuid.random()}" else null,
+        if (route.requiresCommandNonce) "${Clock.System.now().toEpochMilliseconds()}.${Uuid.random()}" else null,
         if (route.requiresExpectedSubject) currentCoroutineContext()[ExpectedSubject]?.encoded else null,
     )
 } catch (failure: IllegalArgumentException) {
-    if (route.response.event == null) {
+    if (route.response.event == null || route.isWriteWait) {
         val target = preparationTarget(parameters)?.let { operationTarget(it, body) }
         if (target != null) throw unaryBusinessCallException(BusinessCallFailure.NotSent, route.id, target, failure)
     }
@@ -601,6 +645,7 @@ private fun preparationTarget(parameters: Any?): String? = when (parameters) {
     Unit -> ""
     is BusinessParameters.Root -> parameters.rootAgentId.value.toString()
     is BusinessParameters.Agent -> parameters.agentId.value.toString()
+    is BusinessParameters.AgentOrSelf -> parameters.agentId.raw
     is BusinessParameters.Ask -> "${parameters.agentId.value}/${parameters.askId.value}"
     is BusinessParameters.Environment -> parameters.environmentId.value
     is BusinessParameters.Provider -> parameters.providerId
@@ -613,11 +658,12 @@ private fun preparationTarget(parameters: Any?): String? = when (parameters) {
 // Unprojected payloads may address different objects; never compare them by URL alone.
 private fun operationTarget(url: String, body: Any?): List<String?>? = when (body) {
     Unit -> listOf(url)
-    is BusinessRequests.HistoryBoundary -> listOf(url, body.untilExclusive.toString(), body.expectedRevertClock.toString())
+    is AgentForkSelection.Explicit -> listOf(url, "explicit", body.untilExclusive.toString(), body.expectedRevertClock.toString())
+    AgentForkSelection.Whole -> listOf(url, "whole")
     is BusinessRequests.ProbeAcpClientConfig -> listOf(url, body.id, body.cwd, body.scope?.name)
     is BusinessRequests.ProviderId -> listOf(url, body.providerId, body.scope?.name)
     is BusinessRequests.DeleteAcpClientConfig -> listOf(url, body.id, body.scope?.name)
-    is BusinessRequests.RevokeEnvironment -> listOf(url, body.environmentId.value, body.scope?.name)
+    is BusinessRequests.RevokeEnvironment -> listOf(url, body.environmentId?.value, body.environmentName, body.scope?.name)
     is BusinessRequests.DeleteSchedule -> listOf(url, body.scheduleId.toString())
     is io.github.stream29.kodex.rpc.models.DirectoryQuery -> listOf(url, body.path, body.launchBaseDirectory)
     else -> null

@@ -4,11 +4,13 @@ import io.github.stream29.kodex.acp.backend.AcpAccountUsageStore
 import io.github.stream29.kodex.acp.backend.AcpClientConfigService
 import io.github.stream29.kodex.acp.backend.AcpClientScopeTransferResult
 import io.github.stream29.kodex.agentschedule.ScheduleService
+import io.github.stream29.kodex.agentsession.AgentControlOperations
 import io.github.stream29.kodex.agentsession.AgentOperationRejected
 import io.github.stream29.kodex.agentsession.SessionOperations
 import io.github.stream29.kodex.agentstorage.contract.AskUserAlreadyAnswered
 import io.github.stream29.kodex.agentstorage.contract.AskUserUnavailable
 import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
+import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentturn.contract.AgentTurnError
 import io.github.stream29.kodex.app.backend.persistence.PostgresAuthTokenStore
 import io.github.stream29.kodex.app.backend.persistence.PostgresMcpServerStore
@@ -21,6 +23,7 @@ import io.github.stream29.kodex.auth.BusinessCredentialKey
 import io.github.stream29.kodex.auth.EmailVerificationService
 import io.github.stream29.kodex.auth.TenantInvitationService
 import io.github.stream29.kodex.auth.TenantMembershipService
+import io.github.stream29.kodex.auth.withAuthenticatedAgentCaller
 import io.github.stream29.kodex.backend.http.BusinessEffect
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.BusinessRejected
@@ -53,10 +56,14 @@ import io.github.stream29.kodex.provider.ProviderOAuth
 import io.github.stream29.kodex.rpc.contract.http.BusinessHttpRoute
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes as G
 import io.github.stream29.kodex.rpc.contract.http.ResourceRef
+import io.github.stream29.kodex.rpc.contract.http.encodeExpectedSubject
 import io.github.stream29.kodex.rpc.models.AccessDeviceRole
 import io.github.stream29.kodex.rpc.models.AccessDeviceToken
 import io.github.stream29.kodex.rpc.models.AccessPasskey
 import io.github.stream29.kodex.rpc.models.AccessPasswordChangeResult
+import io.github.stream29.kodex.rpc.models.AgentForkSelection
+import io.github.stream29.kodex.rpc.models.CurrentSubjectReceipt
+import io.github.stream29.kodex.rpc.models.EnvironmentConnectBaseUrlSource
 import io.github.stream29.kodex.rpc.models.IssuedAccessDeviceToken
 import io.github.stream29.kodex.rpc.models.TenantInvitationInfo
 import io.github.stream29.kodex.rpc.models.normalizeDisplayName
@@ -96,18 +103,18 @@ internal fun CloudBusinessRoutes.registerGlobalDomains(
     catalogNonce: (UserContext) -> Flow<Long>,
     catalogInvalidations: (UserContext) -> Flow<CatalogInvalidation>,
     catalog: PostgresUnifiedSessionCatalog,
+    database: PostgresDatabase? = environmentBridge.currentDatabase(),
+    agent: AgentControlOperations? = null,
+    backendInstanceId: String? = null,
+    refreshMcpAuthorizing: suspend () -> Unit = {},
 ) {
-    registerSettingsDomains(admission, unified, hooks)
-    registerMcpDomains(admission, mcpStore, mcp, login, oauthStore)
-    registerResourceDomains(admission, providers, acp, usage)
+    registerCliSettingsDomains(admission, unified, hooks, connectStore, environmentBridge)
+    registerMcpDomains(admission, mcpStore, mcp, login, oauthStore, refreshMcpAuthorizing)
+    registerResourceDomains(admission, providers, acp, usage, connectStore, environmentBridge)
     registerEnvironmentDomains(admission, connectStore, environmentBridge, shells)
 
     unary(G.transferResourceScope) { _, body ->
-        globalOutcome {
-            admission.run {
-                executeResourceScopeTransfer(identity.user, body.resource, body.targetScope, providers, connectStore, mcpStore, acp)
-            }
-        }
+        handleTransferResourceScope(admission, body, providers, connectStore, mcpStore, acp)
     }
 
     stream(G.turnErrors) { _, _ -> turnErrors(identity.user) }
@@ -154,13 +161,55 @@ internal fun CloudBusinessRoutes.registerGlobalDomains(
     unary(G.deleteSchedule) { _, b -> admission.run { schedules.delete(b.scheduleId) } }
     unary(G.listAllSchedules) { _, _ -> admission.read { schedules.listAll() } }
     unary(G.updateSchedule) { _, b ->
-        globalOutcome { admission.run { schedules.update(b.scheduleId, b.trigger, b.description, b.message, b.enabled) } }
+        handleUpdateSchedule(admission, schedules, environmentBridge, b)
     }
 
-    unary(G.forkAgentHistory) { p, b -> globalOutcome { sessions.forkAgentHistory(p.agentId, b.untilExclusive, b.expectedRevertClock) } }
+    unary(G.forkAgentHistory) { p, b ->
+        withVerifiedAgentCaller {
+            globalOutcome {
+                when (b) {
+                    is AgentForkSelection.Explicit -> sessions.forkAgentHistory(p.agentId, b.untilExclusive, b.expectedRevertClock)
+                    AgentForkSelection.Whole -> sessions.forkAgent(p.agentId)
+                }
+            }
+        }
+    }
     unary(G.deleteSession) { p, _ -> globalOutcome { sessions.deleteSession(p.rootAgentId) } }
     unary(G.archiveSession) { p, _ -> globalOutcome { sessions.archiveSession(p.rootAgentId) } }
     unary(G.unarchiveSession) { p, _ -> globalOutcome { sessions.unarchiveSession(p.rootAgentId) } }
+
+    // --- CLI R5 Shared Global Session, Subject, Live Environment & Schedule Routes (G150–G156) ---
+    unary(G.currentSubject) { _, _ ->
+        val instanceId = resolveBackendInstanceId(backendInstanceId, environmentBridge)
+        CurrentSubjectReceipt(encodeExpectedSubject(instanceId, identity.user.userId, identity.user.tenantId))
+    }
+    unary(G.orchestratedSpawn) { _, body ->
+        executeOrchestratedSpawn(
+            admission = admission,
+            sessions = sessions,
+            agent = agent,
+            providers = providers,
+            unified = unified,
+            database = database,
+            environmentBridge = environmentBridge,
+            request = body,
+        )
+    }
+    unary(G.listSessionSummaries) { _, query ->
+        withVerifiedAgentCaller { handleListSessionSummaries(sessions, query.includeArchived) }
+    }
+    unary(G.listAgents) { _, query ->
+        withVerifiedAgentCaller { handleListAgents(admission, sessions, connectStore, query) }
+    }
+    unary(G.listEnvironmentsLive) { _, _ ->
+        admission.read { connectStore.list(identity.user) }
+    }
+    unary(G.listAgentSchedules) { _, query ->
+        handleListAgentSchedules(admission, schedules, database, environmentBridge, query)
+    }
+    unary(G.createSchedule) { _, body ->
+        handleCreateSchedule(admission, schedules, database, environmentBridge, body)
+    }
 }
 
 internal fun CloudBusinessRoutes.registerAccountAccessDomains(
@@ -173,6 +222,7 @@ internal fun CloudBusinessRoutes.registerAccountAccessDomains(
     invitations: TenantInvitationService,
     emailVerification: EmailVerificationService,
     admission: CloudAdmission,
+    backendBaseUrl: () -> String = { "" },
     onTokenRevoked: (String) -> Unit,
 ) {
     val io = tokenStore.ioDispatcher
@@ -212,7 +262,12 @@ internal fun CloudBusinessRoutes.registerAccountAccessDomains(
     }
     account(G.revokeTenantInvitation, managerOnly = true) { invitations.revoke(identity.user, it.inviteId) }
     unary(G.createEnvironmentConnectCommand) { _, body ->
-        val baseUrl = resolveEffectiveOrigin(requestCall, config, proxies).effectivePublicBaseUrl
+        val baseUrl = when (body.baseUrlSource) {
+            EnvironmentConnectBaseUrlSource.RequestOrigin ->
+                resolveEffectiveOrigin(requestCall, config, proxies).effectivePublicBaseUrl
+            EnvironmentConnectBaseUrlSource.BackendResolved ->
+                backendBaseUrl().takeIf(String::isNotBlank) ?: rejectBusiness(BusinessErrorCode.UNAVAILABLE)
+        }
         globalOutcome { inventory.createConnectCommand(identity.user, identity.user.requireWriteOwner(body.scope), baseUrl, body) }
     }
     account(G.listDeviceTokens) { withContext(io) { auth.listTokens(identity.user).map { it.accessInfo() } } }
@@ -309,6 +364,11 @@ private fun DeviceTokenRecord.accessInfo(): AccessDeviceToken = AccessDeviceToke
     expiresAt = expiresAt,
     revokedAt = revokedAt,
 )
+
+internal suspend fun <T> CloudBusinessCall.withVerifiedAgentCaller(block: suspend () -> T): T {
+    val host = identity.host ?: return block()
+    return withAuthenticatedAgentCaller(host.agentId, host.invocationId, block)
+}
 
 internal fun CloudBusinessCall.requireProjectionOperator() {
     if (identity.caller != BusinessCaller.OperatorBearer && identity.caller != BusinessCaller.OperatorCookie) {

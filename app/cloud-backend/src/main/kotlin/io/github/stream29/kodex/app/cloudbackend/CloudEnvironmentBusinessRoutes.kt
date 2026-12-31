@@ -2,13 +2,12 @@ package io.github.stream29.kodex.app.cloudbackend
 
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.rejectBusiness
-import io.github.stream29.kodex.backend.http.requireWriteOwner
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.environment.host.EnvironmentFileSystem
 import io.github.stream29.kodex.environment.host.EnvironmentInventory
 import io.github.stream29.kodex.identity.ResourceOwner
-import io.github.stream29.kodex.identity.ResourceScope
 import io.github.stream29.kodex.identity.UserContext
+import io.github.stream29.kodex.rpc.contract.http.BusinessInputRejectionReason
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes as G
 import io.github.stream29.kodex.shell.ShellCatalogService
 
@@ -27,37 +26,75 @@ internal fun CloudBusinessRoutes.registerEnvironmentDomains(
     bridge: CloudEnvironmentRuntimeBridge,
     shells: ShellCatalogService,
 ) {
-    suspend fun <T> CloudBusinessCall.environmentWrite(
-        id: EnvironmentId, scope: ResourceScope?, write: suspend (ResourceOwner) -> T,
-    ): T = globalOutcome {
-        admission.run {
-            val owner = identity.user.requireWriteOwner(scope)
-            inventory.requireEnvironment(identity.user, id, owner)
-            write(owner)
-        }
-    }
-
     stream(G.getEnvironmentsFlow) { _, _ -> admission.read { inventory.observe(identity.user) } }
     unary(G.revokeEnvironment) { _, b ->
-        environmentWrite(b.environmentId, b.scope) { owner -> inventory.revoke(identity.user, owner, b.environmentId) }
+        val requestedName = b.environmentName
+        if (requestedName != null && '\u0000' in requestedName) {
+            rejectBusinessInput(
+                BusinessInputRejectionReason.InvalidArguments,
+                field = "environmentName",
+                phase = "resolve_environment",
+            )
+        }
+        handleRevokeEnvironment(admission, inventory, b)
     }
     unary(G.renameEnvironment) { _, b ->
-        environmentWrite(b.environmentId, b.scope) { owner ->
-            inventory.renameChecked(identity.user, owner, b.environmentId, b.displayName)
-        }
+        handleRenameEnvironment(admission, inventory, b)
     }
-    unary(G.listEnvironmentShells) { p, _ ->
-        admission.read {
-            inventory.requireEnvironment(identity.user, p.environmentId)
-            shells.list(p.environmentId)
-        }
+    unary(G.listEnvironmentShells) { _, b ->
+        handleListEnvironmentShells(
+            admission = admission,
+            inventory = inventory,
+            shells = shells,
+            database = bridge.currentDatabase(),
+            explicitEnvironmentId = b.environmentId,
+            environmentName = b.environmentName,
+            callerHint = b.callerHint,
+        )
     }
-    unary(G.upsertEnvironmentShell) { _, b -> environmentWrite(b.environmentId, b.scope) { owner -> shells.upsert(owner, b) } }
+    unary(G.upsertEnvironmentShell) { _, b ->
+        handleUpsertEnvironmentShell(
+            admission = admission,
+            inventory = inventory,
+            shells = shells,
+            environmentBridge = bridge,
+            database = bridge.currentDatabase(),
+            explicitEnvironmentId = b.environmentId,
+            environmentName = b.environmentName,
+            callerHint = b.callerHint,
+            name = b.name,
+            mode = b.mode,
+            base = b.base,
+            script = b.script,
+            scriptFile = b.scriptFile,
+            description = b.description,
+            scope = b.scope,
+        )
+    }
     unary(G.deleteEnvironmentShell) { _, b ->
-        environmentWrite(b.environmentId, b.scope) { owner -> shells.removeDerived(owner, b) }
+        handleDeleteEnvironmentShell(
+            admission = admission,
+            inventory = inventory,
+            shells = shells,
+            database = bridge.currentDatabase(),
+            explicitEnvironmentId = b.environmentId,
+            environmentName = b.environmentName,
+            callerHint = b.callerHint,
+            name = b.name,
+            scope = b.scope,
+        )
     }
-    unary(G.refreshEnvironmentShells) { p, b ->
-        environmentWrite(p.environmentId, b.scope) { owner -> daemon { shells.refresh(p.environmentId, owner) } }
+    unary(G.refreshEnvironmentShells) { _, b ->
+        handleRefreshEnvironmentShells(
+            admission = admission,
+            inventory = inventory,
+            shells = shells,
+            database = bridge.currentDatabase(),
+            explicitEnvironmentId = b.environmentId,
+            environmentName = b.environmentName,
+            callerHint = b.callerHint,
+            scope = b.scope,
+        )
     }
 
     unary(G.validateEnvironmentDirectory) { p, query ->

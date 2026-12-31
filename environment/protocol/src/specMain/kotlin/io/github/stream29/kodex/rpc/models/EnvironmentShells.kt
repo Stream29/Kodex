@@ -4,6 +4,8 @@ import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.OsPlatform
 import io.github.stream29.kodex.identity.ResourceScope
 import io.github.stream29.kodex.utils.shellclient.ShellKind
+import kotlinx.serialization.EncodeDefault
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
@@ -37,13 +39,24 @@ public data class EnvironmentShellDescriptor(
     public val unavailableReason: String? = null,
 )
 
+/** Coarse ownership class of the initially selected environment, without exposing subject IDs. */
+@Serializable
+public enum class EnvironmentOwnerClass {
+    @SerialName("user") User,
+    @SerialName("tenant") Tenant,
+    @SerialName("platform") Platform,
+}
+
 /** Host shells and user scripts for one environment. Only a direct shell can be the default. */
+@OptIn(ExperimentalSerializationApi::class)
 @Serializable
 public data class EnvironmentShellCatalog(
     public val environmentId: EnvironmentId,
     public val osPlatform: OsPlatform,
     public val defaultShell: String? = null,
     public val shells: List<EnvironmentShellDescriptor> = emptyList(),
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    public val ownerClass: EnvironmentOwnerClass? = null,
 )
 
 /** Strict create-vs-update precondition for registering a shell entry. */
@@ -53,14 +66,22 @@ public enum class UpsertEnvironmentShellMode {
     @SerialName("update_only") UpdateOnly,
 }
 
-/** Request payload for G111 (`POST /environments/shells`). */
+/**
+ * Request payload for G111 (`POST /environments/shells`).
+ * [base], [script], and [description] are validated as required/defaulted on [UpsertEnvironmentShellMode.CreateOnly]
+ * and optional on [UpsertEnvironmentShellMode.UpdateOnly] so omitted fields preserve stored values.
+ */
+@OptIn(ExperimentalSerializationApi::class)
 @Serializable
 public data class UpsertEnvironmentShellRequest(
     public val environmentId: EnvironmentId,
     public val name: String,
-    public val base: String,
-    public val script: String,
-    public val description: String = "",
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    public val base: String? = null,
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    public val script: String? = null,
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    public val description: String? = null,
     public val mode: UpsertEnvironmentShellMode,
     public val scope: ResourceScope? = null,
 )

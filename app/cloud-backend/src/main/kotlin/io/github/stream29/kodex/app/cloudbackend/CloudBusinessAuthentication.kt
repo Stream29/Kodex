@@ -71,7 +71,7 @@ internal class CloudBusinessAuthentication(
     )
 
     override suspend fun authenticate(call: RoutingCall): CloudBusinessIdentity {
-        // Business endpoints require a single header even for reads. CLI has its own version gate.
+        // Business endpoints require a single protocol header even for reads.
         call.requireProtocolHeader(protocolVersion)
         return when (val identity = authenticateCaller(call)) {
             is CallerIdentity.OperatorCookie -> CloudBusinessIdentity(BusinessCaller.OperatorCookie, identity.user, identity.credential)
@@ -80,13 +80,6 @@ internal class CloudBusinessAuthentication(
             is CallerIdentity.EnvironmentAgent -> rejectBusiness(BusinessErrorCode.FORBIDDEN)
         }
     }
-
-    /** For POST /cli: a scope-bearing AgentCli identity can never be mistaken for an operator. */
-    suspend fun authenticateCli(call: RoutingCall): CallerIdentity.Cli =
-        when (val identity = authenticateCaller(call)) {
-            is CallerIdentity.Cli -> identity
-            is CallerIdentity.OperatorCookie, is CallerIdentity.EnvironmentAgent -> rejectBusiness(BusinessErrorCode.FORBIDDEN)
-        }
 
     suspend fun authenticateCaller(call: RoutingCall): CallerIdentity = translateAuthRejection {
         // This is also the identity reader used by the existing auth facade. It does not fall back

@@ -1,7 +1,9 @@
 package io.github.stream29.kodex.agentsession
 
 import io.github.oshai.kotlinlogging.KotlinLogging
+import io.github.stream29.kodex.acp.contract.AcpConfigOption
 import io.github.stream29.kodex.agentstorage.contract.getEffectivePendingCommitAt
+import io.github.stream29.kodex.agentstorage.contract.getSettingsAtOrNull
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.progressNoteProblem
 
@@ -21,11 +23,13 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionPoint
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentSessionType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Snapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.contract.AgentAccessReviewer
 import io.github.stream29.kodex.agentstorage.contract.AgentHistoryQuery
@@ -68,6 +72,7 @@ import io.github.stream29.kodex.eventbus.contract.DynamicEventId
 import io.github.stream29.kodex.eventbus.contract.TimelineHeadBus
 import io.github.stream29.kodex.eventbus.contract.encode
 import io.github.stream29.kodex.identity.AgentAction
+import io.github.stream29.kodex.identity.UserContext
 import io.github.stream29.kodex.identity.currentUser
 import io.github.stream29.kodex.identity.userContextElement
 import io.github.stream29.kodex.rpc.models.AgentControlStopRequest
@@ -91,11 +96,13 @@ import io.github.stream29.kodex.rpc.models.TurnControlAccepted
 import io.github.stream29.kodex.rpc.models.TurnControlRequests
 import io.github.stream29.kodex.utils.rpcexception.AgentNotFound
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlin.random.Random
 import kotlin.time.Clock
 import kotlin.time.Instant
 import kotlin.uuid.ExperimentalUuidApi
@@ -124,6 +131,35 @@ public data class AgentCommitPage(
     public val range: LongRange,
     public val groups: List<List<IndexedAgentCommit>>,
     public val hasMore: Boolean,
+)
+
+/** Point-in-time status and configuration sample without exposing storage handles. */
+public data class AgentStatusSnapshotSample(
+    public val agentId: AgentId,
+    public val latestIndex: Long,
+    public val revertClock: RevertClock,
+    public val turnClock: Long,
+    public val name: String,
+    public val settings: KodexAgentSettings,
+    public val state: AgentStateValue,
+    public val tokenMeta: LlmRequestMeta?,
+    public val lifecycle: SessionLifecycle?,
+    public val sessionType: String,
+    public val currentStopEventId: String?,
+    public val lastStopEventId: String?,
+    public val nextStopEventId: String?,
+    public val completionEventId: String?,
+    public val pendingSnapshotIndex: Long?,
+    public val observedAt: Instant,
+    public val acpFrozenDefaultModel: String? = null,
+    public val acpConfigOptions: List<AcpConfigOption> = emptyList(),
+)
+
+/** Same-head owner and committed settings sampled under `AgentAction.Configure` for `A61` preflight. */
+public data class AgentConfigurationHead(
+    public val owner: UserContext,
+    public val head: TimelineHead,
+    public val settings: KodexAgentSettings,
 )
 
 /** Concrete Agent read-model, live stream, and turn-control service; reads never acquire an execution owner. */
@@ -243,6 +279,135 @@ public class AgentControlOperations(
         )
     }
 
+    /**
+     * Samples durable status, settings, and optional live turn lease coherently across concurrent
+     * main-track appends or reverts without leaking storage objects.
+     */
+    public suspend fun readStatusSnapshot(
+        agentId: AgentId,
+        includeLiveLease: Boolean = true,
+        readRootLifecycle: suspend (AgentId) -> SessionLifecycle,
+    ): AgentStatusSnapshotSample {
+        val storage = access.storage(agentId, AgentAction.History)
+        for (attempt in 1..3) {
+            val initial = storage.currentHead()
+            var head = initial
+            var sampled: AgentStatusSnapshot? = null
+            if (includeLiveLease && initial.headIndex > 0L) {
+                var leaseConsistent = false
+                for (leaseAttempt in 1..3) {
+                    val candidate = getAgentStatusSnapshot(agentId)
+                    val frontier = storage.currentMainTrackFrontier()
+                    if (frontier.revertClock != initial.revertClock) break
+                    if (frontier.mainTrackIndex <= head.headIndex) {
+                        sampled = candidate
+                        leaseConsistent = true
+                        break
+                    }
+                    if (leaseAttempt < 3) {
+                        delay(Random.nextLong(1, 6))
+                        head = storage.currentHead()
+                        if (head.revertClock != initial.revertClock) break
+                    }
+                }
+                if (!leaseConsistent) {
+                    if (attempt == 3) {
+                        throw AgentOperationRejected(
+                            SessionRejectionReason.UNAVAILABLE,
+                            "Agent state changed concurrently while sampling status snapshot.",
+                        )
+                    }
+                    delay(Random.nextLong(1, 6))
+                    continue
+                }
+            }
+            val core = try {
+                snapshot(agentId, AgentSnapshotQuery.Core(head)).core
+            } catch (_: RevertClockMismatchException) {
+                if (attempt == 3) {
+                    throw AgentOperationRejected(
+                        SessionRejectionReason.UNAVAILABLE,
+                        "Agent timeline changed concurrently while sampling status snapshot.",
+                    )
+                }
+                delay(Random.nextLong(1, 6))
+                continue
+            } catch (rejected: AgentOperationRejected) {
+                if (rejected.reason == SessionRejectionReason.REVERT_CLOCK_MISMATCH) {
+                    if (attempt == 3) {
+                        throw AgentOperationRejected(
+                            SessionRejectionReason.UNAVAILABLE,
+                            "Agent timeline changed concurrently while sampling status snapshot.",
+                        )
+                    }
+                    delay(Random.nextLong(1, 6))
+                    continue
+                }
+                throw rejected
+            }
+            val status = sampled ?: getAgentStatusSnapshot(agentId)
+            val lifecycle = if (status.parentAgentId == null) readRootLifecycle(agentId) else null
+            val name = sessions.getAgentName(agentId).orEmpty()
+            if (storage.currentHead().revertClock != initial.revertClock) {
+                if (attempt == 3) {
+                    throw AgentOperationRejected(
+                        SessionRejectionReason.UNAVAILABLE,
+                        "Agent timeline changed concurrently while sampling status snapshot.",
+                    )
+                }
+                delay(Random.nextLong(1, 6))
+                continue
+            }
+            val position = core.state.value.durablePosition
+            val acpRunner = core.settings.runner as? AgentRunnerSettings.Acp
+            val acpConfigOptions = if (acpRunner != null) {
+                core.acpConfigOptions.ifEmpty { acpRunner.lastKnownConfigOptions }
+            } else {
+                emptyList()
+            }
+            return AgentStatusSnapshotSample(
+                agentId = agentId,
+                latestIndex = head.headIndex,
+                revertClock = head.revertClock,
+                turnClock = status.turnClock.value,
+                name = name,
+                settings = core.settings.copy(name = name),
+                state = if (status.active) AgentStateValue.Running(position) else position,
+                tokenMeta = core.llmRequestMeta,
+                lifecycle = lifecycle,
+                sessionType = AgentSessionType.fromLifecycle(lifecycle).wireName,
+                currentStopEventId = status.currentStopEventId,
+                lastStopEventId = status.lastStopEventId,
+                nextStopEventId = status.nextStopEventId,
+                completionEventId = status.completionEventId,
+                pendingSnapshotIndex = core.pendingSnapshotIndex,
+                observedAt = clock.now(),
+                acpFrozenDefaultModel = acpRunner?.frozenDefaultModel,
+                acpConfigOptions = acpConfigOptions,
+            )
+        }
+        throw AgentOperationRejected(
+            SessionRejectionReason.UNAVAILABLE,
+            "Agent timeline changed concurrently while sampling status snapshot.",
+        )
+    }
+
+    /**
+     * Reads the target Agent's current head and committed settings from a single read snapshot
+     * under `AgentAction.Configure`, supporting `A61` Current-head preflight without leaking storage.
+     */
+    public suspend fun readConfigurationHead(agentId: AgentId): AgentConfigurationHead {
+        val decision = access.require(agentId, AgentAction.Configure)
+        return mapRevertMismatch {
+            sessions.withAgentReadSnapshot(agentId) {
+                val head = storage.currentHead()
+                if (head.headIndex == 0L) notInitialized()
+                val settings = storage.getSettingsAtOrNull(head.headIndex) ?: notInitialized()
+                AgentConfigurationHead(owner = decision.owner, head = head, settings = settings)
+            } ?: throw AgentNotFound()
+        }
+    }
+
     public suspend fun commitProgress(agentId: AgentId, commandId: String, message: String): TurnControlAccepted {
         val caller = callerContext.currentCaller()
         if (caller != null && caller.agentId != agentId) {
@@ -302,6 +467,9 @@ public class AgentControlOperations(
     }
 
     public suspend fun stop(agentId: AgentId, request: AgentControlStopRequest): StopResult {
+        if (request.selectCurrentTarget) {
+            return stopCurrentTarget(agentId)
+        }
         val expectedLeaseId = request.expectedLeaseId
         val revertClock = request.revertClock
         val pendingSnapshotIndex = request.pendingSnapshotIndex
@@ -314,6 +482,45 @@ public class AgentControlOperations(
 
             else ->
                 stop(agentId, null, TurnStopReason.Cancelled)
+        }
+    }
+
+    /**
+     * Authoritative single-selection Stop for CLI Current mode (`A65`): selects ONCE under
+     * `AgentAction.Control` either the active turn's exact lease ID or a stoppable parked
+     * `AwaitPending` `(revertClock, pendingSnapshotIndex)`, and fences cancellation strictly to
+     * that selected target without retrying or chasing a later turn.
+     */
+    private suspend fun stopCurrentTarget(agentId: AgentId): StopResult {
+        access.record(agentId, AgentAction.Control)
+        recheckAgentCaller()
+        val liveLeaseId = (turnStore.getTurnState(agentId) as? TurnState.Active)?.leaseId
+        if (liveLeaseId != null) {
+            return stop(agentId, liveLeaseId, TurnStopReason.Cancelled)
+        }
+        val storage = access.storage(agentId, AgentAction.Control)
+        val head = storage.currentHead()
+        if (head.headIndex == 0L) {
+            return StopResult.NoActiveWork
+        }
+        if (turnStore.getTurnState(agentId) is TurnState.Active) {
+            return StopResult.TargetChanged
+        }
+        val pendingSnapshotIndex = try {
+            val frontier = storage.getStateAndPendingAt(head.revertClock, head.headIndex)
+            when {
+                frontier.state !is AgentState.AwaitPending -> return StopResult.NoActiveWork
+                storage.hasPendingAskUserAt(head) -> return StopResult.NoActiveWork
+                else -> stoppablePendingSnapshotIndexAt(frontier.pendingCommit, frontier.stateCommit)
+            }
+        } catch (_: RevertClockMismatchException) {
+            return StopResult.TargetChanged
+        }
+        if (pendingSnapshotIndex == null || pendingSnapshotIndex <= 0L) {
+            return StopResult.NoActiveWork
+        }
+        return access.asOwner(agentId, AgentAction.Control) {
+            stopParkedAwait(agentId, head.revertClock, pendingSnapshotIndex)
         }
     }
 
@@ -507,6 +714,20 @@ public class AgentControlOperations(
         }
     }
 
+    /**
+     * Verifies the calling Agent's own live invocation and captures its active turn lease
+     * before reading any remote throw message input, so a later turn is never chased.
+     */
+    public suspend fun activeTurnLeaseForThrow(agentId: AgentId): TurnLeaseId? {
+        val caller = callerContext.currentCaller()
+        if (caller == null || caller.agentId != agentId) {
+            throw AgentOperationRejected(SessionRejectionReason.FORBIDDEN, "Throw requires the calling Agent's own invocation.")
+        }
+        access.require(agentId, AgentAction.Control)
+        invocations.requireLive(caller.agentId, caller.invocationId)
+        return (turnStore.getTurnState(agentId) as? TurnState.Active)?.leaseId
+    }
+
     public suspend fun throwTurn(agentId: AgentId, expectedLeaseId: TurnLeaseId, message: String): StopResult {
         val caller = callerContext.currentCaller()
         if (caller == null || caller.agentId != agentId) {
@@ -629,17 +850,31 @@ public class AgentControlOperations(
         )
     }
 
-    public suspend fun switchLlm(agentId: AgentId, request: TurnControlRequests.SwitchLlm): TurnControlAccepted =
-        accept(
+    public suspend fun switchLlm(agentId: AgentId, request: TurnControlRequests.SwitchLlm): TurnControlAccepted {
+        val intent = requireNotNull(request.intent) {
+            "SwitchLlm requires a resolved ExecutionConfigurationIntent before admission."
+        }
+        require(!request.useCurrentRevertClock && request.rawCwd == null && request.unresolvedProvider == null) {
+            "SwitchLlm Current/raw inputs must be resolved before admission."
+        }
+        return accept(
             agentId,
-            TurnControl.ReconfigureExecution(request.commandId, request.targetRevertClock, request.intent, request.resume),
+            TurnControl.ReconfigureExecution(request.commandId, request.targetRevertClock, intent, request.resume),
         )
+    }
 
-    public suspend fun revertTo(agentId: AgentId, request: TurnControlRequests.RevertTo): TurnControlAccepted =
-        accept(
+    public suspend fun revertTo(agentId: AgentId, request: TurnControlRequests.RevertTo): TurnControlAccepted {
+        if (request.useCurrentRevertClock) {
+            return revertAtCurrentClock(agentId, request.commandId, request.untilExclusive, request.resume)
+        }
+        val targetRevertClock = requireNotNull(request.targetRevertClock) {
+            "RevertTo requires targetRevertClock when useCurrentRevertClock is false."
+        }
+        return accept(
             agentId,
-            TurnControl.Revert(request.commandId, request.targetRevertClock, request.untilExclusive, request.resume),
+            TurnControl.Revert(request.commandId, targetRevertClock, request.untilExclusive, request.resume),
         )
+    }
 
     /** CLI-only entry: binds once to the target's current revert clock under owner authorization. */
     public suspend fun revertAtCurrentClock(
