@@ -1197,6 +1197,9 @@ private fun formatReferenceRefreshDiagnostics(
         append(" failedKeys=").append(failedKeys)
         append(" missingKeys=").append(missingKeys)
         append(" emptyHits=").append(emptyHits)
+        if (failedKeys > 0) {
+            traceSnapshot?.rowFailureCounts?.let { append(" refRowFailures=").append(it) }
+        }
     } else {
         val result = refFailureResult ?: if (wanted.isEmpty()) ReferenceFetchResult.Skip else ReferenceFetchResult.Timeout
         append(" refResult=").append(result.wireValue)

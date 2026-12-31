@@ -15,6 +15,15 @@ internal const val ModelsDevMaxBytes = 24 * 1024 * 1024
 
 private val OfficialReferenceVendors: Set<String> = setOf("openai", "google", "deepseek")
 
+private const val OfficialDuplicateFailureIndex = 0
+private const val OfficialInvalidFailureIndex = 1
+private const val OfficialBothFailureIndex = 2
+private const val FallbackDuplicateFailureIndex = 3
+private const val FallbackInvalidFailureIndex = 4
+private const val FallbackBothFailureIndex = 5
+private const val FallbackGroupFailureIndex = 6
+private const val RowFailureBucketCount = 7
+
 private val KnownReferenceEffortsByWireName: Map<String, ReasoningEffort.Known> = listOf(
     ReasoningEffort.None,
     ReasoningEffort.Minimal,
@@ -47,6 +56,7 @@ public data class ModelsDevReadSnapshot(
     public val readMs: Long,
     public val reading: Boolean,
     public val resumeAtMs: Long?,
+    public val rowFailureCounts: String? = null,
 )
 
 /**
@@ -67,6 +77,7 @@ public class ModelsDevReadTrace(private val startedMark: ComparableTimeMark) {
     private var activeReadStart: Duration? = null
     private var resumeAt: Duration? = null
     private var non200: Boolean = false
+    private var rowFailureCounts: String? = null
 
     internal fun markEnqueue() {
         synchronized(lock) {
@@ -101,9 +112,12 @@ public class ModelsDevReadTrace(private val startedMark: ComparableTimeMark) {
         }
     }
 
-    internal fun markParseEnd() {
+    internal fun markParseEnd(rowFailureCounts: String? = null) {
         synchronized(lock) {
-            if (parseEnd == null) parseEnd = startedMark.elapsedNow()
+            if (parseEnd == null) {
+                parseEnd = startedMark.elapsedNow()
+                this.rowFailureCounts = rowFailureCounts
+            }
         }
     }
 
@@ -157,6 +171,7 @@ public class ModelsDevReadTrace(private val startedMark: ComparableTimeMark) {
             readMs = (accumulatedRead + inProgressRead).inWholeMilliseconds,
             reading = reading,
             resumeAtMs = resumeAt?.inWholeMilliseconds,
+            rowFailureCounts = rowFailureCounts,
         )
     }
 }
@@ -212,11 +227,15 @@ public class ModelsDevCatalogClient : AutoCloseable {
             check(response.code == 200)
             body.reader(response).use { reader ->
                 if (trace != null) {
+                    val rowFailureCounts = IntArray(RowFailureBucketCount)
+                    var rowFailureSummary: String? = null
                     trace.markParseStart()
                     try {
-                        readModelsDev(reader, wanted)
+                        readModelsDev(reader, wanted, rowFailureCounts).also {
+                            rowFailureSummary = formatRowFailureCounts(rowFailureCounts)
+                        }
                     } finally {
-                        trace.markParseEnd()
+                        trace.markParseEnd(rowFailureSummary)
                     }
                 } else {
                     readModelsDev(reader, wanted)
@@ -231,6 +250,12 @@ public class ModelsDevCatalogClient : AutoCloseable {
 internal fun readModelsDev(
     json: JsonReader,
     wanted: Set<OpenAiModelId>,
+): Map<OpenAiModelId, ExtraModelMetadata?> = readModelsDev(json, wanted, rowFailureCounts = null)
+
+private fun readModelsDev(
+    json: JsonReader,
+    wanted: Set<OpenAiModelId>,
+    rowFailureCounts: IntArray?,
 ): Map<OpenAiModelId, ExtraModelMetadata?> {
     val ids = wanted.associateBy { it.value }
     val seenVendors = hashSetOf<String>()
@@ -266,17 +291,55 @@ internal fun readModelsDev(
     for (id in wanted) {
         val official = officialBuckets[id]
         if (official != null) {
-            result[id] = official.resolve()
+            result[id] = settleSelectedBucket(official, officialGroup = true, rowFailureCounts = rowFailureCounts)
         } else if (fallbackFailed) {
             result[id] = null
+            if (rowFailureCounts != null) rowFailureCounts[FallbackGroupFailureIndex]++
         } else {
             val fallback = fallbackBuckets[id]
             if (fallback != null) {
-                result[id] = fallback.resolve()
+                result[id] = settleSelectedBucket(fallback, officialGroup = false, rowFailureCounts = rowFailureCounts)
             }
         }
     }
     return result
+}
+
+private fun settleSelectedBucket(
+    bucket: SlugBucket,
+    officialGroup: Boolean,
+    rowFailureCounts: IntArray?,
+): ExtraModelMetadata? {
+    val resolved = bucket.resolve()
+    if (resolved == null && rowFailureCounts != null) {
+        val index = when {
+            officialGroup && bucket.duplicate && bucket.invalid -> OfficialBothFailureIndex
+            officialGroup && bucket.invalid -> OfficialInvalidFailureIndex
+            officialGroup -> OfficialDuplicateFailureIndex
+            bucket.duplicate && bucket.invalid -> FallbackBothFailureIndex
+            bucket.invalid -> FallbackInvalidFailureIndex
+            else -> FallbackDuplicateFailureIndex
+        }
+        rowFailureCounts[index]++
+    }
+    return resolved
+}
+
+private fun formatRowFailureCounts(counts: IntArray): String? {
+    var any = false
+    for (count in counts) {
+        if (count != 0) {
+            any = true
+            break
+        }
+    }
+    if (!any) return null
+    return buildString {
+        for (index in counts.indices) {
+            if (index > 0) append('/')
+            append(counts[index])
+        }
+    }
 }
 
 private fun readOfficialVendor(
@@ -355,12 +418,12 @@ private fun readModelsObject(
         if (id == null) {
             json.skipValue()
         } else if (!seenSlugs.add(id)) {
-            buckets.getOrPut(id, ::SlugBucket).markFailed()
+            buckets.getOrPut(id, ::SlugBucket).markDuplicate()
             json.skipValue()
         } else {
             val row = ReferenceRow(json).read()
             val bucket = buckets.getOrPut(id, ::SlugBucket)
-            if (row == null) bucket.markFailed() else bucket.add(vendor, row)
+            if (row == null) bucket.markInvalid() else bucket.add(vendor, row)
         }
     }
     json.endObject()
@@ -378,11 +441,20 @@ private class VendorReferenceRow(
 )
 
 private class SlugBucket {
-    private var failed = false
+    var duplicate = false
+        private set
+    var invalid = false
+        private set
+    private val failed: Boolean
+        get() = duplicate || invalid
     private val entries = mutableListOf<VendorReferenceRow>()
 
-    fun markFailed() {
-        failed = true
+    fun markDuplicate() {
+        duplicate = true
+    }
+
+    fun markInvalid() {
+        invalid = true
     }
 
     fun add(vendor: String, row: ParsedReferenceRow) {
@@ -390,9 +462,9 @@ private class SlugBucket {
     }
 
     fun mergeFrom(other: SlugBucket) {
-        if (other.failed) {
-            failed = true
-        } else if (!failed) {
+        if (other.duplicate) duplicate = true
+        if (other.invalid) invalid = true
+        if (!failed) {
             entries += other.entries
         }
     }
