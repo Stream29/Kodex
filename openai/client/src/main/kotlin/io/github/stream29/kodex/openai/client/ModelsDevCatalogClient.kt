@@ -8,6 +8,8 @@ import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.ReasoningEffort
 import kotlinx.coroutines.currentCoroutineContext
 import okhttp3.Request
+import kotlin.time.ComparableTimeMark
+import kotlin.time.Duration
 
 internal const val ModelsDevMaxBytes = 24 * 1024 * 1024
 
@@ -24,9 +26,157 @@ private val KnownReferenceEffortsByWireName: Map<String, ReasoningEffort.Known> 
     ReasoningEffort.Auto,
 ).associateBy { it.wireName }
 
+/** Callback outcome observed on one traced `models.dev` reference fetch. */
+public enum class ModelsDevCallbackKind(public val wireValue: String) {
+    Response("response"),
+    Failure("failure"),
+}
+
+/**
+ * Frozen timing and read-progress snapshot taken once together with [elapsedMs] for one
+ * `models.dev` reference fetch. Late callbacks never mutate a returned snapshot.
+ */
+public data class ModelsDevReadSnapshot(
+    public val elapsedMs: Long,
+    public val enqueueAtMs: Long?,
+    public val dispatchAtMs: Long?,
+    public val callbackAtMs: Long?,
+    public val callback: ModelsDevCallbackKind?,
+    public val parseStartMs: Long?,
+    public val parseEndMs: Long?,
+    public val readMs: Long,
+    public val reading: Boolean,
+    public val resumeAtMs: Long?,
+)
+
+/**
+ * Single-fetch local progress probe anchored to the round's [startedMark].
+ *
+ * Short synchronization guards only timestamp and accumulator updates; the lock never spans
+ * I/O, parsing, response closing, continuation resumption, store locking, or logging.
+ */
+public class ModelsDevReadTrace(private val startedMark: ComparableTimeMark) {
+    private val lock = Any()
+    private var enqueueAt: Duration? = null
+    private var dispatchAt: Duration? = null
+    private var callbackAt: Duration? = null
+    private var callback: ModelsDevCallbackKind? = null
+    private var parseStart: Duration? = null
+    private var parseEnd: Duration? = null
+    private var accumulatedRead: Duration = Duration.ZERO
+    private var activeReadStart: Duration? = null
+    private var resumeAt: Duration? = null
+    private var non200: Boolean = false
+
+    internal fun markEnqueue() {
+        synchronized(lock) {
+            if (enqueueAt == null) enqueueAt = startedMark.elapsedNow()
+        }
+    }
+
+    internal fun markDispatch() {
+        synchronized(lock) {
+            if (dispatchAt == null) dispatchAt = startedMark.elapsedNow()
+        }
+    }
+
+    internal fun markCallback(kind: ModelsDevCallbackKind) {
+        synchronized(lock) {
+            if (callbackAt == null) {
+                callbackAt = startedMark.elapsedNow()
+                callback = kind
+            }
+        }
+    }
+
+    internal fun markResume() {
+        synchronized(lock) {
+            if (resumeAt == null) resumeAt = startedMark.elapsedNow()
+        }
+    }
+
+    internal fun markParseStart() {
+        synchronized(lock) {
+            if (parseStart == null) parseStart = startedMark.elapsedNow()
+        }
+    }
+
+    internal fun markParseEnd() {
+        synchronized(lock) {
+            if (parseEnd == null) parseEnd = startedMark.elapsedNow()
+        }
+    }
+
+    internal fun markReadStart() {
+        synchronized(lock) {
+            activeReadStart = startedMark.elapsedNow()
+        }
+    }
+
+    internal fun markReadEnd() {
+        synchronized(lock) {
+            val start = activeReadStart ?: return
+            activeReadStart = null
+            val delta = startedMark.elapsedNow() - start
+            if (delta > Duration.ZERO) accumulatedRead += delta
+        }
+    }
+
+    internal fun markNon200() {
+        synchronized(lock) {
+            non200 = true
+        }
+    }
+
+    internal fun isNon200(): Boolean = synchronized(lock) { non200 }
+
+    /**
+     * Samples [startedMark] once inside the probe lock to freeze both the round's `elapsedMs`
+     * and an immutable snapshot of all reached points, capping an entered-but-unfinished parse
+     * and any in-progress stream read at the sample instant.
+     */
+    public fun snapshot(): ModelsDevReadSnapshot = synchronized(lock) {
+        val sampled = startedMark.elapsedNow()
+        val reading = activeReadStart != null
+        val inProgressRead = activeReadStart?.let { start ->
+            (sampled - start).coerceAtLeast(Duration.ZERO)
+        } ?: Duration.ZERO
+        val effectiveParseEnd = when {
+            parseEnd != null -> parseEnd
+            parseStart != null -> sampled
+            else -> null
+        }
+        ModelsDevReadSnapshot(
+            elapsedMs = sampled.inWholeMilliseconds,
+            enqueueAtMs = enqueueAt?.inWholeMilliseconds,
+            dispatchAtMs = dispatchAt?.inWholeMilliseconds,
+            callbackAtMs = callbackAt?.inWholeMilliseconds,
+            callback = callback,
+            parseStartMs = parseStart?.inWholeMilliseconds,
+            parseEndMs = effectiveParseEnd?.inWholeMilliseconds,
+            readMs = (accumulatedRead + inProgressRead).inWholeMilliseconds,
+            reading = reading,
+            resumeAtMs = resumeAt?.inWholeMilliseconds,
+        )
+    }
+}
+
+/**
+ * Classifies a non-cancellation reference fetch exception into MR31 R2's closed ASCII group set
+ * (`non200`, `partial_response`, `byte_limit`, `coding`, `malformed`, `eof`, `state`, `io`, `other`).
+ */
+public fun classifyModelsDevException(
+    cause: Throwable,
+    trace: ModelsDevReadTrace? = null,
+): String = if (trace?.isNon200() == true) {
+    "non200"
+} else {
+    classifyCatalogReferenceException(cause)
+}
+
 /** Anonymous transport only. No provider client, cookies, conditional requests or shared result cache. */
 public class ModelsDevCatalogClient : AutoCloseable {
-    private val http = CatalogHttp()
+    private val http = CatalogHttp(enableReferenceTrace = true)
     private val request = Request.Builder().url("https://models.dev/experimental/v2.0/api.json").build()
 
     /**
@@ -44,11 +194,34 @@ public class ModelsDevCatalogClient : AutoCloseable {
      */
     public suspend fun fetch(
         wanted: Set<OpenAiModelId>,
+    ): Map<OpenAiModelId, ExtraModelMetadata?> = fetch(wanted, trace = null)
+
+    /** Traced overload attaching a local-only [trace] probe to this request copy without modifying URL or headers. */
+    public suspend fun fetch(
+        wanted: Set<OpenAiModelId>,
+        trace: ModelsDevReadTrace?,
     ): Map<OpenAiModelId, ExtraModelMetadata?> {
-        val body = CatalogBody(currentCoroutineContext(), maxBytes = ModelsDevMaxBytes)
-        return http.read(request) { response ->
+        val body = CatalogBody(currentCoroutineContext(), maxBytes = ModelsDevMaxBytes, trace = trace)
+        val taggedRequest = if (trace != null) {
+            request.newBuilder().tag(ModelsDevReadTrace::class.java, trace).build()
+        } else {
+            request
+        }
+        return http.read(taggedRequest) { response ->
+            if (response.code != 200) trace?.markNon200()
             check(response.code == 200)
-            body.reader(response).use { readModelsDev(it, wanted) }
+            body.reader(response).use { reader ->
+                if (trace != null) {
+                    trace.markParseStart()
+                    try {
+                        readModelsDev(reader, wanted)
+                    } finally {
+                        trace.markParseEnd()
+                    }
+                } else {
+                    readModelsDev(reader, wanted)
+                }
+            }
         }
     }
 

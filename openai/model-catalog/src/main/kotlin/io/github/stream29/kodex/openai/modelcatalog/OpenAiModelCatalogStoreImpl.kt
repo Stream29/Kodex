@@ -15,6 +15,9 @@ import io.github.stream29.kodex.openai.canEnrichReasoningEfforts
 import io.github.stream29.kodex.openai.client.GoogleModelCatalogClient
 import io.github.stream29.kodex.openai.client.GoogleModelCatalogFetchResult
 import io.github.stream29.kodex.openai.client.ModelsDevCatalogClient
+import io.github.stream29.kodex.openai.client.ModelsDevReadSnapshot
+import io.github.stream29.kodex.openai.client.ModelsDevReadTrace
+import io.github.stream29.kodex.openai.client.classifyModelsDevException
 import io.github.stream29.kodex.openai.client.contract.OpenAiClient
 import io.github.stream29.kodex.openai.client.contract.OpenAiModelCatalogFetchResult
 import io.github.stream29.kodex.openai.client.contract.OpenAiRetryAfter
@@ -49,6 +52,18 @@ import kotlin.time.TimeSource
 private val logger = KotlinLogging.logger {}
 private val storeSequence = AtomicLong()
 private enum class FetchTrigger { Search, Manual, Initial, Reschedule, Timer }
+private enum class FirstWaitEntry(val wireValue: String) {
+    AwaitInitial("awaitInitial"),
+    Search("search"),
+    Manual("manual"),
+}
+private enum class ReferenceFetchResult(val wireValue: String) {
+    Skip("skip"),
+    NoBudget("noBudget"),
+    LateSkip("lateSkip"),
+    Exception("exception"),
+    Timeout("timeout"),
+}
 
 /** Process-local diagnostic identity, not a provider ID or a request counter. */
 public val OpenAiModelCatalogStore.storeSeq: Long?
@@ -106,12 +121,18 @@ internal class OpenAiModelCatalogStoreImpl(
     private class ActiveFetch(
         val generation: Long,
         val config: ProviderCatalogConfig,
+        val startedMark: ComparableTimeMark,
+        val first: Boolean,
         val completion: CompletableDeferred<ModelCatalogRefreshResult> = CompletableDeferred(),
         var job: Job? = null,
         var retiredResult: ModelCatalogRefreshResult? = null,
         var incoming: OpenAiModelCatalogFetchResult.Success? = null,
         var incomingThinkingDisabled: Set<OpenAiModelId> = emptySet(),
         var referenceIds: Set<OpenAiModelId>? = null,
+        var refAtMs: Long? = null,
+        var refResult: ReferenceFetchResult? = null,
+        var refException: String? = null,
+        var referenceTrace: ModelsDevReadTrace? = null,
     )
 
     private class PendingEffects {
@@ -256,9 +277,9 @@ internal class OpenAiModelCatalogStoreImpl(
     internal suspend fun awaitInitial() {
         val initial = withStateLock { effects ->
             applyProviderConfigLocked(providerConfigFlow.value, effects)
-            if (state.lastAttempt == null) activeFetch?.completion else null
-        }
-        initial?.await()
+            if (state.lastAttempt == null) activeFetch else null
+        } ?: return
+        awaitFetch(initial, FirstWaitEntry.AwaitInitial)
     }
 
     internal suspend fun awaitForSearch(): Boolean {
@@ -266,25 +287,32 @@ internal class OpenAiModelCatalogStoreImpl(
             applyProviderConfigLocked(providerConfigFlow.value, effects)
             if (closed) return@withStateLock null
             if (state.autoRefresh && state.raw != null) return@withStateLock null
-            activeFetch?.let { return@withStateLock it.completion }
+            activeFetch?.let { return@withStateLock it }
             if (state.autoRefresh) return@withStateLock null
             val now = timeSource.markNow()
             if (nextRefreshMark?.let { now < it } == true ||
                 retryAfterDeadline?.let { now < it } == true ||
                 lastRequestStartedMark?.let { now - it < manualRefreshCooldown } == true
             ) return@withStateLock null
-            startFetchLocked(generation, effects, FetchTrigger.Search)?.completion
-        }
+            startFetchLocked(generation, effects, FetchTrigger.Search)
+        } ?: return scope.isActive
         // This deferred is owned by the store. Cancelling a search only stops its own wait.
-        return when (pending?.await()?.outcome) {
+        val fromMs = if (pending.first) pending.startedMark.elapsedNow().inWholeMilliseconds else null
+        val outcome = pending.completion.await().outcome
+        val toMs = if (fromMs != null) pending.startedMark.elapsedNow().inWholeMilliseconds else null
+        val result = when (outcome) {
             ModelCatalogRefreshOutcome.Superseded, ModelCatalogRefreshOutcome.Unavailable -> false
             else -> scope.isActive
         }
+        if (fromMs != null && toMs != null && outcome == ModelCatalogRefreshOutcome.Succeeded) {
+            logFirstWait(pending, FirstWaitEntry.Search, fromMs, toMs)
+        }
+        return result
     }
 
     override suspend fun refresh(): ModelCatalogRefreshResult {
         var immediateResult: ModelCatalogRefreshResult? = null
-        var waitable: CompletableDeferred<ModelCatalogRefreshResult>? = null
+        var waitable: ActiveFetch? = null
         withStateLock { effects ->
             if (closed || !scope.isActive) {
                 closeLocked(effects, cancelScope = false)
@@ -306,7 +334,7 @@ internal class OpenAiModelCatalogStoreImpl(
             val existing = activeFetch
             if (existing != null && existing.generation == generation) {
                 effects.joinExistingFetch = existing
-                waitable = existing.completion
+                waitable = existing
                 return@withStateLock
             }
             val nowMark = timeSource.markNow()
@@ -329,10 +357,30 @@ internal class OpenAiModelCatalogStoreImpl(
                     status = state.toStatus(),
                 )
             } else {
-                waitable = started.completion
+                waitable = started
             }
         }
-        return immediateResult ?: checkNotNull(waitable).await()
+        return immediateResult ?: awaitFetch(checkNotNull(waitable), FirstWaitEntry.Manual)
+    }
+
+    private suspend fun awaitFetch(
+        fetch: ActiveFetch,
+        entry: FirstWaitEntry,
+    ): ModelCatalogRefreshResult {
+        if (!fetch.first) return fetch.completion.await()
+        val fromMs = fetch.startedMark.elapsedNow().inWholeMilliseconds
+        val result = fetch.completion.await()
+        val toMs = fetch.startedMark.elapsedNow().inWholeMilliseconds
+        if (result.outcome == ModelCatalogRefreshOutcome.Succeeded) {
+            logFirstWait(fetch, entry, fromMs, toMs)
+        }
+        return result
+    }
+
+    private fun logFirstWait(fetch: ActiveFetch, entry: FirstWaitEntry, fromMs: Long, toMs: Long) {
+        logger.info {
+            "catalogFirstWait storeSeq=$storeSeq generation=${fetch.generation} entry=${entry.wireValue} fromMs=$fromMs toMs=$toMs"
+        }
     }
 
     override fun close() {
@@ -501,13 +549,15 @@ internal class OpenAiModelCatalogStoreImpl(
             closeLocked(effects, cancelScope = false)
             return null
         }
+        val startedMark = timeSource.markNow()
         val fetch = ActiveFetch(
             generation = targetGeneration,
             config = currentProviderConfig,
+            startedMark = startedMark,
+            first = state.lastAttempt == null,
         )
-        val startedMark = timeSource.markNow()
         val job = scope.launch(start = CoroutineStart.LAZY) {
-            runFetch(fetch, startedMark, trigger)
+            runFetch(fetch, trigger)
         }
         if (job.isCancelled) {
             closeLocked(effects, cancelScope = false)
@@ -567,9 +617,12 @@ internal class OpenAiModelCatalogStoreImpl(
         }
     }
 
-    private suspend fun runFetch(fetch: ActiveFetch, startedMark: ComparableTimeMark, trigger: FetchTrigger) {
+    private suspend fun runFetch(fetch: ActiveFetch, trigger: FetchTrigger) {
+        val startedMark = fetch.startedMark
         val google = fetch.config.google
-        val budget = refreshBudget - startedMark.elapsedNow()
+        val runElapsed = startedMark.elapsedNow()
+        val runAtMs = runElapsed.inWholeMilliseconds
+        val budget = refreshBudget - runElapsed
         val googleResult: GoogleModelCatalogFetchResult? = if (google != null) {
             withTimeoutOrNull(budget) { googleClient.value.fetch(google.apiKey) }
         } else {
@@ -583,6 +636,7 @@ internal class OpenAiModelCatalogStoreImpl(
 
         val finishedMark = timeSource.markNow()
         val finishedWall = wallClock()
+        val primaryAtMs = (finishedMark - startedMark).inWholeMilliseconds
         val primary = result as? OpenAiModelCatalogFetchResult.Success
         val primaryThinkingDisabled = if (primary != null) {
             googleResult?.thinkingDisabledIds.orEmpty()
@@ -619,9 +673,10 @@ internal class OpenAiModelCatalogStoreImpl(
             fetch.referenceIds = ids
             ids
         } ?: return
-        val reference = fetchReference(wanted, startedMark)
+        val reference = fetchReference(wanted, fetch, captureDiag = primary != null)
         currentCoroutineContext().ensureActive()
-        val elapsedMs = startedMark.elapsedNow().inWholeMilliseconds
+        val referenceSnapshot = fetch.referenceTrace?.snapshot()
+        val elapsedMs = referenceSnapshot?.elapsedMs ?: startedMark.elapsedNow().inWholeMilliseconds
         withStateLock { effects ->
             if (closed || !scope.isActive || fetch.generation != generation || activeFetch !== fetch) {
                 settleUnfinishedFetchLocked(fetch, cause = null, effects = effects)
@@ -630,6 +685,8 @@ internal class OpenAiModelCatalogStoreImpl(
 
             applyProviderConfigLocked(providerConfigFlow.value, effects)
             if (activeFetch !== fetch) return@withStateLock
+            val previousRemoteMetadata = state.remoteMetadata
+            val previousExtraOnlineMetadata = state.extraOnlineMetadata
             activeFetch = null
             if (reference == null || reference.values.any { it == null }) {
                 effects.log { logger.warn { "Model reference unavailable for some or all requested rows" } }
@@ -713,13 +770,37 @@ internal class OpenAiModelCatalogStoreImpl(
                         ),
                         finishedMark, nextDelay, nextWall, effects,
                     )
+                    val settledAtMs = startedMark.elapsedNow().inWholeMilliseconds
                     val settled = state
                     val statusSnapshot = settled.toStatus()
                     val modelCount = statusSnapshot.modelCount
-                    val closedField = if (closed) " cacheSource=closed" else ""
+                    val closedAtSettle = closed
+                    val closedField = if (closedAtSettle) " cacheSource=closed" else ""
+                    val refAtMs = fetch.refAtMs
+                    val refFailureResult = fetch.refResult
+                    val refException = fetch.refException
                     effects.log {
                         logger.info {
-                            "$service model catalog refreshed: source=remote modelCount=$modelCount elapsedMs=$elapsedMs$suppressionSummary $origin$closedField providerId=$providerId"
+                            val diag = formatReferenceRefreshDiagnostics(
+                                first = fetch.first,
+                                runAtMs = runAtMs,
+                                primaryAtMs = primaryAtMs,
+                                refAtMs = refAtMs,
+                                settledAtMs = settledAtMs,
+                                wanted = wanted,
+                                reference = reference,
+                                refFailureResult = refFailureResult,
+                                refException = refException,
+                                traceSnapshot = referenceSnapshot,
+                                closedAtSettle = closedAtSettle,
+                                published = published,
+                                effective = effective,
+                                previousRemote = previousRemoteMetadata,
+                                contributions = contributions,
+                                previousExtraOnline = previousExtraOnlineMetadata,
+                                extraOnline = extraOnline,
+                            )
+                            "$service model catalog refreshed: source=remote modelCount=$modelCount elapsedMs=$elapsedMs$suppressionSummary $origin$closedField $diag providerId=$providerId"
                         }
                     }
                     effects.completeFetch(
@@ -857,21 +938,49 @@ internal class OpenAiModelCatalogStoreImpl(
 
     private suspend fun fetchReference(
         wanted: Set<OpenAiModelId>,
-        startedMark: ComparableTimeMark,
+        fetch: ActiveFetch,
+        captureDiag: Boolean,
     ): Map<OpenAiModelId, ExtraModelMetadata?>? {
-        if (wanted.isEmpty()) return emptyMap()
-        val remaining = refreshBudget - startedMark.elapsedNow()
-        if (remaining <= Duration.ZERO) return null
+        if (wanted.isEmpty()) {
+            if (captureDiag) fetch.refResult = ReferenceFetchResult.Skip
+            return emptyMap()
+        }
+        val startedMark = fetch.startedMark
+        val refElapsed = startedMark.elapsedNow()
+        if (captureDiag) fetch.refAtMs = refElapsed.inWholeMilliseconds
+        val remaining = refreshBudget - refElapsed
+        if (remaining <= Duration.ZERO) {
+            if (captureDiag) fetch.refResult = ReferenceFetchResult.NoBudget
+            return null
+        }
         return try {
-            withTimeoutOrNull(remaining) {
+            val result = withTimeoutOrNull(remaining) {
                 val client = referenceClient.value
                 currentCoroutineContext().ensureActive()
-                if (startedMark.elapsedNow() >= refreshBudget) null else client.fetch(wanted)
+                if (startedMark.elapsedNow() >= refreshBudget) {
+                    if (captureDiag) fetch.refResult = ReferenceFetchResult.LateSkip
+                    null
+                } else {
+                    val trace = if (captureDiag) {
+                        ModelsDevReadTrace(startedMark).also { fetch.referenceTrace = it }
+                    } else {
+                        null
+                    }
+                    client.fetch(wanted, trace)
+                }
             }
+            if (captureDiag && result == null && fetch.refResult == null) {
+                fetch.refResult = ReferenceFetchResult.Timeout
+            }
+            result
         } catch (e: CancellationException) {
             throw e
-        } catch (_: Exception) {
+        } catch (e: Exception) {
             currentCoroutineContext().ensureActive()
+            if (captureDiag) {
+                fetch.refResult = ReferenceFetchResult.Exception
+                fetch.refException = classifyModelsDevException(e, fetch.referenceTrace)
+            }
             null
         }
     }
@@ -987,6 +1096,157 @@ private fun maxInstant(a: Instant?, b: Instant?): Instant? = when {
     b == null -> a
     a >= b -> a
     else -> b
+}
+
+private class ContributionDeltaCounts {
+    private var freshWindow = 0
+    private var freshOutput = 0
+    private var freshEfforts = 0
+    private var keptWindow = 0
+    private var keptOutput = 0
+    private var keptEfforts = 0
+    private var removedWindow = 0
+    private var removedOutput = 0
+    private var removedEfforts = 0
+
+    fun record(
+        oldMeta: ExtraModelMetadata?,
+        newMeta: ExtraModelMetadata?,
+        freshSource: Boolean,
+    ) {
+        val oldWindow = oldMeta?.contextWindow != null
+        val newWindow = newMeta?.contextWindow != null
+        if (newWindow) {
+            if (freshSource) freshWindow++ else keptWindow++
+        } else if (oldWindow) {
+            removedWindow++
+        }
+
+        val oldOutput = oldMeta?.maxOutputTokens != null
+        val newOutput = newMeta?.maxOutputTokens != null
+        if (newOutput) {
+            if (freshSource) freshOutput++ else keptOutput++
+        } else if (oldOutput) {
+            removedOutput++
+        }
+
+        val oldEfforts = oldMeta?.supportedReasoningLevels?.isNotEmpty() == true
+        val newEfforts = newMeta?.supportedReasoningLevels?.isNotEmpty() == true
+        if (newEfforts) {
+            if (freshSource) freshEfforts++ else keptEfforts++
+        } else if (oldEfforts) {
+            removedEfforts++
+        }
+    }
+
+    fun appendTo(out: StringBuilder, prefix: String) {
+        if (freshWindow != 0 || freshOutput != 0 || freshEfforts != 0) {
+            out.append(' ').append(prefix).append("Fresh=")
+                .append(freshWindow).append('/').append(freshOutput).append('/').append(freshEfforts)
+        }
+        if (keptWindow != 0 || keptOutput != 0 || keptEfforts != 0) {
+            out.append(' ').append(prefix).append("Kept=")
+                .append(keptWindow).append('/').append(keptOutput).append('/').append(keptEfforts)
+        }
+        if (removedWindow != 0 || removedOutput != 0 || removedEfforts != 0) {
+            out.append(' ').append(prefix).append("Removed=")
+                .append(removedWindow).append('/').append(removedOutput).append('/').append(removedEfforts)
+        }
+    }
+}
+
+private fun formatReferenceRefreshDiagnostics(
+    first: Boolean,
+    runAtMs: Long,
+    primaryAtMs: Long,
+    refAtMs: Long?,
+    settledAtMs: Long,
+    wanted: Set<OpenAiModelId>,
+    reference: Map<OpenAiModelId, ExtraModelMetadata?>?,
+    refFailureResult: ReferenceFetchResult?,
+    refException: String?,
+    traceSnapshot: ModelsDevReadSnapshot?,
+    closedAtSettle: Boolean,
+    published: List<ModelInfo>,
+    effective: List<OpenAiModelId>?,
+    previousRemote: Map<OpenAiModelId, ExtraModelMetadata>,
+    contributions: Map<OpenAiModelId, ExtraModelMetadata>,
+    previousExtraOnline: Map<OpenAiModelId, ExtraModelMetadata>,
+    extraOnline: Map<OpenAiModelId, ExtraModelMetadata>,
+): String = buildString {
+    append("first=").append(first)
+    append(" runAtMs=").append(runAtMs)
+    append(" primaryAtMs=").append(primaryAtMs)
+    append(" refAtMs=").append(refAtMs?.toString() ?: "na")
+    append(" settledAtMs=").append(settledAtMs)
+    append(" wantedCount=").append(wanted.size)
+
+    if (wanted.isNotEmpty() && reference != null) {
+        var failedKeys = 0
+        var emptyHits = 0
+        for (value in reference.values) {
+            if (value == null) {
+                failedKeys++
+            } else if (!value.hasOnlineFields) {
+                emptyHits++
+            }
+        }
+        val missingKeys = wanted.size - reference.size
+        val refResult = if (failedKeys > 0) "rows" else "ok"
+        append(" refResult=").append(refResult)
+        append(" failedKeys=").append(failedKeys)
+        append(" missingKeys=").append(missingKeys)
+        append(" emptyHits=").append(emptyHits)
+    } else {
+        val result = refFailureResult ?: if (wanted.isEmpty()) ReferenceFetchResult.Skip else ReferenceFetchResult.Timeout
+        append(" refResult=").append(result.wireValue)
+        if (result == ReferenceFetchResult.Exception) {
+            append(" refException=").append(refException ?: "other")
+        }
+    }
+
+    if (traceSnapshot != null) {
+        append(" enqueueAtMs=").append(traceSnapshot.enqueueAtMs?.toString() ?: "na")
+        append(" dispatchAtMs=").append(traceSnapshot.dispatchAtMs?.toString() ?: "na")
+        append(" callbackAtMs=").append(traceSnapshot.callbackAtMs?.toString() ?: "na")
+        append(" callback=").append(traceSnapshot.callback?.wireValue ?: "na")
+        append(" parseStartMs=").append(traceSnapshot.parseStartMs?.toString() ?: "na")
+        append(" parseEndMs=").append(traceSnapshot.parseEndMs?.toString() ?: "na")
+        append(" readMs=").append(traceSnapshot.readMs)
+        append(" reading=").append(traceSnapshot.reading)
+        append(" resumeAtMs=").append(traceSnapshot.resumeAtMs?.toString() ?: "na")
+    }
+
+    if (!closedAtSettle) {
+        var remoteScope = 0
+        val remoteCounts = ContributionDeltaCounts()
+        for (row in published) {
+            val id = row.slug
+            if (id !in wanted) continue
+            remoteScope++
+            remoteCounts.record(
+                oldMeta = previousRemote[id],
+                newMeta = contributions[id],
+                freshSource = reference?.get(id) != null,
+            )
+        }
+        var extraScope = 0
+        val extraCounts = ContributionDeltaCounts()
+        if (effective != null) {
+            for (id in effective) {
+                if (id !in wanted) continue
+                extraScope++
+                extraCounts.record(
+                    oldMeta = previousExtraOnline[id],
+                    newMeta = extraOnline[id],
+                    freshSource = reference?.get(id) != null,
+                )
+            }
+        }
+        append(" refScope=").append(remoteScope).append('/').append(extraScope)
+        remoteCounts.appendTo(this, prefix = "remote")
+        extraCounts.appendTo(this, prefix = "extra")
+    }
 }
 
 internal val DefaultRefreshBudget: Duration = 20.seconds

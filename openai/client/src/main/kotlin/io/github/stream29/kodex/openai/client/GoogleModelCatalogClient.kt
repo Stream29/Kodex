@@ -35,13 +35,22 @@ private val logger = KotlinLogging.logger {}
 private val listModels = "https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000".toHttpUrl()
 
 /** Each owner has its own pool. Cancelling a request only cancels that request's call. */
-internal class CatalogHttp : AutoCloseable {
+internal class CatalogHttp(enableReferenceTrace: Boolean = false) : AutoCloseable {
     private val http = OkHttpClient.Builder()
         .connectTimeout(20, TimeUnit.SECONDS)
         .readTimeout(0, TimeUnit.MILLISECONDS)
         .retryOnConnectionFailure(false)
         .followRedirects(false)
         .followSslRedirects(false)
+        .apply {
+            if (enableReferenceTrace) {
+                addInterceptor { chain ->
+                    val request = chain.request()
+                    request.tag(ModelsDevReadTrace::class.java)?.markDispatch()
+                    chain.proceed(request)
+                }
+            }
+        }
         .addNetworkInterceptor { chain ->
             val response = chain.proceed(chain.request())
             // OkHttp can still follow up a 503 with Retry-After: 0 even with recovery disabled.
@@ -56,21 +65,28 @@ internal class CatalogHttp : AutoCloseable {
     }
 
     suspend fun <T> read(request: Request, consume: (Response) -> T): T = suspendCancellableCoroutine { continuation ->
+        val trace = request.tag(ModelsDevReadTrace::class.java)
         val call = http.newCall(request)
         continuation.invokeOnCancellation { call.cancel() }
         if (!continuation.isActive) return@suspendCancellableCoroutine
+        trace?.markEnqueue()
         call.enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) {
+                trace?.markCallback(ModelsDevCallbackKind.Failure)
+                trace?.markResume()
                 continuation.resumeWithException(e)
             }
 
             override fun onResponse(call: Call, response: Response) {
+                trace?.markCallback(ModelsDevCallbackKind.Response)
                 val result = try {
                     response.use(consume)
                 } catch (e: Exception) {
+                    trace?.markResume()
                     continuation.resumeWithException(e)
                     return
                 }
+                trace?.markResume()
                 continuation.resume(result)
             }
         })
@@ -78,7 +94,11 @@ internal class CatalogHttp : AutoCloseable {
 }
 
 /** Cumulative decompressed bytes, per enumeration, before strict UTF-8 decoding. */
-internal class CatalogBody(private val context: CoroutineContext, maxBytes: Int = 16 * 1024 * 1024) {
+internal class CatalogBody(
+    private val context: CoroutineContext,
+    maxBytes: Int = 16 * 1024 * 1024,
+    private val trace: ModelsDevReadTrace? = null,
+) {
     private var remaining = maxBytes
 
     fun reader(response: Response): JsonReader {
@@ -88,7 +108,16 @@ internal class CatalogBody(private val context: CoroutineContext, maxBytes: Int 
         val input = object : FilterInputStream(response.body.byteStream()) {
             override fun read(bytes: ByteArray, off: Int, len: Int): Int {
                 context.ensureActive()
-                val count = super.read(bytes, off, minOf(len, remaining + 1))
+                val count = if (trace != null) {
+                    trace.markReadStart()
+                    try {
+                        super.read(bytes, off, minOf(len, remaining + 1))
+                    } finally {
+                        trace.markReadEnd()
+                    }
+                } else {
+                    super.read(bytes, off, minOf(len, remaining + 1))
+                }
                 if (count > remaining) throw InvalidPage("byte_limit")
                 if (count > 0) remaining -= count
                 return count
@@ -179,6 +208,19 @@ public class GoogleModelCatalogClient : AutoCloseable {
 }
 
 private class InvalidPage(val reason: String) : IOException()
+
+internal fun classifyCatalogReferenceException(cause: Throwable): String = when (cause) {
+    is InvalidPage -> when (cause.reason) {
+        "partial_response", "byte_limit" -> cause.reason
+        else -> "io"
+    }
+    is CharacterCodingException -> "coding"
+    is MalformedJsonException -> "malformed"
+    is EOFException -> "eof"
+    is IllegalStateException -> "state"
+    is IOException -> "io"
+    else -> "other"
+}
 
 private class Listing(private val context: CoroutineContext) {
     private val tokens = hashSetOf<String>()
