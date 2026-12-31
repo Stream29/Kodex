@@ -2,6 +2,9 @@
 
 package io.github.stream29.kodex.clientagent
 
+import io.github.stream29.kodex.clientagent.regular.agent_daemon_install_signals
+import io.github.stream29.kodex.clientagent.regular.agent_daemon_shutdown_requested
+import io.github.stream29.kodex.clientagent.regular.agent_daemon_uninstall_signals
 import io.github.stream29.kodex.env.protocol.OsPlatform
 import io.github.stream29.kodex.utils.ktorclientext.createPlatformHttpClient
 import io.github.stream29.kodex.utils.osenvironment.environmentVariable
@@ -9,16 +12,10 @@ import kotlinx.cinterop.ByteVar
 import kotlinx.cinterop.allocArray
 import kotlinx.cinterop.convert
 import kotlinx.cinterop.memScoped
-import kotlinx.cinterop.staticCFunction
 import kotlinx.cinterop.toKString
 import platform.Foundation.NSBundle
-import platform.posix.SIGINT
-import platform.posix.SIGTERM
 import platform.posix.gethostname
-import platform.posix.signal
 import kotlin.concurrent.atomics.AtomicInt
-
-private val macosShutdownRequested: AtomicInt = AtomicInt(0)
 
 public actual fun currentOsPlatform(): OsPlatform = OsPlatform.Macos
 
@@ -43,19 +40,21 @@ internal actual fun currentExecutableDirectory(): String? {
 }
 
 internal actual fun installDaemonShutdownSignalHandler(): AutoCloseable {
-    macosShutdownRequested.store(0)
-    val handler = staticCFunction<Int, Unit> { _ ->
-        macosShutdownRequested.store(1)
+    val status = agent_daemon_install_signals()
+    if (status != 0) {
+        throw IllegalStateException("Failed to install shutdown signal handlers (OS error $status)")
     }
-    val prevInt = signal(SIGINT, handler)
-    val prevTerm = signal(SIGTERM, handler)
+    val closed = AtomicInt(0)
     return AutoCloseable {
-        signal(SIGINT, prevInt)
-        signal(SIGTERM, prevTerm)
+        if (!closed.compareAndSet(0, 1)) return@AutoCloseable
+        val restoreStatus = agent_daemon_uninstall_signals()
+        if (restoreStatus != 0) {
+            throw IllegalStateException("Failed to restore shutdown signal handlers (OS error $restoreStatus)")
+        }
     }
 }
 
-internal actual fun isDaemonShutdownSignalRequested(): Boolean = macosShutdownRequested.load() != 0
+internal actual fun isDaemonShutdownSignalRequested(): Boolean = agent_daemon_shutdown_requested() != 0
 
 internal actual fun createPlatformClientAgentHttpClient(
     block: io.ktor.client.HttpClientConfig<*>.() -> Unit,

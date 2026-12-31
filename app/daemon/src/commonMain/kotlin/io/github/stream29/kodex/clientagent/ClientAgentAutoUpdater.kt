@@ -4,6 +4,8 @@ package io.github.stream29.kodex.clientagent
 
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.env.protocol.AllowInsecureLoopbackEnvironmentVariable
+import io.github.stream29.kodex.env.protocol.AgentConnectWebSocketPath
+import io.github.stream29.kodex.env.protocol.EnvironmentCliDownloadPrefix
 import io.github.stream29.kodex.env.protocol.EnvironmentCliManifest
 import io.github.stream29.kodex.env.protocol.EnvironmentCliManifestPath
 import io.github.stream29.kodex.env.protocol.EnvironmentCliManifestSchemaVersion
@@ -33,6 +35,7 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -59,14 +62,14 @@ internal enum class DaemonUpdateTrigger(val wireValue: String) {
     Online("online"),
 }
 
-internal fun formatDisabledDaemonUpdateSummary(
+internal fun formatUnavailableDaemonUpdateSummary(
     trigger: DaemonUpdateTrigger,
     rejectCode: String? = null,
 ): String = buildString {
     append("daemon_update trigger=").append(trigger.wireValue)
     if (rejectCode != null) append(" rejectCode=").append(rejectCode)
-    append(" updaterEnabled=false manifest=skipped target=skipped guard=skipped remainingMs=0 ")
-    append("launcher=skipped stage=disabled result=not_staged exitClass=skipped")
+    append(" manifest=skipped target=skipped guard=skipped remainingMs=0 ")
+    append("launcher=skipped stage=unavailable result=not_staged exitClass=skipped")
 }
 
 private class DaemonUpdateSummary(
@@ -81,6 +84,7 @@ private class DaemonUpdateSummary(
     var launcher: String = "skipped"
     var launcherMs: Long? = null
     var receiptMatch: String? = null
+    var cacheEvidence: String = "skipped"
     var stage: String = "init"
     var result: String = "not_staged"
     var exitClass: String = "skipped"
@@ -96,6 +100,7 @@ private class DaemonUpdateSummary(
         append(" launcher=").append(launcher)
         launcherMs?.let { append(" launcherMs=").append(it) }
         receiptMatch?.let { append(" receiptMatch=").append(it) }
+        append(" cacheEvidence=").append(cacheEvidence)
         append(" stage=").append(stage)
         append(" result=").append(result)
         append(" exitClass=").append(exitClass)
@@ -128,6 +133,8 @@ internal class ClientAgentAutoUpdater private constructor(
     private val target: String,
     private val currentSha256: String,
     private val launcherBin: String,
+    /** Null for launchers without the one-shot Native target and for embedded callers. */
+    private val pairedLaunch: ClientAgentNativeLaunchInput?,
     private val cacheDir: Path,
     private val legacyGuardPaths: List<Path>,
     private val nowEpochMillis: () -> Long,
@@ -138,7 +145,8 @@ internal class ClientAgentAutoUpdater private constructor(
 ) {
     private val mutex = Mutex()
     private var etag: String? = null
-    private var staged = false
+    // A usable mapping is enough to drain, but does not confirm this instance published it.
+    private var readyToDrain = false
     private val backendKeyPrefix = SHA256().digest(backend.httpBaseUrl.encodeToByteArray()).toHexString().take(16)
     private val legacyBackendOriginHash = SHA256().digest(backend.origin.encodeToByteArray()).toHexString()
     private val guardPath = Path(cacheDir, "daemon-auto-update-guard-$backendKeyPrefix.json")
@@ -177,9 +185,9 @@ internal class ClientAgentAutoUpdater private constructor(
         val summary = DaemonUpdateSummary(trigger, rejectCode)
         val emitSummary: (String) -> Unit = onSummary ?: { line -> UpdateLogger.info { line } }
         try {
-            if (staged) {
-                summary.stage = "already_staged"
-                summary.result = "staged"
+            if (readyToDrain) {
+                summary.stage = "already_ready"
+                summary.result = "drain_ready"
                 return@withLock true
             }
             summary.stage = "manifest"
@@ -229,12 +237,14 @@ internal class ClientAgentAutoUpdater private constructor(
                 }
             }
             summary.stage = "target"
-            val sha256 = reply.manifest.targets[target]?.core?.sha256
-            if (sha256 == null) {
+            val manifest = reply.manifest
+            val core = manifest.targets[target]?.core
+            if (core == null) {
                 summary.target = "missing"
                 etag = reply.etag
                 return@withLock false
             }
+            val sha256 = core.sha256
             if (sha256 == currentSha256) {
                 summary.target = "same"
                 etag = reply.etag
@@ -247,7 +257,50 @@ internal class ClientAgentAutoUpdater private constructor(
                 reportFailure("CLI manifest target '$target' has an invalid core SHA-256")
                 return@withLock false
             }
+            val expectedPath = "$EnvironmentCliDownloadPrefix/kodex-core-${manifest.version}-$target" +
+                if (target == "windows-x64") ".exe" else ""
+            if (!ReleaseVersion.matches(manifest.version) || ".." in manifest.version ||
+                !ReleaseVersion.matches(manifest.businessProtocol) || core.path != expectedPath ||
+                core.size !in 1..MaxCoreBytes
+            ) {
+                summary.target = "invalid_metadata"
+                return@withLock false
+            }
             summary.target = "different"
+            suspend fun checkPublishedCache(): Boolean {
+                val launch = pairedLaunch ?: return false
+                if (launch.failedCoreSha256 == sha256) {
+                    summary.cacheEvidence = "failed_windows_core"
+                    return false
+                }
+                currentCoroutineContext().ensureActive()
+                summary.stage = "cache_lookup"
+                val evidence = try {
+                    withTimeoutOrNull(CacheLookupTimeoutMillis) {
+                        runLauncher(launcherCommand(listOf(
+                            "launcher", "--daemon-cached-v1", backend.httpBaseUrl, target,
+                            manifest.version, manifest.businessProtocol, core.path, core.size.toString(), sha256,
+                        )))
+                    }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    currentCoroutineContext().ensureActive()
+                    summary.cacheEvidence = "unknown"
+                    return false
+                }
+                currentCoroutineContext().ensureActive()
+                summary.cacheEvidence = when {
+                    evidence == null -> "timeout"
+                    evidence.exitCode != 0 -> "not_confirmed"
+                    !evidence.matches(sha256) -> "invalid_receipt"
+                    else -> "available"
+                }
+                if (summary.cacheEvidence != "available") return false
+                summary.result = "cache_available"
+                readyToDrain = true
+                return true
+            }
             summary.stage = "guard"
             val attemptTimestamp = when (val attempt = recordAttempt(sha256)) {
                 is GuardAttemptOutcome.Recorded -> {
@@ -258,7 +311,7 @@ internal class ClientAgentAutoUpdater private constructor(
                 is GuardAttemptOutcome.Cooldown -> {
                     summary.guard = attempt.guardKind
                     summary.remainingMs = attempt.remainingMs
-                    return@withLock false
+                    return@withLock checkPublishedCache()
                 }
                 GuardAttemptOutcome.IoFailure -> {
                     summary.guard = "read_io_error"
@@ -274,19 +327,9 @@ internal class ClientAgentAutoUpdater private constructor(
             val launcherStart = TimeSource.Monotonic.markNow()
             val result = try {
                 withTimeoutOrNull(LauncherTimeoutMillis) {
-                    runLauncher(
-                        ProcessCommand(
-                            executable = launcherBin,
-                            arguments = listOf("launcher", "update", "--backend-url", backend.httpBaseUrl),
-                            // ProcessClient overlays the inherited environment; empty values disable these flags.
-                            environment = mapOf(
-                                "KODEX_LAUNCHER_FORCE_UPDATE" to "",
-                                "KODEX_LAUNCHER_RETRIED" to "",
-                                "KODEX_LAUNCHER_RETRY_BACKEND_URL" to "",
-                                AllowInsecureLoopbackEnvironmentVariable to if (allowInsecureLoopback) "1" else "",
-                            ),
-                        ),
-                    )
+                    runLauncher(launcherCommand(listOf(
+                        "launcher", "update", "--backend-url", backend.httpBaseUrl + AgentConnectWebSocketPath,
+                    )))
                 }
             } catch (cancelled: CancellationException) {
                 summary.launcherMs = launcherStart.elapsedNow().inWholeMilliseconds
@@ -298,15 +341,15 @@ internal class ClientAgentAutoUpdater private constructor(
                     clearInterruptedAttempt(sha256, attemptTimestamp)
                 }
                 throw cancelled
-            } catch (failure: Exception) {
+            } catch (_: Exception) {
                 summary.launcherMs = launcherStart.elapsedNow().inWholeMilliseconds
-                summary.launcher = "spawn_failed"
+                summary.launcher = "outcome_unknown"
                 summary.receiptMatch = "unknown"
                 summary.exitClass = "unknown"
                 summary.result = "not_staged"
                 markAttemptCompleted(sha256, attemptTimestamp)
-                reportFailure("Could not run launcher update '$launcherBin'; keeping the current core: ${failure.safeClientAgentCause()}")
-                return@withLock false
+                reportFailure("Launcher update outcome unknown; publication was not confirmed.")
+                return@withLock checkPublishedCache()
             }
             summary.launcherMs = launcherStart.elapsedNow().inWholeMilliseconds
             markAttemptCompleted(sha256, attemptTimestamp)
@@ -316,24 +359,25 @@ internal class ClientAgentAutoUpdater private constructor(
                     summary.receiptMatch = "unknown"
                     summary.exitClass = "timeout"
                     summary.result = "not_staged"
-                    reportFailure("Launcher update timed out after ${LauncherTimeoutMillis}ms; keeping the current core")
+                    reportFailure("Launcher update timed out after ${LauncherTimeoutMillis}ms; publication was not confirmed.")
                 }
                 result.exitCode != 0 -> {
                     summary.launcher = "exited_nonzero"
                     summary.receiptMatch = "unknown"
                     summary.exitClass = "nonzero"
                     summary.result = "not_staged"
-                    reportFailure("Launcher update exited ${result.exitCode}; keeping the current core${result.diagnosticOutput()}")
+                    reportFailure("Launcher update exited ${result.exitCode}; publication was not confirmed.")
                 }
-                LauncherOutput.matchEntire(result.stdout.trim())?.groupValues?.get(1) != sha256 -> {
+                !result.matches(sha256) -> {
                     summary.launcher = "receipt_mismatch"
                     summary.receiptMatch = "false"
                     summary.exitClass = "success"
                     summary.result = "not_staged"
-                    reportFailure("Launcher update did not report SHA-256 $sha256; keeping the current core${result.diagnosticOutput()}")
+                    reportFailure("Launcher update receipt did not match the requested core.")
                 }
                 else -> {
-                    staged = true
+                    currentCoroutineContext().ensureActive()
+                    readyToDrain = true
                     summary.launcher = "staged"
                     summary.receiptMatch = "true"
                     summary.exitClass = "success"
@@ -342,14 +386,31 @@ internal class ClientAgentAutoUpdater private constructor(
                     UpdateLogger.info { "Launcher staged core $sha256; draining for automatic restart" }
                 }
             }
-            staged
+            readyToDrain || checkPublishedCache()
         } catch (cancelled: CancellationException) {
             summary.result = "cancelled"
             throw cancelled
         } finally {
             emitSummary(summary.format())
+            if (summary.result != "cancelled" && summary.target == "different" && !readyToDrain) {
+                emitSummary(
+                    "Daemon update not confirmed. Check 'kodex daemon status --config <path>', " +
+                        "the service definition and 'kodex environment list' for the original environment.",
+                )
+            }
         }
     }
+
+    private fun launcherCommand(arguments: List<String>): ProcessCommand = ProcessCommand(
+        executable = launcherBin,
+        arguments = arguments,
+        environment = mapOf(
+            "KODEX_LAUNCHER_FORCE_UPDATE" to "",
+            "KODEX_LAUNCHER_RETRIED" to "",
+            "KODEX_LAUNCHER_RETRY_BACKEND_URL" to "",
+            AllowInsecureLoopbackEnvironmentVariable to if (allowInsecureLoopback) "1" else "",
+        ),
+    )
 
     private suspend fun fetchManifest(force: Boolean): ManifestFetchOutcome {
         val endpoint = "${backend.httpBaseUrl}$EnvironmentCliManifestPath"
@@ -611,6 +672,31 @@ internal class ClientAgentAutoUpdater private constructor(
     }
 
     companion object {
+        /**
+         * Only embedded callers still use the ambient environment.
+         * @param env Returns null for missing variables.
+         * @param homeDirectory Returns null when the home directory is unavailable.
+         * @return Null for an opted-out or unmanaged process.
+         */
+        fun librarySource(
+            env: (String) -> String?,
+            osPlatform: OsPlatform = currentOsPlatform(),
+            homeDirectory: () -> Path? = ::userHomeDirectory,
+        ): DaemonUpdateSource? {
+            if (env("KODEX_NO_AUTO_UPDATE") == "1") return null
+            return DaemonUpdateSource(
+                env("KODEX_LAUNCHER_BIN")?.takeIf(String::isNotBlank) ?: return null,
+                env("KODEX_CORE_SHA256")?.takeIf(Sha256::matches) ?: return null,
+                currentLauncherTarget() ?: return null,
+                DaemonCache.resolve(env, osPlatform, homeDirectory) ?: return null,
+            )
+        }
+
+        /**
+         * @param env Returns null for missing variables; consulted only by the default library source.
+         * @param source The admitted launcher, or null to disable automatic updates.
+         * @return Null only if no source was supplied or resolved.
+         */
         fun create(
             backendUrl: String,
             http: HttpClient,
@@ -621,38 +707,21 @@ internal class ClientAgentAutoUpdater private constructor(
             pollDelayMillis: () -> Long = { Random.nextLong(270_000L, 330_001L) },
             reconnectJitterMillis: () -> Long = { Random.nextLong(0L, 2_001L) },
             reportFailure: (String) -> Unit = { message -> UpdateLogger.warn { message } },
-            osPlatform: OsPlatform = currentOsPlatform(),
-            homeDirectory: () -> Path? = ::userHomeDirectory,
+            source: DaemonUpdateSource? = librarySource(env),
         ): ClientAgentAutoUpdater? {
-            if (env("KODEX_NO_AUTO_UPDATE") == "1") return null
-            val launcherBin = env("KODEX_LAUNCHER_BIN")?.takeIf(String::isNotBlank) ?: return null
-            val currentSha256 = env("KODEX_CORE_SHA256")?.takeIf(Sha256::matches) ?: return null
-            val target = currentLauncherTarget() ?: return null
-            val explicitCacheDir = env("KODEX_CACHE_DIR")?.trim()?.takeIf(String::isNotEmpty)
-            val homeDir = homeDirectory()
-            val cacheDir = explicitCacheDir?.let(::Path)
-                ?: (if (osPlatform == OsPlatform.Windows) {
-                    env("LOCALAPPDATA")?.trim()?.takeIf(String::isNotEmpty)?.let { Path(it, "kodex", "cache") }
-                } else null)
-                ?: homeDir?.let { Path(it, ".kodex", "cache") }
-                ?: return null
-            val legacyGuardPaths = buildList {
-                add(Path(cacheDir, LegacyGuardFileName))
-                if (explicitCacheDir == null && osPlatform == OsPlatform.Windows && homeDir != null) {
-                    add(Path(homeDir, ".kodex", "cache", LegacyGuardFileName))
-                }
-            }.distinct()
+            if (source == null) return null
             val backend = validateBackendEndpoint(backendUrl, allowInsecureLoopback, stripAgentConnectSuffix = true)
             val effectiveAllowInsecureLoopback = allowInsecureLoopback && !backend.isSecure
             return ClientAgentAutoUpdater(
                 backend = backend,
                 allowInsecureLoopback = effectiveAllowInsecureLoopback,
                 http = http,
-                target = target,
-                currentSha256 = currentSha256,
-                launcherBin = launcherBin,
-                cacheDir = cacheDir,
-                legacyGuardPaths = legacyGuardPaths,
+                target = source.target,
+                currentSha256 = source.sha256,
+                launcherBin = source.launcher,
+                pairedLaunch = source.pairedLaunch,
+                cacheDir = source.cache.root,
+                legacyGuardPaths = source.cache.legacyGuards,
                 nowEpochMillis = nowEpochMillis,
                 runLauncher = runLauncher,
                 pollDelayMillis = pollDelayMillis,
@@ -688,14 +757,9 @@ private data class LegacyUpgradeAttempt(
     val completed: Boolean = true,
 )
 
-internal data class LauncherUpdateResult(val exitCode: Int, val stdout: String, val stderr: String = "") {
-    fun diagnosticOutput(): String = listOf("stderr" to stderr, "stdout" to stdout)
-        .filter { (_, output) -> output.isNotBlank() }
-        .joinToString("") { (stream, output) ->
-            "; $stream tail: ${output.redactClientAgentCredentials().takeLast(LauncherDiagnosticBytes.toInt()).trim()}"
-        }
-
-    override fun toString(): String = "LauncherUpdateResult(exitCode=$exitCode${diagnosticOutput()})"
+internal class LauncherUpdateResult(val exitCode: Int, private val stdout: String) {
+    fun matches(sha256: String): Boolean =
+        exitCode == 0 && LauncherOutput.matchEntire(stdout)?.groupValues?.get(1) == sha256
 }
 
 @OptIn(NativeProcessAdapterApi::class)
@@ -704,18 +768,13 @@ internal suspend fun runLauncherUpdate(command: ProcessCommand): LauncherUpdateR
         val process = client.start(command)
         try {
             process.stdin.close()
-            val stderrTail = Buffer()
             val stderr = launch {
-                while (process.stderr.readAtMostTo(stderrTail, LauncherDiagnosticBytes) != -1L) {
-                    if (stderrTail.size > LauncherDiagnosticBytes) stderrTail.skip(stderrTail.size - LauncherDiagnosticBytes)
-                }
+                val discard = Buffer()
+                while (process.stderr.readAtMostTo(discard, 4096L) != -1L) discard.skip(discard.size)
             }
             val stdout = Buffer()
             while (process.stdout.readAtMostTo(stdout, 1024) != -1L) {
-                check(stdout.size <= 1024) {
-                    "Launcher stdout exceeded 1024 bytes; stdout tail: " +
-                        stdout.readByteArray().decodeToString().redactClientAgentCredentials().takeLast(1024)
-                }
+                check(stdout.size <= 1024) { "Launcher receipt exceeded 1024 bytes." }
             }
             val exitCode = process.exitCode.await()
             stderr.join()
@@ -728,7 +787,7 @@ internal suspend fun runLauncherUpdate(command: ProcessCommand): LauncherUpdateR
                     throw it.reason ?: IllegalStateException("Launcher update terminated before release.")
                 }
             }
-            LauncherUpdateResult(exitCode, stdout.readByteArray().decodeToString(), stderrTail.readByteArray().decodeToString())
+            LauncherUpdateResult(exitCode, stdout.readByteArray().decodeToString(throwOnInvalidSequence = true))
         } finally {
             process.closeAndJoin()
         }
@@ -750,13 +809,15 @@ private val GuardJson = Json {
 private val UpgradeAttemptFields by lazy { diagnosticFieldNames(UpgradeAttempt.serializer().descriptor) }
 private val LegacyUpgradeAttemptFields by lazy { diagnosticFieldNames(LegacyUpgradeAttempt.serializer().descriptor) }
 private val ManifestTag = Regex("""(?:W/)?"[!#-~]*"""")
-private val Sha256 = Regex("[0-9a-f]{64}")
-private val LauncherOutput = Regex("""[0-9A-Za-z][0-9A-Za-z._-]{0,63}[ \t]+([0-9a-f]{64})""")
-private const val LegacyGuardFileName = "daemon-auto-update-guard.json"
+internal val Sha256 = Regex("[0-9a-f]{64}")
+private val ReleaseVersion = Regex("[0-9A-Za-z][0-9A-Za-z._-]{0,63}")
+private val LauncherOutput = Regex("""${ReleaseVersion.pattern} ([0-9a-f]{64})(?:\r?\n)?""")
+internal const val LegacyGuardFileName = "daemon-auto-update-guard.json"
 private const val MaxGuardBytes = 16L * 1024
 private const val MaxManifestBytes = 64L * 1024
+private const val MaxCoreBytes = 256L * 1024 * 1024
 private const val ManifestTimeoutMillis = 5_000L
 private const val LauncherTimeoutMillis = 120_000L
-private const val LauncherDiagnosticBytes = 4096L
+private const val CacheLookupTimeoutMillis = 5_000L
 private const val CooldownMillis = 10 * 60_000L
 private const val InterruptedCooldownMillis = 15_000L

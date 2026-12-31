@@ -5,11 +5,12 @@ package = io.github.stream29.kodex.launcher.cacheinterop
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 
 #ifdef _WIN32
 #include <windows.h>
 #include <io.h>
-#include <stdlib.h>
 
 static inline intptr_t kodex_launcher_cache_lock(const char *path) {
     int count = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, NULL, 0);
@@ -75,6 +76,53 @@ static inline int kodex_launcher_process_exists(int pid) {
     return kill(pid, 0) == 0 || errno != ESRCH;
 }
 #endif
+
+/* Copy before mutating the CRT environment. A missing key is a normal first start. */
+static inline char *kodex_launcher_take_return(const char *name, int *ok) {
+    *ok = 0;
+#ifdef _WIN32
+    WCHAR key[64];
+    if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, name, -1, key, 64)) return NULL;
+    DWORD size = GetEnvironmentVariableW(key, NULL, 0);
+    if (!size) {
+        *ok = GetLastError() == ERROR_ENVVAR_NOT_FOUND;
+        return NULL;
+    }
+    WCHAR *wide = (WCHAR *)malloc((size_t)size * sizeof(WCHAR));
+    if (!wide) return NULL;
+    SetLastError(ERROR_SUCCESS);
+    DWORD len = GetEnvironmentVariableW(key, wide, size);
+    if (len >= size || (!len && GetLastError() != ERROR_SUCCESS)) {
+        free(wide);
+        return NULL;
+    }
+    int bytes = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, wide, -1, NULL, 0, NULL, NULL);
+    char *copy = bytes ? (char *)malloc((size_t)bytes) : NULL;
+    int converted = copy && WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, wide, -1, copy, bytes, NULL, NULL);
+    free(wide);
+    char removal[65];
+    int n = snprintf(removal, sizeof(removal), "%s=", name);
+    if (!converted || n < 0 || (size_t)n >= sizeof(removal) ||
+        (getenv(name) && _putenv(removal) != 0) ||
+        (!SetEnvironmentVariableW(key, NULL) && GetLastError() != ERROR_ENVVAR_NOT_FOUND)) {
+        free(copy);
+        return NULL;
+    }
+#else
+    const char *value = getenv(name);
+    if (!value) {
+        *ok = 1;
+        return NULL;
+    }
+    char *copy = strdup(value);
+    if (!copy || unsetenv(name) != 0) {
+        free(copy);
+        return NULL;
+    }
+#endif
+    *ok = 1;
+    return copy;
+}
 
 /*
  * Opens a regular file via shared kodex_open_regular() and reads at most max_bytes into buffer.

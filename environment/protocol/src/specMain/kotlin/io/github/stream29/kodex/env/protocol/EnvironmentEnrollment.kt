@@ -26,6 +26,9 @@ public const val LauncherDaemonTargetEnvVar: String = "KODEX_LAUNCHER_DAEMON_TAR
 /** One-shot core-to-launcher input. Never forward this value to the next core. */
 public const val LauncherDaemonReturnEnvVar: String = "KODEX_LAUNCHER_DAEMON_RETURN"
 
+/** One-shot launcher-to-core hint set only on a Windows fallback after a failed spawn; cleared on start. */
+public const val LauncherDaemonFailedCoreSha256EnvVar: String = "KODEX_LAUNCHER_FAILED_CORE_SHA256"
+
 /** The saved run identity; [previousCoreSha256] is null on first foreground enrollment handoff. */
 @Serializable
 public data class DaemonLaunchReturn(

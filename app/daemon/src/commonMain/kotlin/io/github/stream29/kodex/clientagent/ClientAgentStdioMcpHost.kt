@@ -217,25 +217,51 @@ internal class ClientAgentStdioMcpHost(
     }
 
     /** Stops and joins all hosted stdio slots and retirements before closing the shared shell client. */
-    suspend fun releaseConfigurationAndJoin() {
-        withContext(NonCancellable) {
-            releaseConfigurationNow()
+    suspend fun releaseConfigurationAndJoin(): Throwable? = withContext(NonCancellable) {
+        var failure: Throwable? = null
+        try {
+            try {
+                releaseConfigurationNow()
+            } catch (cause: Throwable) {
+                failure = mergeMcpCleanupFailure(failure, cause)
+            }
             while (true) {
                 val pending = hostState.value.retirements
                 if (pending.isEmpty()) break
                 for (retirement in pending) {
-                    runCatching { retirement.await() }
+                    val releaseErr = try {
+                        retirement.await()
+                    } catch (cause: Throwable) {
+                        cause
+                    }
+                    if (releaseErr != null) {
+                        failure = mergeMcpCleanupFailure(failure, releaseErr)
+                    }
                 }
                 hostState.update { state ->
                     state.copy(retirements = state.retirements.filterNot { it in pending })
                 }
             }
-            if (sharedShellClient.isInitialized()) {
-                runCatching { sharedShellClient.value.close() }
+            val unconfirmed = hostState.value.nameGates.values.mapNotNull { it.unconfirmedFailure }
+            for (detail in unconfirmed) {
+                failure = mergeMcpCleanupFailure(failure, IllegalStateException(detail))
             }
-            hostScope.cancel()
-            hostScope.coroutineContext[Job]?.join()
+            if (sharedShellClient.isInitialized()) {
+                try {
+                    sharedShellClient.value.close()
+                } catch (cause: Throwable) {
+                    failure = mergeMcpCleanupFailure(failure, cause)
+                }
+            }
+        } finally {
+            try {
+                hostScope.cancel()
+                hostScope.coroutineContext[Job]?.join()
+            } catch (cause: Throwable) {
+                failure = mergeMcpCleanupFailure(failure, cause)
+            }
         }
+        failure
     }
 
     /** Synchronously captures binding, concrete slot, client, and tool before callsScope scheduling. */
@@ -647,6 +673,14 @@ internal class ClientAgentStdioMcpHost(
             changes.trySend(Unit)
         }
     }
+}
+
+private fun mergeMcpCleanupFailure(current: Throwable?, next: Throwable): Throwable {
+    if (current == null) return next
+    if (current !== next && current.suppressedExceptions.none { it === next } && next.suppressedExceptions.none { it === current }) {
+        current.addSuppressed(next)
+    }
+    return current
 }
 
 private data class SessionMcpSettings(

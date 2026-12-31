@@ -6,6 +6,41 @@ static inline int agent_open(const char *path, int before_read) { return kodex_o
 static inline int agent_read(int fd, void *buf, int size) { return kodex_regular_read(fd, buf, size); }
 static inline void agent_close(int fd) { kodex_close_regular(fd); }
 
+/* Follow symlinks and reparse points. Compare files, not spelling or case of paths.
+ * 1 regular, 0 missing, -1 unsafe or unknown. No read permission is needed on POSIX. */
+static inline int agent_launch_image(const char *path, int executable, long long *volume, long long *file) {
+#ifdef _WIN32
+    (void)executable;
+    int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, NULL, 0);
+    if (!n) return -1;
+    WCHAR *wide = (WCHAR *)malloc(sizeof(WCHAR) * n);
+    if (!wide) return -1;
+    HANDLE h = INVALID_HANDLE_VALUE;
+    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, wide, n)) {
+        h = CreateFileW(wide, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                        NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    }
+    DWORD error = GetLastError();
+    free(wide);
+    if (h == INVALID_HANDLE_VALUE) return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND ? 0 : -1;
+    BY_HANDLE_FILE_INFORMATION info;
+    int ok = GetFileType(h) == FILE_TYPE_DISK && GetFileInformationByHandle(h, &info)
+        && !(info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT));
+    CloseHandle(h);
+    if (!ok) return -1;
+    *volume = info.dwVolumeSerialNumber;
+    *file = (long long)(((uint64_t)info.nFileIndexHigh << 32) | info.nFileIndexLow);
+#else
+    if (kodex_process_path(path) != 0) return -1;
+    struct stat info;
+    if (stat(path, &info)) return errno == ENOENT || errno == ENOTDIR ? 0 : -1;
+    if (!S_ISREG(info.st_mode) || (executable && access(path, X_OK))) return -1;
+    *volume = (long long)info.st_dev;
+    *file = (long long)info.st_ino;
+#endif
+    return 1;
+}
+
 /* Lock: 0 with an owned handle, -1 for contention, -2 for a special file, or the OS error.
  * Probe: 0 absent/unlocked, 1 held, -1 denied, -2 unsafe, -3 incomplete, -4 unsupported, -5 I/O. */
 #ifdef _WIN32
@@ -82,9 +117,75 @@ static inline int agent_daemon_lock(const char *path, long long *out) {
     CloseHandle(h);
     return status;
 }
-static inline void agent_daemon_unlock(long long handle) { CloseHandle((HANDLE)(intptr_t)handle); }
+static inline int agent_daemon_unlock(long long handle) {
+    HANDLE h = (HANDLE)(intptr_t)handle;
+    OVERLAPPED overlap = {0};
+    int status = 0;
+    if (!UnlockFileEx(h, 0, 1, 0, &overlap)) {
+        DWORD error = GetLastError();
+        status = error ? (int)error : -1;
+    }
+    if (!CloseHandle(h) && !status) {
+        DWORD error = GetLastError();
+        status = error ? (int)error : -1;
+    }
+    return status;
+}
 #else
+#include <signal.h>
 #include <sys/file.h>
+static volatile sig_atomic_t kodex_daemon_shutdown_flag = 0;
+static void (*kodex_prev_sigint)(int) = SIG_DFL;
+static void (*kodex_prev_sigterm)(int) = SIG_DFL;
+static int kodex_int_installed = 0;
+static int kodex_term_installed = 0;
+static void kodex_daemon_signal_handler(int sig) {
+    (void)sig;
+    kodex_daemon_shutdown_flag = 1;
+}
+static inline int agent_daemon_install_signals(void) {
+    if (kodex_int_installed || kodex_term_installed) return EBUSY;
+    kodex_daemon_shutdown_flag = 0;
+    void (*prev_int)(int) = signal(SIGINT, kodex_daemon_signal_handler);
+    if (prev_int == SIG_ERR) return errno ? errno : -1;
+    kodex_prev_sigint = prev_int;
+    kodex_int_installed = 1;
+    void (*prev_term)(int) = signal(SIGTERM, kodex_daemon_signal_handler);
+    if (prev_term == SIG_ERR) {
+        int err = errno ? errno : -1;
+        if (signal(SIGINT, prev_int) != SIG_ERR) {
+            kodex_int_installed = 0;
+            kodex_prev_sigint = SIG_DFL;
+        }
+        return err;
+    }
+    kodex_prev_sigterm = prev_term;
+    kodex_term_installed = 1;
+    return 0;
+}
+static inline int agent_daemon_uninstall_signals(void) {
+    int first_err = 0;
+    if (kodex_int_installed) {
+        if (signal(SIGINT, kodex_prev_sigint) == SIG_ERR) {
+            first_err = errno ? errno : -1;
+        } else {
+            kodex_int_installed = 0;
+            kodex_prev_sigint = SIG_DFL;
+        }
+    }
+    if (kodex_term_installed) {
+        if (signal(SIGTERM, kodex_prev_sigterm) == SIG_ERR) {
+            if (!first_err) first_err = errno ? errno : -1;
+        } else {
+            kodex_term_installed = 0;
+            kodex_prev_sigterm = SIG_DFL;
+        }
+    }
+    return first_err;
+}
+static inline int agent_daemon_shutdown_requested(void) {
+    return kodex_daemon_shutdown_flag != 0;
+}
 #ifdef __linux__
 #include <linux/magic.h>
 #include <stdio.h>
@@ -189,5 +290,17 @@ static inline int agent_daemon_lock(const char *path, long long *out) {
     close(fd);
     return status;
 }
-static inline void agent_daemon_unlock(long long handle) { close((int)handle); }
+static inline int agent_daemon_unlock(long long handle) {
+    int fd = (int)handle;
+    int status = 0;
+    int rc;
+    do { rc = flock(fd, LOCK_UN); } while (rc < 0 && errno == EINTR);
+    if (rc != 0) {
+        status = errno ? errno : -1;
+    }
+    if (close(fd) != 0 && !status) {
+        status = errno ? errno : -1;
+    }
+    return status;
+}
 #endif

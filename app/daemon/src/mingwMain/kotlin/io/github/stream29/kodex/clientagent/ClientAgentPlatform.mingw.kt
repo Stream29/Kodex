@@ -26,6 +26,7 @@ import platform.windows.CTRL_C_EVENT
 import platform.windows.CTRL_SHUTDOWN_EVENT
 import platform.windows.DWORD
 import platform.windows.FALSE
+import platform.windows.GetLastError
 import platform.windows.GetModuleFileNameW
 import platform.windows.SetConsoleCtrlHandler
 import platform.windows.TRUE
@@ -33,6 +34,19 @@ import platform.windows.WCHARVar
 import kotlin.concurrent.atomics.AtomicInt
 
 private val mingwShutdownRequested: AtomicInt = AtomicInt(0)
+private val mingwShutdownHandler = staticCFunction<DWORD, BOOL> { ctrlType ->
+    when (ctrlType.toInt()) {
+        CTRL_C_EVENT,
+        CTRL_BREAK_EVENT,
+        CTRL_CLOSE_EVENT,
+        CTRL_SHUTDOWN_EVENT,
+        -> {
+            mingwShutdownRequested.store(1)
+            TRUE
+        }
+        else -> FALSE
+    }
+}
 
 public actual fun currentOsPlatform(): OsPlatform = OsPlatform.Windows
 
@@ -64,22 +78,17 @@ internal actual fun currentExecutableDirectory(): String? {
 
 internal actual fun installDaemonShutdownSignalHandler(): AutoCloseable {
     mingwShutdownRequested.store(0)
-    val handler = staticCFunction<DWORD, BOOL> { ctrlType ->
-        when (ctrlType.toInt()) {
-            CTRL_C_EVENT,
-            CTRL_BREAK_EVENT,
-            CTRL_CLOSE_EVENT,
-            CTRL_SHUTDOWN_EVENT,
-            -> {
-                mingwShutdownRequested.store(1)
-                TRUE
-            }
-            else -> FALSE
-        }
+    if (SetConsoleCtrlHandler(mingwShutdownHandler, TRUE) == FALSE) {
+        val error = GetLastError()
+        throw IllegalStateException("Failed to install console control handler (OS error $error)")
     }
-    SetConsoleCtrlHandler(handler, TRUE)
+    val closed = AtomicInt(0)
     return AutoCloseable {
-        SetConsoleCtrlHandler(handler, FALSE)
+        if (!closed.compareAndSet(0, 1)) return@AutoCloseable
+        if (SetConsoleCtrlHandler(mingwShutdownHandler, FALSE) == FALSE) {
+            val error = GetLastError()
+            throw IllegalStateException("Failed to remove console control handler (OS error $error)")
+        }
     }
 }
 

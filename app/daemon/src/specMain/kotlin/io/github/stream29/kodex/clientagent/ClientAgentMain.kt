@@ -13,7 +13,8 @@ public class ClientAgentNativeLaunchInput(
     public val coreSha256: String?,
     public val originHash: String?,
     public val windowsHandoffArmed: Boolean,
-    public val autoUpdateDisabled: Boolean,
+    /** SHA rejected by the Windows launcher that started this fallback; null for an ordinary launch. */
+    public val failedCoreSha256: String? = null,
 )
 
 /**
@@ -63,8 +64,9 @@ public expect suspend fun executeClientAgentRegister(
  * returning the process exit code.
  *
  * Returns [io.github.stream29.kodex.env.protocol.DaemonAutoUpdateRestartExitCode] only when
- * [ClientAgentDaemonOptions.autoUpdateHandoff] is enabled, the first accepted shutdown reason is
- * `"auto-update"`, no shutdown signal was observed, and drain/resource teardown has completed.
+ * [ClientAgentDaemonOptions.autoUpdateHandoff] is enabled (or [ClientAgentDaemonOptions.nativeLaunch]
+ * carries a [io.github.stream29.kodex.env.protocol.DaemonLaunchTarget.Run] target), the first accepted
+ * shutdown reason is `"auto-update"`, no shutdown signal was observed, and drain/resource teardown has completed.
  */
 public expect suspend fun executeClientAgentRun(
     options: ClientAgentDaemonOptions,

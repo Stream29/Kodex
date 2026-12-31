@@ -2231,37 +2231,80 @@ internal class ClientAgentAcpHost(
         }
     }
 
-    suspend fun shutdownAndJoin() {
-        withContext(NonCancellable) {
-            val (toClose, toCancel, promptClosers) = mutex.withLock {
-                activeSession = null
-                localOwners.values.forEach { it.retire() }
-                localOwners.clear()
-                val probeJobs = activeProbes.values.toList()
-                activeProbes.clear()
-                val closers = localAcquires.values.mapNotNull { slot ->
-                    slot.staged?.assembler?.reset()
-                    slot.staged = null
-                    slot.activePrompt
-                }
-                val slotJobs = localAcquires.values.flatMap { slot ->
-                    listOfNotNull(slot.job, slot.activePrompt?.job) + slot.configJobs.values
-                }
-                localAcquires.clear()
-                Triple(takeBridges(), takeOpenings() + slotJobs + probeJobs, closers)
+    @OptIn(ExperimentalCoroutinesApi::class)
+    suspend fun shutdownAndJoin(): Throwable? = withContext(NonCancellable) {
+        var cleanupFailure: Throwable? = null
+        val (toClose, toCancel, promptClosers) = mutex.withLock {
+            activeSession = null
+            localOwners.values.forEach { it.retire() }
+            localOwners.clear()
+            val probeJobs = activeProbes.values.toList()
+            activeProbes.clear()
+            val closers = localAcquires.values.mapNotNull { slot ->
+                slot.staged?.assembler?.reset()
+                slot.staged = null
+                slot.activePrompt
             }
-            promptClosers.forEach {
-                it.creditWindow.close()
-                it.activeCall.updates.abortAndClear()
+            val slotJobs = localAcquires.values.flatMap { slot ->
+                listOfNotNull(slot.job, slot.activePrompt?.job) + slot.configJobs.values
             }
-            toCancel.forEach { it.cancel() }
-            toClose.forEach { closeManagedBridge(it) }
-            hostScope.coroutineContext[Job]?.cancelAndJoin()
-            mutex.withLock { closing.clear() }
-            runCatching { processClient.close() }.onFailure { failure ->
-                AcpHostLogger.warn { "Failed closing ACP process client: ${formatMcpDiagnostic(failure)}" }
+            localAcquires.clear()
+            Triple(takeBridges(), takeOpenings() + slotJobs + probeJobs, closers)
+        }
+        for (closer in promptClosers) {
+            try {
+                closer.creditWindow.close()
+            } catch (cause: Throwable) {
+                cleanupFailure = mergeAcpCleanupFailure(cleanupFailure, cause)
+            }
+            try {
+                closer.activeCall.updates.abortAndClear()
+            } catch (cause: Throwable) {
+                cleanupFailure = mergeAcpCleanupFailure(cleanupFailure, cause)
             }
         }
+        for (job in toCancel) {
+            try {
+                job.cancel()
+            } catch (cause: Throwable) {
+                cleanupFailure = mergeAcpCleanupFailure(cleanupFailure, cause)
+            }
+        }
+        for (bridge in toClose) {
+            try {
+                closeManagedBridge(bridge)
+            } catch (cause: Throwable) {
+                cleanupFailure = mergeAcpCleanupFailure(cleanupFailure, cause)
+            }
+        }
+        try {
+            hostScope.coroutineContext[Job]?.cancelAndJoin()
+        } catch (cause: Throwable) {
+            cleanupFailure = mergeAcpCleanupFailure(cleanupFailure, cause)
+        }
+        val unconfirmedIds = mutex.withLock {
+            closing.clear()
+            val failed = unconfirmed.filterValues { exit ->
+                exit == null || !exit.isCompleted || exit.isCancelled || exit.getCompletionExceptionOrNull() != null
+            }.keys.toList()
+            forgetConfirmedExits()
+            failed
+        }
+        if (unconfirmedIds.isNotEmpty()) {
+            cleanupFailure = mergeAcpCleanupFailure(
+                cleanupFailure,
+                IllegalStateException("Unconfirmed ACP process termination for ${unconfirmedIds.joinToString()}"),
+            )
+        }
+        try {
+            processClient.close()
+        } catch (failure: Throwable) {
+            if (failure !is Error) {
+                AcpHostLogger.warn { "Failed closing ACP process client: ${formatMcpDiagnostic(failure)}" }
+            }
+            cleanupFailure = mergeAcpCleanupFailure(cleanupFailure, failure)
+        }
+        cleanupFailure
     }
 
     private suspend fun pumpStdin(managed: ManagedBridge) {
@@ -2568,6 +2611,12 @@ private fun Throwable.hasUnconfirmedAcpRollback(): Boolean {
         pending.addAll(current.suppressedExceptions)
     }
     return false
+}
+
+private fun mergeAcpCleanupFailure(current: Throwable?, next: Throwable): Throwable {
+    if (current == null) return next
+    current.suppressOnce(next)
+    return current
 }
 
 private fun Throwable.suppressOnce(next: Throwable) {

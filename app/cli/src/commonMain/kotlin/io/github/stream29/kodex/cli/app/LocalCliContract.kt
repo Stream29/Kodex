@@ -205,7 +205,7 @@ private val allowInsecureLocalOption = LocalCliOption(
 )
 private val daemonAutoUpdateHandoffOption = LocalCliOption(
     DaemonAutoUpdateHandoffFlag,
-    description = "Restart through the launcher after an automatic update drain (used by unsupervised enroll installs).",
+    description = "Legacy flag retained for older launchers; paired launcher and core daemon runs always hand off after an automatic update drain.",
 )
 private val loginOptions = listOf(
     LocalCliOption("--password", description = "Sign in by entering a password with terminal echo disabled."),

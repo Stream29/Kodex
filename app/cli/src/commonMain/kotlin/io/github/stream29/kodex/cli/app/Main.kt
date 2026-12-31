@@ -14,8 +14,10 @@ import io.github.stream29.kodex.clientagent.ClientAgentConfigStore
 import io.github.stream29.kodex.clientagent.ClientAgentNativeLaunchInput
 import io.github.stream29.kodex.clientagent.ClientAuthClearResult
 import io.github.stream29.kodex.env.protocol.DaemonAutoUpdateRestartExitCode
+import io.github.stream29.kodex.env.protocol.DaemonLaunchReturn
 import io.github.stream29.kodex.env.protocol.DaemonLaunchTarget
 import io.github.stream29.kodex.env.protocol.LauncherDaemonAutoUpdateHandoffEnvVar
+import io.github.stream29.kodex.env.protocol.LauncherDaemonFailedCoreSha256EnvVar
 import io.github.stream29.kodex.env.protocol.LauncherDaemonReturnEnvVar
 import io.github.stream29.kodex.env.protocol.LauncherDaemonTargetEnvVar
 import io.github.stream29.kodex.utils.osenvironment.environmentVariable
@@ -37,6 +39,8 @@ import kotlinx.serialization.json.Json
 import kotlin.native.OsFamily
 import kotlin.native.Platform
 import kotlin.system.exitProcess
+
+private val Sha256HexPattern = Regex("[0-9a-f]{64}")
 
 @OptIn(kotlin.experimental.ExperimentalNativeApi::class)
 public actual fun main(args: Array<String>) {
@@ -74,7 +78,7 @@ public actual fun main(args: Array<String>) {
                 ),
             ) { command ->
                 val nativeLaunch = when (command.id) {
-                    LocalCliCommandId.DaemonRun, LocalCliCommandId.DaemonEnroll -> launchValues.daemonInput()
+                    LocalCliCommandId.DaemonRun, LocalCliCommandId.DaemonEnroll -> launchValues.daemonInput(command.id)
                     else -> null
                 }
                 val exit = runLocalCommand(command, ::writeResult, nativeLaunch)
@@ -90,11 +94,8 @@ public actual fun main(args: Array<String>) {
         if (Platform.osFamily == OsFamily.WINDOWS) {
             exitProcess(DaemonAutoUpdateRestartExitCode)
         }
-        if (restart.autoUpdateDisabled) {
-            return
-        }
-        val launcher = restart.launcherBin?.trim()?.takeIf {
-            it.isNotEmpty() && Path(it).isAbsolute
+        val launcher = restart.launcherBin?.takeIf {
+            it.isNotEmpty() && Path(it).isAbsolute && it.none { ch -> ch == '\u0000' || ch == '\n' || ch == '\r' }
         }
         if (launcher == null) {
             writeCliText(
@@ -102,6 +103,30 @@ public actual fun main(args: Array<String>) {
                 true,
             )
             exitProcess(1)
+        }
+        val launchReturn = when (val target = restart.target) {
+            is DaemonLaunchTarget.Run -> {
+                val sha = restart.coreSha256?.takeIf { Sha256HexPattern.matches(it) }
+                if (sha == null) {
+                    writeCliText(
+                        "Unable to restart Kodex daemon after auto-update: KODEX_CORE_SHA256 is missing or invalid.\n",
+                        true,
+                    )
+                    exitProcess(1)
+                }
+                Json.encodeToString(
+                    DaemonLaunchReturn.serializer(),
+                    DaemonLaunchReturn(target = target, previousCoreSha256 = sha),
+                )
+            }
+            null -> null
+            is DaemonLaunchTarget.Enroll -> {
+                writeCliText(
+                    "Unable to restart Kodex daemon after auto-update: invalid launch target for daemon run.\n",
+                    true,
+                )
+                exitProcess(1)
+            }
         }
         try {
             val status = handoffProcess(
@@ -111,6 +136,10 @@ public actual fun main(args: Array<String>) {
                     "KODEX_LAUNCHER_FORCE_UPDATE" to null,
                     "KODEX_LAUNCHER_RETRIED" to null,
                     "KODEX_LAUNCHER_RETRY_BACKEND_URL" to null,
+                    LauncherDaemonTargetEnvVar to null,
+                    LauncherDaemonAutoUpdateHandoffEnvVar to null,
+                    LauncherDaemonFailedCoreSha256EnvVar to null,
+                    LauncherDaemonReturnEnvVar to launchReturn,
                 ),
             )
             if (status != 0) exitProcess(status)
@@ -132,9 +161,10 @@ private fun captureLaunchEnvironment(): Map<String, String?> = memScoped {
         "KODEX_CORE_SHA256",
         "KODEX_BACKEND_ORIGIN_HASH",
         LauncherDaemonAutoUpdateHandoffEnvVar,
+        LauncherDaemonFailedCoreSha256EnvVar,
     )
     val ok = alloc<IntVar>()
-    val snapshot = (oneShot + listOf("KODEX_LAUNCHER_BIN", "KODEX_NO_AUTO_UPDATE")).associateWith { name ->
+    val snapshot = (oneShot + "KODEX_LAUNCHER_BIN").associateWith { name ->
         val raw = kodex_cli_launch_value(name, ok.ptr)
         check(ok.value != 0)
         try {
@@ -147,20 +177,25 @@ private fun captureLaunchEnvironment(): Map<String, String?> = memScoped {
     snapshot
 }
 
-private fun Map<String, String?>.daemonInput(): ClientAgentNativeLaunchInput = ClientAgentNativeLaunchInput(
-    target = this[LauncherDaemonTargetEnvVar]?.let {
-        try {
-            Json.decodeFromString<DaemonLaunchTarget>(it)
-        } catch (_: IllegalArgumentException) {
-            throw IllegalArgumentException("Invalid Kodex daemon launch target.")
-        }
-    },
-    launcherBin = this["KODEX_LAUNCHER_BIN"],
-    coreSha256 = this["KODEX_CORE_SHA256"],
-    originHash = this["KODEX_BACKEND_ORIGIN_HASH"],
-    windowsHandoffArmed = this[LauncherDaemonAutoUpdateHandoffEnvVar] == "1",
-    autoUpdateDisabled = this["KODEX_NO_AUTO_UPDATE"] == "1",
-)
+private fun Map<String, String?>.daemonInput(commandId: LocalCliCommandId): ClientAgentNativeLaunchInput =
+    ClientAgentNativeLaunchInput(
+        target = this[LauncherDaemonTargetEnvVar]?.let {
+            try {
+                Json.decodeFromString<DaemonLaunchTarget>(it)
+            } catch (_: IllegalArgumentException) {
+                throw IllegalArgumentException("Invalid Kodex daemon launch target.")
+            }
+        },
+        launcherBin = this["KODEX_LAUNCHER_BIN"],
+        coreSha256 = this["KODEX_CORE_SHA256"],
+        originHash = this["KODEX_BACKEND_ORIGIN_HASH"],
+        windowsHandoffArmed = this[LauncherDaemonAutoUpdateHandoffEnvVar] == "1",
+        failedCoreSha256 = if (commandId == LocalCliCommandId.DaemonRun) {
+            this[LauncherDaemonFailedCoreSha256EnvVar]
+        } else {
+            null
+        },
+    )
 
 private fun isDaemonStatusInvocation(args: Array<String>): Boolean {
     val path = LocalCliCommandId.DaemonStatus.path
@@ -185,7 +220,12 @@ private suspend fun runLocalCommand(
         if (error) {
             printCliMessage(message, true)
         } else {
-            writeResult("$message\n", false)
+            val written = writeResult("$message\n", false)
+            if (command.id == LocalCliCommandId.DaemonEnroll && command.arguments.flag("--foreground") &&
+                nativeLaunch != null
+            ) {
+                check(written) { "Enrollment saved, but the receipt could not be written. No handoff attempted." }
+            }
         }
     }
     return when (command.id) {

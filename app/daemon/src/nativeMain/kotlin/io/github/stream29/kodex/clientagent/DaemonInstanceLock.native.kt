@@ -28,7 +28,14 @@ internal actual fun tryLockDaemonInstance(path: Path): DaemonInstanceLockResult 
     when (val status = agent_daemon_lock(path.toString(), result.ptr)) {
         0 -> {
             val handle = result.value
-            DaemonInstanceLockResult.Acquired(DaemonInstanceLockHandle { agent_daemon_unlock(handle) })
+            DaemonInstanceLockResult.Acquired(
+                DaemonInstanceLockHandle {
+                    val unlockStatus = agent_daemon_unlock(handle)
+                    if (unlockStatus != 0) {
+                        throw IllegalStateException("Could not unlock daemon instance file (OS error $unlockStatus)")
+                    }
+                },
+            )
         }
         -1 -> DaemonInstanceLockResult.AlreadyHeld(path)
         -2 -> DaemonInstanceLockResult.Failed(path, "Expected a regular file, not a link or special file")

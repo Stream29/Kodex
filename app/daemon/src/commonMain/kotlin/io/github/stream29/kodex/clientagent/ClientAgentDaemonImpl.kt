@@ -164,6 +164,12 @@ public actual class ClientAgentDaemon internal constructor(
     private var acpHost: ClientAgentAcpHost? = null
     private val drainReason = MutableStateFlow<String?>(null)
     internal val acceptedShutdownReason: String? get() = drainReason.value
+    private val cleanupLock = SynchronizedObject()
+    private var cleanupFailure: Throwable? = null
+    @Volatile
+    private var supervisorCancelled: Boolean = false
+    internal val wasSupervisorCancelled: Boolean get() = supervisorCancelled
+    internal fun localCleanupFailure(): Throwable? = synchronized(cleanupLock) { cleanupFailure }
     private val supervisorJob = daemonScope.launch(start = CoroutineStart.LAZY) {
         try {
             coroutineScope {
@@ -174,6 +180,12 @@ public actual class ClientAgentDaemon internal constructor(
                 // The scope waits for both connected work and upgrades between sessions to be cancelled.
                 connectionJob.cancel()
             }
+        } catch (cancelled: CancellationException) {
+            supervisorCancelled = true
+            throw cancelled
+        } catch (failure: Throwable) {
+            recordLocalCleanupFailure("run daemon loop", failure)
+            if (failure is Error) throw failure
         } finally {
             withContext(NonCancellable) {
                 finalizeResources()
@@ -201,29 +213,141 @@ public actual class ClientAgentDaemon internal constructor(
         supervisorJob.start()
     }
 
+    private fun recordLocalCleanupFailure(action: String, failure: Throwable) {
+        if (failure !is Error) {
+            DaemonLogger.warn {
+                "Could not $action for ${config.environmentId}: ${failure.safeClientAgentCause(listOf(config.token))}"
+            }
+        }
+        synchronized(cleanupLock) {
+            val current = cleanupFailure
+            if (current == null) {
+                cleanupFailure = failure
+            } else if (current !== failure &&
+                current.suppressedExceptions.none { it === failure } &&
+                failure.suppressedExceptions.none { it === current }
+            ) {
+                current.addSuppressed(failure)
+            }
+        }
+    }
+
+    private suspend fun releaseHosts(): Error? {
+        var fatal: Error? = null
+        val mcp = stdioMcpHost
+        stdioMcpHost = null
+        if (mcp != null) {
+            try {
+                mcp.releaseConfigurationAndJoin()?.let { failure ->
+                    recordLocalCleanupFailure("release stdio MCP configuration", failure)
+                    if (fatal == null) fatal = failure as? Error ?: failure.suppressedExceptions.firstOrNull { it is Error } as? Error
+                }
+            } catch (failure: Throwable) {
+                recordLocalCleanupFailure("release stdio MCP configuration", failure)
+                if (failure is Error && fatal == null) fatal = failure
+            }
+        }
+        val acp = acpHost
+        acpHost = null
+        if (acp != null) {
+            try {
+                acp.shutdownAndJoin()?.let { failure ->
+                    recordLocalCleanupFailure("shut down ACP host", failure)
+                    if (fatal == null) fatal = failure as? Error ?: failure.suppressedExceptions.firstOrNull { it is Error } as? Error
+                }
+            } catch (failure: Throwable) {
+                recordLocalCleanupFailure("shut down ACP host", failure)
+                if (failure is Error && fatal == null) fatal = failure
+            }
+        }
+        return fatal
+    }
+
     private suspend fun finalizeResources() {
-        diagnoseCleanup("clean up disconnected executor") { executor.cleanupDisconnected() }
+        var fatal: Error? = null
+        fun captureFatal(failure: Throwable) {
+            if (fatal == null) {
+                fatal = failure as? Error ?: failure.suppressedExceptions.firstOrNull { it is Error } as? Error
+            }
+        }
+        releaseHosts()?.let { if (fatal == null) fatal = it }
+        try {
+            if (executor is DefaultClientAgentExecutor) {
+                executor.cleanupDisconnectedCollectingFailures()?.let { failure ->
+                    recordLocalCleanupFailure("clean up disconnected executor", failure)
+                    captureFatal(failure)
+                }
+            } else {
+                executor.cleanupDisconnected()
+            }
+        } catch (failure: Throwable) {
+            recordLocalCleanupFailure("clean up disconnected executor", failure)
+            captureFatal(failure)
+        }
         if (ownsExecutor) {
-            diagnoseCleanup("close executor") { executor.close() }
+            try {
+                if (executor is DefaultClientAgentExecutor) {
+                    executor.closeAndJoin()?.let { failure ->
+                        recordLocalCleanupFailure("close executor", failure)
+                        captureFatal(failure)
+                    }
+                } else {
+                    executor.close()
+                }
+            } catch (failure: Throwable) {
+                recordLocalCleanupFailure("close executor", failure)
+                captureFatal(failure)
+            }
         }
         if (ownsHttpClient) {
-            diagnoseCleanup("close HTTP client") {
+            val clientJob = httpClient.coroutineContext[Job]
+            val engineJob = httpClient.engine.coroutineContext[Job]
+            var closedInTime = false
+            try {
                 // Terminal reports, transfers and updates also use this client.
                 // Wait for their requests and the engine only when we own it.
                 httpClient.close()
-                val engine = httpClient.engine.coroutineContext[Job]
-                withTimeoutOrNull(SocketShutdownTimeoutMillis) {
-                    httpClient.coroutineContext[Job]?.join()
-                    engine?.join()
-                    Unit
-                } ?: run {
-                    DaemonLogger.warn { "Timed out closing HTTP client for ${config.environmentId}" }
-                    engine?.cancel()
+                closedInTime = withTimeoutOrNull(SocketShutdownTimeoutMillis) {
+                    clientJob?.join()
+                    engineJob?.join()
+                    true
+                } == true
+                if (!closedInTime) {
+                    recordLocalCleanupFailure(
+                        "close HTTP client",
+                        IllegalStateException(
+                            "Timed out closing HTTP client for ${config.environmentId} after ${SocketShutdownTimeoutMillis}ms",
+                        ),
+                    )
+                }
+            } catch (failure: Throwable) {
+                recordLocalCleanupFailure("close HTTP client", failure)
+                captureFatal(failure)
+            } finally {
+                if (!closedInTime) {
+                    try {
+                        engineJob?.cancel()
+                        clientJob?.cancel()
+                        engineJob?.join()
+                        clientJob?.join()
+                    } catch (failure: Throwable) {
+                        recordLocalCleanupFailure("join HTTP client", failure)
+                        captureFatal(failure)
+                    }
                 }
             }
         }
+        try {
+            val siblings = daemonScope.coroutineContext[Job]?.children?.filter { it !== supervisorJob }?.toList().orEmpty()
+            siblings.forEach { it.cancel() }
+            siblings.forEach { it.join() }
+        } catch (failure: Throwable) {
+            recordLocalCleanupFailure("join daemon child tasks", failure)
+            captureFatal(failure)
+        }
         mutableState.value = ClientAgentSessionState.Closed
         daemonScope.cancel()
+        fatal?.let { throw it }
     }
 
     private suspend fun runConnectionLoop() {
@@ -263,7 +387,7 @@ public actual class ClientAgentDaemon internal constructor(
                                 )
                             } else {
                                 emitUpdateSummary(
-                                    formatDisabledDaemonUpdateSummary(
+                                    formatUnavailableDaemonUpdateSummary(
                                         trigger = DaemonUpdateTrigger.ProtocolRejected,
                                         rejectCode = rejectCode,
                                     ),
@@ -297,10 +421,7 @@ public actual class ClientAgentDaemon internal constructor(
             }
         } finally {
             withContext(NonCancellable) {
-                diagnoseCleanup("release stdio MCP configuration") { stdioMcpHost?.releaseConfigurationAndJoin() }
-                stdioMcpHost = null
-                diagnoseCleanup("shut down ACP host") { acpHost?.shutdownAndJoin() }
-                acpHost = null
+                releaseHosts()?.let { throw it }
             }
         }
     }

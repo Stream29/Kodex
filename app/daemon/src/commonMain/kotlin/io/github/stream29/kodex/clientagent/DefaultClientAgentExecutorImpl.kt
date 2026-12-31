@@ -199,36 +199,107 @@ public actual class DefaultClientAgentExecutor internal constructor(
     }
 
     public actual override suspend fun cleanupDisconnected() {
-        cancelInFlightCalls()
+        val failure = cleanupDisconnectedCollectingFailures()
+        if (failure != null) {
+            if (failure is Error) throw failure
+            failure.suppressedExceptions.firstOrNull { it is Error }?.let { throw it }
+            ExecutorLogger.warn {
+                "Errors during disconnect cleanup: ${failure.safeClientAgentCause()}"
+            }
+        }
+    }
+
+    internal suspend fun cleanupDisconnectedCollectingFailures(): Throwable? {
+        var failure: Throwable? = null
+        try {
+            cancelInFlightCalls()
+        } catch (cause: Throwable) {
+            failure = mergeCleanupFailure(failure, cause)
+        }
         val terminalsToCleanup = processMutex.withLock { activeTerminals.values.toList() }
         for (terminal in terminalsToCleanup) {
             try {
                 when (val outcome = terminateManagedTerminal(terminal, fromReporter = false)) {
                     TerminationOutcome.Confirmed -> Unit
-                    is TerminationOutcome.Unconfirmed -> ExecutorLogger.warn {
-                        "Terminal ${terminal.terminalId.value} termination during disconnect cleanup was not confirmed; " +
-                            "retaining registration: ${outcome.message}"
+                    is TerminationOutcome.Unconfirmed -> {
+                        val unconfirmed = IllegalStateException(
+                            "Terminal ${terminal.terminalId.value} termination during disconnect cleanup was not confirmed; " +
+                                "retaining registration: ${outcome.message}",
+                            outcome.cause,
+                        )
+                        ExecutorLogger.warn { unconfirmed.message.orEmpty() }
+                        failure = mergeCleanupFailure(failure, unconfirmed)
                     }
                 }
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (failure: Exception) {
-                ExecutorLogger.warn {
-                    "Failed to terminate terminal ${terminal.terminalId.value} during disconnect cleanup: " +
-                        failure.safeClientAgentCause()
+            } catch (cause: Throwable) {
+                if (cause !is Error) {
+                    ExecutorLogger.warn {
+                        "Failed to terminate terminal ${terminal.terminalId.value} during disconnect cleanup: " +
+                            cause.safeClientAgentCause()
+                    }
                 }
+                failure = mergeCleanupFailure(failure, cause)
             }
         }
+        val remaining = processMutex.withLock { activeTerminals.size }
+        if (remaining > 0) {
+            failure = mergeCleanupFailure(
+                failure,
+                IllegalStateException("$remaining terminal(s) remained registered after shutdown cleanup"),
+            )
+        }
+        return failure
+    }
+
+    internal suspend fun closeAndJoin(): Throwable? = withContext(NonCancellable) {
+        var failure: Throwable? = null
+        try {
+            terminalOutputs.close()
+        } catch (cause: Throwable) {
+            failure = mergeCleanupFailure(failure, cause)
+        }
+        try {
+            processClient.close()
+        } catch (cause: Throwable) {
+            failure = mergeCleanupFailure(failure, cause)
+        }
+        try {
+            shellClient.close()
+        } catch (cause: Throwable) {
+            failure = mergeCleanupFailure(failure, cause)
+        }
+        try {
+            ownerScope.cancel()
+            ownerScope.coroutineContext[Job]?.join()
+        } catch (cause: Throwable) {
+            failure = mergeCleanupFailure(failure, cause)
+        }
+        failure
     }
 
     public actual override fun close() {
+        var failure: Throwable? = null
         try {
             terminalOutputs.close()
-            processClient.close()
-            shellClient.close()
-        } finally {
-            ownerScope.cancel()
+        } catch (cause: Throwable) {
+            failure = mergeCleanupFailure(failure, cause)
         }
+        try {
+            processClient.close()
+        } catch (cause: Throwable) {
+            failure = mergeCleanupFailure(failure, cause)
+        }
+        try {
+            shellClient.close()
+        } catch (cause: Throwable) {
+            failure = mergeCleanupFailure(failure, cause)
+        }
+        try {
+            ownerScope.cancel()
+        } catch (cause: Throwable) {
+            failure = mergeCleanupFailure(failure, cause)
+        }
+        if (failure != null) throw failure
     }
 
     private suspend fun executeSpawnTerminal(
@@ -763,6 +834,14 @@ private class ManagedTerminal(
             message = "Terminal ${terminalId.value} standard input is closed",
             cause = cause,
         )
+}
+
+private fun mergeCleanupFailure(current: Throwable?, next: Throwable): Throwable {
+    if (current == null) return next
+    if (current !== next && current.suppressedExceptions.none { it === next } && next.suppressedExceptions.none { it === current }) {
+        current.addSuppressed(next)
+    }
+    return current
 }
 
 private val EnvironmentHookTimeout = 10.seconds

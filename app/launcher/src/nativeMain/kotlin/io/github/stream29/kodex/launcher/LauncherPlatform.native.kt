@@ -2,20 +2,24 @@
 
 package io.github.stream29.kodex.launcher
 
+import io.github.stream29.kodex.env.protocol.LauncherDaemonReturnEnvVar
 import io.github.stream29.kodex.launcher.cacheinterop.kodex_launcher_cache_lock
 import io.github.stream29.kodex.launcher.cacheinterop.kodex_launcher_cache_unlock
 import io.github.stream29.kodex.launcher.cacheinterop.kodex_launcher_make_executable
 import io.github.stream29.kodex.launcher.cacheinterop.kodex_launcher_process_exists
 import io.github.stream29.kodex.launcher.cacheinterop.kodex_launcher_read_regular_file
+import io.github.stream29.kodex.launcher.cacheinterop.kodex_launcher_take_return
 import kotlinx.cinterop.IntVar
 import kotlinx.cinterop.addressOf
 import kotlinx.cinterop.alloc
 import kotlinx.cinterop.memScoped
 import kotlinx.cinterop.ptr
+import kotlinx.cinterop.toKString
 import kotlinx.cinterop.usePinned
 import kotlinx.cinterop.value
 import kotlinx.io.files.Path
 import platform.posix.fputs
+import platform.posix.free
 import platform.posix.stderr
 import kotlin.native.CpuArchitecture
 import kotlin.native.OsFamily
@@ -33,6 +37,18 @@ internal actual fun launcherPlatform(): LauncherPlatform {
 
 internal actual fun launcherStderr(message: String) {
     fputs("$message\n", stderr)
+}
+
+/** @return The consumed handoff, or null if the launcher inherited no return value. */
+internal actual fun takeLauncherDaemonReturn(): String? = memScoped {
+    val ok = alloc<IntVar>()
+    val raw = kodex_launcher_take_return(LauncherDaemonReturnEnvVar, ok.ptr)
+    check(ok.value != 0) { "Could not consume the daemon handoff environment." }
+    try {
+        raw?.toKString()
+    } finally {
+        free(raw)
+    }
 }
 
 internal actual fun launcherReadText(path: Path): String? = memScoped {
