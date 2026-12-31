@@ -7,7 +7,7 @@ plugins {
 kotlin {
     targets.withType<KotlinNativeTarget>().configureEach {
         binaries.executable {
-            baseName = "kodex-cli"
+            baseName = "kodex"
             entryPoint = "io.github.stream29.kodex.cli.app.main"
         }
     }

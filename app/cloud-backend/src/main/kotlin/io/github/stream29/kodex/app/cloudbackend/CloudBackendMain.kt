@@ -436,13 +436,13 @@ internal open class ServeCommand(
     private val cliAssetsDir: String? by option(
         "--cli-assets-dir",
         envvar = "KODEX_CLI_ASSETS_DIR",
-        help = "Optional local directory for Kodex launcher archives, SHA256SUMS.txt, and core binaries (omit to serve embedded JAR assets only)",
+        help = "Optional local directory for Kodex single-binary CLI assets (raw, .gz, or .zst; omit to serve embedded JAR assets only)",
     )
-    private val cliReleaseBaseUrl: String by option(
+    private val cliReleaseBaseUrl: String? by option(
         "--cli-release-base-url",
         envvar = "KODEX_CLI_RELEASE_BASE_URL",
-        help = "Upstream release base URL used to fetch and cache CLI archives when --cli-assets-dir is set (empty to disable)",
-    ).default(defaultCliReleaseBaseUrl())
+        help = "Optional upstream release base URL used to fetch and cache same-named CLI executables when --cli-assets-dir is set (omitted or empty disables fallback)",
+    )
     private val redisUri: String by option("--redis-uri", envvar = "KODEX_REDIS_URI", help = "Redis connection URI")
         .default("redis://127.0.0.1:6379")
     private val redisPassword: String? by option("--redis-password", envvar = "KODEX_REDIS_PASSWORD", help = "Optional Redis password")
@@ -571,7 +571,7 @@ internal open class ServeCommand(
             publicStaticBaseUrl = publicStaticBaseUrl?.takeUnless { it.isBlank() },
             staticDir = staticDir,
             cliAssetsDir = cliAssetsDir?.trim()?.takeIf { it.isNotEmpty() },
-            cliReleaseBaseUrl = cliReleaseBaseUrl.trim().takeIf { it.isNotEmpty() },
+            cliReleaseBaseUrl = cliReleaseBaseUrl?.trim()?.takeIf { it.isNotEmpty() },
             sessionTtlSeconds = sessionTtlSeconds,
             turnKeyPrefix = turnKeyPrefix,
             commandAdmissionNamespace = commandAdmissionNamespace,

@@ -3,28 +3,20 @@
 package io.github.stream29.kodex.clientagent
 
 import io.github.stream29.kodex.env.protocol.BackendPreflightProtocolMismatch
-import io.github.stream29.kodex.env.protocol.DaemonAutoUpdateHandoffFlag
-import io.github.stream29.kodex.env.protocol.DaemonLaunchReturn
+import io.github.stream29.kodex.env.protocol.DaemonAutoUpdateRestartExitCode
 import io.github.stream29.kodex.env.protocol.DaemonLaunchTarget
 import io.github.stream29.kodex.env.protocol.EnvironmentEnrollmentRedeemPath
 import io.github.stream29.kodex.env.protocol.EnvironmentEnrollmentRedeemRequest
 import io.github.stream29.kodex.env.protocol.EnvironmentEnrollmentRedeemResponse
-import io.github.stream29.kodex.env.protocol.LauncherDaemonAutoUpdateHandoffEnvVar
-import io.github.stream29.kodex.env.protocol.LauncherDaemonFailedCoreSha256EnvVar
-import io.github.stream29.kodex.env.protocol.LauncherDaemonReturnEnvVar
-import io.github.stream29.kodex.env.protocol.LauncherDaemonTargetEnvVar
 import io.github.stream29.kodex.env.protocol.OsPlatform
 import io.github.stream29.kodex.env.protocol.normalizeOptionalEnvironmentDisplayName
 import io.github.stream29.kodex.env.protocol.selectDaemonEnrollTarget
 import io.github.stream29.kodex.env.protocol.validateBackendEndpoint
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.CoroutineFileSystem
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem
-import io.github.stream29.kodex.utils.osenvironment.ProcessHandoffException
-import io.github.stream29.kodex.utils.osenvironment.ProcessHandoffStatusException
 import io.github.stream29.kodex.utils.osenvironment.WindowsProcessEncodingApi
 import io.github.stream29.kodex.utils.osenvironment.currentNativeExecutablePath
 import io.github.stream29.kodex.utils.osenvironment.environmentVariable
-import io.github.stream29.kodex.utils.osenvironment.handoffProcess
 import io.github.stream29.kodex.utils.osenvironment.windowsCommandLine
 import io.github.stream29.kodex.utils.processclient.ProcessCommand
 import io.github.stream29.kodex.utils.shellclient.RawProcessCommand
@@ -33,8 +25,56 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.io.files.Path
-import kotlinx.serialization.encodeToString
+import kotlinx.serialization.ExperimentalSerializationApi
+import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
+
+@OptIn(ExperimentalSerializationApi::class)
+private val EnrollPreRedeemHandoffPayloadJson: Json = Json {
+    ignoreUnknownKeys = false
+    encodeDefaults = true
+    explicitNulls = true
+    isLenient = false
+    exceptionsWithDebugInfo = false
+}
+
+public actual fun encodeClientAgentEnrollPreRedeemHandoffPayload(
+    payload: ClientAgentEnrollPreRedeemHandoffPayload,
+): String {
+    validateEnrollPreRedeemHandoffPayload(payload)
+    return EnrollPreRedeemHandoffPayloadJson.encodeToString(
+        ClientAgentEnrollPreRedeemHandoffPayload.serializer(),
+        payload,
+    )
+}
+
+public actual fun decodeClientAgentEnrollPreRedeemHandoffPayload(
+    json: String,
+): ClientAgentEnrollPreRedeemHandoffPayload? = try {
+    val decoded = EnrollPreRedeemHandoffPayloadJson.decodeFromString(
+        ClientAgentEnrollPreRedeemHandoffPayload.serializer(),
+        json,
+    )
+    validateEnrollPreRedeemHandoffPayload(decoded)
+    decoded
+} catch (_: SerializationException) {
+    null
+} catch (_: IllegalArgumentException) {
+    null
+}
+
+public actual suspend fun executeClientAgentEnrollWithOutcome(
+    options: ClientAgentEnrollOptions,
+    protocolVersion: String,
+    output: (message: String, error: Boolean) -> Unit,
+    env: ((String) -> String?)?,
+): ClientAgentEnrollOutcome = executeClientAgentEnrollInternalWithOutcome(
+    options = options,
+    protocolVersion = protocolVersion,
+    output = output,
+    env = env,
+    runForeground = { daemonOpts, out, e -> executeClientAgentRun(daemonOpts, protocolVersion, out, e) },
+)
 
 public actual suspend fun executeClientAgentEnroll(
     options: ClientAgentEnrollOptions,
@@ -59,9 +99,53 @@ internal suspend fun executeClientAgentEnrollInternal(
     osPlatform: OsPlatform = currentOsPlatform(),
     runForeground: suspend (ClientAgentDaemonOptions, (String, Boolean) -> Unit, ((String) -> String?)?) -> Int =
         { _, _, _ -> error("Foreground daemon runner was not supplied.") },
+    distributionService: KodexManagedDistributionService? = null,
+    installationService: KodexInstallationService? = null,
+    validateExplicitWrapper: (suspend (String, OsPlatform, CoroutineFileSystem) -> Path)? = null,
 ): Int {
     val effectiveEnv = env ?: ::environmentVariable
+    return when (
+        val outcome = executeClientAgentEnrollInternalWithOutcome(
+            options = options,
+            protocolVersion = protocolVersion,
+            output = output,
+            env = effectiveEnv,
+            httpClient = httpClient,
+            fileSystem = fileSystem,
+            osPlatform = osPlatform,
+            runForeground = runForeground,
+            distributionService = distributionService,
+            installationService = installationService,
+            validateExplicitWrapper = validateExplicitWrapper,
+        )
+    ) {
+        is ClientAgentEnrollOutcome.Exited -> outcome.exitCode
+        is ClientAgentEnrollOutcome.PreRedeemUpdateHandoff -> outcome.exitCode
+        is ClientAgentEnrollOutcome.ForegroundRunHandoff -> runForeground(
+            outcome.handoff.toDaemonOptions(),
+            output,
+            effectiveEnv,
+        )
+    }
+}
+
+internal suspend fun executeClientAgentEnrollInternalWithOutcome(
+    options: ClientAgentEnrollOptions,
+    protocolVersion: String,
+    output: (message: String, error: Boolean) -> Unit,
+    env: ((String) -> String?)? = null,
+    httpClient: HttpClient? = null,
+    fileSystem: CoroutineFileSystem = SystemCoroutineFileSystem,
+    osPlatform: OsPlatform = currentOsPlatform(),
+    runForeground: suspend (ClientAgentDaemonOptions, (String, Boolean) -> Unit, ((String) -> String?)?) -> Int =
+        { _, _, _ -> error("Foreground daemon runner was not supplied.") },
+    distributionService: KodexManagedDistributionService? = null,
+    installationService: KodexInstallationService? = null,
+    validateExplicitWrapper: (suspend (String, OsPlatform, CoroutineFileSystem) -> Path)? = null,
+): ClientAgentEnrollOutcome {
+    val effectiveEnv = env ?: ::environmentVariable
     val secrets = mutableListOf<String>()
+    var isManaged = false
     return try {
         val cleanToken = options.enrollmentToken.trim()
         require(cleanToken.isNotEmpty() && cleanToken.none { it.isWhitespace() || it.isISOControl() }) {
@@ -69,8 +153,9 @@ internal suspend fun executeClientAgentEnrollInternal(
         }
         secrets += cleanToken
         val allowInsecureLoopback = allowDaemonLoopback(options.allowInsecureLocal, effectiveEnv)
-        val input = options.nativeLaunch
-        val target = if (input != null) {
+        val managedContext = resolveEnrollManagedLaunchContext(options)
+        isManaged = managedContext != null
+        val target = if (managedContext != null) {
             selectDaemonEnrollTarget(options.backendUrl, allowInsecureLoopback)
         } else {
             DaemonLaunchTarget.Enroll(
@@ -84,18 +169,49 @@ internal suspend fun executeClientAgentEnrollInternal(
         val configPath = options.configPath?.trim()?.takeIf { it.isNotEmpty() }?.let(::Path)
             ?: defaultKodexAuthFile(effectiveEnv)
 
-        val preparedEntry = input?.let { launch ->
-            launch.checkTarget(target)
-            val explicitEntry = options.kodexBin
-            when {
-                options.foreground -> {
-                    check(launch.target is DaemonLaunchTarget.Enroll) { LauncherRequired }
-                    Path(launch.requireUpdateSource(target, effectiveEnv).launcher)
-                }
-                explicitEntry != null -> checkedServiceEntry(explicitEntry, effectiveEnv)
-                else -> Path(launch.requireUpdateSource(target, effectiveEnv).launcher)
-            }
+        val explicitWrapper: Path? = if (managedContext != null && !options.foreground && options.kodexBin != null) {
+            val validator = validateExplicitWrapper ?: ::validateManagedEnrollWrapper
+            validator(options.kodexBin, osPlatform, fileSystem)
+        } else {
+            null
         }
+
+        val admitted: ManagedEnrollAdmission.Admitted? = if (managedContext != null) {
+            val resolvedDistribution = distributionService ?: createKodexManagedDistributionService()
+            val resolvedInstallation = installationService ?: defaultKodexInstallationService()
+            when (
+                val admission = admitAndUpdateBeforeEnrollRedeem(
+                    target = target,
+                    allowInsecureLoopback = allowInsecureLoopback,
+                    protocolVersion = protocolVersion,
+                    managedContext = managedContext,
+                    env = effectiveEnv,
+                    distributionService = resolvedDistribution,
+                    installationService = resolvedInstallation,
+                )
+            ) {
+                is ManagedEnrollAdmission.Admitted -> admission
+                is ManagedEnrollAdmission.PreRedeemHandoff -> {
+                    output(
+                        "Kodex binary ${admission.handoff.expectation.expectedVersion} " +
+                            "(${admission.handoff.expectation.expectedSha256}) is ready before enrollment redemption; " +
+                            "handing off once before redeeming.",
+                        true,
+                    )
+                    return ClientAgentEnrollOutcome.PreRedeemUpdateHandoff(
+                        exitCode = DaemonAutoUpdateRestartExitCode,
+                        handoff = admission.handoff,
+                    )
+                }
+                is ManagedEnrollAdmission.Rejected -> {
+                    output("Error: ${admission.reason.redactClientAgentCredentials(secrets)}", true)
+                    return ClientAgentEnrollOutcome.Exited(1)
+                }
+            }
+        } else {
+            null
+        }
+
         val redeemed = redeemEnrollmentToken(
             httpClient = httpClient,
             httpBaseUrl = target.httpBaseUrl,
@@ -137,11 +253,29 @@ internal suspend fun executeClientAgentEnrollInternal(
         )
 
         if (options.foreground) {
-            if (preparedEntry != null) {
-                currentCoroutineContext().ensureActive()
-                return handoffEnrolledDaemon(preparedEntry, savedConfigPath, savedConfig.runTarget())
+            currentCoroutineContext().ensureActive()
+            if (admitted != null) {
+                val savedPathText = savedConfigPath.toString()
+                check(
+                    savedConfigPath.isAbsolute &&
+                        savedPathText.trim() == savedPathText &&
+                        savedPathText.none { it == '\u0000' || it == '\r' || it == '\n' },
+                ) {
+                    "Enrollment saved, but the configuration path is not an unchanged absolute path. No daemon start attempted."
+                }
+                return ClientAgentEnrollOutcome.ForegroundRunHandoff(
+                    exitCode = 0,
+                    handoff = ClientAgentEnrollForegroundRunTarget(
+                        entryExecutablePath = admitted.canonicalLayout.entryPath,
+                        installDir = admitted.canonicalLayout.installDir,
+                        savedConfigPath = savedConfigPath,
+                        runTarget = savedConfig.runTarget(),
+                        allowInsecureLoopback = allowInsecureLoopback,
+                        expectation = admitted.expectation,
+                    ),
+                )
             }
-            return runForeground(
+            val exitCode = runForeground(
                 ClientAgentDaemonOptions(
                     configPath = savedConfigPath.toString(),
                     allowInsecureLocal = allowInsecureLoopback,
@@ -149,11 +283,16 @@ internal suspend fun executeClientAgentEnrollInternal(
                 output,
                 effectiveEnv,
             )
+            return ClientAgentEnrollOutcome.Exited(exitCode)
         }
 
-        val kodexBin = if (input != null) checkNotNull(preparedEntry) else
+        currentCoroutineContext().ensureActive()
+        val kodexBin = if (admitted != null) {
+            explicitWrapper ?: admitted.canonicalLayout.entryPath
+        } else {
             resolveEnrollExecutablePath(resolveKodexBinaryPath(options.kodexBin, osPlatform, effectiveEnv), osPlatform)
-        installAndStartDaemonService(
+        }
+        val serviceExit = installAndStartDaemonService(
             osPlatform = osPlatform,
             savedConfigPath = savedConfigPath,
             kodexBin = kodexBin,
@@ -162,42 +301,19 @@ internal suspend fun executeClientAgentEnrollInternal(
             secrets = secrets,
             output = output,
         )
+        ClientAgentEnrollOutcome.Exited(serviceExit)
     } catch (cancelled: CancellationException) {
         throw cancelled
     } catch (upgrade: BackendPreflightProtocolMismatch) {
-        if (options.nativeLaunch == null) throw upgrade
+        if (!isManaged) throw upgrade
         output("Enrollment protocol mismatch. Update Kodex manually; enrollment was not retried.", true)
-        1
+        ClientAgentEnrollOutcome.Exited(1)
     } catch (failure: IllegalArgumentException) {
         output("Error: ${(failure.message ?: "Invalid enrollment configuration.").redactClientAgentCredentials(secrets)}", true)
-        1
+        ClientAgentEnrollOutcome.Exited(1)
     } catch (failure: IllegalStateException) {
         output("Error: ${(failure.message ?: "Enrollment failed.").redactClientAgentCredentials(secrets)}", true)
-        1
-    }
-}
-
-private fun handoffEnrolledDaemon(launcher: Path, configPath: Path, target: DaemonLaunchTarget.Run): Int {
-    check(configPath.isAbsolute) { "Enrollment saved, but the configuration path is not absolute. No restart attempted." }
-    val environment = mapOf(
-        LauncherDaemonReturnEnvVar to Json.encodeToString(DaemonLaunchReturn(target, previousCoreSha256 = null)),
-        LauncherDaemonTargetEnvVar to null,
-        LauncherDaemonAutoUpdateHandoffEnvVar to null,
-        LauncherDaemonFailedCoreSha256EnvVar to null,
-        "KODEX_LAUNCHER_FORCE_UPDATE" to null,
-        "KODEX_LAUNCHER_RETRIED" to null,
-        "KODEX_LAUNCHER_RETRY_BACKEND_URL" to null,
-    )
-    return try {
-        handoffProcess(
-            launcher.toString(),
-            listOf("daemon", "run", "--config", configPath.toString(), DaemonAutoUpdateHandoffFlag),
-            environment,
-        )
-    } catch (_: ProcessHandoffException) {
-        error("Enrollment saved, but the launcher could not start. Use 'kodex daemon run' with the saved configuration.")
-    } catch (_: ProcessHandoffStatusException) {
-        error("Enrollment saved and launcher started, but its status is unknown. Check 'kodex daemon status'; do not re-enroll.")
+        ClientAgentEnrollOutcome.Exited(1)
     }
 }
 
@@ -235,7 +351,6 @@ private fun resolveKodexBinaryPath(
     env: (String) -> String?,
 ): Path {
     explicit?.trim()?.takeIf { it.isNotEmpty() }?.let { return Path(it) }
-    env("KODEX_LAUNCHER_BIN")?.takeIf { it.isNotBlank() }?.let { return Path(it) }
     currentNativeExecutablePath()?.let { return Path(it) }
     val home = homeDirectory(env)
     return when (osPlatform) {
@@ -811,7 +926,6 @@ private suspend fun launchPosixBackgroundDaemon(
             "run",
             "--config",
             savedConfigPath.toString(),
-            DaemonAutoUpdateHandoffFlag,
         ),
     )
     val safeLog = logFile.toString().safeEnrollDisplay(secrets)
@@ -852,7 +966,7 @@ private suspend fun launchWindowsBackgroundDaemon(
 ): Int {
     val argumentList = windowsCommandLine(
         "daemon",
-        listOf("run", "--config", savedConfigPath.toString(), DaemonAutoUpdateHandoffFlag),
+        listOf("run", "--config", savedConfigPath.toString()),
     )
     val command = ProcessCommand(
         executable = "powershell.exe",
@@ -924,16 +1038,19 @@ private fun daemonShellCommand(kodexBin: Path, savedConfigPath: Path): String =
 internal fun buildMacosDaemonExecCommand(kodexBin: Path, savedConfigPath: Path): String {
     val execPart = daemonShellCommand(kodexBin, savedConfigPath)
     val binDir = parentDirectoryOf(kodexBin.toString()) ?: return execPart
-    require(':' !in binDir) { "Configuration saved, but the launcher directory cannot be represented in PATH." }
+    require(':' !in binDir) { "Configuration saved, but the Kodex executable directory cannot be represented in PATH." }
     val quotedDir = posixSingleQuote(binDir)
     return "case \":\$PATH:\" in *:$quotedDir:*) ;; *) export PATH=$quotedDir\"\${PATH:+:\$PATH}\" ;; esac; $execPart"
 }
 
-private fun requireServiceText(value: String) {
+internal fun requireServiceText(
+    value: String,
+    failureMessage: String = "Configuration saved, but a service path cannot be represented losslessly.",
+) {
     require(value.none {
         (it.isISOControl() && it != '\t') || it == '\u2028' || it == '\u2029' || it == '\uFFFE' || it == '\uFFFF'
     } && value.encodeToByteArray().decodeToString() == value) {
-        "Configuration saved, but a service path cannot be represented losslessly."
+        failureMessage
     }
 }
 

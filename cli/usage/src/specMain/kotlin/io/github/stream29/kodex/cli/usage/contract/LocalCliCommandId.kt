@@ -2,7 +2,7 @@ package io.github.stream29.kodex.cli.usage.contract
 
 private const val loginSynopsis = "[--backend-url URL] [--token TOKEN | --login USERNAME_OR_EMAIL [--password | --file PATH]]"
 
-/** Client commands in help order, including the launcher handled before CLI dispatch. */
+/** Client commands in help order, including local single-binary installation maintenance under the `launcher` namespace. */
 public enum class LocalCliCommandId(command: String, synopsis: String = "") {
     Launcher("launcher", "(status | update [--backend-url URL] | clean)"),
     Tui("tui"),

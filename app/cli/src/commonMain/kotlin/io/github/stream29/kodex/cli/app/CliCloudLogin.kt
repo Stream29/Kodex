@@ -22,10 +22,13 @@ import io.github.stream29.kodex.utils.osenvironment.environmentVariable
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.withContext
 import kotlinx.io.files.Path
 import kotlinx.cinterop.addressOf
 import kotlinx.cinterop.usePinned
+import kotlinx.serialization.SerialName
+import kotlinx.serialization.Serializable
 import io.github.stream29.kodex.cli.app.logininterop.kodex_password_file
 
 private val CliLoginInput = Dispatchers.IO.limitedParallelism(Int.MAX_VALUE, "Kodex.CliLoginInput")
@@ -212,11 +215,12 @@ internal suspend fun resolveClientLoginBackendUrl(
     return url?.let(::parseCloudBackendUrl)
 }
 
-internal const val KodexTuiSignInBackendUrlEnvironmentVariable: String = "KODEX_TUI_SIGN_IN_BACKEND_URL"
-internal const val KodexTuiSignInModeEnvironmentVariable: String = "KODEX_TUI_SIGN_IN_MODE"
-
+@Serializable
 internal enum class TuiSignInMode(val wireValue: String, val onlyIfAbsent: Boolean) {
+    @SerialName("initial")
     Initial("initial", onlyIfAbsent = false),
+
+    @SerialName("relogin")
     AfterSignOut("relogin", onlyIfAbsent = true),
     ;
 
@@ -230,25 +234,33 @@ internal data class TuiSignInHandoff(
     val mode: TuiSignInMode,
 )
 
-internal fun tuiSignInHandoffEnv(backendUrl: String, mode: TuiSignInMode): Map<String, String> = mapOf(
-    KodexTuiSignInBackendUrlEnvironmentVariable to backendUrl,
-    KodexTuiSignInModeEnvironmentVariable to mode.wireValue,
-)
-
-internal fun resolveTuiSignInHandoff(
-    env: (String) -> String? = ::environmentVariable,
+/**
+ * Resolves a validated pre-login TUI sign-in handoff from the one-shot [CliLauncherRecovery]
+ * startup state captured and cleared at process entry (§3). Never reads legacy launcher variables.
+ */
+internal suspend fun resolveTuiSignInHandoff(
+    startupState: CliReentryStartupState? = null,
 ): TuiSignInHandoff? {
-    if (env("KODEX_LAUNCHER_RETRIED") != "1") return null
-    val rawUrl = env(KodexTuiSignInBackendUrlEnvironmentVariable)?.trim()?.takeIf(String::isNotEmpty)
-    val rawMode = env(KodexTuiSignInModeEnvironmentVariable)?.trim()?.takeIf(String::isNotEmpty)
-    if (rawUrl == null && rawMode == null) return null
-    if (rawUrl == null || rawMode == null) {
-        error("Invalid TUI sign-in recovery context.")
+    val effectiveState = startupState
+        ?: currentCoroutineContext()[CliLauncherRecovery]?.startupState
+        ?: return null
+    return resolveTuiSignInHandoffFromState(effectiveState)
+}
+
+internal fun resolveTuiSignInHandoffFromState(
+    startupState: CliReentryStartupState,
+): TuiSignInHandoff? = when (startupState) {
+    CliReentryStartupState.None -> null
+    is CliReentryStartupState.Invalid -> throw CliReentryVerificationException(startupState.reason)
+    is CliReentryStartupState.Captured -> {
+        val payload = startupState.payload
+        val preLogin = payload.authBinding as? CliReentryAuthBinding.PreLogin ?: return null
+        if (payload.operationKind != CliReentryOperationKind.TuiPreLoginPreflight) return null
+        TuiSignInHandoff(
+            backendUrl = payload.backendUrl,
+            mode = preLogin.tuiSignInMode,
+        )
     }
-    val mode = TuiSignInMode.fromWireValue(rawMode)
-        ?: error("Invalid TUI sign-in recovery context.")
-    val validatedUrl = validateBackendEndpoint(parseCloudBackendUrl(rawUrl), allowCliLoopback(env)).httpBaseUrl
-    return TuiSignInHandoff(backendUrl = validatedUrl, mode = mode)
 }
 
 internal suspend fun resolveTuiCloudBackendConfig(
@@ -258,6 +270,7 @@ internal suspend fun resolveTuiCloudBackendConfig(
     preflightProtocol: suspend (String) -> Unit = { preflightCloudBackendProtocol(it, allowCliLoopback(env)) },
     preflight: suspend (String, String) -> Unit = { url, token -> preflightCloudBackendSession(url, token) },
     login: CliCloudLogin = CliCloudLogin(),
+    currentWorkingDirectory: () -> String? = ::cliCurrentWorkingDirectory,
 ): CloudBackendConfig {
     val configured = try {
         resolveCloudBackendConfig(env = env, defaultHome = { home }, fileSystem = fileSystem)
@@ -265,12 +278,22 @@ internal suspend fun resolveTuiCloudBackendConfig(
         null
     }
     if (configured != null) {
+        val target = CliReentryPreflightTarget.Credential(
+            operationKind = CliReentryOperationKind.TuiSessionPreflight,
+            backendUrl = configured.backendUrl,
+            token = configured.token,
+            credentialSource = configured.credentialSource.toReentryCredentialSource(),
+            workingDirectory = currentWorkingDirectory(),
+            contextHeaders = CliContextHeaders(env),
+        )
         try {
-            withLauncherPreflight(configured.backendUrl) { preflight(configured.backendUrl, configured.token) }
+            withLauncherPreflight(target) { preflight(configured.backendUrl, configured.token) }
             return configured
         } catch (rejected: CloudBackendAuthenticationRequiredException) {
             login.reportRelogin(rejected, configured.token)
         }
+    } else {
+        currentCoroutineContext()[CliLauncherRecovery]?.ensureNotExpectingCredentialReentry()
     }
     val path = resolveClientConfigPath(env = env, defaultHome = { home })
     val url = configured?.backendUrl ?: resolveClientLoginBackendUrl(null, path, env, fileSystem)
@@ -284,6 +307,7 @@ internal suspend fun resolveTuiCloudBackendConfig(
         preflight = preflight,
         login = login,
         mode = TuiSignInMode.Initial,
+        currentWorkingDirectory = currentWorkingDirectory,
     )
 }
 
@@ -297,10 +321,17 @@ internal suspend fun signInTui(
     preflight: suspend (String, String) -> Unit,
     login: CliCloudLogin,
     mode: TuiSignInMode = TuiSignInMode.Initial,
+    currentWorkingDirectory: () -> String? = ::cliCurrentWorkingDirectory,
 ): CloudBackendConfig {
     val allowLoopback = allowCliLoopback(env)
     val normalizedUrl = validateBackendEndpoint(parseCloudBackendUrl(url), allowLoopback).httpBaseUrl
-    withLauncherPreflight(normalizedUrl, extraEnv = tuiSignInHandoffEnv(normalizedUrl, mode)) {
+    val target = CliReentryPreflightTarget.PreLogin(
+        backendUrl = normalizedUrl,
+        tuiSignInMode = mode,
+        workingDirectory = currentWorkingDirectory(),
+        contextHeaders = CliContextHeaders(env),
+    )
+    withLauncherPreflight(target) {
         preflightProtocol(normalizedUrl)
     }
     val token = login.login(

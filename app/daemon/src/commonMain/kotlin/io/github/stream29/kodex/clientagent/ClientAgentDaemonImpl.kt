@@ -110,9 +110,8 @@ public actual class ClientAgentDaemon internal constructor(
     suppliedHttpClient: HttpClient?,
     private val protocolVersion: String,
     private val env: (String) -> String? = ::environmentVariable,
-    createAutoUpdater: (HttpClient) -> ClientAgentAutoUpdater? = {
-        ClientAgentAutoUpdater.create(config.backendUrl, it, env, allowInsecureLoopback = config.allowInsecureLoopback)
-    },
+    createAutoUpdater: (HttpClient) -> ClientAgentAutoUpdater? = { null },
+    fixedExecutableDir: String? = currentExecutableDirectory()?.trim()?.takeIf(String::isNotEmpty),
     private val probeHostShells: suspend () -> HostShellDiscovery = ::discoverHostShells,
     private val createAcpHost: (CoroutineScope) -> ClientAgentAcpHost = { ClientAgentAcpHost(it) },
     oneShotWarning: ((String) -> Unit)? = null,
@@ -141,6 +140,8 @@ public actual class ClientAgentDaemon internal constructor(
     private val httpClient: HttpClient = suppliedHttpClient ?: createClientAgentHttpClient()
 
     private val autoUpdater = createAutoUpdater(httpClient)
+    // Fixed once at startup so terminal PATH does not drift after binary replacement or consult legacy launcher env (§3).
+    private val fixedCliDirectory: String? = fixedExecutableDir?.trim()?.takeIf(String::isNotEmpty)
     private val emitUpdateSummary: (String) -> Unit = onUpdateSummary ?: { summary -> DaemonLogger.info { summary } }
 
     init {
@@ -170,6 +171,7 @@ public actual class ClientAgentDaemon internal constructor(
     private var supervisorCancelled: Boolean = false
     internal val wasSupervisorCancelled: Boolean get() = supervisorCancelled
     internal fun localCleanupFailure(): Throwable? = synchronized(cleanupLock) { cleanupFailure }
+    internal fun stagedAutoUpdateHandoff(): KodexInstallationHandoffExpectation? = autoUpdater?.stagedHandoffTarget
     private val supervisorJob = daemonScope.launch(start = CoroutineStart.LAZY) {
         try {
             coroutineScope {
@@ -378,13 +380,21 @@ public actual class ClientAgentDaemon internal constructor(
                         ) {
                             val rejectCode = rejection.code.name.lowercase()
                             val updater = autoUpdater
-                            val staged = if (updater != null) {
-                                updater.checkAndStageUpgrade(
-                                    force = true,
-                                    trigger = DaemonUpdateTrigger.ProtocolRejected,
-                                    rejectCode = rejectCode,
-                                    onSummary = emitUpdateSummary,
-                                )
+                            if (updater != null) {
+                                when (val action = updater.handleProtocolRejection(rejection.code, emitUpdateSummary)) {
+                                    DaemonProtocolRejectionAction.DrainForUpdate -> {
+                                        requestShutdown(AutoUpdateDrainReason)
+                                        return
+                                    }
+                                    is DaemonProtocolRejectionAction.RetryHandshake -> {
+                                        if (drainReason.value != null) return
+                                        mutableState.value = ClientAgentSessionState.Reconnecting(action.reason)
+                                        reconnecting = false
+                                        delay(action.delayMillis)
+                                        continue
+                                    }
+                                    DaemonProtocolRejectionAction.TerminalReject -> Unit
+                                }
                             } else {
                                 emitUpdateSummary(
                                     formatUnavailableDaemonUpdateSummary(
@@ -392,11 +402,6 @@ public actual class ClientAgentDaemon internal constructor(
                                         rejectCode = rejectCode,
                                     ),
                                 )
-                                false
-                            }
-                            if (staged) {
-                                requestShutdown(AutoUpdateDrainReason)
-                                return
                             }
                         }
                         if (drainReason.value == null) {
@@ -716,6 +721,7 @@ public actual class ClientAgentDaemon internal constructor(
             )
 
             if (autoUpdater != null) {
+                autoUpdater.onSessionConnected()
                 callsScope.launch {
                     autoUpdater.awaitOnlineUpgrade(emitUpdateSummary)
                     requestShutdown(AutoUpdateDrainReason)
@@ -1096,10 +1102,7 @@ public actual class ClientAgentDaemon internal constructor(
                             backendUrl = config.backendUrl,
                             allowInsecureLoopback = config.allowInsecureLoopback,
                             osPlatform = config.osPlatform,
-                            executableDir = resolveKodexCliDirectory(
-                                launcherBin = environmentVariable("KODEX_LAUNCHER_BIN"),
-                                fallbackExecutableDir = currentExecutableDirectory(),
-                            ),
+                            executableDir = fixedCliDirectory,
                             hostPath = environmentVariable("PATH"),
                         )
                     } else {
@@ -1623,12 +1626,6 @@ private fun classifyHttpUpgradeRejection(failure: Throwable): ClientAgentSession
         )
         null -> null
     }
-
-internal fun resolveKodexCliDirectory(
-    launcherBin: String?,
-    fallbackExecutableDir: String?,
-): String? = parentDirectoryOf(launcherBin)
-    ?: fallbackExecutableDir?.trim()?.takeIf(String::isNotEmpty)
 
 internal fun parentDirectoryOf(path: String?): String? {
     val trimmed = path?.trim()?.takeIf(String::isNotEmpty) ?: return null

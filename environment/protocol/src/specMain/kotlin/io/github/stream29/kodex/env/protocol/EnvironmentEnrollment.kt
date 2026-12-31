@@ -9,32 +9,38 @@ public const val EnvironmentConnectUnixScriptPath: String = "/connect.sh"
 public const val EnvironmentConnectWindowsScriptPath: String = "/connect.ps1"
 public const val EnvironmentCliDownloadPrefix: String = "/downloads/cli"
 public const val EnvironmentCliManifestPath: String = "$EnvironmentCliDownloadPrefix/manifest.json"
-public const val EnvironmentCliManifestSchemaVersion: Int = 1
+public const val EnvironmentCliManifestSchemaVersion: Int = 2
+public const val OfficialKodexBackendOrigin: String = "https://kodex.stream0.top"
+public const val OfficialKodexStaticOrigin: String = "https://assets.kodex.stream0.top"
+
+public val EnvironmentCliTargetLabels: List<String> = listOf(
+    "linux-x64",
+    "linux-arm64",
+    "macos-arm64",
+    "windows-x64",
+)
+
+public fun environmentCliBinaryName(version: String, target: String): String {
+    require(target in EnvironmentCliTargetLabels) { "Unsupported CLI target: $target" }
+    return "kodex-$version-$target" + if (target == "windows-x64") ".exe" else ""
+}
+
+public fun environmentCliBinaryAliasName(target: String): String {
+    require(target in EnvironmentCliTargetLabels) { "Unsupported CLI target: $target" }
+    return "kodex-$target" + if (target == "windows-x64") ".exe" else ""
+}
+
+public fun environmentCliBinaryPath(version: String, target: String): String =
+    "$EnvironmentCliDownloadPrefix/${environmentCliBinaryName(version, target)}"
+
+public fun environmentCliChecksumsName(version: String): String =
+    "kodex-$version-SHA256SUMS.txt"
 
 /** Boolean flag passed only by unsupervised `daemon enroll` installs so `daemon run` hands off on auto-update drain. */
 public const val DaemonAutoUpdateHandoffFlag: String = "--auto-update-handoff"
 
 /** Dedicated exit status returned by marked `daemon run` only after a clean auto-update drain and teardown. */
 public const val DaemonAutoUpdateRestartExitCode: Int = 85
-
-/** Set to `"1"` only by a Windows launcher armed with the auto-update restart loop; cleared otherwise. */
-public const val LauncherDaemonAutoUpdateHandoffEnvVar: String = "KODEX_LAUNCHER_DAEMON_AUTO_UPDATE_HANDOFF"
-
-/** Local launcher-to-core input only. Serialize as [DaemonLaunchTarget] so the versioned tag is present. */
-public const val LauncherDaemonTargetEnvVar: String = "KODEX_LAUNCHER_DAEMON_TARGET"
-
-/** One-shot core-to-launcher input. Never forward this value to the next core. */
-public const val LauncherDaemonReturnEnvVar: String = "KODEX_LAUNCHER_DAEMON_RETURN"
-
-/** One-shot launcher-to-core hint set only on a Windows fallback after a failed spawn; cleared on start. */
-public const val LauncherDaemonFailedCoreSha256EnvVar: String = "KODEX_LAUNCHER_FAILED_CORE_SHA256"
-
-/** The saved run identity; [previousCoreSha256] is null on first foreground enrollment handoff. */
-@Serializable
-public data class DaemonLaunchReturn(
-    public val target: DaemonLaunchTarget.Run,
-    public val previousCoreSha256: String?,
-)
 
 /** Non-secret launch identity. [httpBaseUrl] already includes the complete canonical base path. */
 @Serializable
@@ -92,23 +98,11 @@ public data class EnvironmentCliManifest(
 
 @Serializable
 public data class EnvironmentCliTarget(
-    public val core: EnvironmentCliCore,
-    public val launcher: EnvironmentCliLauncher,
-)
-
-@Serializable
-public data class EnvironmentCliCore(
     public val path: String,
-    /** SHA-256 and size describe the executable after HTTP decoding. */
-    public val sha256: String,
+    /** Size and SHA-256 describe the single executable after HTTP/compression decoding. */
     public val size: Long,
-    @SerialName("gzip_available") public val gzipAvailable: Boolean,
-)
-
-@Serializable
-public data class EnvironmentCliLauncher(
-    public val path: String,
     public val sha256: String,
+    @SerialName("gzip_available") public val gzipAvailable: Boolean,
 )
 
 /** Validates optional user-provided environment display names before persisting or embedding in commands. */

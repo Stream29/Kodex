@@ -94,7 +94,7 @@ class ArchitecturePlugin : Plugin<Project> {
                 val kind = when {
                     bucket.contains("test") -> "test"
                     name == "webDistribution" || name == "adminWebDistribution" || name == "sqliteWebAssets" ||
-                        name.startsWith("launcherRelease") || name.startsWith("coreRelease") -> "asset"
+                        name.startsWith("cliRelease") -> "asset"
                     listOf("api", "implementation", "compileonly", "runtimeonly").any(bucket::endsWith) -> "production"
                     else -> null
                 }

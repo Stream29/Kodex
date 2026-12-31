@@ -3,7 +3,6 @@ package io.github.stream29.kodex.cli.app
 import io.github.stream29.kodex.cli.usage.contract.CliNamespace
 import io.github.stream29.kodex.cli.usage.contract.cliTopLevelNamespaces
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.withTimeoutOrNull
 
 public actual fun parseCloudBackendUrl(value: String): String = normalizeCloudBackendUrl(value)
 
@@ -12,20 +11,21 @@ internal suspend fun dispatchCli(
     output: (message: String, error: Boolean) -> Unit,
     remote: CliRemote,
     remoteOutput: (text: String, error: Boolean) -> Boolean,
+    launcherMaintenance: CliInstallationMaintenance = CliInstallationMaintenance(),
     execute: suspend (LocalCliCommand) -> Int,
 ): Int {
     val first = arguments.firstOrNull()
     if (first == null || arguments.size == 1 && (first == "--help" || first == "-h")) {
         val help = StringBuilder()
         val status = try {
-            withTimeoutOrNull(1_750L) {
-                remote.execute(listOf("--help")) { text, error ->
-                    if (!error) help.append(text)
-                    true
-                }
+            remote.executeRootHelp(DefaultRootHelpReadBudgetMillis) { text, error ->
+                if (!error) help.append(text)
+                true
             }
         } catch (cancelled: CancellationException) {
             throw cancelled
+        } catch (verificationFailure: CliReentryVerificationException) {
+            throw verificationFailure
         } catch (_: Exception) {
             null
         }
@@ -39,10 +39,11 @@ internal suspend fun dispatchCli(
         return 2
     }
     return when (cliTopLevelNamespaces[first]) {
-        CliNamespace.Launcher -> {
-            output("Use the installed Kodex launcher to manage cached executables (kodex launcher --help).", false)
-            0
-        }
+        CliNamespace.Launcher -> launcherMaintenance.dispatch(
+            arguments = arguments,
+            output = output,
+            rawStdout = { text -> remoteOutput(text, false) },
+        )
         CliNamespace.Local -> when (val parsed = LocalCliContract.parse(arguments)) {
             is LocalCliParseResult.Help -> { output(parsed.text, false); 0 }
             is LocalCliParseResult.UsageError -> { output(parsed.text, true); parsed.exitCode }

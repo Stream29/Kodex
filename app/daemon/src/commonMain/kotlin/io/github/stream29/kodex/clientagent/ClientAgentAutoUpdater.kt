@@ -1,42 +1,23 @@
-@file:OptIn(kotlin.time.ExperimentalTime::class)
+@file:OptIn(kotlin.time.ExperimentalTime::class, kotlin.uuid.ExperimentalUuidApi::class)
 
 package io.github.stream29.kodex.clientagent
 
 import io.github.oshai.kotlinlogging.KotlinLogging
-import io.github.stream29.kodex.env.protocol.AllowInsecureLoopbackEnvironmentVariable
-import io.github.stream29.kodex.env.protocol.AgentConnectWebSocketPath
-import io.github.stream29.kodex.env.protocol.EnvironmentCliDownloadPrefix
-import io.github.stream29.kodex.env.protocol.EnvironmentCliManifest
-import io.github.stream29.kodex.env.protocol.EnvironmentCliManifestPath
-import io.github.stream29.kodex.env.protocol.EnvironmentCliManifestSchemaVersion
+import io.github.stream29.kodex.env.protocol.HandshakeErrorCode
 import io.github.stream29.kodex.env.protocol.NormalizedBackendEndpoint
+import io.github.stream29.kodex.env.protocol.OfficialKodexBackendOrigin
 import io.github.stream29.kodex.env.protocol.OsPlatform
 import io.github.stream29.kodex.env.protocol.validateBackendEndpoint
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.writePrivateStringAtomically
 import io.github.stream29.kodex.utils.osenvironment.userHomeDirectory
-import io.github.stream29.kodex.utils.processclient.NativeManagedProcessSession
-import io.github.stream29.kodex.utils.processclient.NativeProcessAdapterApi
-import io.github.stream29.kodex.utils.processclient.ProcessClient
-import io.github.stream29.kodex.utils.processclient.ProcessCommand
-import io.ktor.client.HttpClient
-import io.ktor.client.plugins.expectSuccess
-import io.ktor.client.request.header
-import io.ktor.client.request.prepareGet
-import io.ktor.client.statement.bodyAsChannel
-import io.ktor.http.HttpHeaders
-import io.ktor.http.HttpStatusCode
-import io.ktor.utils.io.readBuffer
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -53,6 +34,7 @@ import org.kotlincrypto.hash.sha2.SHA256
 import kotlin.random.Random
 import kotlin.time.Clock
 import kotlin.time.TimeSource
+import kotlin.uuid.Uuid
 
 internal expect fun currentLauncherTarget(): String?
 
@@ -62,6 +44,36 @@ internal enum class DaemonUpdateTrigger(val wireValue: String) {
     Online("online"),
 }
 
+internal sealed interface DaemonProtocolRejectionAction {
+    /** A valid committed newer installation receipt is verified; drain and hand off. */
+    data object DrainForUpdate : DaemonProtocolRejectionAction
+
+    /** Managed protocol rejection should back off without dispatching business calls, then re-handshake. */
+    data class RetryHandshake(
+        val delayMillis: Long,
+        val reason: String,
+    ) : DaemonProtocolRejectionAction
+
+    /** Terminal handshake rejection (e.g. INVALID_HELLO with valid manifest confirming no upgrade candidate). */
+    data object TerminalReject : DaemonProtocolRejectionAction
+}
+
+/**
+ * Caller-supplied managed single-binary update source (§3).
+ *
+ * Managed native daemons construct this explicitly from the real installation layout and bound
+ * release origin without consulting `KODEX_NO_AUTO_UPDATE` or legacy launcher environment flags.
+ * Library and JVM callers remain unmanaged unless they explicitly inject a source.
+ */
+internal class KodexManagedDaemonUpdateSource(
+    val layout: KodexInstallationLayout,
+    val compiledVersion: String,
+    val binding: KodexInstallationBinding,
+    val cache: DaemonCache,
+    val service: KodexManagedDistributionService = createKodexManagedDistributionService(),
+    val allowClaimOfficialUnbound: Boolean = false,
+)
+
 internal fun formatUnavailableDaemonUpdateSummary(
     trigger: DaemonUpdateTrigger,
     rejectCode: String? = null,
@@ -69,7 +81,7 @@ internal fun formatUnavailableDaemonUpdateSummary(
     append("daemon_update trigger=").append(trigger.wireValue)
     if (rejectCode != null) append(" rejectCode=").append(rejectCode)
     append(" manifest=skipped target=skipped guard=skipped remainingMs=0 ")
-    append("launcher=skipped stage=unavailable result=not_staged exitClass=skipped")
+    append("update=skipped localReceipt=skipped stage=unavailable result=not_staged")
 }
 
 private class DaemonUpdateSummary(
@@ -81,13 +93,12 @@ private class DaemonUpdateSummary(
     var target: String = "skipped"
     var guard: String = "skipped"
     var remainingMs: Long = 0L
-    var launcher: String = "skipped"
-    var launcherMs: Long? = null
-    var receiptMatch: String? = null
-    var cacheEvidence: String = "skipped"
+    var update: String = "skipped"
+    var updateMs: Long? = null
+    var transport: String? = null
+    var localReceipt: String = "skipped"
     var stage: String = "init"
     var result: String = "not_staged"
-    var exitClass: String = "skipped"
 
     fun format(): String = buildString {
         append("daemon_update trigger=").append(trigger.wireValue)
@@ -97,59 +108,81 @@ private class DaemonUpdateSummary(
         append(" target=").append(target)
         append(" guard=").append(guard)
         append(" remainingMs=").append(remainingMs)
-        append(" launcher=").append(launcher)
-        launcherMs?.let { append(" launcherMs=").append(it) }
-        receiptMatch?.let { append(" receiptMatch=").append(it) }
-        append(" cacheEvidence=").append(cacheEvidence)
+        append(" update=").append(update)
+        updateMs?.let { append(" updateMs=").append(it) }
+        transport?.let { append(" transport=").append(it) }
+        append(" localReceipt=").append(localReceipt)
         append(" stage=").append(stage)
         append(" result=").append(result)
-        append(" exitClass=").append(exitClass)
     }
 }
 
-private sealed interface ManifestFetchOutcome {
-    data class Success(val reply: ManifestReply) : ManifestFetchOutcome
-    data object NotModified : ManifestFetchOutcome
-    data object NotFound : ManifestFetchOutcome
-    data class UnexpectedStatus(val statusCode: Int) : ManifestFetchOutcome
-    data object TooLarge : ManifestFetchOutcome
-    data object UnsupportedSchema : ManifestFetchOutcome
-    data object BadJson : ManifestFetchOutcome
-    data object TimedOut : ManifestFetchOutcome
-    data object TransportError : ManifestFetchOutcome
-}
-
 private sealed interface GuardAttemptOutcome {
-    data class Recorded(val attemptedAtEpochMs: Long) : GuardAttemptOutcome
-    data class Cooldown(val guardKind: String, val remainingMs: Long) : GuardAttemptOutcome
+    data class Recorded(
+        val attemptId: String,
+        val attemptedAtEpochMs: Long,
+    ) : GuardAttemptOutcome
+
+    data class Cooldown(
+        val guardKind: String,
+        val remainingMs: Long,
+    ) : GuardAttemptOutcome
+
     data object IoFailure : GuardAttemptOutcome
     data object WriteFailure : GuardAttemptOutcome
 }
 
+private sealed interface UpgradeAttemptEvaluation {
+    data object ReadyToDrain : UpgradeAttemptEvaluation
+    data class NoCandidate(val definitiveValidManifest: Boolean) : UpgradeAttemptEvaluation
+    data class Cooldown(val remainingMs: Long, val reason: String) : UpgradeAttemptEvaluation
+    data class Retryable(
+        val reason: String,
+        val retryAfterSeconds: Long? = null,
+        val guardRemainingMs: Long? = null,
+    ) : UpgradeAttemptEvaluation
+
+    data class TerminalUnavailable(val reason: String) : UpgradeAttemptEvaluation
+}
+
 internal class ClientAgentAutoUpdater private constructor(
     private val backend: NormalizedBackendEndpoint,
-    private val allowInsecureLoopback: Boolean,
-    private val http: HttpClient,
-    private val target: String,
-    private val currentSha256: String,
-    private val launcherBin: String,
-    /** Null for launchers without the one-shot Native target and for embedded callers. */
-    private val pairedLaunch: ClientAgentNativeLaunchInput?,
+    private val layout: KodexInstallationLayout,
+    private val compiledVersion: String,
+    private val binding: KodexInstallationBinding,
+    private val allowClaimOfficialUnbound: Boolean,
+    private val service: KodexManagedDistributionService,
     private val cacheDir: Path,
     private val legacyGuardPaths: List<Path>,
     private val nowEpochMillis: () -> Long,
-    private val runLauncher: suspend (ProcessCommand) -> LauncherUpdateResult,
+    private val randomAttemptId: () -> String,
     private val pollDelayMillis: () -> Long,
     private val reconnectJitterMillis: () -> Long,
+    private val rejectionBackoffDelayMillis: (Long) -> Long,
     private val reportFailure: (String) -> Unit,
 ) {
     private val mutex = Mutex()
     private var etag: String? = null
-    // A usable mapping is enough to drain, but does not confirm this instance published it.
-    private var readyToDrain = false
+    private var readyToDrain: Boolean = false
+    private var consecutiveRejectionRetries: Int = 0
+
+    /**
+     * Verified handoff expectation populated only from a valid committed installation receipt
+     * (or verified `ConsumeNewerInstalled` / 5s local read-only receipt check). Never inferred
+     * from the DA30 cooldown guard or ambiguous update failures.
+     */
+    var stagedHandoffTarget: KodexInstallationHandoffExpectation? = null
+        private set
+
     private val backendKeyPrefix = SHA256().digest(backend.httpBaseUrl.encodeToByteArray()).toHexString().take(16)
     private val legacyBackendOriginHash = SHA256().digest(backend.origin.encodeToByteArray()).toHexString()
     private val guardPath = Path(cacheDir, "daemon-auto-update-guard-$backendKeyPrefix.json")
+    private val guardLockPath = Path(cacheDir, ".${guardPath.name}.lock")
+
+    /** Resets protocol-rejection backoff after a healthy handshake admission. */
+    fun onSessionConnected() {
+        consecutiveRejectionRetries = 0
+    }
 
     suspend fun checkBeforeReconnect(
         onSummary: ((String) -> Unit)? = null,
@@ -181,212 +214,548 @@ internal class ClientAgentAutoUpdater private constructor(
         trigger: DaemonUpdateTrigger = if (force) DaemonUpdateTrigger.ProtocolRejected else DaemonUpdateTrigger.BeforeReconnect,
         rejectCode: String? = null,
         onSummary: ((String) -> Unit)? = null,
-    ): Boolean = mutex.withLock {
+    ): Boolean = evaluateUpgradeAttempt(
+        force = force,
+        trigger = trigger,
+        rejectCode = rejectCode,
+        onSummary = onSummary,
+    ) is UpgradeAttemptEvaluation.ReadyToDrain
+
+    /**
+     * Handles explicit protocol/hello handshake rejections (`UNSUPPORTED_PROTOCOL` including HTTP 426,
+     * and `INVALID_HELLO`) under §3:
+     * - Drains only when a valid committed receipt confirms a newer installed executable.
+     * - For `INVALID_HELLO`, terminates cleanly when a valid manifest definitively has no candidate.
+     * - For managed version rejection, temporary manifest errors, 429, publishing lag, or guard
+     *   cooldown, computes bounded cancellable backoff (1s..60s with jitter, respecting longer
+     *   `Retry-After` and guard remaining cooldown) and instructs a re-handshake.
+     * - Auth and identity rejections must never reach this method.
+     */
+    suspend fun handleProtocolRejection(
+        code: HandshakeErrorCode,
+        onSummary: ((String) -> Unit)? = null,
+    ): DaemonProtocolRejectionAction {
+        if (code != HandshakeErrorCode.UNSUPPORTED_PROTOCOL && code != HandshakeErrorCode.INVALID_HELLO) {
+            return DaemonProtocolRejectionAction.TerminalReject
+        }
+        val evaluation = evaluateUpgradeAttempt(
+            force = true,
+            trigger = DaemonUpdateTrigger.ProtocolRejected,
+            rejectCode = code.name.lowercase(),
+            onSummary = onSummary,
+        )
+        return when (evaluation) {
+            UpgradeAttemptEvaluation.ReadyToDrain -> {
+                consecutiveRejectionRetries = 0
+                DaemonProtocolRejectionAction.DrainForUpdate
+            }
+            is UpgradeAttemptEvaluation.NoCandidate -> {
+                if (code == HandshakeErrorCode.INVALID_HELLO && evaluation.definitiveValidManifest) {
+                    DaemonProtocolRejectionAction.TerminalReject
+                } else {
+                    val delayMs = computeNextRejectionDelayMillis(retryAfterSeconds = null, guardRemainingMs = null)
+                    DaemonProtocolRejectionAction.RetryHandshake(
+                        delayMillis = delayMs,
+                        reason = "Protocol rejected (${code.name.lowercase()}); no newer manifest candidate yet, rechecking in ${delayMs}ms",
+                    )
+                }
+            }
+            is UpgradeAttemptEvaluation.Cooldown -> {
+                val delayMs = computeNextRejectionDelayMillis(
+                    retryAfterSeconds = null,
+                    guardRemainingMs = evaluation.remainingMs,
+                )
+                DaemonProtocolRejectionAction.RetryHandshake(
+                    delayMillis = delayMs,
+                    reason = "Protocol rejected (${code.name.lowercase()}); ${evaluation.reason}, rechecking in ${delayMs}ms",
+                )
+            }
+            is UpgradeAttemptEvaluation.Retryable -> {
+                val delayMs = computeNextRejectionDelayMillis(
+                    retryAfterSeconds = evaluation.retryAfterSeconds,
+                    guardRemainingMs = evaluation.guardRemainingMs,
+                )
+                DaemonProtocolRejectionAction.RetryHandshake(
+                    delayMillis = delayMs,
+                    reason = "Protocol rejected (${code.name.lowercase()}); ${evaluation.reason}, rechecking in ${delayMs}ms",
+                )
+            }
+            is UpgradeAttemptEvaluation.TerminalUnavailable -> DaemonProtocolRejectionAction.TerminalReject
+        }
+    }
+
+    private suspend fun evaluateUpgradeAttempt(
+        force: Boolean,
+        trigger: DaemonUpdateTrigger,
+        rejectCode: String?,
+        onSummary: ((String) -> Unit)?,
+    ): UpgradeAttemptEvaluation = mutex.withLock {
         val summary = DaemonUpdateSummary(trigger, rejectCode)
         val emitSummary: (String) -> Unit = onSummary ?: { line -> UpdateLogger.info { line } }
+        var localCheckAttempted = false
+
+        suspend fun verifyLocalReceiptOnce(
+            expectedVersion: String?,
+            expectedSha256: String?,
+        ): Boolean {
+            if (localCheckAttempted) return false
+            localCheckAttempted = true
+            currentCoroutineContext().ensureActive()
+            summary.stage = "local_receipt_check"
+            val snapshot = try {
+                withTimeoutOrNull(LocalReceiptCheckTimeoutMillis) {
+                    service.inspectStatus(layout, compiledVersion)
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                currentCoroutineContext().ensureActive()
+                summary.localReceipt = "read_error"
+                return false
+            }
+            currentCoroutineContext().ensureActive()
+            if (snapshot == null) {
+                summary.localReceipt = "timeout"
+                return false
+            }
+            if (snapshot.eligibility !is KodexInstallationEligibility.Ready) {
+                summary.localReceipt = "ineligible"
+                return false
+            }
+            if (snapshot.requiresRescue || snapshot.requiresReconciliation) {
+                summary.localReceipt = if (snapshot.requiresRescue) "rescue_required" else "unreconciled"
+                return false
+            }
+            val validReceipt = (snapshot.receiptStatus as? KodexReceiptStatus.Valid)?.receipt
+            val active = validReceipt?.takeIf { it.phase == KodexTransactionPhase.Committed }?.active
+            if (validReceipt == null || active == null) {
+                summary.localReceipt = "missing_or_invalid"
+                return false
+            }
+            if (validReceipt.binding() != binding) {
+                summary.localReceipt = "binding_mismatch"
+                return false
+            }
+            val regularEntry = snapshot.entry as? KodexRegularFileInspection.Regular
+            if (regularEntry == null || !entryMatchesArtifact(regularEntry, active)) {
+                summary.localReceipt = "entry_mismatch"
+                return false
+            }
+            val runningSemVer = KodexSemVer.parseOrNull(compiledVersion)
+            val activeSemVer = KodexSemVer.parseOrNull(active.version)
+            if (runningSemVer == null || activeSemVer == null || activeSemVer <= runningSemVer) {
+                // Never back-credit same or older versions as a confirmed upgrade.
+                summary.localReceipt = "not_newer"
+                return false
+            }
+            if (expectedVersion != null && expectedSha256 != null) {
+                val expectedSemVer = KodexSemVer.parseOrNull(expectedVersion)
+                val matchesTargetOrNewer = when {
+                    expectedSemVer == null -> false
+                    activeSemVer == expectedSemVer -> active.sha256 == expectedSha256
+                    else -> true // Verified installed B is strictly newer than running A (A -> B -> C or newer C').
+                }
+                if (!matchesTargetOrNewer) {
+                    summary.localReceipt = "digest_mismatch"
+                    return false
+                }
+            }
+            markVerifiedForHandoff(active, validReceipt.releaseOrigin, validReceipt.allowInsecureLoopback)
+            summary.localReceipt = "verified"
+            summary.result = "receipt_verified"
+            return true
+        }
+
         try {
-            if (readyToDrain) {
+            if (readyToDrain && stagedHandoffTarget != null) {
                 summary.stage = "already_ready"
                 summary.result = "drain_ready"
-                return@withLock true
+                return@withLock UpgradeAttemptEvaluation.ReadyToDrain
             }
+
+            val runningSemVer = KodexSemVer.parseOrNull(compiledVersion)
+            if (runningSemVer == null) {
+                summary.stage = "compiled_version"
+                summary.result = "invalid_version"
+                reportFailure("Daemon auto-update unavailable: compiledVersion '$compiledVersion' is not a strict X.Y.Z tuple.")
+                return@withLock UpgradeAttemptEvaluation.TerminalUnavailable("invalid compiled version")
+            }
+
             summary.stage = "manifest"
-            val reply = when (val fetched = fetchManifest(force)) {
-                is ManifestFetchOutcome.Success -> {
+            val manifestResult = try {
+                service.checkManifest(
+                    binding = binding,
+                    ifNoneMatch = if (force) null else etag,
+                    bypassCache = force,
+                )
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                summary.manifest = "transport_error"
+                reportFailure("CLI manifest check failed: ${failure.safeClientAgentCause()}")
+                return@withLock if (verifyLocalReceiptOnce(null, null)) {
+                    UpgradeAttemptEvaluation.ReadyToDrain
+                } else {
+                    UpgradeAttemptEvaluation.Retryable("manifest check transport error")
+                }
+            }
+
+            val manifestAvailable = when (manifestResult) {
+                is KodexManagedManifestCheckResult.Available -> {
                     summary.manifest = "ok"
                     summary.httpStatus = 200
-                    fetched.reply
+                    manifestResult
                 }
-                ManifestFetchOutcome.NotModified -> {
+                is KodexManagedManifestCheckResult.NotModified -> {
                     summary.manifest = "not_modified"
                     summary.httpStatus = 304
-                    return@withLock false
+                    manifestResult.etag?.let { etag = it }
+                    return@withLock UpgradeAttemptEvaluation.NoCandidate(definitiveValidManifest = true)
                 }
-                ManifestFetchOutcome.NotFound -> {
+                KodexManagedManifestCheckResult.NotFound -> {
                     summary.manifest = "not_found"
                     summary.httpStatus = 404
-                    return@withLock false
+                    return@withLock if (verifyLocalReceiptOnce(null, null)) {
+                        UpgradeAttemptEvaluation.ReadyToDrain
+                    } else {
+                        UpgradeAttemptEvaluation.Retryable("manifest not found (404)")
+                    }
                 }
-                is ManifestFetchOutcome.UnexpectedStatus -> {
+                is KodexManagedManifestCheckResult.RedirectForbidden -> {
+                    summary.manifest = "redirect_forbidden"
+                    summary.httpStatus = manifestResult.statusCode
+                    reportFailure("CLI manifest request rejected redirect HTTP ${manifestResult.statusCode}.")
+                    return@withLock UpgradeAttemptEvaluation.Retryable("manifest redirect rejected")
+                }
+                is KodexManagedManifestCheckResult.HttpError -> {
                     summary.manifest = "http_status"
-                    summary.httpStatus = fetched.statusCode
-                    return@withLock false
+                    summary.httpStatus = manifestResult.statusCode
+                    reportFailure("CLI manifest request failed with HTTP ${manifestResult.statusCode}.")
+                    return@withLock if (verifyLocalReceiptOnce(null, null)) {
+                        UpgradeAttemptEvaluation.ReadyToDrain
+                    } else {
+                        UpgradeAttemptEvaluation.Retryable(
+                            reason = "manifest HTTP ${manifestResult.statusCode}",
+                            retryAfterSeconds = manifestResult.retryAfterSeconds,
+                        )
+                    }
                 }
-                ManifestFetchOutcome.TooLarge -> {
+                KodexManagedManifestCheckResult.TooLarge -> {
                     summary.manifest = "too_large"
                     summary.httpStatus = 200
-                    return@withLock false
+                    reportFailure("CLI manifest response exceeded allowed byte limit.")
+                    return@withLock UpgradeAttemptEvaluation.Retryable("manifest too large")
                 }
-                ManifestFetchOutcome.UnsupportedSchema -> {
-                    summary.manifest = "bad_schema"
+                is KodexManagedManifestCheckResult.InvalidManifest -> {
+                    summary.manifest = "invalid_manifest"
                     summary.httpStatus = 200
-                    return@withLock false
-                }
-                ManifestFetchOutcome.BadJson -> {
-                    summary.manifest = "bad_json"
-                    summary.httpStatus = 200
-                    return@withLock false
-                }
-                ManifestFetchOutcome.TimedOut -> {
-                    summary.manifest = "timeout"
-                    return@withLock false
-                }
-                ManifestFetchOutcome.TransportError -> {
-                    summary.manifest = "transport_error"
-                    return@withLock false
-                }
-            }
-            summary.stage = "target"
-            val manifest = reply.manifest
-            val core = manifest.targets[target]?.core
-            if (core == null) {
-                summary.target = "missing"
-                etag = reply.etag
-                return@withLock false
-            }
-            val sha256 = core.sha256
-            if (sha256 == currentSha256) {
-                summary.target = "same"
-                etag = reply.etag
-                return@withLock false
-            }
-            // A failed or cooled-down candidate must be reconsidered even if the manifest doesn't change.
-            etag = null
-            if (!Sha256.matches(sha256)) {
-                summary.target = "invalid_sha"
-                reportFailure("CLI manifest target '$target' has an invalid core SHA-256")
-                return@withLock false
-            }
-            val expectedPath = "$EnvironmentCliDownloadPrefix/kodex-core-${manifest.version}-$target" +
-                if (target == "windows-x64") ".exe" else ""
-            if (!ReleaseVersion.matches(manifest.version) || ".." in manifest.version ||
-                !ReleaseVersion.matches(manifest.businessProtocol) || core.path != expectedPath ||
-                core.size !in 1..MaxCoreBytes
-            ) {
-                summary.target = "invalid_metadata"
-                return@withLock false
-            }
-            summary.target = "different"
-            suspend fun checkPublishedCache(): Boolean {
-                val launch = pairedLaunch ?: return false
-                if (launch.failedCoreSha256 == sha256) {
-                    summary.cacheEvidence = "failed_windows_core"
-                    return false
-                }
-                currentCoroutineContext().ensureActive()
-                summary.stage = "cache_lookup"
-                val evidence = try {
-                    withTimeoutOrNull(CacheLookupTimeoutMillis) {
-                        runLauncher(launcherCommand(listOf(
-                            "launcher", "--daemon-cached-v1", backend.httpBaseUrl, target,
-                            manifest.version, manifest.businessProtocol, core.path, core.size.toString(), sha256,
-                        )))
+                    reportFailure("CLI manifest v2 validation failed: ${manifestResult.reason}")
+                    return@withLock if (verifyLocalReceiptOnce(null, null)) {
+                        UpgradeAttemptEvaluation.ReadyToDrain
+                    } else {
+                        UpgradeAttemptEvaluation.Retryable("invalid manifest v2")
                     }
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (_: Exception) {
-                    currentCoroutineContext().ensureActive()
-                    summary.cacheEvidence = "unknown"
-                    return false
                 }
-                currentCoroutineContext().ensureActive()
-                summary.cacheEvidence = when {
-                    evidence == null -> "timeout"
-                    evidence.exitCode != 0 -> "not_confirmed"
-                    !evidence.matches(sha256) -> "invalid_receipt"
-                    else -> "available"
+                KodexManagedManifestCheckResult.TimedOut -> {
+                    summary.manifest = "timeout"
+                    reportFailure("CLI manifest request timed out.")
+                    return@withLock if (verifyLocalReceiptOnce(null, null)) {
+                        UpgradeAttemptEvaluation.ReadyToDrain
+                    } else {
+                        UpgradeAttemptEvaluation.Retryable("manifest timed out")
+                    }
                 }
-                if (summary.cacheEvidence != "available") return false
-                summary.result = "cache_available"
-                readyToDrain = true
-                return true
+                is KodexManagedManifestCheckResult.TransportError -> {
+                    summary.manifest = "transport_error"
+                    reportFailure("CLI manifest request failed: ${manifestResult.reason}")
+                    return@withLock if (verifyLocalReceiptOnce(null, null)) {
+                        UpgradeAttemptEvaluation.ReadyToDrain
+                    } else {
+                        UpgradeAttemptEvaluation.Retryable("manifest transport error")
+                    }
+                }
             }
+
+            summary.stage = "target"
+            val manifest = manifestAvailable.manifest
+            val targetEntry = manifest.targets[layout.targetPlatform]
+            if (targetEntry == null) {
+                summary.target = "missing"
+                return@withLock UpgradeAttemptEvaluation.NoCandidate(definitiveValidManifest = true)
+            }
+            val targetSemVer = KodexSemVer.parseOrNull(manifest.version)
+            if (targetSemVer == null || !Sha256.matches(targetEntry.sha256)) {
+                summary.target = "invalid_metadata"
+                reportFailure("CLI manifest v2 target '${layout.targetPlatform}' has invalid version or SHA-256.")
+                return@withLock UpgradeAttemptEvaluation.Retryable("invalid manifest target metadata")
+            }
+
+            if (targetSemVer < runningSemVer) {
+                summary.target = "downgrade_forbidden"
+                etag = null
+                return@withLock UpgradeAttemptEvaluation.NoCandidate(definitiveValidManifest = true)
+            }
+            if (targetSemVer == runningSemVer) {
+                summary.target = "same"
+                etag = manifestAvailable.etag
+                return@withLock UpgradeAttemptEvaluation.NoCandidate(definitiveValidManifest = true)
+            }
+
+            // A failed or cooled-down candidate must be reconsidered even if the manifest does not change.
+            etag = null
+            summary.target = "different"
+            val sha256 = targetEntry.sha256
+
             summary.stage = "guard"
-            val attemptTimestamp = when (val attempt = recordAttempt(sha256)) {
+            val recorded = when (val attempt = recordAttempt(sha256)) {
                 is GuardAttemptOutcome.Recorded -> {
                     summary.guard = "recorded"
                     summary.remainingMs = 0L
-                    attempt.attemptedAtEpochMs
+                    attempt
                 }
                 is GuardAttemptOutcome.Cooldown -> {
                     summary.guard = attempt.guardKind
                     summary.remainingMs = attempt.remainingMs
-                    return@withLock checkPublishedCache()
+                    return@withLock if (verifyLocalReceiptOnce(manifest.version, sha256)) {
+                        UpgradeAttemptEvaluation.ReadyToDrain
+                    } else {
+                        UpgradeAttemptEvaluation.Cooldown(
+                            remainingMs = attempt.remainingMs,
+                            reason = "cooldown (${attempt.guardKind})",
+                        )
+                    }
                 }
                 GuardAttemptOutcome.IoFailure -> {
                     summary.guard = "read_io_error"
-                    return@withLock false
+                    return@withLock if (verifyLocalReceiptOnce(manifest.version, sha256)) {
+                        UpgradeAttemptEvaluation.ReadyToDrain
+                    } else {
+                        UpgradeAttemptEvaluation.Retryable("guard read I/O failure")
+                    }
                 }
                 GuardAttemptOutcome.WriteFailure -> {
                     summary.guard = "write_error"
-                    return@withLock false
+                    return@withLock if (verifyLocalReceiptOnce(manifest.version, sha256)) {
+                        UpgradeAttemptEvaluation.ReadyToDrain
+                    } else {
+                        UpgradeAttemptEvaluation.Retryable("guard write failure")
+                    }
                 }
             }
 
-            summary.stage = "launcher"
-            val launcherStart = TimeSource.Monotonic.markNow()
-            val result = try {
-                withTimeoutOrNull(LauncherTimeoutMillis) {
-                    runLauncher(launcherCommand(listOf(
-                        "launcher", "update", "--backend-url", backend.httpBaseUrl + AgentConnectWebSocketPath,
-                    )))
-                }
+            summary.stage = "update"
+            val updateStart = TimeSource.Monotonic.markNow()
+            val updateOutcome = try {
+                service.updateBoundInstallation(
+                    KodexManagedUpdateRequest(
+                        layout = layout,
+                        compiledVersion = compiledVersion,
+                        expectedBinding = binding,
+                        allowClaimOfficialUnbound = allowClaimOfficialUnbound,
+                        ifNoneMatch = null,
+                        bypassCache = true,
+                    ),
+                )
             } catch (cancelled: CancellationException) {
-                summary.launcherMs = launcherStart.elapsedNow().inWholeMilliseconds
-                summary.launcher = "cancelled"
-                summary.receiptMatch = "unknown"
-                summary.exitClass = "unknown"
+                summary.updateMs = updateStart.elapsedNow().inWholeMilliseconds
+                summary.update = "cancelled"
                 summary.result = "cancelled"
                 withContext(NonCancellable) {
-                    clearInterruptedAttempt(sha256, attemptTimestamp)
+                    clearInterruptedAttempt(sha256, recorded.attemptId, recorded.attemptedAtEpochMs)
                 }
                 throw cancelled
-            } catch (_: Exception) {
-                summary.launcherMs = launcherStart.elapsedNow().inWholeMilliseconds
-                summary.launcher = "outcome_unknown"
-                summary.receiptMatch = "unknown"
-                summary.exitClass = "unknown"
+            } catch (failure: Exception) {
+                summary.updateMs = updateStart.elapsedNow().inWholeMilliseconds
+                summary.update = "outcome_unknown"
                 summary.result = "not_staged"
-                markAttemptCompleted(sha256, attemptTimestamp)
-                reportFailure("Launcher update outcome unknown; publication was not confirmed.")
-                return@withLock checkPublishedCache()
-            }
-            summary.launcherMs = launcherStart.elapsedNow().inWholeMilliseconds
-            markAttemptCompleted(sha256, attemptTimestamp)
-            when {
-                result == null -> {
-                    summary.launcher = "timed_out"
-                    summary.receiptMatch = "unknown"
-                    summary.exitClass = "timeout"
-                    summary.result = "not_staged"
-                    reportFailure("Launcher update timed out after ${LauncherTimeoutMillis}ms; publication was not confirmed.")
-                }
-                result.exitCode != 0 -> {
-                    summary.launcher = "exited_nonzero"
-                    summary.receiptMatch = "unknown"
-                    summary.exitClass = "nonzero"
-                    summary.result = "not_staged"
-                    reportFailure("Launcher update exited ${result.exitCode}; publication was not confirmed.")
-                }
-                !result.matches(sha256) -> {
-                    summary.launcher = "receipt_mismatch"
-                    summary.receiptMatch = "false"
-                    summary.exitClass = "success"
-                    summary.result = "not_staged"
-                    reportFailure("Launcher update receipt did not match the requested core.")
-                }
-                else -> {
-                    currentCoroutineContext().ensureActive()
-                    readyToDrain = true
-                    summary.launcher = "staged"
-                    summary.receiptMatch = "true"
-                    summary.exitClass = "success"
-                    summary.stage = "completed"
-                    summary.result = "staged"
-                    UpdateLogger.info { "Launcher staged core $sha256; draining for automatic restart" }
+                markAttemptCompleted(sha256, recorded.attemptId, recorded.attemptedAtEpochMs)
+                reportFailure("Managed update outcome unknown: ${failure.safeClientAgentCause()}")
+                return@withLock if (verifyLocalReceiptOnce(manifest.version, sha256)) {
+                    UpgradeAttemptEvaluation.ReadyToDrain
+                } else {
+                    UpgradeAttemptEvaluation.Retryable("managed update outcome unknown")
                 }
             }
-            readyToDrain || checkPublishedCache()
+
+            summary.updateMs = updateStart.elapsedNow().inWholeMilliseconds
+            markAttemptCompleted(sha256, recorded.attemptId, recorded.attemptedAtEpochMs)
+
+            when (updateOutcome) {
+                is KodexManagedUpdateOutcome.Updated -> {
+                    val committedReceipt = updateOutcome.receipt
+                    val committedActive = committedReceipt.active
+                    val committedVersion = committedActive?.version?.let(KodexSemVer::parseOrNull)
+                    if (committedReceipt.phase == KodexTransactionPhase.Committed &&
+                        committedActive != null &&
+                        committedVersion != null &&
+                        committedReceipt.binding() == binding &&
+                        committedVersion > runningSemVer
+                    ) {
+                        currentCoroutineContext().ensureActive()
+                        markVerifiedForHandoff(
+                            artifact = committedActive,
+                            releaseOrigin = committedReceipt.releaseOrigin,
+                            allowInsecureLoopback = committedReceipt.allowInsecureLoopback,
+                        )
+                        summary.transport = updateOutcome.transport.name.lowercase()
+                        summary.update = "committed"
+                        summary.stage = "completed"
+                        summary.result = "staged"
+                        UpdateLogger.info {
+                            "Managed update committed ${committedActive.version} (${committedActive.sha256}); draining for automatic restart"
+                        }
+                        UpgradeAttemptEvaluation.ReadyToDrain
+                    } else {
+                        summary.update = "receipt_invalid"
+                        summary.result = "not_staged"
+                        reportFailure("Managed update returned an unverified receipt; refusing handoff.")
+                        if (verifyLocalReceiptOnce(manifest.version, sha256)) {
+                            UpgradeAttemptEvaluation.ReadyToDrain
+                        } else {
+                            UpgradeAttemptEvaluation.Retryable("post-update receipt invalid")
+                        }
+                    }
+                }
+                is KodexManagedUpdateOutcome.ConsumeNewerInstalled -> {
+                    val installedSemVer = KodexSemVer.parseOrNull(updateOutcome.installed.version)
+                    if (installedSemVer != null && installedSemVer > runningSemVer) {
+                        currentCoroutineContext().ensureActive()
+                        markVerifiedForHandoff(
+                            artifact = updateOutcome.installed,
+                            releaseOrigin = binding.releaseOrigin,
+                            allowInsecureLoopback = binding.allowInsecureLoopback,
+                        )
+                        summary.update = "consume_newer_installed"
+                        summary.stage = "completed"
+                        summary.result = "staged"
+                        UpdateLogger.info {
+                            "Verified newer installed binary ${updateOutcome.installed.version} (${updateOutcome.installed.sha256}) already present; draining for handoff"
+                        }
+                        UpgradeAttemptEvaluation.ReadyToDrain
+                    } else {
+                        summary.update = "consume_not_newer"
+                        summary.result = "not_staged"
+                        UpgradeAttemptEvaluation.Retryable("installed binary not newer than running version")
+                    }
+                }
+                is KodexManagedUpdateOutcome.AlreadyUpToDate -> {
+                    val installedSemVer = KodexSemVer.parseOrNull(updateOutcome.installed.version)
+                    if (installedSemVer != null && installedSemVer > runningSemVer) {
+                        markVerifiedForHandoff(
+                            artifact = updateOutcome.installed,
+                            releaseOrigin = binding.releaseOrigin,
+                            allowInsecureLoopback = binding.allowInsecureLoopback,
+                        )
+                        summary.update = "already_newer_installed"
+                        summary.stage = "completed"
+                        summary.result = "staged"
+                        UpgradeAttemptEvaluation.ReadyToDrain
+                    } else {
+                        summary.update = "up_to_date"
+                        summary.result = "not_staged"
+                        UpgradeAttemptEvaluation.NoCandidate(definitiveValidManifest = true)
+                    }
+                }
+                is KodexManagedUpdateOutcome.ManifestUnavailable -> {
+                    summary.update = "manifest_unavailable"
+                    summary.result = "not_staged"
+                    val retryAfter = (updateOutcome.result as? KodexManagedManifestCheckResult.HttpError)?.retryAfterSeconds
+                    reportFailure("Managed update manifest re-verification failed: ${updateOutcome.result}")
+                    if (verifyLocalReceiptOnce(manifest.version, sha256)) {
+                        UpgradeAttemptEvaluation.ReadyToDrain
+                    } else {
+                        UpgradeAttemptEvaluation.Retryable("manifest unavailable during update", retryAfterSeconds = retryAfter)
+                    }
+                }
+                is KodexManagedUpdateOutcome.ManifestChangedDuringDownload -> {
+                    summary.update = "manifest_changed"
+                    summary.result = "not_staged"
+                    reportFailure(
+                        "Manifest rotated during download (${updateOutcome.initialVersion} -> ${updateOutcome.refreshedVersion}); retrying.",
+                    )
+                    if (verifyLocalReceiptOnce(manifest.version, sha256)) {
+                        UpgradeAttemptEvaluation.ReadyToDrain
+                    } else {
+                        UpgradeAttemptEvaluation.Retryable("manifest changed during download")
+                    }
+                }
+                is KodexManagedUpdateOutcome.DownloadFailed -> {
+                    summary.update = "download_${updateOutcome.failure.kind.name.lowercase()}"
+                    summary.transport = updateOutcome.failure.transport.name.lowercase()
+                    summary.httpStatus = updateOutcome.failure.httpStatus
+                    summary.result = "not_staged"
+                    reportFailure("Managed update download failed (${updateOutcome.failure.kind}): ${updateOutcome.failure.reason}")
+                    if (verifyLocalReceiptOnce(manifest.version, sha256)) {
+                        UpgradeAttemptEvaluation.ReadyToDrain
+                    } else {
+                        UpgradeAttemptEvaluation.Retryable(
+                            reason = "download failed (${updateOutcome.failure.kind})",
+                            retryAfterSeconds = updateOutcome.failure.retryAfterSeconds,
+                        )
+                    }
+                }
+                is KodexManagedUpdateOutcome.Busy -> {
+                    summary.update = "busy"
+                    summary.result = "not_staged"
+                    reportFailure("Managed update deferred because installation entry is busy: ${updateOutcome.detail}")
+                    if (verifyLocalReceiptOnce(manifest.version, sha256)) {
+                        UpgradeAttemptEvaluation.ReadyToDrain
+                    } else {
+                        UpgradeAttemptEvaluation.Retryable("installation entry busy")
+                    }
+                }
+                is KodexManagedUpdateOutcome.Ineligible -> {
+                    summary.update = "ineligible_${updateOutcome.reason.name.lowercase()}"
+                    summary.result = "not_staged"
+                    reportFailure("Managed update ineligible (${updateOutcome.reason}): ${updateOutcome.detail}")
+                    UpgradeAttemptEvaluation.TerminalUnavailable("installation ineligible (${updateOutcome.reason})")
+                }
+                is KodexManagedUpdateOutcome.ClaimReinstallRequired -> {
+                    summary.update = "claim_reinstall_required"
+                    summary.result = "not_staged"
+                    reportFailure("Unbound official installation cannot be claimed (${updateOutcome.reason}): ${updateOutcome.detail}")
+                    UpgradeAttemptEvaluation.TerminalUnavailable("reinstall required (${updateOutcome.reason})")
+                }
+                is KodexManagedUpdateOutcome.RescueRequired -> {
+                    summary.update = "rescue_${updateOutcome.reason.name.lowercase()}"
+                    summary.result = "not_staged"
+                    reportFailure("Installation requires independent rescue (${updateOutcome.reason}): ${updateOutcome.detail}")
+                    UpgradeAttemptEvaluation.TerminalUnavailable("rescue required (${updateOutcome.reason})")
+                }
+                is KodexManagedUpdateOutcome.Rejected -> {
+                    summary.update = "rejected_${updateOutcome.reason.name.lowercase()}"
+                    summary.result = "not_staged"
+                    reportFailure("Managed update rejected (${updateOutcome.reason}): ${updateOutcome.detail}")
+                    when (updateOutcome.reason) {
+                        KodexInstallationFailureReason.DowngradeForbidden,
+                        KodexInstallationFailureReason.SameVersionContentMismatch,
+                        -> UpgradeAttemptEvaluation.NoCandidate(definitiveValidManifest = true)
+
+                        KodexInstallationFailureReason.GenerationConflict,
+                        KodexInstallationFailureReason.StagedCandidateVerificationFailed,
+                        KodexInstallationFailureReason.InstallationDirectoryChanged,
+                        -> {
+                            if (verifyLocalReceiptOnce(manifest.version, sha256)) {
+                                UpgradeAttemptEvaluation.ReadyToDrain
+                            } else {
+                                UpgradeAttemptEvaluation.Retryable("update rejected (${updateOutcome.reason})")
+                            }
+                        }
+
+                        else -> UpgradeAttemptEvaluation.TerminalUnavailable("update rejected (${updateOutcome.reason})")
+                    }
+                }
+                is KodexManagedUpdateOutcome.Failed -> {
+                    summary.update = "failed_${updateOutcome.reason.name.lowercase()}"
+                    summary.result = "not_staged"
+                    reportFailure("Managed update failed (${updateOutcome.reason}): ${updateOutcome.detail}")
+                    if (verifyLocalReceiptOnce(manifest.version, sha256)) {
+                        UpgradeAttemptEvaluation.ReadyToDrain
+                    } else {
+                        UpgradeAttemptEvaluation.Retryable("update failed (${updateOutcome.reason})")
+                    }
+                }
+            }
         } catch (cancelled: CancellationException) {
             summary.result = "cancelled"
             throw cancelled
@@ -395,144 +764,105 @@ internal class ClientAgentAutoUpdater private constructor(
             if (summary.result != "cancelled" && summary.target == "different" && !readyToDrain) {
                 emitSummary(
                     "Daemon update not confirmed. Check 'kodex daemon status --config <path>', " +
-                        "the service definition and 'kodex environment list' for the original environment.",
+                        "'kodex launcher status', and 'kodex environment list' for the original environment.",
                 )
             }
         }
     }
 
-    private fun launcherCommand(arguments: List<String>): ProcessCommand = ProcessCommand(
-        executable = launcherBin,
-        arguments = arguments,
-        environment = mapOf(
-            "KODEX_LAUNCHER_FORCE_UPDATE" to "",
-            "KODEX_LAUNCHER_RETRIED" to "",
-            "KODEX_LAUNCHER_RETRY_BACKEND_URL" to "",
-            AllowInsecureLoopbackEnvironmentVariable to if (allowInsecureLoopback) "1" else "",
-        ),
-    )
+    private fun markVerifiedForHandoff(
+        artifact: KodexInstalledArtifact,
+        releaseOrigin: String,
+        allowInsecureLoopback: Boolean,
+    ) {
+        stagedHandoffTarget = KodexInstallationHandoffExpectation(
+            expectedVersion = artifact.version,
+            expectedSha256 = artifact.sha256,
+            releaseOrigin = releaseOrigin,
+            allowInsecureLoopback = allowInsecureLoopback,
+        )
+        readyToDrain = true
+    }
 
-    private suspend fun fetchManifest(force: Boolean): ManifestFetchOutcome {
-        val endpoint = "${backend.httpBaseUrl}$EnvironmentCliManifestPath"
-        return try {
-            val result = withTimeoutOrNull(ManifestTimeoutMillis) {
-                http.prepareGet(endpoint) {
-                    expectSuccess = false
-                    header(HttpHeaders.Accept, "application/json")
-                    if (force) {
-                        header(HttpHeaders.CacheControl, "no-cache")
-                    } else {
-                        etag?.let { header(HttpHeaders.IfNoneMatch, it) }
-                    }
-                }.execute { response ->
-                    when (response.status) {
-                        HttpStatusCode.NotModified -> return@execute ManifestFetchOutcome.NotModified
-                        HttpStatusCode.NotFound -> return@execute ManifestFetchOutcome.NotFound
-                        HttpStatusCode.OK -> Unit
-                        else -> {
-                            reportFailure("CLI manifest request to $endpoint failed: unexpected HTTP status ${response.status.value}")
-                            return@execute ManifestFetchOutcome.UnexpectedStatus(response.status.value)
-                        }
-                    }
-                    val channel = response.bodyAsChannel()
-                    val bytes = try {
-                        channel.readBuffer(MaxManifestBytes + 1).readByteArray()
-                    } finally {
-                        channel.cancel(null)
-                    }
-                    if (bytes.size > MaxManifestBytes) {
-                        reportFailure("CLI manifest request to $endpoint failed: manifest exceeds the $MaxManifestBytes-byte limit")
-                        return@execute ManifestFetchOutcome.TooLarge
-                    }
-                    val manifest = try {
-                        ManifestJson.decodeFromString<EnvironmentCliManifest>(
-                            bytes.decodeToString(throwOnInvalidSequence = true),
-                        )
-                    } catch (failure: SerializationException) {
-                        val cause = safeClientAgentJsonCause(
-                            failure, diagnosticFieldNames(EnvironmentCliManifest.serializer().descriptor),
-                        )
-                        reportFailure("CLI manifest request to $endpoint failed: ${cause.safeClientAgentCause()}")
-                        return@execute ManifestFetchOutcome.BadJson
-                    } catch (failure: CharacterCodingException) {
-                        reportFailure("CLI manifest request to $endpoint failed: ${failure.safeClientAgentCause()}")
-                        return@execute ManifestFetchOutcome.BadJson
-                    }
-                    if (manifest.schemaVersion != EnvironmentCliManifestSchemaVersion) {
-                        reportFailure(
-                            "CLI manifest request to $endpoint failed: unsupported manifest schema " +
-                                "${manifest.schemaVersion} (expected $EnvironmentCliManifestSchemaVersion)",
-                        )
-                        return@execute ManifestFetchOutcome.UnsupportedSchema
-                    }
-                    ManifestFetchOutcome.Success(
-                        ManifestReply(manifest, response.headers[HttpHeaders.ETag]?.takeIf(ManifestTag::matches)),
-                    )
-                }
-            }
-            if (result == null) {
-                reportFailure("CLI manifest request to $endpoint timed out after ${ManifestTimeoutMillis}ms")
-                ManifestFetchOutcome.TimedOut
-            } else {
-                result
-            }
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (failure: Exception) {
-            val cause = if (failure is SerializationException) safeClientAgentJsonCause(
-                failure, diagnosticFieldNames(EnvironmentCliManifest.serializer().descriptor),
-            ) else failure
-            reportFailure("CLI manifest request to $endpoint failed: ${cause.safeClientAgentCause()}")
-            ManifestFetchOutcome.TransportError
-        }
+    private fun computeNextRejectionDelayMillis(
+        retryAfterSeconds: Long?,
+        guardRemainingMs: Long?,
+    ): Long {
+        val shift = consecutiveRejectionRetries.coerceAtMost(6)
+        consecutiveRejectionRetries = (consecutiveRejectionRetries + 1).coerceAtMost(30)
+        val baseMillis = minOf(MinRejectionBackoffMillis * (1L shl shift), MaxRejectionBackoffMillis)
+        val jitteredBackoff = rejectionBackoffDelayMillis(baseMillis)
+            .coerceIn(MinRejectionBackoffMillis, MaxRejectionBackoffMillis)
+        val retryAfterMillis = retryAfterSeconds
+            ?.coerceAtLeast(0L)
+            ?.let { seconds -> if (seconds > Long.MAX_VALUE / 1_000L) Long.MAX_VALUE else seconds * 1_000L }
+            ?: 0L
+        val guardWaitMillis = guardRemainingMs?.coerceAtLeast(0L) ?: 0L
+        return maxOf(jitteredBackoff, retryAfterMillis, guardWaitMillis)
     }
 
     private suspend fun recordAttempt(sha256: String): GuardAttemptOutcome {
         val fs = SystemCoroutineFileSystem
-        val now = nowEpochMillis()
-        when (val read = readCurrentGuard()) {
-            is GuardReadResult.Present -> {
-                val previous = read.attempt
-                val cooldown = if (!previous.completed) InterruptedCooldownMillis else CooldownMillis
-                val elapsed = now - previous.attemptedAtEpochMs
-                if (previous.backendUrl == backend.httpBaseUrl &&
-                    previous.targetSha256 == sha256 &&
-                    elapsed in 0 until cooldown
-                ) {
-                    val label = if (previous.completed) "10 minutes" else "${InterruptedCooldownMillis / 1000} seconds (interrupted)"
-                    UpdateLogger.warn { "Skipping daemon auto-update to $sha256: already attempted within $label" }
-                    return GuardAttemptOutcome.Cooldown(
-                        guardKind = if (previous.completed) "completed_cooldown" else "interrupted_cooldown",
-                        remainingMs = (cooldown - elapsed).coerceAtLeast(0L),
+        return try {
+            withGuardLock {
+                val now = nowEpochMillis()
+                when (val read = readCurrentGuard()) {
+                    is GuardReadResult.Present -> {
+                        val previous = read.attempt
+                        val cooldown = if (!previous.completed) InterruptedCooldownMillis else CooldownMillis
+                        val elapsed = now - previous.attemptedAtEpochMs
+                        if (previous.backendUrl == backend.httpBaseUrl &&
+                            previous.targetSha256 == sha256 &&
+                            elapsed in 0 until cooldown
+                        ) {
+                            val label = if (previous.completed) "10 minutes" else "${InterruptedCooldownMillis / 1000} seconds (interrupted)"
+                            UpdateLogger.warn { "Skipping daemon auto-update to $sha256: already attempted within $label" }
+                            return@withGuardLock GuardAttemptOutcome.Cooldown(
+                                guardKind = if (previous.completed) "completed_cooldown" else "interrupted_cooldown",
+                                remainingMs = (cooldown - elapsed).coerceAtLeast(0L),
+                            )
+                        }
+                    }
+                    is GuardReadResult.Corrupt -> {
+                        reportFailure(
+                            "Auto-update cooldown guard $guardPath is corrupt and will be replaced: ${read.cause.safeClientAgentCause()}",
+                        )
+                    }
+                    is GuardReadResult.IoFailure -> {
+                        reportFailure("Could not read auto-update cooldown guard $guardPath: ${read.cause.safeClientAgentCause()}")
+                        return@withGuardLock GuardAttemptOutcome.IoFailure
+                    }
+                    GuardReadResult.Missing -> {
+                        isBlockedByLegacyGuard(sha256, now)?.let { return@withGuardLock it }
+                    }
+                }
+                val attemptId = randomAttemptId()
+                try {
+                    // Mark in-flight under short sidecar lock before invoking the distribution service.
+                    fs.writePrivateStringAtomically(
+                        guardPath,
+                        GuardJson.encodeToString(
+                            UpgradeAttempt(
+                                backendUrl = backend.httpBaseUrl,
+                                targetSha256 = sha256,
+                                attemptedAtEpochMs = now,
+                                completed = false,
+                                attemptId = attemptId,
+                            ),
+                        ),
                     )
+                    GuardAttemptOutcome.Recorded(attemptId = attemptId, attemptedAtEpochMs = now)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (failure: Exception) {
+                    reportFailure("Could not maintain auto-update cooldown guard $guardPath: ${failure.safeClientAgentCause()}")
+                    GuardAttemptOutcome.WriteFailure
                 }
             }
-            is GuardReadResult.Corrupt -> {
-                reportFailure(
-                    "Auto-update cooldown guard $guardPath is corrupt and will be replaced: ${read.cause.safeClientAgentCause()}",
-                )
-            }
-            is GuardReadResult.IoFailure -> {
-                reportFailure("Could not read auto-update cooldown guard $guardPath: ${read.cause.safeClientAgentCause()}")
-                return GuardAttemptOutcome.IoFailure
-            }
-            GuardReadResult.Missing -> {
-                isBlockedByLegacyGuard(sha256, now)?.let { return it }
-            }
-        }
-        return try {
-            // Mark in-flight before starting the launcher; completed=true is persisted once runLauncher returns
-            // (retaining full 10-minute rollback/failure protection without locking out SIGTERM/SIGKILL restarts).
-            fs.createDirectories(cacheDir)
-            fs.writePrivateStringAtomically(
-                guardPath,
-                GuardJson.encodeToString(UpgradeAttempt(backend.httpBaseUrl, sha256, now, completed = false)),
-            )
-            GuardAttemptOutcome.Recorded(now)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: Exception) {
-            reportFailure("Could not maintain auto-update cooldown guard $guardPath: ${failure.safeClientAgentCause()}")
+            reportFailure("Could not acquire auto-update cooldown guard lock $guardLockPath: ${failure.safeClientAgentCause()}")
             GuardAttemptOutcome.WriteFailure
         }
     }
@@ -574,14 +904,51 @@ internal class ClientAgentAutoUpdater private constructor(
         return null
     }
 
-    private suspend fun markAttemptCompleted(sha256: String, attemptedAtEpochMs: Long) {
+    private suspend fun markAttemptCompleted(
+        sha256: String,
+        attemptId: String,
+        attemptedAtEpochMs: Long,
+    ) {
         val fs = SystemCoroutineFileSystem
         try {
-            fs.createDirectories(cacheDir)
-            fs.writePrivateStringAtomically(
-                guardPath,
-                GuardJson.encodeToString(UpgradeAttempt(backend.httpBaseUrl, sha256, attemptedAtEpochMs, completed = true)),
-            )
+            withGuardLock {
+                when (val read = readCurrentGuard()) {
+                    is GuardReadResult.Present -> {
+                        val existing = read.attempt
+                        // Only finalize our own in-flight attempt; never clobber another installation's newer record.
+                        if (existing.backendUrl == backend.httpBaseUrl &&
+                            existing.targetSha256 == sha256 &&
+                            existing.attemptedAtEpochMs == attemptedAtEpochMs &&
+                            existing.attemptId == attemptId &&
+                            !existing.completed
+                        ) {
+                            fs.writePrivateStringAtomically(
+                                guardPath,
+                                GuardJson.encodeToString(existing.copy(completed = true)),
+                            )
+                        }
+                    }
+                    GuardReadResult.Missing,
+                    is GuardReadResult.Corrupt,
+                    -> {
+                        fs.writePrivateStringAtomically(
+                            guardPath,
+                            GuardJson.encodeToString(
+                                UpgradeAttempt(
+                                    backendUrl = backend.httpBaseUrl,
+                                    targetSha256 = sha256,
+                                    attemptedAtEpochMs = attemptedAtEpochMs,
+                                    completed = true,
+                                    attemptId = attemptId,
+                                ),
+                            ),
+                        )
+                    }
+                    is GuardReadResult.IoFailure -> {
+                        reportFailure("Could not verify auto-update cooldown guard $guardPath before completion: ${read.cause.safeClientAgentCause()}")
+                    }
+                }
+            }
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: Exception) {
@@ -589,24 +956,43 @@ internal class ClientAgentAutoUpdater private constructor(
         }
     }
 
-    private suspend fun clearInterruptedAttempt(sha256: String, attemptedAtEpochMs: Long) {
+    private suspend fun clearInterruptedAttempt(
+        sha256: String,
+        attemptId: String,
+        attemptedAtEpochMs: Long,
+    ) {
         val fs = SystemCoroutineFileSystem
         try {
-            val read = readCurrentGuard()
-            if (read is GuardReadResult.Present) {
-                val existing = read.attempt
-                if (existing.backendUrl == backend.httpBaseUrl &&
-                    existing.targetSha256 == sha256 &&
-                    existing.attemptedAtEpochMs == attemptedAtEpochMs &&
-                    !existing.completed
-                ) {
-                    fs.delete(guardPath, mustExist = false)
+            withGuardLock {
+                val read = readCurrentGuard()
+                if (read is GuardReadResult.Present) {
+                    val existing = read.attempt
+                    // Normal cancellation deletes ONLY this attempt's own in-flight record (matched by attemptId).
+                    if (existing.backendUrl == backend.httpBaseUrl &&
+                        existing.targetSha256 == sha256 &&
+                        existing.attemptedAtEpochMs == attemptedAtEpochMs &&
+                        existing.attemptId == attemptId &&
+                        !existing.completed
+                    ) {
+                        fs.delete(guardPath, mustExist = false)
+                    }
                 }
             }
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Exception) {
             // Best-effort cleanup on cancellation; incomplete guards expire quickly via InterruptedCooldownMillis.
+        }
+    }
+
+    private suspend fun <T> withGuardLock(block: suspend () -> T): T {
+        val fs = SystemCoroutineFileSystem
+        fs.createDirectories(cacheDir)
+        // Never unlink the stable sidecar lock file: concurrent installations sharing this cache root may await it.
+        return withLocalGuardMutex(guardLockPath) {
+            withAuthFileLock(guardLockPath) {
+                block()
+            }
         }
     }
 
@@ -673,63 +1059,114 @@ internal class ClientAgentAutoUpdater private constructor(
 
     companion object {
         /**
-         * Only embedded callers still use the ambient environment.
-         * @param env Returns null for missing variables.
-         * @param homeDirectory Returns null when the home directory is unavailable.
-         * @return Null for an opted-out or unmanaged process.
+         * Resolves a managed single-binary update source from the canonical backend target,
+         * compiled version, and real installation directory.
+         *
+         * `KODEX_NO_AUTO_UPDATE` and legacy launcher environment flags are intentionally ignored
+         * and never disable managed updates (§3).
          */
-        fun librarySource(
+        fun resolveManagedSource(
+            backendUrl: String,
+            compiledVersion: String,
             env: (String) -> String?,
+            allowInsecureLoopback: Boolean = false,
+            explicitInstallDir: Path? = null,
+            service: KodexManagedDistributionService = createKodexManagedDistributionService(),
+            allowClaimOfficialUnbound: Boolean = false,
             osPlatform: OsPlatform = currentOsPlatform(),
             homeDirectory: () -> Path? = ::userHomeDirectory,
-        ): DaemonUpdateSource? {
-            if (env("KODEX_NO_AUTO_UPDATE") == "1") return null
-            return DaemonUpdateSource(
-                env("KODEX_LAUNCHER_BIN")?.takeIf(String::isNotBlank) ?: return null,
-                env("KODEX_CORE_SHA256")?.takeIf(Sha256::matches) ?: return null,
-                currentLauncherTarget() ?: return null,
-                DaemonCache.resolve(env, osPlatform, homeDirectory) ?: return null,
+        ): KodexManagedDaemonUpdateSource? {
+            if (KodexSemVer.parseOrNull(compiledVersion) == null) return null
+            val endpoint = validateBackendEndpoint(backendUrl, allowInsecureLoopback, stripAgentConnectSuffix = true)
+            val isLoopbackHost = endpoint.host == "localhost" || endpoint.host == "127.0.0.1" || endpoint.host == "[::1]"
+            val effectiveLoopback = allowInsecureLoopback && isLoopbackHost && endpoint.httpBaseUrl != OfficialKodexBackendOrigin
+            val binding = if (endpoint.httpBaseUrl == OfficialKodexBackendOrigin) {
+                KodexInstallationBinding.official()
+            } else {
+                KodexInstallationBinding.customSelfHosted(endpoint.httpBaseUrl, effectiveLoopback)
+            }
+            val layout = service.resolveLayout(
+                explicitInstallDir = explicitInstallDir,
+                targetPlatform = null,
+                env = env,
+            ) ?: return null
+            val cache = DaemonCache.resolve(env, osPlatform, homeDirectory) ?: return null
+            return KodexManagedDaemonUpdateSource(
+                layout = layout,
+                compiledVersion = compiledVersion,
+                binding = binding,
+                cache = cache,
+                service = service,
+                allowClaimOfficialUnbound = allowClaimOfficialUnbound,
             )
         }
 
         /**
-         * @param env Returns null for missing variables; consulted only by the default library source.
-         * @param source The admitted launcher, or null to disable automatic updates.
-         * @return Null only if no source was supplied or resolved.
+         * Creates a managed [ClientAgentAutoUpdater] bound to [source].
+         *
+         * Enforces that [backendUrl] matches [source.binding] and never inspects ambient opt-out
+         * flags or spawns legacy launcher processes.
          */
-        fun create(
+        fun createManaged(
             backendUrl: String,
-            http: HttpClient,
-            env: (String) -> String?,
+            source: KodexManagedDaemonUpdateSource,
             allowInsecureLoopback: Boolean = false,
             nowEpochMillis: () -> Long = { Clock.System.now().toEpochMilliseconds() },
-            runLauncher: suspend (ProcessCommand) -> LauncherUpdateResult = ::runLauncherUpdate,
+            randomAttemptId: () -> String = { Uuid.random().toString().replace("-", "").lowercase() },
             pollDelayMillis: () -> Long = { Random.nextLong(270_000L, 330_001L) },
             reconnectJitterMillis: () -> Long = { Random.nextLong(0L, 2_001L) },
+            rejectionBackoffDelayMillis: (Long) -> Long = ::defaultJitteredRejectionBackoff,
             reportFailure: (String) -> Unit = { message -> UpdateLogger.warn { message } },
-            source: DaemonUpdateSource? = librarySource(env),
-        ): ClientAgentAutoUpdater? {
-            if (source == null) return null
+        ): ClientAgentAutoUpdater {
             val backend = validateBackendEndpoint(backendUrl, allowInsecureLoopback, stripAgentConnectSuffix = true)
-            val effectiveAllowInsecureLoopback = allowInsecureLoopback && !backend.isSecure
+            require(source.binding.matchesReleaseOrigin(backend.httpBaseUrl)) {
+                "Managed daemon target (${backend.httpBaseUrl}) does not match installation binding (${source.binding.releaseOrigin})."
+            }
             return ClientAgentAutoUpdater(
                 backend = backend,
-                allowInsecureLoopback = effectiveAllowInsecureLoopback,
-                http = http,
-                target = source.target,
-                currentSha256 = source.sha256,
-                launcherBin = source.launcher,
-                pairedLaunch = source.pairedLaunch,
+                layout = source.layout,
+                compiledVersion = source.compiledVersion,
+                binding = source.binding,
+                allowClaimOfficialUnbound = source.allowClaimOfficialUnbound,
+                service = source.service,
                 cacheDir = source.cache.root,
                 legacyGuardPaths = source.cache.legacyGuards,
                 nowEpochMillis = nowEpochMillis,
-                runLauncher = runLauncher,
+                randomAttemptId = randomAttemptId,
                 pollDelayMillis = pollDelayMillis,
                 reconnectJitterMillis = reconnectJitterMillis,
+                rejectionBackoffDelayMillis = rejectionBackoffDelayMillis,
                 reportFailure = reportFailure,
             )
         }
     }
+}
+
+private class GuardLockEntry(val mutex: Mutex = Mutex(), var users: Int = 0)
+private val guardLockRegistryMutex = Mutex()
+private val guardLockRegistry = mutableMapOf<Path, GuardLockEntry>()
+
+private suspend fun <T> withLocalGuardMutex(path: Path, block: suspend () -> T): T {
+    val entry = guardLockRegistryMutex.withLock {
+        guardLockRegistry.getOrPut(path) { GuardLockEntry() }.also { it.users++ }
+    }
+    try {
+        return entry.mutex.withLock { block() }
+    } finally {
+        withContext(NonCancellable) {
+            guardLockRegistryMutex.withLock {
+                if (--entry.users == 0) guardLockRegistry.remove(path)
+            }
+        }
+    }
+}
+
+private fun defaultJitteredRejectionBackoff(baseMillis: Long): Long {
+    val clampedBase = baseMillis.coerceIn(MinRejectionBackoffMillis, MaxRejectionBackoffMillis)
+    val jitterSpan = (clampedBase / 5L).coerceAtLeast(1L)
+    val minDelay = (clampedBase - jitterSpan).coerceAtLeast(MinRejectionBackoffMillis)
+    val maxDelay = (clampedBase + jitterSpan).coerceAtMost(MaxRejectionBackoffMillis)
+    return if (maxDelay <= minDelay) minDelay else Random.nextLong(minDelay, maxDelay + 1L)
 }
 
 private sealed interface GuardReadResult<out T> {
@@ -739,14 +1176,13 @@ private sealed interface GuardReadResult<out T> {
     data class IoFailure(val cause: Throwable) : GuardReadResult<Nothing>
 }
 
-private data class ManifestReply(val manifest: EnvironmentCliManifest, val etag: String?)
-
 @Serializable
 private data class UpgradeAttempt(
     val backendUrl: String,
     val targetSha256: String,
     val attemptedAtEpochMs: Long,
     val completed: Boolean = true,
+    val attemptId: String? = null,
 )
 
 @Serializable
@@ -757,67 +1193,22 @@ private data class LegacyUpgradeAttempt(
     val completed: Boolean = true,
 )
 
-internal class LauncherUpdateResult(val exitCode: Int, private val stdout: String) {
-    fun matches(sha256: String): Boolean =
-        exitCode == 0 && LauncherOutput.matchEntire(stdout)?.groupValues?.get(1) == sha256
-}
-
-@OptIn(NativeProcessAdapterApi::class)
-internal suspend fun runLauncherUpdate(command: ProcessCommand): LauncherUpdateResult = coroutineScope {
-    ProcessClient().use { client ->
-        val process = client.start(command)
-        try {
-            process.stdin.close()
-            val stderr = launch {
-                val discard = Buffer()
-                while (process.stderr.readAtMostTo(discard, 4096L) != -1L) discard.skip(discard.size)
-            }
-            val stdout = Buffer()
-            while (process.stdout.readAtMostTo(stdout, 1024) != -1L) {
-                check(stdout.size <= 1024) { "Launcher receipt exceeded 1024 bytes." }
-            }
-            val exitCode = process.exitCode.await()
-            stderr.join()
-            if (process is NativeManagedProcessSession) {
-                val callerJob = currentCoroutineContext()[Job]
-                process.requestNaturalRelease { callerJob?.isActive != false }
-                // Wait for natural sealing/reap before finally calls closeAndJoin() (which claims Terminate).
-                process.awaitRelease().getOrThrow()
-                process.checkDeliverable()?.let {
-                    throw it.reason ?: IllegalStateException("Launcher update terminated before release.")
-                }
-            }
-            LauncherUpdateResult(exitCode, stdout.readByteArray().decodeToString(throwOnInvalidSequence = true))
-        } finally {
-            process.closeAndJoin()
-        }
-    }
-}
-
 private val UpdateLogger = KotlinLogging.logger {}
-@OptIn(ExperimentalSerializationApi::class)
-private val ManifestJson = Json {
-    ignoreUnknownKeys = true
-    exceptionsWithDebugInfo = false
-}
+
 @OptIn(ExperimentalSerializationApi::class)
 private val GuardJson = Json {
     ignoreUnknownKeys = true
     encodeDefaults = true
     exceptionsWithDebugInfo = false
 }
+
 private val UpgradeAttemptFields by lazy { diagnosticFieldNames(UpgradeAttempt.serializer().descriptor) }
 private val LegacyUpgradeAttemptFields by lazy { diagnosticFieldNames(LegacyUpgradeAttempt.serializer().descriptor) }
-private val ManifestTag = Regex("""(?:W/)?"[!#-~]*"""")
 internal val Sha256 = Regex("[0-9a-f]{64}")
-private val ReleaseVersion = Regex("[0-9A-Za-z][0-9A-Za-z._-]{0,63}")
-private val LauncherOutput = Regex("""${ReleaseVersion.pattern} ([0-9a-f]{64})(?:\r?\n)?""")
 internal const val LegacyGuardFileName = "daemon-auto-update-guard.json"
 private const val MaxGuardBytes = 16L * 1024
-private const val MaxManifestBytes = 64L * 1024
-private const val MaxCoreBytes = 256L * 1024 * 1024
-private const val ManifestTimeoutMillis = 5_000L
-private const val LauncherTimeoutMillis = 120_000L
-private const val CacheLookupTimeoutMillis = 5_000L
+private const val LocalReceiptCheckTimeoutMillis = 5_000L
 private const val CooldownMillis = 10 * 60_000L
 private const val InterruptedCooldownMillis = 15_000L
+private const val MinRejectionBackoffMillis = 1_000L
+private const val MaxRejectionBackoffMillis = 60_000L

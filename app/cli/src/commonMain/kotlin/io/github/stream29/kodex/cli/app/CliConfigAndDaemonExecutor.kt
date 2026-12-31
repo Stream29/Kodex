@@ -2,20 +2,22 @@ package io.github.stream29.kodex.cli.app
 
 import io.github.stream29.kodex.cli.usage.contract.LocalCliCommandId
 import io.github.stream29.kodex.clientagent.ClientAgentConfigStore
-import io.github.stream29.kodex.clientagent.ClientAuthClearResult
 import io.github.stream29.kodex.clientagent.ClientAgentDaemonOptions
+import io.github.stream29.kodex.clientagent.ClientAgentEnrollManagedLaunchContext
 import io.github.stream29.kodex.clientagent.ClientAgentEnrollOptions
-import io.github.stream29.kodex.clientagent.ClientAgentNativeLaunchInput
+import io.github.stream29.kodex.clientagent.ClientAgentEnrollOutcome
+import io.github.stream29.kodex.clientagent.ClientAgentManagedLaunchContext
+import io.github.stream29.kodex.clientagent.ClientAgentRunOutcome
+import io.github.stream29.kodex.clientagent.ClientAuthClearResult
 import io.github.stream29.kodex.clientagent.CloudDeviceLoginRole
 import io.github.stream29.kodex.clientagent.CloudDeviceLoginTarget
 import io.github.stream29.kodex.clientagent.defaultKodexAuthFile
-import io.github.stream29.kodex.clientagent.executeClientAgentEnroll
+import io.github.stream29.kodex.clientagent.executeClientAgentEnrollWithOutcome
 import io.github.stream29.kodex.clientagent.executeClientAgentRegister
-import io.github.stream29.kodex.clientagent.executeClientAgentRun
+import io.github.stream29.kodex.clientagent.executeClientAgentRunWithOutcome
 import io.github.stream29.kodex.clientagent.executeClientAgentStatus
 import io.github.stream29.kodex.env.protocol.BackendInstanceId
 import io.github.stream29.kodex.env.protocol.DaemonAutoUpdateHandoffFlag
-import io.github.stream29.kodex.env.protocol.DaemonLaunchTarget
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.validateBackendEndpoint
 import io.github.stream29.kodex.identity.ResourceScope
@@ -23,6 +25,7 @@ import io.github.stream29.kodex.rpc.client.http.httpGlobalBusiness
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.CoroutineFileSystem
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem
 import io.github.stream29.kodex.utils.osenvironment.environmentVariable
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.first
 import kotlinx.io.files.Path
 import kotlinx.serialization.ExperimentalSerializationApi
@@ -105,13 +108,20 @@ internal suspend fun executeCliConfigCommand(
     },
     writeStdout: (String) -> Unit,
     login: CliCloudLogin = CliCloudLogin(),
+    currentWorkingDirectory: () -> String? = ::cliCurrentWorkingDirectory,
 ): Int {
     val configPath = resolveClientConfigPath(command.arguments.option("--config"), env, defaultHome)
     when (command.id) {
         LocalCliCommandId.ConfigLogin -> {
-            val options = command.loginOptions()
             val token = command.arguments.option("--token")
             val noVerify = command.arguments.flag("--no-verify")
+            val hasPasswordOrFileOptions = command.arguments.option("--file") != null ||
+                command.arguments.flag("--password") ||
+                command.arguments.option("--login") != null
+            if (token == null || noVerify || hasPasswordOrFileOptions) {
+                currentCoroutineContext()[CliLauncherRecovery]?.ensureNotExpectingCredentialReentry()
+            }
+            val options = command.loginOptions()
             val normalizedUrl = resolveClientLoginBackendUrl(command.arguments.option("--backend-url"), configPath, env, fileSystem)
                 ?: login.promptForBackendUrl(options)
             val allowLoopback = allowCliLoopback(env)
@@ -123,7 +133,15 @@ internal suspend fun executeCliConfigCommand(
             )
             if (!noVerify) {
                 if (token != null) {
-                    withLauncherPreflight(normalizedUrl) { verifyConnection(normalizedUrl, validatedToken) }
+                    val target = CliReentryPreflightTarget.Credential(
+                        operationKind = CliReentryOperationKind.ConfigLoginTokenVerify,
+                        backendUrl = normalizedUrl,
+                        token = validatedToken,
+                        credentialSource = CliReentryCredentialSource(CliReentryCredentialSourceKind.CliTokenOption),
+                        workingDirectory = currentWorkingDirectory(),
+                        contextHeaders = CliContextHeaders(env),
+                    )
+                    withLauncherPreflight(target) { verifyConnection(normalizedUrl, validatedToken) }
                 } else {
                     // Do not replay device/password sign-in or re-read a password file.
                     verifyConnection(normalizedUrl, validatedToken)
@@ -172,8 +190,27 @@ internal suspend fun executeCliConfigCommand(
                 else -> "file"
             }
             val session = if (effectiveUrl != null && effectiveToken != null) {
-                withLauncherPreflight(effectiveUrl) { preflightCloudBackendSession(effectiveUrl, effectiveToken) }
-            } else null
+                val credentialSource = when (tokenSource) {
+                    ConfigFieldSource.Env -> CliReentryCredentialSource(CliReentryCredentialSourceKind.Environment)
+                    ConfigFieldSource.File -> CliReentryCredentialSource(
+                        kind = CliReentryCredentialSourceKind.File,
+                        filePath = ClientAgentConfigStore.resolveAuthPath(configPath, fileSystem).toString(),
+                    )
+                    null -> error("Missing credential source for resolved config status token.")
+                }
+                val target = CliReentryPreflightTarget.Credential(
+                    operationKind = CliReentryOperationKind.ConfigStatusPreflight,
+                    backendUrl = effectiveUrl,
+                    token = effectiveToken,
+                    credentialSource = credentialSource,
+                    workingDirectory = currentWorkingDirectory(),
+                    contextHeaders = CliContextHeaders(env),
+                )
+                withLauncherPreflight(target) { preflightCloudBackendSession(effectiveUrl, effectiveToken) }
+            } else {
+                currentCoroutineContext()[CliLauncherRecovery]?.ensureNotExpectingCredentialReentry()
+                null
+            }
             writeStdout(
                 CliConfigReceiptJson.encodeToString(
                     CliConfigStatusOutput.serializer(),
@@ -218,21 +255,14 @@ internal suspend fun executeCliDaemonStatus(command: LocalCliCommand): Int = wit
     )
 }
 
-internal fun LocalCliCommand.daemonAutoUpdateHandoff(nativeLaunch: ClientAgentNativeLaunchInput?): Boolean =
-    id == LocalCliCommandId.DaemonRun &&
-        (nativeLaunch?.target is DaemonLaunchTarget.Run || arguments.flag(DaemonAutoUpdateHandoffFlag))
-
-internal suspend fun executeCliDaemonCommand(
+internal fun buildCliDaemonOptions(
     command: LocalCliCommand,
-    output: (message: String, error: Boolean) -> Unit,
-    env: ((String) -> String?)? = null,
-    login: CliCloudLogin = CliCloudLogin(terminal = CliLoginTerminal(write = { output(it, true) })),
-    nativeLaunch: ClientAgentNativeLaunchInput? = null,
-): Int {
+    managedLaunch: ClientAgentManagedLaunchContext? = null,
+): ClientAgentDaemonOptions {
     val args = command.arguments
-    val options = ClientAgentDaemonOptions(
-        backendUrl = command.arguments.option("--backend-url"),
-        token = command.arguments.option("--token"),
+    return ClientAgentDaemonOptions(
+        backendUrl = args.option("--backend-url"),
+        token = args.option("--token"),
         envId = args.option("--env-id"),
         displayName = args.option("--name"),
         expectedBackendInstanceId = args.option("--backend-id"),
@@ -240,54 +270,77 @@ internal suspend fun executeCliDaemonCommand(
         configPath = args.option("--config")?.trim(),
         allowInsecureLocal = args.flag("--allow-insecure-local"),
         reconnectDelayMillis = args.option("--reconnect-delay-ms")?.toLong(),
-        autoUpdateHandoff = command.daemonAutoUpdateHandoff(nativeLaunch),
-        nativeLaunch = nativeLaunch,
+        autoUpdateHandoff = args.flag(DaemonAutoUpdateHandoffFlag),
+        managedLaunch = managedLaunch,
     )
-    return when (command.id) {
-        LocalCliCommandId.DaemonRegister -> {
-            val loginOptions = command.loginOptions()
-            val effectiveEnv = env ?: ::environmentVariable
-            val envHasToken = !effectiveEnv("KODEX_AGENT_TOKEN").isNullOrBlank()
-            val registration = if (options.token != null || (envHasToken && !loginOptions.requestsPassword)) {
-                require(!args.flag("--scope")) { "Cannot select an owner for an existing daemon token." }
-                options
-            } else {
-                authorizeDaemonRegistration(options, loginOptions, effectiveEnv, login, args.requestedScope())
-            }
-            executeClientAgentRegister(registration, output = output, env = env)
-        }
-        LocalCliCommandId.DaemonRun -> executeClientAgentRun(
-            options,
-            GeneratedKodexApplicationVersion,
-            output = output,
-            env = env,
-        )
-        else -> error("Not a daemon command: ${command.id}")
-    }
 }
 
-internal suspend fun executeCliDaemonEnrollCommand(
+internal fun buildCliDaemonEnrollOptions(
+    command: LocalCliCommand,
+    managedLaunch: ClientAgentEnrollManagedLaunchContext? = null,
+): ClientAgentEnrollOptions = ClientAgentEnrollOptions(
+    backendUrl = checkNotNull(command.arguments.option("--backend-url")).trim(),
+    enrollmentToken = checkNotNull(command.arguments.option("--token")),
+    scope = command.arguments.requestedScope(),
+    displayName = command.arguments.option("--name")?.trim(),
+    hostname = command.arguments.option("--hostname")?.trim(),
+    configPath = command.arguments.option("--config")?.trim(),
+    kodexBin = command.arguments.option("--kodex-bin")?.trim(),
+    foreground = command.arguments.flag("--foreground"),
+    allowInsecureLocal = command.arguments.flag("--allow-insecure-local"),
+    managedLaunch = managedLaunch,
+)
+
+internal suspend fun executeCliDaemonRegisterCommand(
     command: LocalCliCommand,
     output: (message: String, error: Boolean) -> Unit,
     env: ((String) -> String?)? = null,
-    nativeLaunch: ClientAgentNativeLaunchInput? = null,
-): Int = executeClientAgentEnroll(
-    ClientAgentEnrollOptions(
-        backendUrl = checkNotNull(command.arguments.option("--backend-url")).trim(),
-        enrollmentToken = checkNotNull(command.arguments.option("--token")),
-        scope = command.arguments.requestedScope(),
-        displayName = command.arguments.option("--name")?.trim(),
-        hostname = command.arguments.option("--hostname")?.trim(),
-        configPath = command.arguments.option("--config")?.trim(),
-        kodexBin = command.arguments.option("--kodex-bin")?.trim(),
-        foreground = command.arguments.flag("--foreground"),
-        allowInsecureLocal = command.arguments.flag("--allow-insecure-local"),
-        nativeLaunch = nativeLaunch,
-    ),
-    protocolVersion = GeneratedKodexApplicationVersion,
-    output = output,
-    env = env,
-)
+    login: CliCloudLogin = CliCloudLogin(terminal = CliLoginTerminal(write = { output(it, true) })),
+): Int {
+    require(command.id == LocalCliCommandId.DaemonRegister) { "Not a daemon register command: ${command.id}" }
+    val args = command.arguments
+    val options = buildCliDaemonOptions(command, managedLaunch = null)
+    val loginOptions = command.loginOptions()
+    val effectiveEnv = env ?: ::environmentVariable
+    val envHasToken = !effectiveEnv("KODEX_AGENT_TOKEN").isNullOrBlank()
+    val registration = if (options.token != null || (envHasToken && !loginOptions.requestsPassword)) {
+        require(!args.flag("--scope")) { "Cannot select an owner for an existing daemon token." }
+        options
+    } else {
+        authorizeDaemonRegistration(options, loginOptions, effectiveEnv, login, args.requestedScope())
+    }
+    return executeClientAgentRegister(registration, output = output, env = env)
+}
+
+internal suspend fun executeCliDaemonRunWithOutcome(
+    command: LocalCliCommand,
+    managedLaunch: ClientAgentManagedLaunchContext?,
+    output: (message: String, error: Boolean) -> Unit,
+    env: ((String) -> String?)? = null,
+): ClientAgentRunOutcome {
+    require(command.id == LocalCliCommandId.DaemonRun) { "Not a daemon run command: ${command.id}" }
+    return executeClientAgentRunWithOutcome(
+        options = buildCliDaemonOptions(command, managedLaunch = managedLaunch),
+        protocolVersion = GeneratedKodexApplicationVersion,
+        output = output,
+        env = env,
+    )
+}
+
+internal suspend fun executeCliDaemonEnrollWithOutcome(
+    command: LocalCliCommand,
+    managedLaunch: ClientAgentEnrollManagedLaunchContext?,
+    output: (message: String, error: Boolean) -> Unit,
+    env: ((String) -> String?)? = null,
+): ClientAgentEnrollOutcome {
+    require(command.id == LocalCliCommandId.DaemonEnroll) { "Not a daemon enroll command: ${command.id}" }
+    return executeClientAgentEnrollWithOutcome(
+        options = buildCliDaemonEnrollOptions(command, managedLaunch = managedLaunch),
+        protocolVersion = GeneratedKodexApplicationVersion,
+        output = output,
+        env = env,
+    )
+}
 
 private suspend fun LocalCliCommand.loginOptions(): CliDeviceLoginOptions =
     CliDeviceLoginOptions(

@@ -92,7 +92,8 @@ internal actual fun installDaemonShutdownSignalHandler(): AutoCloseable {
     }
 }
 
-internal actual fun isDaemonShutdownSignalRequested(): Boolean = mingwShutdownRequested.load() != 0
+internal actual fun isDaemonShutdownSignalRequested(): Boolean =
+    mingwShutdownRequested.load() != 0 || isWindowsDaemonParentShutdownOrExitObserved()
 
 internal actual fun createPlatformClientAgentHttpClient(
     block: HttpClientConfig<*>.() -> Unit,

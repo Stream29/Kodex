@@ -33,8 +33,32 @@ kotlin {
             if (konanTarget.family == Family.LINUX) compilerOpts("-D_GNU_SOURCE")
             if (konanTarget.family == Family.MINGW) compilerOpts("-D_WIN32_WINNT=0x0600")
         }
+        if (konanTarget.family == Family.MINGW) {
+            compilations.getByName("main").cinterops.create("kodexInstallWindows") {
+                definitionFile.set(project.file("src/nativeInterop/cinterop/kodex_install_windows.def"))
+                val cinteropDir = project.file("src/nativeInterop/cinterop")
+                includeDirs(cinteropDir)
+                compilerOpts(
+                    "-I${cinteropDir.absolutePath}",
+                    "-D_WIN32_WINNT=0x0A00",
+                    "-DNTDDI_VERSION=0x0A000006",
+                )
+            }
+            compilations.getByName("main").cinterops.create("kodexDaemonWindowsHandoff") {
+                definitionFile.set(project.file("src/nativeInterop/cinterop/kodex_daemon_windows_handoff.def"))
+                val cinteropDir = project.file("src/nativeInterop/cinterop")
+                includeDirs(cinteropDir)
+                compilerOpts(
+                    "-I${cinteropDir.absolutePath}",
+                    "-D_WIN32_WINNT=0x0A00",
+                    "-DNTDDI_VERSION=0x0A000006",
+                )
+            }
+        }
     }
     sourceSets {
+        linuxMain { dependsOn(getByName("posixMain")) }
+        macosMain { dependsOn(getByName("posixMain")) }
         named("specMain").dependencies {
             api(project(":environment-protocol"))
             api(project(":agent-core-history"))

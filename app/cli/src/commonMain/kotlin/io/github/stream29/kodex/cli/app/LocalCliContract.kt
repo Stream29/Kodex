@@ -171,12 +171,12 @@ private val clientBackendUrlOption = LocalCliOption(
 private val daemonBackendUrlOption = LocalCliOption(
     "--backend-url",
     "URL",
-    "Cloud Backend base URL (defaults to KODEX_AGENT_BACKEND_URL). For local HTTP/WS loopback development, pass --allow-insecure-local or set KODEX_ALLOW_INSECURE_LOOPBACK=1.",
+    "Cloud Backend base URL (defaults to KODEX_AGENT_BACKEND_URL). Managed daemon runs must match this installation's bound release origin (--backend-url does not rebind). For local HTTP/WS loopback development, pass --allow-insecure-local or set KODEX_ALLOW_INSECURE_LOOPBACK=1.",
 )
 private val enrollBackendUrlOption = LocalCliOption(
     "--backend-url",
     "URL",
-    "Cloud Backend base URL (required). For local HTTP/WS loopback development, pass --allow-insecure-local or set KODEX_ALLOW_INSECURE_LOOPBACK=1.",
+    "Cloud Backend base URL (required; must match this installation's bound release origin and does not rebind). For local HTTP/WS loopback development, pass --allow-insecure-local or set KODEX_ALLOW_INSECURE_LOOPBACK=1.",
 )
 private val tokenOption = LocalCliOption(
     "--token",
@@ -197,7 +197,7 @@ private val environmentNameOption = LocalCliOption("--name", "NAME", "Human-read
 private val hostnameOption = LocalCliOption("--hostname", "HOST", "Override reported hostname.")
 private val foregroundOption = LocalCliOption(
     "--foreground",
-    description = "Run in the foreground instead of installing a background service.",
+    description = "Run in the foreground via the verified installed binary and saved configuration instead of installing a background service (ignores --kodex-bin).",
 )
 private val allowInsecureLocalOption = LocalCliOption(
     "--allow-insecure-local",
@@ -205,7 +205,7 @@ private val allowInsecureLocalOption = LocalCliOption(
 )
 private val daemonAutoUpdateHandoffOption = LocalCliOption(
     DaemonAutoUpdateHandoffFlag,
-    description = "Legacy flag retained for older launchers; paired launcher and core daemon runs always hand off after an automatic update drain.",
+    description = "Syntax-compatibility flag retained for existing scripts and service definitions; managed single-binary daemon runs always auto-update and hand off after drain.",
 )
 private val loginOptions = listOf(
     LocalCliOption("--password", description = "Sign in by entering a password with terminal echo disabled."),
@@ -223,7 +223,7 @@ private val daemonOptions = listOf(
 )
 
 private val localLeaves: List<LocalCliLeaf> = listOf(
-    LocalCliLeaf(Launcher, "Inspect or manage the native launcher and its cached Kodex executable."),
+    LocalCliLeaf(Launcher, "Inspect, manually update, or clean this single-binary Kodex installation (status, update, clean)."),
     LocalCliLeaf(Tui, "Open the terminal user interface against a Kodex Cloud Backend."),
     LocalCliLeaf(
         ConfigLogin,
@@ -261,17 +261,17 @@ private val localLeaves: List<LocalCliLeaf> = listOf(
     },
     LocalCliLeaf(
         DaemonRun,
-        "Run the Client Agent outbound WebSocket daemon against a Kodex Cloud Backend.",
+        "Run the Client Agent outbound WebSocket daemon against this installation's bound Kodex Cloud Backend (managed single-binary auto-updates are always enabled).",
         options = daemonOptions + daemonAutoUpdateHandoffOption,
     ) { validateDaemonOptions() },
     LocalCliLeaf(
         DaemonStatus,
-        "Inspect daemon configuration, local instance, service, and log paths offline. For remote status use 'kodex environment list'.",
+        "Inspect daemon configuration, local instance, service, and log paths offline (does not infer the running version from the entry or lock). For remote status use 'kodex environment list'.",
         options = listOf(configOption, LocalCliOption("--json", description = "Print a single JSON status document.")),
     ) { nonBlank("--config") },
     LocalCliLeaf(
         DaemonEnroll,
-        "Redeem a single-use connect token, save ~/.kodex/auth.yml, and start the daemon service.",
+        "Check for a bound-origin update before redemption (at most once; failures do not redeem), redeem a single-use connect token once, save ~/.kodex/auth.yml, and start the daemon.",
         options = listOf(
             enrollBackendUrlOption,
             enrollTokenOption,
@@ -279,7 +279,7 @@ private val localLeaves: List<LocalCliLeaf> = listOf(
             environmentNameOption,
             hostnameOption,
             configOption,
-            LocalCliOption("--kodex-bin", "PATH", "Executable path for background service auto-start."),
+            LocalCliOption("--kodex-bin", "PATH", "Explicit executable or wrapper path for background service auto-start (ignored with --foreground; foreground always launches the verified installed binary)."),
             foregroundOption,
             allowInsecureLocalOption,
         ),

@@ -1,0 +1,150 @@
+package = io.github.stream29.kodex.clientagent.winhandoff
+
+---
+
+#include "kodex_daemon_windows_handoff.h"
+
+static inline int kodex_win_handoff_create_shutdown_event(
+    long long *event_handle_out,
+    int *win32_error_out
+) {
+    return kodex_win_handoff_create_shutdown_event_impl(event_handle_out, win32_error_out);
+}
+
+static inline int kodex_win_handoff_signal_event(
+    long long event_handle_raw,
+    int *win32_error_out
+) {
+    return kodex_win_handoff_signal_event_impl(event_handle_raw, win32_error_out);
+}
+
+static inline int kodex_win_handoff_is_handle_signaled(
+    long long handle_raw,
+    int *signaled_out,
+    int *win32_error_out
+) {
+    return kodex_win_handoff_is_handle_signaled_impl(handle_raw, signaled_out, win32_error_out);
+}
+
+static inline int kodex_win_handoff_close_handle(
+    long long handle_raw,
+    int *win32_error_out
+) {
+    return kodex_win_handoff_close_handle_impl(handle_raw, win32_error_out);
+}
+
+static inline int kodex_win_handoff_install_ctrl_handler(
+    long long shutdown_event_raw,
+    int *win32_error_out
+) {
+    return kodex_win_handoff_install_ctrl_handler_impl(shutdown_event_raw, win32_error_out);
+}
+
+static inline int kodex_win_handoff_uninstall_ctrl_handler(
+    int *signaled_out,
+    int *win32_error_out
+) {
+    return kodex_win_handoff_uninstall_ctrl_handler_impl(signaled_out, win32_error_out);
+}
+
+static inline int kodex_win_handoff_was_ctrl_signaled(void) {
+    return kodex_win_handoff_was_ctrl_signaled_impl();
+}
+
+static inline int kodex_win_handoff_spawn_child(
+    const char *executable_utf8,
+    const char *command_line_utf8,
+    const char *working_dir_utf8,
+    const char *env_ops_utf8,
+    int env_ops_len,
+    long long parent_shutdown_event_raw,
+    const char *parent_handle_env_name_utf8,
+    const char *shutdown_event_env_name_utf8,
+    long long *child_process_handle_out,
+    int *child_pid_out,
+    int *win32_error_out
+) {
+    return kodex_win_handoff_spawn_child_impl(
+        executable_utf8,
+        command_line_utf8,
+        working_dir_utf8,
+        env_ops_utf8,
+        env_ops_len,
+        parent_shutdown_event_raw,
+        parent_handle_env_name_utf8,
+        shutdown_event_env_name_utf8,
+        child_process_handle_out,
+        child_pid_out,
+        win32_error_out
+    );
+}
+
+static inline int kodex_win_handoff_wait_child_step(
+    long long child_process_raw,
+    long long local_shutdown_event_raw,
+    long long outer_parent_sync_raw,
+    int watch_outer_parent,
+    long long outer_shutdown_event_raw,
+    int watch_outer_shutdown,
+    int timeout_ms,
+    int *exit_code_out,
+    int *shutdown_observed_out,
+    int *win32_error_out
+) {
+    return kodex_win_handoff_wait_child_step_impl(
+        child_process_raw,
+        local_shutdown_event_raw,
+        outer_parent_sync_raw,
+        watch_outer_parent,
+        outer_shutdown_event_raw,
+        watch_outer_shutdown,
+        timeout_ms,
+        exit_code_out,
+        shutdown_observed_out,
+        win32_error_out
+    );
+}
+
+static inline int kodex_win_handoff_adopt_inherited_handle(
+    long long raw_handle,
+    int *win32_error_out
+) {
+    return kodex_win_handoff_adopt_inherited_handle_impl(raw_handle, win32_error_out);
+}
+
+static inline int kodex_win_handoff_wait_parent_or_shutdown(
+    long long parent_sync_raw,
+    long long shutdown_event_raw,
+    int timeout_ms,
+    int *win32_error_out
+) {
+    return kodex_win_handoff_wait_parent_or_shutdown_impl(
+        parent_sync_raw,
+        shutdown_event_raw,
+        timeout_ms,
+        win32_error_out
+    );
+}
+
+static inline int kodex_win_handoff_take_env_var(
+    const char *name_utf8,
+    char *value_buf,
+    int value_buf_cap,
+    int *value_len_out,
+    int *win32_error_out
+) {
+    return kodex_win_handoff_take_env_var_impl(
+        name_utf8,
+        value_buf,
+        value_buf_cap,
+        value_len_out,
+        win32_error_out
+    );
+}
+
+static inline int kodex_win_handoff_clear_env_var(
+    const char *name_utf8,
+    int *win32_error_out
+) {
+    return kodex_win_handoff_clear_env_var_impl(name_utf8, win32_error_out);
+}

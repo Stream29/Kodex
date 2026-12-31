@@ -35,7 +35,6 @@ spec-api:
       - 'app/tui/renderer/'
       - 'app/tui/components/'
       - 'app/cli/'
-      - 'app/launcher/'
       # Real database, Redis, and persistence host adapters.
       - 'agent-core/storage/postgres/'
       - 'agent-core/turn/redis/'

@@ -1,0 +1,339 @@
+package = io.github.stream29.kodex.clientagent.wininstall
+linkerOpts = -ladvapi32
+---
+#include "kodex_install_windows.h"
+
+static inline int kodex_win_inspect_installation(
+    const char *install_dir_utf8,
+    const char *official_dir_utf8,
+    char *canonical_dir_out,
+    int canonical_dir_cap,
+    char *volume_id_out,
+    int volume_id_cap,
+    char *dir_id_out,
+    int dir_id_cap,
+    int *is_official_out,
+    char *detail_out,
+    int detail_cap
+) {
+    return kodex_win_inspect_installation_impl(
+        install_dir_utf8,
+        official_dir_utf8,
+        canonical_dir_out,
+        canonical_dir_cap,
+        volume_id_out,
+        volume_id_cap,
+        dir_id_out,
+        dir_id_cap,
+        is_official_out,
+        detail_out,
+        detail_cap
+    );
+}
+
+static inline int kodex_win_ensure_install_directory(
+    const char *install_dir_utf8,
+    const char *official_dir_utf8,
+    char *canonical_dir_out,
+    int canonical_dir_cap,
+    char *volume_id_out,
+    int volume_id_cap,
+    char *dir_id_out,
+    int dir_id_cap,
+    int *is_official_out,
+    char *detail_out,
+    int detail_cap
+) {
+    return kodex_win_ensure_install_directory_impl(
+        install_dir_utf8,
+        official_dir_utf8,
+        canonical_dir_out,
+        canonical_dir_cap,
+        volume_id_out,
+        volume_id_cap,
+        dir_id_out,
+        dir_id_cap,
+        is_official_out,
+        detail_out,
+        detail_cap
+    );
+}
+
+static inline int kodex_win_read_running_release_id(
+    char *release_id_out,
+    int release_id_cap,
+    char *detail_out,
+    int detail_cap
+) {
+    return kodex_win_read_running_release_id_impl(release_id_out, release_id_cap, detail_out, detail_cap);
+}
+
+static inline int kodex_win_open_regular_inspect(
+    const char *path_utf8,
+    int need_content_stream,
+    long long *handle_out,
+    long long *size_out,
+    long long *hard_link_count_out,
+    long long *mtime_epoch_ms_out,
+    int *has_mtime_out,
+    int *is_executable_out,
+    int *owner_verified_out,
+    char *volume_id_out,
+    int volume_id_cap,
+    char *file_id_out,
+    int file_id_cap,
+    char *release_id_out,
+    int release_id_cap,
+    int *has_release_id_out,
+    int *reject_reason_out,
+    char *detail_out,
+    int detail_cap
+) {
+    return kodex_win_open_regular_inspect_impl(
+        path_utf8,
+        need_content_stream,
+        handle_out,
+        size_out,
+        hard_link_count_out,
+        mtime_epoch_ms_out,
+        has_mtime_out,
+        is_executable_out,
+        owner_verified_out,
+        volume_id_out,
+        volume_id_cap,
+        file_id_out,
+        file_id_cap,
+        release_id_out,
+        release_id_cap,
+        has_release_id_out,
+        reject_reason_out,
+        detail_out,
+        detail_cap
+    );
+}
+
+static inline int kodex_win_read_handle(
+    long long handle,
+    void *buffer,
+    int max_bytes,
+    int *os_error_out
+) {
+    return kodex_win_read_handle_impl(handle, buffer, max_bytes, os_error_out);
+}
+
+static inline void kodex_win_close_handle(long long handle) {
+    kodex_win_close_handle_impl(handle);
+}
+
+static inline int kodex_win_lock_open(
+    const char *lock_path_utf8,
+    long long *handle_out,
+    char *detail_out,
+    int detail_cap
+) {
+    return kodex_win_lock_open_impl(lock_path_utf8, handle_out, detail_out, detail_cap);
+}
+
+static inline int kodex_win_lock_try_acquire(
+    long long handle,
+    int *os_error_out
+) {
+    return kodex_win_lock_try_acquire_impl(handle, os_error_out);
+}
+
+static inline int kodex_win_lock_release_and_close(
+    long long handle,
+    int *os_error_out
+) {
+    return kodex_win_lock_release_and_close_impl(handle, os_error_out);
+}
+
+static inline int kodex_win_create_exclusive_staging(
+    const char *install_dir_utf8,
+    const char *file_name_utf8,
+    char *created_path_out,
+    int created_path_cap,
+    char *detail_out,
+    int detail_cap
+) {
+    return kodex_win_create_exclusive_staging_impl(
+        install_dir_utf8,
+        file_name_utf8,
+        created_path_out,
+        created_path_cap,
+        detail_out,
+        detail_cap
+    );
+}
+
+static inline int kodex_win_mark_executable_and_sync(
+    const char *path_utf8,
+    char *detail_out,
+    int detail_cap
+) {
+    return kodex_win_mark_executable_and_sync_impl(path_utf8, detail_out, detail_cap);
+}
+
+static inline int kodex_win_open_private_read(
+    const char *path_utf8,
+    long long max_bytes,
+    long long *handle_out,
+    long long *size_out,
+    int *reject_reason_out,
+    char *detail_out,
+    int detail_cap
+) {
+    return kodex_win_open_private_read_impl(
+        path_utf8,
+        max_bytes,
+        handle_out,
+        size_out,
+        reject_reason_out,
+        detail_out,
+        detail_cap
+    );
+}
+
+static inline int kodex_win_write_private_temp(
+    const char *dir_utf8,
+    const char *temp_name_utf8,
+    const void *data,
+    int data_len,
+    char *temp_path_out,
+    int temp_path_cap,
+    char *detail_out,
+    int detail_cap
+) {
+    return kodex_win_write_private_temp_impl(
+        dir_utf8,
+        temp_name_utf8,
+        data,
+        data_len,
+        temp_path_out,
+        temp_path_cap,
+        detail_out,
+        detail_cap
+    );
+}
+
+static inline int kodex_win_create_backup_hardlink(
+    const char *entry_path_utf8,
+    const char *backup_path_utf8,
+    char *detail_out,
+    int detail_cap
+) {
+    return kodex_win_create_backup_hardlink_impl(entry_path_utf8, backup_path_utf8, detail_out, detail_cap);
+}
+
+static inline int kodex_win_atomic_replace_once(
+    const char *source_path_utf8,
+    const char *target_path_utf8,
+    char *detail_out,
+    int detail_cap
+) {
+    return kodex_win_atomic_replace_once_impl(source_path_utf8, target_path_utf8, detail_out, detail_cap);
+}
+
+static inline int kodex_win_delete_owned_file(
+    const char *path_utf8,
+    char *detail_out,
+    int detail_cap
+) {
+    return kodex_win_delete_owned_file_impl(path_utf8, detail_out, detail_cap);
+}
+
+static inline long long kodex_win_dir_open(
+    const char *dir_utf8,
+    char *detail_out,
+    int detail_cap
+) {
+    return kodex_win_dir_open_impl(dir_utf8, detail_out, detail_cap);
+}
+
+static inline int kodex_win_dir_next(
+    long long iter,
+    char *name_out,
+    int name_cap,
+    char *detail_out,
+    int detail_cap
+) {
+    return kodex_win_dir_next_impl(iter, name_out, name_cap, detail_out, detail_cap);
+}
+
+static inline void kodex_win_dir_close(long long iter) {
+    kodex_win_dir_close_impl(iter);
+}
+
+static inline int kodex_win_normalize_lock_key(
+    const char *path_utf8,
+    char *out_buf,
+    int out_cap
+) {
+    return kodex_win_normalize_lock_key_impl(path_utf8, out_buf, out_cap);
+}
+
+static inline int kodex_win_open_running_self_image(
+    long long *handle_out,
+    long long *size_out,
+    char *vol_id_out,
+    int vol_id_cap,
+    char *file_id_out,
+    int file_id_cap,
+    long long *mtime_raw_out,
+    char *release_id_out,
+    int release_id_cap,
+    void *header_buf_out,
+    int header_buf_cap,
+    int *header_len_out,
+    char *detail_out,
+    int detail_cap
+) {
+    return kodex_win_open_running_self_image_impl(
+        handle_out,
+        size_out,
+        vol_id_out,
+        vol_id_cap,
+        file_id_out,
+        file_id_cap,
+        mtime_raw_out,
+        release_id_out,
+        release_id_cap,
+        header_buf_out,
+        header_buf_cap,
+        header_len_out,
+        detail_out,
+        detail_cap
+    );
+}
+
+static inline int kodex_win_pread_handle(
+    long long handle,
+    long long offset,
+    void *buffer,
+    int max_bytes,
+    int *os_error_out
+) {
+    return kodex_win_pread_handle_impl(handle, offset, buffer, max_bytes, os_error_out);
+}
+
+static inline int kodex_win_verify_running_self_eof(
+    long long handle,
+    long long expected_size,
+    const char *expected_vol_id,
+    const char *expected_file_id,
+    long long expected_mtime_raw,
+    const char *expected_release_id,
+    char *detail_out,
+    int detail_cap
+) {
+    return kodex_win_verify_running_self_eof_impl(
+        handle,
+        expected_size,
+        expected_vol_id,
+        expected_file_id,
+        expected_mtime_raw,
+        expected_release_id,
+        detail_out,
+        detail_cap
+    );
+}

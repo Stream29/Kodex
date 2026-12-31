@@ -23,10 +23,6 @@ import org.gradle.api.tasks.PathSensitive
 import org.gradle.api.tasks.PathSensitivity
 import org.gradle.api.tasks.Sync
 import org.gradle.api.tasks.TaskAction
-import org.gradle.api.tasks.bundling.AbstractArchiveTask
-import org.gradle.api.tasks.bundling.Compression
-import org.gradle.api.tasks.bundling.Tar
-import org.gradle.api.tasks.bundling.Zip
 import org.gradle.process.CommandLineArgumentProvider
 
 plugins {
@@ -50,7 +46,7 @@ dependencies {
     webDistribution(project(path = ":app-web", configuration = "webDistributionElements"))
 }
 
-// Only the production JAR needs either of the native executables.
+// Only the production JAR embeds the all-platform native CLI executables.
 val cliPackaging = sourceSets.create("cliPackaging")
 dependencies {
     add(cliPackaging.implementationConfigurationName, project(":rpc-protocol"))
@@ -59,8 +55,8 @@ dependencies {
     add(cliPackaging.implementationConfigurationName, libs.zstd.jni)
 }
 
-private fun Project.nativeRelease(role: String, target: String, producer: String) =
-    configurations.create("${role}Release${target.replaceFirstChar { it.uppercase() }}") {
+private fun Project.nativeRelease(target: String, producer: String) =
+    configurations.create("cliRelease${target.replaceFirstChar { it.uppercase() }}") {
         isCanBeConsumed = false
         isCanBeResolved = true
         dependencies.add(project.dependencies.project(mapOf(
@@ -74,15 +70,11 @@ abstract class CliDistributionTargetArguments : CommandLineArgumentProvider {
     abstract val label: Property<String>
 
     @get:InputFiles
-    @get:PathSensitive(PathSensitivity.NAME_ONLY)
-    abstract val launcherArchive: ConfigurableFileCollection
-
-    @get:InputFiles
     @get:PathSensitive(PathSensitivity.NONE)
-    abstract val coreExecutable: ConfigurableFileCollection
+    abstract val executable: ConfigurableFileCollection
 
     override fun asArguments(): Iterable<String> =
-        listOf(label.get(), launcherArchive.singleFile.absolutePath, coreExecutable.singleFile.absolutePath)
+        listOf(label.get(), executable.singleFile.absolutePath)
 }
 
 private val cliTargets = mapOf(
@@ -95,7 +87,7 @@ val cliDistributionDir = layout.buildDirectory.dir("generated/cli-distribution")
 val releaseVersion = kodexReleaseVersion
 val assembleCliDistribution = tasks.register<JavaExec>("assembleCliDistribution") {
     group = "distribution"
-    description = "Assembles all-platform launcher archives, compressed cores, checksums, and the CLI manifest."
+    description = "Assembles all-platform compressed single-binary CLI executables, checksums, and the v2 CLI manifest."
     classpath = cliPackaging.runtimeClasspath
     mainClass.set("io.github.stream29.kodex.app.cloudbackend.AssembleCliDistributionKt")
     javaLauncher.set(javaToolchains.launcherFor { languageVersion.set(JavaLanguageVersion.of(25)) })
@@ -104,33 +96,10 @@ val assembleCliDistribution = tasks.register<JavaExec>("assembleCliDistribution"
 }
 
 for ((target, label) in cliTargets) {
-    val launcher = project.nativeRelease("launcher", target, ":app-launcher")
-    val core = project.nativeRelease("core", target, ":app-cli")
-    val windows = target == "mingwX64"
-    val archiveName = releaseVersion.map { "kodex-$it-$label." + if (windows) "zip" else "tar.gz" }
-    val taskName = "packageLauncher${target.replaceFirstChar { it.uppercase() }}Archive"
-    fun AbstractArchiveTask.configureLauncherArchive() {
-        from(launcher) {
-            rename { if (windows) "kodex.exe" else "kodex" }
-            if (!windows) filePermissions { unix("0755") }
-        }
-        destinationDirectory.set(layout.buildDirectory.dir("launcher-archives"))
-        archiveFileName.set(archiveName)
-        isPreserveFileTimestamps = false
-        isReproducibleFileOrder = true
-    }
-    val archive = if (windows) {
-        tasks.register<Zip>(taskName) { configureLauncherArchive() }
-    } else {
-        tasks.register<Tar>(taskName) {
-            configureLauncherArchive()
-            compression = Compression.GZIP
-        }
-    }
+    val binary = project.nativeRelease(target, ":app-cli")
     val targetArguments = objects.newInstance<CliDistributionTargetArguments>().also {
         it.label.set(label)
-        it.launcherArchive.from(archive.flatMap { task -> task.archiveFile })
-        it.coreExecutable.from(core)
+        it.executable.from(binary)
     }
     assembleCliDistribution.configure { argumentProviders.add(targetArguments) }
 }

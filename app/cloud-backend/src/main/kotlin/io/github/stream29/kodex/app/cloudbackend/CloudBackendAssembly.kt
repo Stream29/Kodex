@@ -709,6 +709,7 @@ internal class CloudBackendAssembly(
                     cliAssetsDir = config.cliAssetsDir?.let(::File),
                     releaseBaseUrl = config.cliReleaseBaseUrl,
                     version = CloudBackendBuildInfo.version,
+                    businessProtocol = protocolVersion,
                 ).also { this@CloudBackendAssembly.cliAssetService = it }
                 val webAssets = withContext(Dispatchers.IO) { CloudWebAssetIndex.load(config) }
                 val configureConnector = cloudBackendConnector(config)

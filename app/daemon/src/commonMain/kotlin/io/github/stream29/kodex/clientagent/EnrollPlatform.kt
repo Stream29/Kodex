@@ -1,6 +1,5 @@
 package io.github.stream29.kodex.clientagent
 
-import io.github.stream29.kodex.env.protocol.DaemonAutoUpdateHandoffFlag
 import io.github.stream29.kodex.env.protocol.OsPlatform
 import kotlinx.io.files.Path
 
@@ -41,7 +40,7 @@ internal fun validateWindowsTaskAction(
             return WindowsTaskActionValidation.Invalid("$label contains a task argument placeholder")
         }
     }
-    val action = "\"$exe\" daemon run --config \"$cfg\" $DaemonAutoUpdateHandoffFlag"
+    val action = "\"$exe\" daemon run --config \"$cfg\""
     if (action.length > WindowsSchtasksTrMaxLength) {
         return WindowsTaskActionValidation.Invalid(
             "action exceeds the $WindowsSchtasksTrMaxLength-character schtasks /TR limit",

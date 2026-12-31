@@ -1,203 +1,227 @@
 package io.github.stream29.kodex.cli.app
 
-import io.github.stream29.kodex.cli.usage.contract.LocalCliCommandId
-import io.github.stream29.kodex.cli.app.logininterop.kodex_cli_clear_launch_value
-import io.github.stream29.kodex.cli.app.logininterop.kodex_cli_free
-import io.github.stream29.kodex.cli.app.logininterop.kodex_cli_launch_value
 import io.github.oshai.kotlinlogging.DirectLoggerFactory
 import io.github.oshai.kotlinlogging.KotlinLoggingConfiguration
 import io.github.oshai.kotlinlogging.Level
 import io.github.stream29.kodex.backend.http.BusinessCallException
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
-import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem
+import io.github.stream29.kodex.cli.usage.contract.LocalCliCommandId
 import io.github.stream29.kodex.clientagent.ClientAgentConfigStore
-import io.github.stream29.kodex.clientagent.ClientAgentNativeLaunchInput
+import io.github.stream29.kodex.clientagent.ClientAgentEnrollManagedLaunchContext
+import io.github.stream29.kodex.clientagent.ClientAgentEnrollOutcome
+import io.github.stream29.kodex.clientagent.ClientAgentManagedLaunchContext
+import io.github.stream29.kodex.clientagent.ClientAgentRunOutcome
 import io.github.stream29.kodex.clientagent.ClientAuthClearResult
-import io.github.stream29.kodex.env.protocol.DaemonAutoUpdateRestartExitCode
-import io.github.stream29.kodex.env.protocol.DaemonLaunchReturn
-import io.github.stream29.kodex.env.protocol.DaemonLaunchTarget
-import io.github.stream29.kodex.env.protocol.LauncherDaemonAutoUpdateHandoffEnvVar
-import io.github.stream29.kodex.env.protocol.LauncherDaemonFailedCoreSha256EnvVar
-import io.github.stream29.kodex.env.protocol.LauncherDaemonReturnEnvVar
-import io.github.stream29.kodex.env.protocol.LauncherDaemonTargetEnvVar
+import io.github.stream29.kodex.clientagent.WindowsDaemonChildIntake
+import io.github.stream29.kodex.clientagent.WindowsDaemonChildMode
+import io.github.stream29.kodex.clientagent.WindowsDaemonChildSession
+import io.github.stream29.kodex.clientagent.consumeWindowsDaemonChildSession
+import io.github.stream29.kodex.clientagent.runWindowsEnrolledForegroundParent
+import io.github.stream29.kodex.clientagent.runWindowsForegroundDaemonParent
+import io.github.stream29.kodex.clientagent.runWindowsForegroundEnrollUpgradeParent
+import io.github.stream29.kodex.clientagent.verifyWindowsEnrollChildLaunch
+import io.github.stream29.kodex.env.protocol.selectDaemonEnrollTarget
+import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem
 import io.github.stream29.kodex.utils.osenvironment.environmentVariable
-import io.github.stream29.kodex.utils.osenvironment.handoffProcess
 import io.github.stream29.kodex.utils.osenvironment.processId
-import kotlinx.cinterop.ExperimentalForeignApi
-import kotlinx.cinterop.IntVar
-import kotlinx.cinterop.alloc
-import kotlinx.cinterop.memScoped
-import kotlinx.cinterop.ptr
-import kotlinx.cinterop.toKString
-import kotlinx.cinterop.value
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineExceptionHandler
-import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.runBlocking
 import kotlinx.io.files.Path
-import kotlinx.serialization.json.Json
+import kotlin.experimental.ExperimentalNativeApi
 import kotlin.native.OsFamily
 import kotlin.native.Platform
 import kotlin.system.exitProcess
 
-private val Sha256HexPattern = Regex("[0-9a-f]{64}")
-
-@OptIn(kotlin.experimental.ExperimentalNativeApi::class)
+@OptIn(ExperimentalNativeApi::class)
 public actual fun main(args: Array<String>) {
-    val launchValues = try {
-        captureLaunchEnvironment()
-    } catch (_: Exception) {
-        writeCliText("Unable to capture and clear the Kodex launcher environment.\n", true)
+    // Private temporary install-only entry (#11315:513, #11505:2035) runs strictly first.
+    runEarlyInstallOnlyIfRequested(args)?.let { installOnlyExit ->
+        if (installOnlyExit != 0) exitProcess(installOnlyExit)
+        return
+    }
+
+    val rawArguments = args.asList()
+    val windowsChildIntake = try {
+        consumeWindowsDaemonChildSession(rawArguments)
+    } catch (failure: Exception) {
+        writeCliText("Unable to capture Windows daemon child session: ${failure.cliDiagnostic()}\n", true)
         exitProcess(1)
     }
-    initializeCliLogging()
-    var restartInput: ClientAgentNativeLaunchInput? = null
-    var outputFailed = false
-    fun writeResult(text: String, error: Boolean): Boolean {
-        val written = writeCliText(text, error)
-        if (!written) outputFailed = true
-        return written
-    }
-    fun writeResultLine(message: String, error: Boolean) {
-        writeResult(if (message.endsWith('\n')) message else "$message\n", error)
-    }
-    val status = isDaemonStatusInvocation(args)
-    val context = if (status) {
-        CoroutineExceptionHandler { _, _ -> printCliMessage("Unable to query daemon status.", true) }
-    } else CliCoroutineExceptionLogger + CliLauncherRecovery(args.asList())
-    val result = runBlocking(context) {
-        runCliSafely(reportFailure = { if (!status) logCliFailure(it, KodexHome) }, output = { printCliMessage(it, true) }) {
-            dispatchCli(
-                arguments = args.asList(),
-                output = if (status) ::printDaemonStatus else ::writeResultLine,
-                remoteOutput = ::writeResult,
-                remote = CliRemote(
-                    protocolVersion = GeneratedKodexApplicationVersion,
-                    env = ::environmentVariable,
-                    withInterrupt = ::withCliInterrupt,
-                ),
-            ) { command ->
-                val nativeLaunch = when (command.id) {
-                    LocalCliCommandId.DaemonRun, LocalCliCommandId.DaemonEnroll -> launchValues.daemonInput(command.id)
-                    else -> null
-                }
-                val exit = runLocalCommand(command, ::writeResult, nativeLaunch)
-                if (exit == DaemonAutoUpdateRestartExitCode && command.daemonAutoUpdateHandoff(nativeLaunch)) {
-                    restartInput = nativeLaunch
-                }
-                exit
-            }
-        }
-    }.let { if (it == 0 && outputFailed) 1 else it }
-    val restart = restartInput
-    if (restart != null && result == DaemonAutoUpdateRestartExitCode) {
-        if (Platform.osFamily == OsFamily.WINDOWS) {
-            exitProcess(DaemonAutoUpdateRestartExitCode)
-        }
-        val launcher = restart.launcherBin?.takeIf {
-            it.isNotEmpty() && Path(it).isAbsolute && it.none { ch -> ch == '\u0000' || ch == '\n' || ch == '\r' }
-        }
-        if (launcher == null) {
-            writeCliText(
-                "Unable to restart Kodex daemon after auto-update: KODEX_LAUNCHER_BIN is missing or not an absolute path.\n",
-                true,
-            )
+    val windowsChildSession: WindowsDaemonChildSession? = when (windowsChildIntake) {
+        WindowsDaemonChildIntake.NotChild -> null
+        is WindowsDaemonChildIntake.Adopted -> windowsChildIntake.session
+        is WindowsDaemonChildIntake.Rejected -> {
+            writeCliText("Error: ${windowsChildIntake.detail.redactCliDiagnostic()}\n", true)
             exitProcess(1)
         }
-        val launchReturn = when (val target = restart.target) {
-            is DaemonLaunchTarget.Run -> {
-                val sha = restart.coreSha256?.takeIf { Sha256HexPattern.matches(it) }
-                if (sha == null) {
-                    writeCliText(
-                        "Unable to restart Kodex daemon after auto-update: KODEX_CORE_SHA256 is missing or invalid.\n",
-                        true,
-                    )
-                    exitProcess(1)
-                }
-                Json.encodeToString(
-                    DaemonLaunchReturn.serializer(),
-                    DaemonLaunchReturn(target = target, previousCoreSha256 = sha),
-                )
-            }
-            null -> null
-            is DaemonLaunchTarget.Enroll -> {
-                writeCliText(
-                    "Unable to restart Kodex daemon after auto-update: invalid launch target for daemon run.\n",
-                    true,
-                )
-                exitProcess(1)
-            }
-        }
-        try {
-            val status = handoffProcess(
-                launcher,
-                args.asList(),
-                mapOf(
-                    "KODEX_LAUNCHER_FORCE_UPDATE" to null,
-                    "KODEX_LAUNCHER_RETRIED" to null,
-                    "KODEX_LAUNCHER_RETRY_BACKEND_URL" to null,
-                    LauncherDaemonTargetEnvVar to null,
-                    LauncherDaemonAutoUpdateHandoffEnvVar to null,
-                    LauncherDaemonFailedCoreSha256EnvVar to null,
-                    LauncherDaemonReturnEnvVar to launchReturn,
-                ),
-            )
-            if (status != 0) exitProcess(status)
-            return
+    }
+
+    fun terminateProcess(exitCode: Int): Nothing {
+        windowsChildSession?.close()
+        exitProcess(exitCode)
+    }
+
+    try {
+        // Capture and immediately clear one-shot re-entry and daemon handoff variables before any spawn.
+        val cliReentryState = try {
+            captureAndClearCliReentryStartupState()
         } catch (failure: Exception) {
-            writeCliText("Unable to restart Kodex daemon after auto-update: ${failure.cliDiagnostic()}\n", true)
-            exitProcess(1)
+            writeCliText("Unable to capture and clear Kodex CLI re-entry environment: ${failure.cliDiagnostic()}\n", true)
+            terminateProcess(1)
         }
-    }
-    if (result != 0) exitProcess(result)
-}
-
-/** Capture before any command can spawn children. Only the launcher consumes the return value. */
-@OptIn(ExperimentalForeignApi::class)
-private fun captureLaunchEnvironment(): Map<String, String?> = memScoped {
-    val oneShot = listOf(
-        LauncherDaemonTargetEnvVar,
-        LauncherDaemonReturnEnvVar,
-        "KODEX_CORE_SHA256",
-        "KODEX_BACKEND_ORIGIN_HASH",
-        LauncherDaemonAutoUpdateHandoffEnvVar,
-        LauncherDaemonFailedCoreSha256EnvVar,
-    )
-    val ok = alloc<IntVar>()
-    val snapshot = (oneShot + "KODEX_LAUNCHER_BIN").associateWith { name ->
-        val raw = kodex_cli_launch_value(name, ok.ptr)
-        check(ok.value != 0)
-        try {
-            raw?.toKString()
-        } finally {
-            if (raw != null) kodex_cli_free(raw)
+        val daemonHandoffState = try {
+            captureAndClearCliDaemonHandoffState()
+        } catch (failure: Exception) {
+            writeCliText("Unable to capture and clear Kodex daemon handoff environment: ${failure.cliDiagnostic()}\n", true)
+            terminateProcess(1)
         }
-    }
-    for (name in oneShot) check(kodex_cli_clear_launch_value(name) != 0)
-    snapshot
-}
 
-private fun Map<String, String?>.daemonInput(commandId: LocalCliCommandId): ClientAgentNativeLaunchInput =
-    ClientAgentNativeLaunchInput(
-        target = this[LauncherDaemonTargetEnvVar]?.let {
-            try {
-                Json.decodeFromString<DaemonLaunchTarget>(it)
-            } catch (_: IllegalArgumentException) {
-                throw IllegalArgumentException("Invalid Kodex daemon launch target.")
+        val effectiveArgs = windowsChildSession?.strippedArguments ?: rawArguments
+        if (windowsChildSession != null) {
+            if (cliReentryState !is CliReentryStartupState.None ||
+                daemonHandoffState !is CliDaemonStartupHandoffState.None
+            ) {
+                writeCliText("Error: Conflicting Windows child session and one-shot handoff environment.\n", true)
+                terminateProcess(1)
             }
-        },
-        launcherBin = this["KODEX_LAUNCHER_BIN"],
-        coreSha256 = this["KODEX_CORE_SHA256"],
-        originHash = this["KODEX_BACKEND_ORIGIN_HASH"],
-        windowsHandoffArmed = this[LauncherDaemonAutoUpdateHandoffEnvVar] == "1",
-        failedCoreSha256 = if (commandId == LocalCliCommandId.DaemonRun) {
-            this[LauncherDaemonFailedCoreSha256EnvVar]
-        } else {
-            null
-        },
-    )
+            val expectedSubcommand = when (windowsChildSession.mode) {
+                WindowsDaemonChildMode.RunChild -> "run"
+                WindowsDaemonChildMode.EnrollChild -> "enroll"
+            }
+            if (effectiveArgs.size < 2 || effectiveArgs[0] != "daemon" || effectiveArgs[1] != expectedSubcommand) {
+                writeCliText("Error: Windows daemon child mode does not match command arguments.\n", true)
+                terminateProcess(1)
+            }
+        }
 
-private fun isDaemonStatusInvocation(args: Array<String>): Boolean {
+        val status = isDaemonStatusInvocation(effectiveArgs)
+        val isDaemonCommand = isDaemonInvocation(effectiveArgs)
+        val isLauncherCommand = effectiveArgs.firstOrNull() == InstallOnlyNamespaceToken
+        val isConfigLogoutCommand = effectiveArgs.firstOrNull() == "config" && effectiveArgs.getOrNull(1) == "logout"
+        when (cliReentryState) {
+            CliReentryStartupState.None -> Unit
+            is CliReentryStartupState.Invalid -> {
+                writeCliText("Error: ${cliReentryState.reason.redactCliDiagnostic()}\n", true)
+                terminateProcess(1)
+            }
+            is CliReentryStartupState.Captured -> {
+                if (status || isDaemonCommand || isLauncherCommand || isConfigLogoutCommand) {
+                    writeCliText("Error: CLI update re-entry environment is not permitted for daemon, launcher, or logout commands.\n", true)
+                    terminateProcess(1)
+                }
+                if (cliReentryState.payload.authBinding is CliReentryAuthBinding.PreLogin &&
+                    effectiveArgs.firstOrNull() != "tui"
+                ) {
+                    writeCliText("Error: Pre-login CLI update re-entry environment is only permitted for 'kodex tui'.\n", true)
+                    terminateProcess(1)
+                }
+            }
+        }
+        if (daemonHandoffState !is CliDaemonStartupHandoffState.None && !isDaemonCommand) {
+            writeCliText("Error: Daemon handoff environment is only permitted for daemon commands.\n", true)
+            terminateProcess(1)
+        }
+
+        initializeCliLogging()
+        var pendingHandoff: CliLocalExecutionOutcome? = null
+        var outputFailed = false
+        fun writeResult(text: String, error: Boolean): Boolean {
+            val written = writeCliText(text, error)
+            if (!written) outputFailed = true
+            return written
+        }
+        fun writeResultLine(message: String, error: Boolean) {
+            writeResult(if (message.endsWith('\n')) message else "$message\n", error)
+        }
+
+        val isWindows = Platform.osFamily == OsFamily.WINDOWS
+        val context = when {
+            status -> CoroutineExceptionHandler { _, _ -> printCliMessage("Unable to query daemon status.", true) }
+            isDaemonCommand -> CliCoroutineExceptionLogger
+            else -> CliCoroutineExceptionLogger + CliLauncherRecovery(
+                arguments = effectiveArgs,
+                startupState = cliReentryState,
+                terminate = ::terminateProcess,
+            )
+        }
+
+        val result = runBlocking(context) {
+            runCliSafely(reportFailure = { if (!status) logCliFailure(it, KodexHome) }, output = { printCliMessage(it, true) }) {
+                dispatchCli(
+                    arguments = effectiveArgs,
+                    output = if (status) ::printDaemonStatus else ::writeResultLine,
+                    remoteOutput = ::writeResult,
+                    remote = CliRemote(
+                        protocolVersion = GeneratedKodexApplicationVersion,
+                        env = ::environmentVariable,
+                        withInterrupt = ::withCliInterrupt,
+                    ),
+                ) { command ->
+                    when (
+                        val outcome = runLocalCommand(
+                            command = command,
+                            effectiveArgs = effectiveArgs,
+                            isWindows = isWindows,
+                            cliReentryState = cliReentryState,
+                            daemonHandoffState = daemonHandoffState,
+                            windowsChildSession = windowsChildSession,
+                            writeResult = ::writeResult,
+                        )
+                    ) {
+                        is CliLocalExecutionOutcome.Exited -> outcome.exitCode
+                        is CliLocalExecutionOutcome.PosixRunExec,
+                        is CliLocalExecutionOutcome.EnrollPreRedeemHandoff,
+                        is CliLocalExecutionOutcome.PosixEnrollForegroundRunExec,
+                        -> {
+                            pendingHandoff = outcome
+                            0
+                        }
+                    }
+                }
+            }
+        }.let { if (it == 0 && outputFailed) 1 else it }
+
+        when (val handoff = pendingHandoff) {
+            is CliLocalExecutionOutcome.PosixRunExec -> {
+                performPosixDaemonRunExec(
+                    handoff = handoff.handoff,
+                    arguments = handoff.arguments,
+                    terminate = ::terminateProcess,
+                )
+            }
+            is CliLocalExecutionOutcome.EnrollPreRedeemHandoff -> {
+                performDaemonEnrollPreRedeemHandoff(
+                    handoff = handoff.handoff,
+                    arguments = handoff.arguments,
+                    terminate = ::terminateProcess,
+                )
+            }
+            is CliLocalExecutionOutcome.PosixEnrollForegroundRunExec -> {
+                if (outputFailed) {
+                    writeCliText("Enrollment saved, but the receipt could not be written. No handoff attempted.\n", true)
+                    terminateProcess(1)
+                }
+                performPosixEnrollForegroundRunExec(
+                    handoff = handoff.handoff,
+                    terminate = ::terminateProcess,
+                )
+            }
+            is CliLocalExecutionOutcome.Exited, null -> {
+                if (result != 0) terminateProcess(result)
+            }
+        }
+    } finally {
+        windowsChildSession?.close()
+    }
+}
+
+private fun isDaemonInvocation(args: List<String>): Boolean =
+    args.firstOrNull() == "daemon"
+
+private fun isDaemonStatusInvocation(args: List<String>): Boolean {
     val path = LocalCliCommandId.DaemonStatus.path
     if (args.size < path.size || args[0] != path[0]) return false
     val subcommandIndex = if (args[1] == "--") 2 else 1
@@ -213,36 +237,264 @@ internal fun initializeCliLogging() {
 
 private suspend fun runLocalCommand(
     command: LocalCliCommand,
+    effectiveArgs: List<String>,
+    isWindows: Boolean,
+    cliReentryState: CliReentryStartupState,
+    daemonHandoffState: CliDaemonStartupHandoffState,
+    windowsChildSession: WindowsDaemonChildSession?,
     writeResult: (String, Boolean) -> Boolean,
-    nativeLaunch: ClientAgentNativeLaunchInput?,
-): Int {
+): CliLocalExecutionOutcome {
     val daemonOutput: (String, Boolean) -> Unit = { message, error ->
         if (error) {
             printCliMessage(message, true)
         } else {
             val written = writeResult("$message\n", false)
-            if (command.id == LocalCliCommandId.DaemonEnroll && command.arguments.flag("--foreground") &&
-                nativeLaunch != null
-            ) {
+            if (command.id == LocalCliCommandId.DaemonEnroll && command.arguments.flag("--foreground")) {
                 check(written) { "Enrollment saved, but the receipt could not be written. No handoff attempted." }
             }
         }
     }
     return when (command.id) {
-        LocalCliCommandId.Tui -> runLocalTui(KodexHome)
+        LocalCliCommandId.Tui -> CliLocalExecutionOutcome.Exited(runLocalTui(KodexHome, cliReentryState))
         LocalCliCommandId.ConfigLogin, LocalCliCommandId.ConfigStatus, LocalCliCommandId.ConfigLogout ->
-            executeCliConfigCommand(command, writeStdout = { writeResult("$it\n", false) })
-        LocalCliCommandId.DaemonStatus -> executeCliDaemonStatus(command)
-        LocalCliCommandId.DaemonRegister -> executeCliDaemonCommand(command, output = daemonOutput)
-        LocalCliCommandId.DaemonRun ->
-            executeCliDaemonCommand(command, output = ::printCliMessage, nativeLaunch = nativeLaunch)
-        LocalCliCommandId.DaemonEnroll ->
-            executeCliDaemonEnrollCommand(command, output = daemonOutput, nativeLaunch = nativeLaunch)
+            CliLocalExecutionOutcome.Exited(
+                executeCliConfigCommand(command, writeStdout = { writeResult("$it\n", false) }),
+            )
+        LocalCliCommandId.DaemonStatus -> CliLocalExecutionOutcome.Exited(executeCliDaemonStatus(command))
+        LocalCliCommandId.DaemonRegister -> {
+            if (daemonHandoffState !is CliDaemonStartupHandoffState.None) {
+                printCliMessage("Error: Daemon handoff environment is not permitted for 'daemon register'.", true)
+                return CliLocalExecutionOutcome.Exited(1)
+            }
+            CliLocalExecutionOutcome.Exited(executeCliDaemonRegisterCommand(command, output = daemonOutput))
+        }
+        LocalCliCommandId.DaemonRun -> runLocalDaemonRun(
+            command = command,
+            effectiveArgs = effectiveArgs,
+            isWindows = isWindows,
+            daemonHandoffState = daemonHandoffState,
+            windowsChildSession = windowsChildSession,
+        )
+        LocalCliCommandId.DaemonEnroll -> runLocalDaemonEnroll(
+            command = command,
+            effectiveArgs = effectiveArgs,
+            isWindows = isWindows,
+            daemonHandoffState = daemonHandoffState,
+            windowsChildSession = windowsChildSession,
+            daemonOutput = daemonOutput,
+        )
         else -> error("Not a local CLI command: ${command.id}")
     }
 }
 
-private suspend fun runLocalTui(home: Path): Int {
+private suspend fun runLocalDaemonRun(
+    command: LocalCliCommand,
+    effectiveArgs: List<String>,
+    isWindows: Boolean,
+    daemonHandoffState: CliDaemonStartupHandoffState,
+    windowsChildSession: WindowsDaemonChildSession?,
+): CliLocalExecutionOutcome {
+    if (isWindows) {
+        if (windowsChildSession == null) {
+            if (daemonHandoffState !is CliDaemonStartupHandoffState.None) {
+                printCliMessage("Error: Unexpected one-shot POSIX handoff payload in Windows daemon parent.", true)
+                return CliLocalExecutionOutcome.Exited(1)
+            }
+            val options = buildCliDaemonOptions(command, managedLaunch = null)
+            val exitCode = runWindowsForegroundDaemonParent(
+                parentCompiledVersion = GeneratedKodexApplicationVersion,
+                runArguments = effectiveArgs,
+                explicitInstallDir = resolveCurrentCliInstallDir(),
+                workingDirectory = cliCurrentWorkingDirectory(),
+                allowClaimOfficialUnbound = true,
+                outerSession = null,
+                resolveRunTarget = { resolveDaemonRunTargetFromOptions(options, ::environmentVariable) },
+                output = ::printCliMessage,
+                env = ::environmentVariable,
+            )
+            return CliLocalExecutionOutcome.Exited(exitCode)
+        }
+        if (windowsChildSession.mode != WindowsDaemonChildMode.RunChild) {
+            printCliMessage("Error: Windows daemon run received unexpected child mode '${windowsChildSession.mode}'.", true)
+            return CliLocalExecutionOutcome.Exited(1)
+        }
+        val managedLaunch = windowsChildSession.managedRunLaunch
+        if (managedLaunch == null) {
+            printCliMessage("Error: Windows daemon run child is missing its verified managed launch context.", true)
+            return CliLocalExecutionOutcome.Exited(1)
+        }
+        return when (
+            val outcome = executeCliDaemonRunWithOutcome(
+                command = command,
+                managedLaunch = managedLaunch,
+                output = ::printCliMessage,
+                env = ::environmentVariable,
+            )
+        ) {
+            is ClientAgentRunOutcome.Exited -> CliLocalExecutionOutcome.Exited(outcome.exitCode)
+            // Windows child returns exit 85 to its waiting parent; never execs or spawns directly.
+            is ClientAgentRunOutcome.Handoff -> CliLocalExecutionOutcome.Exited(outcome.exitCode)
+        }
+    }
+
+    val managedLaunch = when (daemonHandoffState) {
+        CliDaemonStartupHandoffState.None -> ClientAgentManagedLaunchContext(
+            installDir = resolveCurrentCliInstallDir(),
+            expectedRunTarget = null,
+            handoffExpectation = null,
+            allowClaimOfficialUnbound = true,
+        )
+        is CliDaemonStartupHandoffState.Run ->
+            daemonHandoffState.payload.toManagedLaunchContext(allowClaimOfficialUnbound = false)
+        is CliDaemonStartupHandoffState.EnrollPreRedeem -> {
+            printCliMessage("Error: Enroll pre-redeem handoff payload cannot be used for 'daemon run'.", true)
+            return CliLocalExecutionOutcome.Exited(1)
+        }
+        is CliDaemonStartupHandoffState.Invalid -> {
+            printCliMessage("Error: ${daemonHandoffState.reason}", true)
+            return CliLocalExecutionOutcome.Exited(1)
+        }
+    }
+    return when (
+        val outcome = executeCliDaemonRunWithOutcome(
+            command = command,
+            managedLaunch = managedLaunch,
+            output = ::printCliMessage,
+            env = ::environmentVariable,
+        )
+    ) {
+        is ClientAgentRunOutcome.Exited -> CliLocalExecutionOutcome.Exited(outcome.exitCode)
+        is ClientAgentRunOutcome.Handoff -> CliLocalExecutionOutcome.PosixRunExec(
+            handoff = outcome.handoff,
+            arguments = effectiveArgs,
+        )
+    }
+}
+
+private suspend fun runLocalDaemonEnroll(
+    command: LocalCliCommand,
+    effectiveArgs: List<String>,
+    isWindows: Boolean,
+    daemonHandoffState: CliDaemonStartupHandoffState,
+    windowsChildSession: WindowsDaemonChildSession?,
+    daemonOutput: (String, Boolean) -> Unit,
+): CliLocalExecutionOutcome {
+    val foreground = command.arguments.flag("--foreground")
+    val managedLaunch: ClientAgentEnrollManagedLaunchContext = if (windowsChildSession != null) {
+        if (windowsChildSession.mode != WindowsDaemonChildMode.EnrollChild) {
+            daemonOutput("Error: Windows daemon enroll received unexpected child mode '${windowsChildSession.mode}'.", true)
+            return CliLocalExecutionOutcome.Exited(1)
+        }
+        val rawBackendUrl = checkNotNull(command.arguments.option("--backend-url")).trim()
+        val allowLoopback = command.arguments.flag("--allow-insecure-local") || allowCliLoopback(::environmentVariable)
+        val actualEnrollTarget = try {
+            selectDaemonEnrollTarget(rawBackendUrl, allowLoopback)
+        } catch (failure: IllegalArgumentException) {
+            daemonOutput("Error: ${(failure.message ?: "Invalid backend URL.").redactCliDiagnostic()}", true)
+            return CliLocalExecutionOutcome.Exited(1)
+        }
+        val rejectDetail = verifyWindowsEnrollChildLaunch(
+            session = windowsChildSession,
+            compiledVersion = GeneratedKodexApplicationVersion,
+            actualEnrollTarget = actualEnrollTarget,
+            env = ::environmentVariable,
+        )
+        if (rejectDetail != null) {
+            daemonOutput("Error: ${rejectDetail.redactCliDiagnostic()}", true)
+            return CliLocalExecutionOutcome.Exited(1)
+        }
+        ClientAgentEnrollManagedLaunchContext(
+            installDir = resolveCurrentCliInstallDir(),
+            expectedEnrollTarget = windowsChildSession.enrollTarget,
+            handoffExpectation = windowsChildSession.enrollExpectation,
+            allowClaimOfficialUnbound = false,
+            preRedeemUpdateAttempted = true,
+            manifestVerifiedBeforeHandoff = false,
+        )
+    } else {
+        when (daemonHandoffState) {
+            CliDaemonStartupHandoffState.None -> ClientAgentEnrollManagedLaunchContext(
+                installDir = resolveCurrentCliInstallDir(),
+                expectedEnrollTarget = null,
+                handoffExpectation = null,
+                allowClaimOfficialUnbound = true,
+                preRedeemUpdateAttempted = false,
+                manifestVerifiedBeforeHandoff = false,
+            )
+            is CliDaemonStartupHandoffState.EnrollPreRedeem ->
+                daemonHandoffState.payload.toManagedLaunchContext()
+            is CliDaemonStartupHandoffState.Run -> {
+                daemonOutput("Error: Daemon run handoff payload cannot be used for 'daemon enroll'.", true)
+                return CliLocalExecutionOutcome.Exited(1)
+            }
+            is CliDaemonStartupHandoffState.Invalid -> {
+                daemonOutput("Error: ${daemonHandoffState.reason}", true)
+                return CliLocalExecutionOutcome.Exited(1)
+            }
+        }
+    }
+
+    return when (
+        val outcome = executeCliDaemonEnrollWithOutcome(
+            command = command,
+            managedLaunch = managedLaunch,
+            output = daemonOutput,
+            env = ::environmentVariable,
+        )
+    ) {
+        is ClientAgentEnrollOutcome.Exited -> CliLocalExecutionOutcome.Exited(outcome.exitCode)
+        is ClientAgentEnrollOutcome.PreRedeemUpdateHandoff -> {
+            if (isWindows && foreground) {
+                val exitCode = runWindowsForegroundEnrollUpgradeParent(
+                    parentCompiledVersion = GeneratedKodexApplicationVersion,
+                    enrollArguments = effectiveArgs,
+                    enrollTarget = outcome.handoff.enrollTarget,
+                    allowInsecureLoopback = outcome.handoff.expectation.allowInsecureLoopback,
+                    explicitInstallDir = outcome.handoff.installDir,
+                    workingDirectory = cliCurrentWorkingDirectory(),
+                    outerSession = windowsChildSession,
+                    resolveEnrollTarget = { outcome.handoff.enrollTarget },
+                    output = daemonOutput,
+                    env = ::environmentVariable,
+                )
+                CliLocalExecutionOutcome.Exited(exitCode)
+            } else {
+                CliLocalExecutionOutcome.EnrollPreRedeemHandoff(
+                    handoff = outcome.handoff,
+                    arguments = effectiveArgs,
+                )
+            }
+        }
+        is ClientAgentEnrollOutcome.ForegroundRunHandoff -> {
+            if (isWindows) {
+                val exitCode = runWindowsEnrolledForegroundParent(
+                    parentCompiledVersion = GeneratedKodexApplicationVersion,
+                    savedConfigPath = outcome.handoff.savedConfigPath,
+                    savedRunTarget = outcome.handoff.runTarget,
+                    allowInsecureLoopback = outcome.handoff.allowInsecureLoopback,
+                    explicitInstallDir = outcome.handoff.installDir,
+                    workingDirectory = cliCurrentWorkingDirectory(),
+                    outerSession = windowsChildSession,
+                    resolveSavedRunTarget = {
+                        resolveSavedDaemonRunTarget(
+                            savedConfigPath = outcome.handoff.savedConfigPath,
+                            allowInsecureLoopback = outcome.handoff.allowInsecureLoopback,
+                        )
+                    },
+                    output = daemonOutput,
+                    env = ::environmentVariable,
+                )
+                CliLocalExecutionOutcome.Exited(exitCode)
+            } else {
+                CliLocalExecutionOutcome.PosixEnrollForegroundRunExec(
+                    handoff = outcome.handoff,
+                )
+            }
+        }
+    }
+}
+
+private suspend fun runLocalTui(home: Path, cliReentryState: CliReentryStartupState): Int {
     val login = CliCloudLogin()
     val preflightProtocol: suspend (String) -> Unit = { url ->
         retryTuiStartup { preflightCloudBackendProtocol(url) }
@@ -250,7 +502,7 @@ private suspend fun runLocalTui(home: Path): Int {
     val preflight: suspend (String, String) -> Unit = { url, token ->
         retryTuiStartup { preflightCloudBackendSession(url, token) }
     }
-    var pendingHandoff = resolveTuiSignInHandoff()
+    var pendingHandoff = resolveTuiSignInHandoff(cliReentryState)
     var relogin: Pair<String, Path>? = null
     var loggingInitialized = false
     while (true) {
@@ -388,7 +640,7 @@ internal suspend fun <T> retryTuiStartup(
         try {
             return attempt { started = true }
         } catch (failure: Exception) {
-            if (failure is kotlinx.coroutines.CancellationException) throw failure
+            if (failure is CancellationException) throw failure
             val causes = generateSequence<Throwable>(failure) { it.cause?.takeUnless { cause -> cause === it } }
             val business = causes.filterIsInstance<BusinessCallException>().firstOrNull()
             when (business?.reportedError?.code) {

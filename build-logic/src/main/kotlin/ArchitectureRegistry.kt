@@ -85,17 +85,17 @@ object ArchitectureRegistry {
         add(ArchitectureModule("agent-core/turn/redis", Adapter, jvm, setOf(REDIS)))
         add(ArchitectureModule("backend/persistence", Adapter, jvm, setOf(JDBC, REDIS)))
         register(Host, desktop, "app/daemon")
-        register(Host, native, "app/cli", "app/launcher", "app/tui", "app/tui/components", "app/tui/host", "app/tui/renderer")
+        register(Host, native, "app/cli", "app/tui", "app/tui/components", "app/tui/host", "app/tui/renderer")
         register(Host, web, "app/web/renderer", "app/web/theme")
         add(ArchitectureModule("app/web", Host, web, assetEdges = setOf(":utils-sqlite")))
         add(ArchitectureModule("app/cloud-backend", Host, jvm, setOf(KTOR_SERVER), setOf(JDBC, REDIS),
-            setOf(":app-web", ":app-launcher", ":app-cli")))
+            setOf(":app-web", ":app-cli")))
         add(ArchitectureModule("app/admin-web", Host, web))
         add(ArchitectureModule("app/admin-backend", Host, jvm, setOf(KTOR_SERVER), setOf(JDBC, REDIS),
             setOf(":app-admin-web")))
     }
     val byId = modules.associateBy { it.id }.also { index ->
-        require(index.size == 127 && modules.size == index.size)
-        require(ArchitectureRole.entries.map { role -> modules.count { it.role == role } } == listOf(21, 3, 35, 2, 53, 13))
+        require(index.size == 126 && modules.size == index.size)
+        require(ArchitectureRole.entries.map { role -> modules.count { it.role == role } } == listOf(21, 3, 35, 2, 53, 12))
     }
 }

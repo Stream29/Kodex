@@ -35,6 +35,7 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.io.Buffer
 import kotlinx.io.IOException
 import kotlinx.io.readByteArray
@@ -50,26 +51,106 @@ internal fun newCliHttpClient(): HttpClient = createPlatformHttpClient {
     install(HttpTimeout) { connectTimeoutMillis = 10_000 }
 }
 
+internal const val DefaultRootHelpReadBudgetMillis: Long = 1_750L
+
 internal class CliRemote(
     private val protocolVersion: String,
     private val env: (String) -> String?,
     private val resolveBackend: suspend () -> CloudBackendConfig = { resolveCloudBackendConfig(env) },
     private val newHttpClient: () -> HttpClient = ::newCliHttpClient,
     private val withInterrupt: suspend (suspend () -> Int) -> Int = { it() },
+    private val currentWorkingDirectory: () -> String? = ::cliCurrentWorkingDirectory,
 ) {
     suspend fun execute(args: List<String>, output: (text: String, error: Boolean) -> Boolean): Int {
         val config = resolveBackend()
-        val request = CliInvocation.Command(args, cliCurrentWorkingDirectory())
+        val workingDirectory = currentWorkingDirectory()
+        val contextHeaders = CliContextHeaders(env)
+        val request = CliInvocation.Command(args, workingDirectory)
+        val dispatchCheck = CliReentryDispatchCheck(
+            operationKind = CliReentryOperationKind.RemoteCommand,
+            backendUrl = config.backendUrl,
+            workingDirectory = workingDirectory,
+            contextHeaders = contextHeaders,
+            authCheck = config.toReentryAuthCheck(),
+        )
+        val recovery = currentCoroutineContext()[CliLauncherRecovery]
+        recovery?.verifyBeforeDispatch(dispatchCheck)
         return try {
             withInterrupt {
                 newHttpClient().useOwned { http ->
-                    postCli(http, config, request, CliContextHeaders(env), protocolVersion, output)
+                    postCli(http, config, request, contextHeaders, protocolVersion, output)
                 }
             }
         } catch (upgrade: CliUpgradeRequired) {
-            currentCoroutineContext()[CliLauncherRecovery]?.retry(config.backendUrl)
+            recovery?.recoverAndHandoff(dispatchCheck)
             throw upgrade
         }
+    }
+
+    /**
+     * Fetches remote root `--help` within [readBudgetMillis] (default 1.75s), moving initial HTTP
+     * 426 recovery strictly OUTSIDE the read timeout budget (§3).
+     *
+     * Returns `null` on missing config, timeout, or non-fatal recovery/update failure so
+     * `CliDispatch` falls back cleanly to local offline root help and exits `0`.
+     * Propagates [CancellationException] and [CliReentryVerificationException].
+     */
+    suspend fun executeRootHelp(
+        readBudgetMillis: Long = DefaultRootHelpReadBudgetMillis,
+        output: (text: String, error: Boolean) -> Boolean,
+    ): Int? {
+        val recovery = currentCoroutineContext()[CliLauncherRecovery]
+        val config = try {
+            resolveBackend()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            recovery?.ensureNotExpectingCredentialReentry()
+            return null
+        }
+        val workingDirectory = currentWorkingDirectory()
+        val contextHeaders = CliContextHeaders(env)
+        val request = CliInvocation.Command(listOf("--help"), workingDirectory)
+        val dispatchCheck = CliReentryDispatchCheck(
+            operationKind = CliReentryOperationKind.RootHelp,
+            backendUrl = config.backendUrl,
+            workingDirectory = workingDirectory,
+            contextHeaders = contextHeaders,
+            authCheck = config.toReentryAuthCheck(),
+        )
+        recovery?.verifyBeforeDispatch(dispatchCheck)
+
+        var upgradeRequired: CliUpgradeRequired? = null
+        val status = try {
+            withTimeoutOrNull(readBudgetMillis) {
+                withInterrupt {
+                    newHttpClient().useOwned { http ->
+                        postCli(http, config, request, contextHeaders, protocolVersion, output)
+                    }
+                }
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (upgrade: CliUpgradeRequired) {
+            upgradeRequired = upgrade
+            null
+        } catch (_: Exception) {
+            return null
+        }
+
+        if (upgradeRequired != null) {
+            // Handle HTTP 426 update and single re-entry strictly outside the 1.75s read budget.
+            try {
+                recovery?.recoverAndHandoff(dispatchCheck)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                // Pre-start handoff/update failure falls back to local offline help (exit 0).
+                // ProcessHandoffStatusException already terminated with exit 1 inside recoverAndHandoff.
+            }
+            return null
+        }
+        return status
     }
 }
 
