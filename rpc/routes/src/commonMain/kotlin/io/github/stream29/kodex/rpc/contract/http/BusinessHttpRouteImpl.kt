@@ -19,7 +19,9 @@ public actual val BusinessHttpRoute<*, *, *>.requiresExpectedSubject: Boolean
         this === GlobalBusinessRoutes.listUserNotificationHooks || this === GlobalBusinessRoutes.saveUserNotificationHook ||
         this === GlobalBusinessRoutes.deleteUserNotificationHook ||
         this === GlobalBusinessRoutes.accountEmail || this === GlobalBusinessRoutes.sendAccountEmailCode ||
-        this === GlobalBusinessRoutes.confirmAccountEmail
+        this === GlobalBusinessRoutes.confirmAccountEmail ||
+        this === AgentBusinessRoutes.snapshot || this === AgentBusinessRoutes.history ||
+        this === AgentBusinessRoutes.contextSources
 
 public actual fun encodeExpectedSubject(backendInstanceId: String, userId: UserId, tenantId: TenantId): String =
     listOf(backendInstanceId, userId.value, tenantId.value).joinToString("") { field ->

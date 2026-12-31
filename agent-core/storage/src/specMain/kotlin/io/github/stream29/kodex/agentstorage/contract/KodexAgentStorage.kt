@@ -59,6 +59,24 @@ public data class WorkIntervalSummary(
     }
 }
 
+/**
+ * One work-interval summary request within a stable timeline view.
+ *
+ * [range] is the authoritative server-computed interval. When [expectedBounds] is non-null, a
+ * backend with endpoint probing (PostgreSQL) may skip `COUNT`/`MAX` aggregation only if the real
+ * first and last `WorkSpan` positions in [range] exactly match [expectedBounds].
+ */
+public data class ConditionalWorkIntervalRequest(
+    public val range: PositionSpan,
+    public val expectedBounds: PositionSpan? = null,
+)
+
+/** Outcome of one [KodexAgentStorage.summarizeWorkIntervalsConditional] slot. */
+public sealed interface ConditionalWorkIntervalResult {
+    public data class Computed(public val summary: WorkIntervalSummary) : ConditionalWorkIntervalResult
+    public data object Reused : ConditionalWorkIntervalResult
+}
+
 /** Main history projection. The separate History Index still includes all [CommitType.IndexCommitTypes]. */
 public enum class HistoryProjectionScope {
     /** Sealing anchors `A = I - (N ∪ D)`, including system notices. */
@@ -473,6 +491,21 @@ public interface KodexAgentStorage {
             }
         }
     }
+
+    /**
+     * Evaluates [requests] in a single stable view at [expectedRevertClock].
+     *
+     * PostgreSQL retains both `WorkSpan` endpoint probes per interval and skips `COUNT`/`MAX`
+     * aggregation only when [ConditionalWorkIntervalRequest.expectedBounds] is non-null and
+     * matches both probed endpoints exactly. Non-PostgreSQL implementations fall back to
+     * [summarizeWorkIntervals] and return [ConditionalWorkIntervalResult.Computed] for every entry.
+     */
+    public suspend fun summarizeWorkIntervalsConditional(
+        requests: List<ConditionalWorkIntervalRequest>,
+        expectedRevertClock: RevertClock? = null,
+    ): List<ConditionalWorkIntervalResult> =
+        summarizeWorkIntervals(requests.map(ConditionalWorkIntervalRequest::range), expectedRevertClock)
+            .map(ConditionalWorkIntervalResult::Computed)
 
     /**
      * Reads the first [AskUserEntry] matching [askId] from the latest `Snapshot.AskUser`

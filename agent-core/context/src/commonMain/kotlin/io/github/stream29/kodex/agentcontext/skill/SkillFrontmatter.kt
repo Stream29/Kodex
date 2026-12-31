@@ -5,7 +5,16 @@ import kotlinx.io.files.Path
 
 internal data class SkillFrontmatter(val name: String, val description: String)
 
-internal fun parseFrontmatter(contents: String, source: Path): SkillFrontmatter? {
+internal fun parseFrontmatter(contents: String, source: Path): SkillFrontmatter? =
+    parseFrontmatterWithFallbackName(contents) { source.parent?.name }
+
+internal fun parseRemoteSkillFrontmatter(contents: String, remotePath: String): SkillFrontmatter? =
+    parseFrontmatterWithFallbackName(contents) { remoteParentDirectoryName(remotePath) }
+
+private fun parseFrontmatterWithFallbackName(
+    contents: String,
+    fallbackParentName: () -> String?,
+): SkillFrontmatter? {
     val lines = contents.lineSequence().toList()
     if (lines.firstOrNull()?.trim() != "---") return null
     val closing = (1 until lines.size).firstOrNull { lines[it].trim() == "---" } ?: return null
@@ -28,10 +37,18 @@ internal fun parseFrontmatter(contents: String, source: Path): SkillFrontmatter?
         }
     }
     val name = fields["name"]?.sanitizeSingleLine()?.takeIf(String::isNotEmpty)
-        ?: source.parent?.name?.sanitizeSingleLine().orEmpty().ifEmpty { "skill" }
+        ?: fallbackParentName()?.sanitizeSingleLine().orEmpty().ifEmpty { "skill" }
     val description = fields["description"]?.sanitizeSingleLine().orEmpty()
     if (name.length > 64 || description.isEmpty() || description.length > 1024) return null
     return SkillFrontmatter(name, description)
+}
+
+private fun remoteParentDirectoryName(path: String): String? {
+    val lastSeparator = maxOf(path.lastIndexOf('/'), path.lastIndexOf('\\'))
+    if (lastSeparator <= 0) return null
+    val parent = path.substring(0, lastSeparator)
+    val parentSeparator = maxOf(parent.lastIndexOf('/'), parent.lastIndexOf('\\'))
+    return parent.substring(parentSeparator + 1).takeIf(String::isNotEmpty)
 }
 
 private fun String.sanitizeSingleLine(): String =

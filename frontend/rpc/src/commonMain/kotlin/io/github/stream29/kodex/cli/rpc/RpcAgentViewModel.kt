@@ -23,6 +23,7 @@ import io.github.stream29.kodex.frontend.component.agent.contract.AgentTerminal
 import io.github.stream29.kodex.frontend.component.agent.contract.AgentTerminalRegistry
 import io.github.stream29.kodex.frontend.component.agent.contract.AgentTerminalsLoadState
 import io.github.stream29.kodex.frontend.component.agent.contract.AgentTimelineControlOutcomeUnknown
+import io.github.stream29.kodex.frontend.component.agent.contract.ContextInspectionViewModel
 import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.TerminalSessionsRetry
 import io.github.stream29.kodex.frontend.component.agent.contract.AgentViewModel
 import io.github.stream29.kodex.frontend.component.composer.viewmodel.contract.ComposerFailureReporter
@@ -263,6 +264,10 @@ internal class RpcAgentViewModel(
         },
         ownerScope = local,
     )
+    override val contextInspection: ContextInspectionViewModel = createRpcContextInspectionViewModel(
+        binding = binding,
+        ownerScope = local,
+    )
 
     init {
         owner.invokeOnCompletion {
@@ -271,7 +276,7 @@ internal class RpcAgentViewModel(
             runtimeConfiguration.close()
             composer.close()
             history.close()
-            historyIndex.close(); requestUserInput.close()
+            historyIndex.close(); requestUserInput.close(); contextInspection.close()
         }
         local.launch {
             settings.collect { validPending() }
@@ -627,6 +632,7 @@ internal class RpcAgentViewModel(
     override fun close() {
         pending.value = null
         runtimeConfiguration.close()
+        contextInspection.close()
         owner.cancel()
     }
 

@@ -55,6 +55,10 @@ import io.github.stream29.kodex.cli.settings.LocalBrowserDataClear
 import io.github.stream29.kodex.cli.settings.LocalBrowserPushSettings
 import io.github.stream29.kodex.cli.rpc.BrowserPushCheck
 import io.github.stream29.kodex.cli.rpc.browserPush
+import io.github.stream29.kodex.frontend.rpc.cache.ClientCacheAccountScope
+import io.github.stream29.kodex.frontend.rpc.cache.ClientCacheClearOutcome
+import io.github.stream29.kodex.frontend.rpc.cache.ClientCacheStore
+import io.github.stream29.kodex.frontend.rpc.cache.FrontendWorkspaceCache
 import io.github.stream29.kodex.rpc.browser.browserWebPushClient
 import io.github.stream29.kodex.rpc.contract.http.WebPushRegistration
 import io.github.stream29.kodex.rpc.browser.CloudSessionException
@@ -64,7 +68,6 @@ import io.github.stream29.kodex.rpc.browser.resolveBrowserBackendUrl
 import io.github.stream29.kodex.rpc.client.http.withFailureObserver
 import io.github.stream29.kodex.rpc.models.AccessPasswordChangeResult
 import io.github.stream29.kodex.utils.localstorage.ClientLocalStore
-import io.github.stream29.kodex.utils.localstorage.ClientLocalStoreDurability
 import io.github.stream29.kodex.utils.localstorage.ClientLocalStoreLocation
 import io.github.stream29.kodex.utils.localstorage.LocalStorageScope
 import io.github.stream29.kodex.utils.localstorage.openClientLocalStore
@@ -126,6 +129,23 @@ private sealed interface WorkspaceExitReason {
 
 private val WorkspaceExitReason.clearsBusinessData: Boolean
     get() = this != WorkspaceExitReason.RoleChanged
+
+private val WorkspaceExitReason.clearsClientCache: Boolean
+    get() = when (this) {
+        WorkspaceExitReason.SignedOut,
+        WorkspaceExitReason.PasswordChanged,
+        WorkspaceExitReason.RoleChanged,
+        is WorkspaceExitReason.Expired,
+        -> true
+    }
+
+private val WorkspaceExitReason.clientCacheClearLabel: String
+    get() = when (this) {
+        WorkspaceExitReason.SignedOut -> "Sign-out"
+        WorkspaceExitReason.PasswordChanged -> "Password change"
+        WorkspaceExitReason.RoleChanged -> "Role change"
+        is WorkspaceExitReason.Expired -> "Authentication expiry"
+    }
 
 // The workspace VM is already bound to the backend checked at admission.
 private fun UserContext.identityChange(userId: UserId?, tenantId: TenantId?, role: TenantRole?): WorkspaceExitReason? =
@@ -348,6 +368,8 @@ private class ActiveWorkspaceSession(
     protocolVersion: String,
     private val caller: UserContext,
     private val passwordChange: PasswordChangeRunner,
+    private val clearAccountCache: suspend () -> ClientCacheClearOutcome,
+    private val detachClientCache: () -> Unit,
     private val revoke: (ActiveWorkspaceSession, Boolean, String?) -> Unit,
     private val isPublished: (ActiveWorkspaceSession) -> Boolean,
 ) {
@@ -438,7 +460,7 @@ private class ActiveWorkspaceSession(
     private val clearUi = MutableStateFlow<BrowserDataClearUi>(BrowserDataClearUi.Idle)
     private val readOnlyUi = clearUi.asStateFlow()
     private val targets = "Only this account on this backend: drafts, saved workspace tabs, sidebar and preview preferences, " +
-        "new-session overrides, recent folders and expanded items in catalogs and file trees."
+        "new-session overrides, recent folders, expanded items in catalogs and file trees, and cached history summaries."
     private val clearNotice = "$targets\n\nOther accounts, cloud data and credentials are not affected.\n\n" +
         "This doesn’t sign you out. It doesn’t close workspace tabs or erase text from open editors. " +
         "Pending saves may be canceled, and drafts may not be available after a reload. Open workspaces may save data again.\n\n" +
@@ -485,8 +507,12 @@ private class ActiveWorkspaceSession(
                 WorkspaceExitReason.SignedOut -> Unit
             }
         } finally {
-            exitSignal.complete(reason)
-            workspace.cancelRequests()
+            try {
+                detachClientCache()
+            } finally {
+                exitSignal.complete(reason)
+                workspace.cancelRequests()
+            }
         }
     }
 
@@ -496,7 +522,11 @@ private class ActiveWorkspaceSession(
             if (!scope.isActive && !exitSignal.isCompleted) exit()
         } finally {
             exiting = true
-            scope.coroutineContext.cancelChildren()
+            try {
+                detachClientCache()
+            } finally {
+                scope.coroutineContext.cancelChildren()
+            }
         }
     }
 
@@ -545,20 +575,30 @@ private class ActiveWorkspaceSession(
             if (clearJob !== coroutineContext.job || !acceptsCommands()) return@launch
             try {
                 enteredBarrier = true
-                feedback = when (barrier.clearAllLocalBrowserData()) {
-                    ClientLocalStoreDurability.Persistent -> BrowserDataClearUi.Feedback(
-                        "Kodex cleared the targeted records from persistent storage. Open workspaces may save data again.\n\n$targets",
-                        UiTextRole.Supporting,
-                    )
-                    ClientLocalStoreDurability.InMemory -> BrowserDataClearUi.Feedback(
-                        "Kodex cleared only the current in-memory copy. Persistent records may remain.\n\n$targets",
-                        UiTextRole.Error,
-                    )
-                    ClientLocalStoreDurability.Unknown -> BrowserDataClearUi.Feedback(
-                        "The request finished, but Kodex can’t confirm that persistent records were cleared.\n\n$targets",
-                        UiTextRole.Error,
-                    )
+                val (localOutcome, cacheOutcome) = coroutineScope {
+                    val localDeferred = async {
+                        try {
+                            LocalBrowserDataClearOutcome.Cleared(barrier.clearAllLocalBrowserData())
+                        } catch (cancelled: CancellationException) {
+                            currentCoroutineContext().ensureActive()
+                            LocalBrowserDataClearOutcome.Failed(cancelled.browserDiagnostic())
+                        } catch (failure: Throwable) {
+                            LocalBrowserDataClearOutcome.Failed(failure.browserDiagnostic())
+                        }
+                    }
+                    val cacheDeferred = async {
+                        try {
+                            clearAccountCache()
+                        } catch (cancelled: CancellationException) {
+                            currentCoroutineContext().ensureActive()
+                            ClientCacheClearOutcome.Unconfirmed(cancelled.browserDiagnostic())
+                        } catch (failure: Throwable) {
+                            ClientCacheClearOutcome.Unconfirmed(failure.browserDiagnostic())
+                        }
+                    }
+                    localDeferred.await() to cacheDeferred.await()
                 }
+                feedback = formatBrowserDataClearFeedback(localOutcome, cacheOutcome, targets)
             } catch (cancelled: CancellationException) {
                 feedback = unconfirmed(cancelled)
                 throw cancelled
@@ -624,12 +664,14 @@ public actual fun main(args: Array<String>) {
 
 internal interface CloudBrowserHost {
     suspend fun fetchSession(): CloudSessionStatus
+    fun resolveBackendAddress(): String? = null
     suspend fun withWorkspace(
         validateSession: (io.github.stream29.kodex.rpc.models.AuthSession) -> Unit,
         initialSidebarSeed: SidebarLocalSeed? = null,
         initialWorkspaceSeed: WorkspaceLocalSeed? = null,
         onUpgradeRequired: (Throwable) -> Boolean = { false },
         passwordChange: PasswordChangeRunner? = null,
+        workspaceCache: FrontendWorkspaceCache? = null,
         show: suspend (CloudWorkspace) -> Unit,
     )
     suspend fun signOut()
@@ -778,15 +820,26 @@ private class BrowserCloudHost(private val protocolVersion: String) : CloudBrows
         }
     }
 
+    override fun resolveBackendAddress(): String? = try {
+        ClientCacheAccountScope.normalizeBackendAddress(resolveBrowserBackendUrl("/").trimEnd('/'))
+    } catch (failure: Throwable) {
+        logBrowserPersistenceWarning(
+            "Could not resolve canonical browser backend address for cache: ${failure.browserDiagnostic()}",
+        )
+        null
+    }
+
     override suspend fun withWorkspace(
         validateSession: (io.github.stream29.kodex.rpc.models.AuthSession) -> Unit,
         initialSidebarSeed: SidebarLocalSeed?,
         initialWorkspaceSeed: WorkspaceLocalSeed?,
         onUpgradeRequired: (Throwable) -> Boolean,
         passwordChange: PasswordChangeRunner?,
+        workspaceCache: FrontendWorkspaceCache?,
         show: suspend (CloudWorkspace) -> Unit,
     ) {
         withCloudBrowserBusinessClient(protocolVersion) { http ->
+            val backendUrl = resolveBrowserBackendUrl("/").trimEnd('/')
             // Subscriptions can reconnect without ever unwinding withWorkspace.
             val observed = http.withFailureObserver { failure ->
                 if (failure.isConnectionOutage()) requestUpdateCheck(conflict = false)
@@ -806,8 +859,9 @@ private class BrowserCloudHost(private val protocolVersion: String) : CloudBrows
                         })
                         BrowserEnvironmentFilesPort(global, content)
                     },
+                    cache = workspaceCache,
                 ),
-                backendUrl = resolveBrowserBackendUrl("/").trimEnd('/'),
+                backendUrl = backendUrl,
                 initialSidebarSeed = initialSidebarSeed,
                 initialWorkspaceSeed = initialWorkspaceSeed,
                 onUpgradeRequired = onUpgradeRequired,
@@ -866,6 +920,7 @@ internal fun CloudBrowserApplication(
     protocolVersion: String,
     openLocalStore: () -> ClientLocalStore = ::openWebClientLocalStore,
     registerPageFlush: ((() -> Unit) -> AutoCloseable)? = ::registerBrowserPageFlush,
+    openCacheStore: () -> ClientCacheStore = ::openWebClientCacheStore,
 ) {
     val scope = rememberCoroutineScope()
     var phase by remember { mutableStateOf(CloudAuthPhase.CheckingSession) }
@@ -980,12 +1035,26 @@ internal fun CloudBrowserApplication(
                 val sessionBackendScope = LocalStorageScope.Backend(
                     opfsUserPartitionKey(backendInstanceId, userId),
                 )
+                val sessionCacheScope = resolveBrowserCacheAccountScope(
+                    rawBackendAddress = host.resolveBackendAddress(),
+                    backendInstanceId = backendInstanceId,
+                    tenantId = tenantId,
+                    userId = userId,
+                )
+                var cacheCoordinator: BrowserWorkspaceCacheCoordinator? = null
                 try {
                 workspaceFailure = try {
                     val localStore = openLocalStore()
                     var barrierOwnsStore = false
                     var outerPrimaryFailure: Throwable? = null
                     try {
+                        val activeCacheCoordinator = BrowserWorkspaceCacheCoordinator.open(
+                            accountScope = sessionCacheScope,
+                            openCacheStore = openCacheStore,
+                        )
+                        cacheCoordinator = activeCacheCoordinator
+                        var cacheOuterFailure: Throwable? = null
+                        try {
                         val (preloadedSidebarSeed, preloadedWorkspaceSeed) = withTimeoutOrNull(150L) {
                             coroutineScope {
                                 val sidebarDeferred = async { preloadLocalSidebarSeed(localStore, sessionBackendScope) }
@@ -1031,6 +1100,7 @@ internal fun CloudBrowserApplication(
                                 }
                             },
                             passwordChange = passwordChange,
+                            workspaceCache = activeCacheCoordinator.workspaceCache,
                         ) { app ->
                             if (host.isRendererUnrecoverable()) {
                                 return@withWorkspace
@@ -1089,6 +1159,8 @@ internal fun CloudBrowserApplication(
                                     val session = ActiveWorkspaceSession(
                                         app, barrier, exitSignal, this, protocolVersion,
                                         sessionCaller, passwordChange,
+                                        clearAccountCache = activeCacheCoordinator::clearAccountExplicitly,
+                                        detachClientCache = activeCacheCoordinator::detach,
                                         revoke = ::revoke,
                                     ) { candidate ->
                                         phase == CloudAuthPhase.Authenticated && activeWorkspace === candidate
@@ -1175,6 +1247,19 @@ internal fun CloudBrowserApplication(
                                     cleanupFailure?.let { throw it }
                                 }
                             }
+                        }
+                        } catch (failure: Throwable) {
+                            cacheOuterFailure = failure
+                            throw failure
+                        } finally {
+                            val exit = exitReason()
+                            val clearReasonLabel = when {
+                                exit?.clearsClientCache == true -> exit.clientCacheClearLabel
+                                exit == null && cacheOuterFailure?.hasBusinessErrorCode(BusinessErrorCode.UNAUTHENTICATED) == true ->
+                                    "Authentication expiry"
+                                else -> null
+                            }
+                            activeCacheCoordinator.finishWorkspaceLifecycle(clearReasonLabel)
                         }
                     } catch (failure: Throwable) {
                         outerPrimaryFailure = failure
@@ -1310,6 +1395,28 @@ internal fun CloudBrowserApplication(
                 if (!transientUnavailable) {
                     status = host.fetchSession()
                     sessionGeneration = host.currentSessionGeneration()
+                    val sessionInvalidated = !status.authenticated ||
+                        status.backendInstanceId != backendInstanceId ||
+                        status.userId != userId ||
+                        status.tenantId != tenantId ||
+                        status.role != role
+                    if (sessionInvalidated && cacheCoordinator?.didAttemptExitClear != true) {
+                        val targetScope = cacheCoordinator?.verifiedAccountScope ?: sessionCacheScope
+                        if (targetScope != null) {
+                            val clearLabel = if (
+                                status.authenticated &&
+                                status.backendInstanceId == backendInstanceId &&
+                                status.userId == userId &&
+                                status.tenantId == tenantId &&
+                                status.role != role
+                            ) {
+                                "Role change"
+                            } else {
+                                "Authentication expiry"
+                            }
+                            revokeBrowserCacheAccountAfterSessionLoss(openCacheStore, targetScope, clearLabel)
+                        }
+                    }
                     if (!status.authenticated) continue
                 }
                 if (workspaceFailure != null && !transientUnavailable) {
@@ -1701,7 +1808,7 @@ private external fun setBrowserKotlinResumeHook(onResume: () -> Unit)
 private external fun clearBrowserKotlinResumeHook()
 
 @JsFun("(text) => globalThis.kodexBrowserAuth?.diagnosticText(text) ?? text")
-private external fun protectBrowserDiagnostic(text: String): String
+internal external fun protectBrowserDiagnostic(text: String): String
 
 @JsFun("() => globalThis.kodexBrowserAuth.signOutDiagnostic()")
 private external fun signOutBrowserSession(): Promise<JsString?>

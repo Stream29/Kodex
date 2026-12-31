@@ -80,8 +80,16 @@ private val toolWindowLabels = mapOf(
     ToolWindowId.Tasks to listOf("[Tasks]", "[Tasks]", "[Task]", "[T]", "T"),
     ToolWindowId.Schedules to listOf("[Schedules]", "[Sched]", "[Sch]", "[C]", "C"),
     ToolWindowId.HistoryIndex to listOf("[History]", "[History]", "[Idx]", "[H]", "H"),
+    ToolWindowId.ContextInspection to listOf("[Context]", "[Ctx]", "[Ctx]", "[I]", "I"),
     ToolWindowId.Subagents to listOf("[Subagents]", "[Subagents]", "[Sub]", "[A]", "A"),
     ToolWindowId.TerminalSessions to listOf("[Script Runs]", "[Runs]", "[Runs]", "[X]", "X"),
+)
+
+private val rightToolWindowFallbackPriority: List<ToolWindowId> = listOf(
+    ToolWindowId.HistoryIndex,
+    ToolWindowId.Subagents,
+    ToolWindowId.TerminalSessions,
+    ToolWindowId.ContextInspection,
 )
 
 internal fun supportedTuiWindow(side: ToolWindowSide, id: ToolWindowId?): ToolWindowId? =
@@ -98,20 +106,28 @@ internal fun toolWindowBarButtons(
     val selectedRight = supportedTuiWindow(ToolWindowSide.Right, activeRight)
     val leftButton = selectedLeft ?: left.first()
     val rightButton = selectedRight ?: right.first()
+    val rightCapacity = (columns - left.size).coerceIn(0, right.size)
     val visible = when (columns) {
         1 -> listOf(if (selectedLeft == null && selectedRight != null) rightButton else leftButton)
         2 -> listOf(leftButton, rightButton)
         3 -> left.filter { it == leftButton || it == left.first { it != leftButton } } + rightButton
-        4 -> left + rightButton
-        5 -> left + right.filter { it == rightButton || it == right.first { it != rightButton } }
-        else -> left + right
+        else -> {
+            val chosenRight = buildSet(rightCapacity) {
+                if (rightCapacity > 0) add(rightButton)
+                for (candidate in rightToolWindowFallbackPriority) {
+                    if (size >= rightCapacity) break
+                    if (candidate in right) add(candidate)
+                }
+                for (candidate in right) {
+                    if (size >= rightCapacity) break
+                    add(candidate)
+                }
+            }
+            left + right.filter { it in chosenRight }
+        }
     }
-    val labelIndex = when {
-        columns >= 61 -> 0
-        columns >= 54 -> 1
-        columns >= 33 -> 2
-        columns >= 18 -> 3
-        else -> 4
-    }
+    val labelIndex = (0..4).firstOrNull { tier ->
+        visible.sumOf { id -> toolWindowLabels.getValue(id)[tier].length } <= columns
+    } ?: 4
     return visible.map { id -> ToolWindowBarItem(id, toolWindowLabels.getValue(id)[labelIndex]) }
 }

@@ -1,6 +1,5 @@
 package io.github.stream29.kodex.cli.rpc
 
-import io.github.stream29.kodex.rpc.client.http.httpAgentBusiness
 import io.github.stream29.kodex.rpc.contract.http.AgentBusiness
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
@@ -10,7 +9,8 @@ import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.frontend.component.agent.contract.AgentCommandSettlement
 import io.github.stream29.kodex.frontend.component.agent.contract.createAgentTimelineControls
-import io.github.stream29.kodex.rpc.client.http.BusinessHttpClient
+import io.github.stream29.kodex.frontend.rpc.cache.ContextAxisCachePort
+import io.github.stream29.kodex.frontend.rpc.cache.HistorySummaryCachePort
 import io.github.stream29.kodex.rpc.contract.http.BusinessRequests
 import io.github.stream29.kodex.rpc.models.AgentControlStopRequest
 import io.github.stream29.kodex.rpc.models.AgentTurnError
@@ -26,18 +26,28 @@ import kotlinx.coroutines.withContext
 
 internal suspend fun CoroutineScope.bindHttpRuntime(
     agentId: AgentId,
-    client: BusinessHttpClient,
+    runtime: AgentBusiness,
     liveErrors: SharedFlow<AgentTurnError>? = null,
     onOwnerInvalid: (Throwable) -> Unit,
     notifications: RpcReconnectNotifications = RpcReconnectNotifications(),
-    runtime: AgentBusiness = httpAgentBusiness(client),
+    historyCache: HistorySummaryCachePort? = null,
+    contextAxisCache: ContextAxisCachePort? = null,
 ): HttpBoundAgent {
     val job = SupervisorJob(coroutineContext.job)
     val owner = CoroutineScope(coroutineContext + job)
-    val core = BuiltInSessionCore(owner, agentId, client, liveErrors, {
-        job.cancel()
-        onOwnerInvalid(it)
-    }, notifications = notifications, runtime = runtime)
+    val core = BuiltInSessionCore(
+        page = owner,
+        agentId = agentId,
+        runtime = runtime,
+        liveErrors = liveErrors,
+        invalidate = {
+            job.cancel()
+            onOwnerInvalid(it)
+        },
+        notifications = notifications,
+        historyCache = historyCache,
+        contextAxisCache = contextAxisCache,
+    )
     return try {
         core.awaitInitial()
         HttpBoundAgent(agentId, owner, core)
@@ -55,6 +65,9 @@ internal class HttpBoundAgent(
     private val runtime = core.runtime
     val subscriptions = core.subscriptions
     val projection = core.projection
+    val contextAxis = core.contextAxis
+    val contextSourcesAccess = core.contextSourcesAccess
+    val contextCurrentSources = core.contextCurrentSources
     val publishedCore = core.publishedCore
     val initialOpen = core.initialOpen
     val state = core.state

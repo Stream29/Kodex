@@ -31,6 +31,16 @@ public interface AgentBusiness {
     public suspend fun snapshot(agentId: AgentId, query: AgentSnapshotQuery): AgentSnapshotResult
     public suspend fun history(agentId: AgentId, query: AgentHistoryQuery): AgentHistoryResult
 
+    /**
+     * Personal on-demand read of currently authorized workspace context sources (A73), independent
+     * of A68 static history. Requires `X-Kodex-Expected-Subject` and live operator, personal+history,
+     * and per-environment file-read authorization on every scan and item read; client adapters must
+     * disable automatic transport retries (`mayRetry = { false }`), and results must never be
+     * persisted to client SQLite.
+     */
+    public suspend fun contextSources(agentId: AgentId, query: ContextSourcesQuery): ContextSourcesResult =
+        throw UnsupportedOperationException("Context sources are not available.")
+
     public suspend fun renameAgent(agentId: AgentId, name: String)
 
     /** The first three streams send a current snapshot before live changes. An equal head invalidates live ACP options. */

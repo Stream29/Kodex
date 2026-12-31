@@ -60,6 +60,31 @@ internal suspend fun KodexAgentStorage.readNavigationAround(
     return readWindowResult(currentHead, window)
 }
 
+internal data class CachedOlderWindowProjection(
+    val window: WindowView,
+    val reusedAnchors: List<HistoryPosition>,
+)
+
+internal suspend fun KodexAgentStorage.readCachedOlderWindow(
+    query: AgentHistoryQuery.CachedOlder,
+    currentHead: TimelineHead,
+): CachedOlderWindowProjection {
+    val head = query.atHead
+    currentHead.requireHistoryBoundary(head)
+    checkSize(query.size)
+    head.checkIndex(query.beforeInclusive)
+    val candidatesByAnchor = query.candidates.associate { it.anchorPosition to it.positionRange }
+    return projectHistoryWindowWithReuse(
+        query = query.toPlainOlder(),
+        head = head,
+        knownPendingCount = null,
+        resolvedTarget = null,
+        expand = emptyList(),
+        after = 0L,
+        cachedCandidates = candidatesByAnchor,
+    )
+}
+
 public actual suspend fun KodexAgentStorage.readHistoryWindow(
     query: WindowQuery,
     currentHead: TimelineHead,
@@ -104,7 +129,25 @@ private suspend fun KodexAgentStorage.projectHistoryWindow(
     resolvedTarget: AroundTarget?,
     expand: List<String>,
     after: Long,
-): WindowView {
+): WindowView = projectHistoryWindowWithReuse(
+    query = query,
+    head = head,
+    knownPendingCount = knownPendingCount,
+    resolvedTarget = resolvedTarget,
+    expand = expand,
+    after = after,
+    cachedCandidates = emptyMap(),
+).window
+
+private suspend fun KodexAgentStorage.projectHistoryWindowWithReuse(
+    query: WindowQuery,
+    head: TimelineHead,
+    knownPendingCount: Int?,
+    resolvedTarget: AroundTarget?,
+    expand: List<String>,
+    after: Long,
+    cachedCandidates: Map<HistoryPosition, PositionSpan>,
+): CachedOlderWindowProjection {
     val end = head.headIndex
     val clock = head.revertClock
     val endPos = if (end > 0L) HistoryPosition(end, Int.MAX_VALUE) else null
@@ -121,7 +164,9 @@ private suspend fun KodexAgentStorage.projectHistoryWindow(
     val openPendingCount = knownPendingCount ?: if (end > 0L) {
         (getEffectivePendingCommitAt(end, clock)?.commit as? Snapshot.PendingTools)?.items?.size ?: 0
     } else 0
-    val projection = WindowProjection(this, head, anchor, lastOpenNote, openSpanAll, openPendingCount)
+    val projection = WindowProjection(
+        this, head, anchor, lastOpenNote, openSpanAll, openPendingCount, cachedCandidates,
+    )
     val start = if (after < end) after + 1 else null
     var targetAnchor: HistoryPosition? = null
     var targetNote: Row? = null
@@ -174,15 +219,18 @@ private suspend fun KodexAgentStorage.projectHistoryWindow(
         is WindowQuery.Tail -> projection.scan(start?.let { it..end } ?: LongRange.EMPTY, query.size, backward = true)
         is WindowQuery.Newer -> projection.scan(start?.let { it..end } ?: LongRange.EMPTY, query.size, backward = false)
     }
-    return WindowView(
-        page.items,
-        page.scanned,
-        page.older,
-        page.newer,
-        projection.boundary(),
-        resolvedTarget?.toTargetResolution(),
-        expandedGroups(head, page.items, expand, targetAnchor, targetNote),
-        expandedTopLevelProgressNotes(head, page.items, expand, projection.notePrevBoundaryTimes, targetNote),
+    return CachedOlderWindowProjection(
+        window = WindowView(
+            page.items,
+            page.scanned,
+            page.older,
+            page.newer,
+            projection.boundary(),
+            resolvedTarget?.toTargetResolution(),
+            expandedGroups(head, page.items, expand, targetAnchor, targetNote),
+            expandedTopLevelProgressNotes(head, page.items, expand, projection.notePrevBoundaryTimes, targetNote),
+        ),
+        reusedAnchors = page.reusedAnchors,
     )
 }
 
@@ -222,12 +270,13 @@ private data class Page(
     val scanned: Span?,
     val older: PageContinuation = PageContinuation.Exhausted,
     val newer: PageContinuation = PageContinuation.Exhausted,
+    val reusedAnchors: List<HistoryPosition> = emptyList(),
 ) {
     fun withNewer(page: Page): Page {
         val first = scanned?.firstInclusive ?: page.scanned?.firstInclusive
         val last = page.scanned?.lastInclusive ?: scanned?.lastInclusive
         val range = if (first == null || last == null) null else Span(first, last)
-        return Page(page.items + items, range, older, page.newer)
+        return Page(page.items + items, range, older, page.newer, page.reusedAnchors + reusedAnchors)
     }
 }
 
@@ -238,6 +287,7 @@ private class WindowProjection(
     private val lastOpenNote: IndexedAgentCommit?,
     private val openSpanAll: PositionSpan?,
     private val openPendingCount: Int,
+    private val cachedCandidates: Map<HistoryPosition, PositionSpan> = emptyMap(),
 ) {
     private val clock = head.revertClock
     private val sealedThrough = anchor?.position
@@ -257,16 +307,42 @@ private class WindowProjection(
     }
 
     private suspend fun summarize(
-        anchorRanges: List<PositionSpan>,
+        anchorRequests: List<Pair<HistoryPosition, PositionSpan>>,
         noteSpans: List<ProgressNoteSpan>,
-    ): List<WorkIntervalSummary> {
-        val ranges = anchorRanges + noteSpans.mapNotNull { it.interval }
+    ): List<ConditionalWorkIntervalResult> {
+        val anchorConditional = anchorRequests.map { (anchorPos, interval) ->
+            val expectedBounds = cachedCandidates[anchorPos]?.takeIf { candidateRange ->
+                sealedThrough != null &&
+                    anchorPos <= sealedThrough &&
+                    candidateRange.firstInclusive >= interval.firstInclusive &&
+                    candidateRange.lastInclusive <= interval.lastInclusive
+            }
+            ConditionalWorkIntervalRequest(interval, expectedBounds)
+        }
+        val noteRequests = noteSpans.mapNotNull { span ->
+            span.interval?.let { ConditionalWorkIntervalRequest(it, expectedBounds = null) }
+        }
+        val requests = anchorConditional + noteRequests
         val needOpenSummary = !openSummaryComputed && openSpanAll != null
-        val all = if (needOpenSummary) ranges + checkNotNull(openSpanAll) else ranges
-        val summaries = if (all.isEmpty()) emptyList() else storage.summarizeWorkIntervals(all, expectedRevertClock = clock)
+        val all = if (needOpenSummary) {
+            requests + ConditionalWorkIntervalRequest(checkNotNull(openSpanAll), expectedBounds = null)
+        } else {
+            requests
+        }
+        val hasExpectedCandidate = anchorConditional.any { it.expectedBounds != null }
+        val results = when {
+            all.isEmpty() -> emptyList()
+            hasExpectedCandidate -> storage.summarizeWorkIntervalsConditional(all, expectedRevertClock = clock)
+            else -> storage.summarizeWorkIntervals(
+                all.map(ConditionalWorkIntervalRequest::range),
+                expectedRevertClock = clock,
+            ).map(ConditionalWorkIntervalResult::Computed)
+        }
         if (!openSummaryComputed) {
             if (needOpenSummary) {
-                val summary = summaries[ranges.size]
+                val summary = checkNotNull(results[requests.size] as? ConditionalWorkIntervalResult.Computed) {
+                    "Open work group summary must not be reused from cache."
+                }.summary
                 val firstPos = summary.firstPosition
                 val lastPos = summary.lastPosition
                 openWorkGroupSummary = if (
@@ -284,7 +360,7 @@ private class WindowProjection(
             }
             openSummaryComputed = true
         }
-        return summaries.take(ranges.size)
+        return results.take(requests.size)
     }
 
     suspend fun scan(range: LongRange, size: Int, backward: Boolean): Page {
@@ -372,11 +448,16 @@ private class WindowProjection(
                 }
             }
         }
-        val allSummaries = summarize(anchorRequests.map { it.second }, noteSpans)
-        val workSummaries = anchorRequests.indices.associate { idx ->
+        val allSummaries = summarize(anchorRequests, noteSpans)
+        val workResults = anchorRequests.indices.associate { idx ->
             anchorRequests[idx].first to allSummaries[idx]
         }
-        val foldedNotes = noteSpans.toProgressNoteRows(allSummaries.drop(anchorRequests.size)).associateBy { it.row.key }
+        val noteSummaries = allSummaries.drop(anchorRequests.size).map { item ->
+            checkNotNull(item as? ConditionalWorkIntervalResult.Computed) {
+                "Progress note summary must not be reused from cache."
+            }.summary
+        }
+        val foldedNotes = noteSpans.toProgressNoteRows(noteSummaries).associateBy { it.row.key }
         val precedingNote = lastOpenNote?.takeIf { it.commitIndex < firstKey }
         val previousWorkAfter = precedingNote?.position ?: sealedThrough
         val previousWorkEnd = if (firstKey > 1L) HistoryPosition(firstKey - 1L, Int.MAX_VALUE) else null
@@ -440,6 +521,7 @@ private class WindowProjection(
                 terminalCursor++
             }
         }
+        val reusedAnchorsAscending = mutableListOf<HistoryPosition>()
         val result = buildList<UnitRow> {
             for (index in keys) {
                 for (row in orderedRowsByKey.getValue(index)) {
@@ -452,20 +534,28 @@ private class WindowProjection(
                     val event = row.commit
                     when {
                         event.isOuterAnchor -> {
-                            val summary = workSummaries[row.position]
-                            val startPos = summary?.firstPosition
-                            val endPos = summary?.lastPosition
-                            if (summary != null && startPos != null && endPos != null) {
-                                add(
-                                    UnitRow.WorkGroup(
-                                        positionRange = PositionSpan(startPos, endPos),
-                                        itemCount = summary.itemCount,
-                                        elapsed = elapsedBetween(indexTime, summary.lastCreatedAt),
-                                        anchorPosition = row.position,
-                                        progressNoteCount = summary.progressNoteCount,
-                                    ),
-                                )
-                                indexTime = summary.lastCreatedAt
+                            when (val workResult = workResults[row.position]) {
+                                is ConditionalWorkIntervalResult.Reused -> {
+                                    reusedAnchorsAscending += row.position
+                                }
+                                is ConditionalWorkIntervalResult.Computed -> {
+                                    val summary = workResult.summary
+                                    val startPos = summary.firstPosition
+                                    val endPos = summary.lastPosition
+                                    if (startPos != null && endPos != null) {
+                                        add(
+                                            UnitRow.WorkGroup(
+                                                positionRange = PositionSpan(startPos, endPos),
+                                                itemCount = summary.itemCount,
+                                                elapsed = elapsedBetween(indexTime, summary.lastCreatedAt),
+                                                anchorPosition = row.position,
+                                                progressNoteCount = summary.progressNoteCount,
+                                            ),
+                                        )
+                                        indexTime = summary.lastCreatedAt
+                                    }
+                                }
+                                null -> Unit
                             }
                             val duration = if (lastFinalKey != null && index <= lastFinalKey) {
                                 when (event) {
@@ -502,6 +592,7 @@ private class WindowProjection(
             Span(first, last),
             older = if (extra && backward) PageContinuation.MoreVisible(first - 1) else PageContinuation.Exhausted,
             newer = if (extra && !backward) PageContinuation.MoreVisible(last) else PageContinuation.Exhausted,
+            reusedAnchors = reusedAnchorsAscending.asReversed(),
         )
     }
 }

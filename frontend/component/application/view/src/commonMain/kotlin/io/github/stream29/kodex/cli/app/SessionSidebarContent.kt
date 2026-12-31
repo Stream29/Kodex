@@ -12,6 +12,7 @@ import io.github.stream29.kodex.frontend.component.application.viewmodel.contrac
 import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.TerminalSessionsRetry
 import io.github.stream29.kodex.frontend.component.sessioncatalog.viewmodel.contract.describeFrontendFailure
 import io.github.stream29.kodex.frontend.component.historyindex.view.historyindex.HistoryIndexSide
+import io.github.stream29.kodex.frontend.component.session.contract.PersistedSessionLifecycleState
 import io.github.stream29.kodex.cli.settings.ToolWindowId
 import io.github.stream29.kodex.rpc.models.TerminalLifecycle
 import kotlinx.coroutines.delay
@@ -21,18 +22,43 @@ import kotlin.time.Duration.Companion.milliseconds
 public actual fun SessionSidebarContent(
     side: SessionSidebarSide, content: ToolWindowId?, selectedAgent: AgentViewModel?,
     renderer: SessionSidebarRenderer, onToggleExpanded: () -> Unit,
+    contextInspectionRenderer: ContextInspectionRenderer?,
+    overlays: ApplicationOverlayState?,
 ) {
     val tool = content.sharedSidebarTool ?: return
-    val history = tool == ToolWindowId.HistoryIndex
+    val headerLabel = when (tool) {
+        ToolWindowId.HistoryIndex -> "History Index"
+        ToolWindowId.ContextInspection -> ContextInspectionUiSpec.PanelTitle
+        else -> "Script Runs"
+    }
+    val resolvedContextRenderer = contextInspectionRenderer ?: renderer.contextInspectionRenderer
     renderer.Frame(
         side,
-        header = { renderer.Header(side, if (history) "History Index" else "Script Runs", onToggleExpanded) },
+        header = { renderer.Header(side, headerLabel, onToggleExpanded) },
         body = {
             when {
-                selectedAgent == null -> renderer.NoAgent()
-                history -> renderer.Index(
-                    selectedAgent.historyIndex, if (side == SessionSidebarSide.Left) HistoryIndexSide.Left else HistoryIndexSide.Right,
+                selectedAgent == null -> {
+                    if (tool == ToolWindowId.ContextInspection) {
+                        DismissContextAxisHoverForSide(overlays, side)
+                    }
+                    renderer.NoAgent()
+                }
+                tool == ToolWindowId.HistoryIndex -> renderer.Index(
+                    selectedAgent.historyIndex,
+                    if (side == SessionSidebarSide.Left) HistoryIndexSide.Left else HistoryIndexSide.Right,
                 )
+                tool == ToolWindowId.ContextInspection -> {
+                    if (resolvedContextRenderer != null) {
+                        ContextInspectionSidebarContent(
+                            side = side,
+                            selectedAgent = selectedAgent,
+                            renderer = resolvedContextRenderer,
+                            overlays = overlays,
+                        )
+                    } else {
+                        renderer.ShellStatus("Context inspection renderer unavailable.", false, null)
+                    }
+                }
                 else -> {
                     val observation = selectedAgent.terminals.loadState
                     val loadState = key(observation) { observation.collectAsState().value }
@@ -50,6 +76,86 @@ public actual fun SessionSidebarContent(
                                     terminalRow(side, row.terminal, row.lifecycle, renderer)
                                 }
                             }
+                        }
+                    }
+                }
+            }
+        },
+    )
+}
+
+@Composable
+public actual fun SessionSidebarContent(
+    frame: ApplicationFrame,
+    side: SessionSidebarSide,
+    content: ToolWindowId?,
+    renderer: SessionSidebarRenderer,
+    onToggleExpanded: () -> Unit,
+    contextInspectionRenderer: ContextInspectionRenderer?,
+    overlays: ApplicationOverlayState?,
+) {
+    val tool = content.sharedSidebarTool ?: return
+    if (tool != ToolWindowId.ContextInspection) {
+        SessionSidebarContent(
+            side = side,
+            content = tool,
+            selectedAgent = frame.selectedAgent,
+            renderer = renderer,
+            onToggleExpanded = onToggleExpanded,
+            contextInspectionRenderer = contextInspectionRenderer,
+            overlays = overlays,
+        )
+        return
+    }
+    val resolvedContextRenderer = contextInspectionRenderer ?: renderer.contextInspectionRenderer
+    renderer.Frame(
+        side,
+        header = { renderer.Header(side, ContextInspectionUiSpec.PanelTitle, onToggleExpanded) },
+        body = {
+            val selectedTab = frame.navigation.selectedTab
+            when {
+                selectedTab == null -> {
+                    DismissContextAxisHoverForSide(overlays, side)
+                    renderer.NoAgent()
+                }
+                resolvedContextRenderer == null -> {
+                    DismissContextAxisHoverForSide(overlays, side)
+                    renderer.ShellStatus("Context inspection renderer unavailable.", false, null)
+                }
+                else -> key(ApplicationChildKey(selectedTab)) {
+                    val child = frame.selectedAgent
+                    when (val lifecycle = frame.selectedLifecycle) {
+                        is PersistedSessionLifecycleState.Failed -> ContextInspectionStaticStatusContent(
+                            side = side,
+                            status = ContextInspectionPanelStatus.LoadFailed,
+                            renderer = resolvedContextRenderer,
+                            overlays = overlays,
+                            onRetry = if (lifecycle.retryable) selectedTab::retry else null,
+                        )
+                        PersistedSessionLifecycleState.Closed -> ContextInspectionStaticStatusContent(
+                            side = side,
+                            status = ContextInspectionPanelStatus.AgentUnavailable,
+                            renderer = resolvedContextRenderer,
+                            overlays = overlays,
+                            onRetry = null,
+                        )
+                        else -> if (child != null) {
+                            key(ApplicationChildKey(child)) {
+                                ContextInspectionSidebarContent(
+                                    side = side,
+                                    selectedAgent = child,
+                                    renderer = resolvedContextRenderer,
+                                    overlays = overlays,
+                                )
+                            }
+                        } else {
+                            ContextInspectionStaticStatusContent(
+                                side = side,
+                                status = ContextInspectionPanelStatus.Loading,
+                                renderer = resolvedContextRenderer,
+                                overlays = overlays,
+                                onRetry = null,
+                            )
                         }
                     }
                 }

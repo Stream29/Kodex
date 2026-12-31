@@ -101,6 +101,9 @@ public interface AgentViewModel :
     public val runtimeConfiguration: RuntimeConfigurationViewModel
     public val requestUserInput: RequestUserInputViewModel
     public val terminals: AgentTerminalRegistry
+    /** Stable Context Inspection right-sidebar child bound to this exact Agent, closed with it. */
+    public val contextInspection: ContextInspectionViewModel
+        get() = defaultUnavailableContextInspectionViewModel()
 
     /** The backend's eight-state projection, not a phase inferred from frontend history or streaming. */
     public val state: StateFlow<AgentStateSnapshot>

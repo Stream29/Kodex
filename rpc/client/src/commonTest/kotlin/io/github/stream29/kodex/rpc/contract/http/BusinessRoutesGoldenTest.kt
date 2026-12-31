@@ -2,11 +2,25 @@ package io.github.stream29.kodex.rpc.contract.http
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.HistoryPosition
+import io.github.stream29.kodex.agentstorage.contract.AgentHistoryQuery
+import io.github.stream29.kodex.agentstorage.contract.RevertClock
+import io.github.stream29.kodex.agentstorage.contract.TimelineHead
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.businessProtocolError
 import io.github.stream29.kodex.env.protocol.EnvironmentEnrollmentRedeemPath
+import io.github.stream29.kodex.identity.TenantId
+import io.github.stream29.kodex.identity.TenantRole
+import io.github.stream29.kodex.identity.UserId
+import io.github.stream29.kodex.rpc.client.http.BusinessHttpReply
+import io.github.stream29.kodex.rpc.client.http.BusinessHttpRequest
+import io.github.stream29.kodex.rpc.client.http.BusinessHttpTransport
+import io.github.stream29.kodex.rpc.client.http.ExpectedSubject
+import io.github.stream29.kodex.rpc.client.http.businessHttpClient
+import io.github.stream29.kodex.rpc.client.http.httpAgentBusiness
 import io.github.stream29.kodex.rpc.models.AccountEmailCodeRequest
 import io.github.stream29.kodex.rpc.models.AccountEmailStatus
+import io.github.stream29.kodex.rpc.models.AgentSnapshotQuery
 import io.github.stream29.kodex.rpc.models.AuthSession
 import io.github.stream29.kodex.rpc.models.ConfirmEmailRequest
 import io.github.stream29.kodex.rpc.models.EmailCodeResult
@@ -15,6 +29,9 @@ import io.github.stream29.kodex.rpc.models.InvitationAcceptance
 import io.github.stream29.kodex.rpc.models.InviteEmailCodeRequest
 import io.github.stream29.kodex.rpc.models.TenantInvitationPreview
 import io.github.stream29.kodex.tool.spawnterminal.ScriptRunRef
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerializationException
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -207,5 +224,77 @@ class BusinessRoutesGoldenTest {
             assertEquals(426, error.status)
         }
         assertNull(businessProtocolError(expected, listOf(expected)))
+    }
+
+    @Test
+    fun agentSnapshotAndHistoryRequireAndPropagateExpectedSubject() = runTest {
+        assertTrue(AgentBusinessRoutes.snapshot.requiresExpectedSubject)
+        assertTrue(AgentBusinessRoutes.history.requiresExpectedSubject)
+        for (route in AgentBusinessRoutes.all) {
+            if (route !== AgentBusinessRoutes.snapshot && route !== AgentBusinessRoutes.history) {
+                assertFalse(route.requiresExpectedSubject, route.id)
+            }
+        }
+
+        val captured = mutableListOf<BusinessHttpRequest>()
+        val client = businessHttpClient(
+            "0.23.2",
+            object : BusinessHttpTransport {
+                override suspend fun open(owner: CoroutineScope, request: BusinessHttpRequest): BusinessHttpReply {
+                    captured += request
+                    throw IllegalStateException("capture-only")
+                }
+            },
+        )
+        val userId = UserId("00000000-0000-4000-8000-000000000001")
+        val tenantId = TenantId("00000000-0000-4000-8000-000000000002")
+        val session = AuthSession(
+            authenticated = true,
+            businessProtocol = "0.23.2",
+            backendInstanceId = "backend-1",
+            userId = userId,
+            username = "alice",
+            displayName = "Alice",
+            tenantId = tenantId,
+            tenantName = "Tenant",
+            role = TenantRole.Member,
+        )
+        val expected = encodeExpectedSubject("backend-1", userId, tenantId)
+        val head = TimelineHead(RevertClock(3L), 40L)
+        val cachedOlder = AgentHistoryQuery.CachedOlder(
+            atHead = head,
+            beforeInclusive = 35L,
+            size = 32,
+            candidates = listOf(
+                AgentHistoryQuery.CachedOlder.Candidate(
+                    anchorPosition = HistoryPosition(30L, 0),
+                    firstPosition = HistoryPosition(10L, 0),
+                    lastPosition = HistoryPosition(29L, 1),
+                ),
+            ),
+        )
+
+        val bound = httpAgentBusiness(client, session)
+        assertFailsWith<IllegalStateException> { bound.snapshot(AgentId(7), AgentSnapshotQuery.Core(head)) }
+        assertEquals(expected, captured.last().expectedSubject)
+
+        assertFailsWith<IllegalStateException> { bound.history(AgentId(7), cachedOlder) }
+        assertEquals(expected, captured.last().expectedSubject)
+
+        assertFailsWith<IllegalStateException> { bound.renameAgent(AgentId(7), "next") }
+        assertNull(captured.last().expectedSubject)
+
+        val unbound = httpAgentBusiness(client)
+        withContext(ExpectedSubject(expected)) {
+            assertFailsWith<IllegalStateException> { unbound.snapshot(AgentId(7), AgentSnapshotQuery.Core(head)) }
+            assertNull(captured.last().expectedSubject)
+
+            assertFailsWith<IllegalStateException> { unbound.history(AgentId(7), cachedOlder) }
+            assertNull(captured.last().expectedSubject)
+        }
+
+        assertFailsWith<IllegalArgumentException> {
+            httpAgentBusiness(client, AuthSession(false, "0.23.2", passkeyAvailable = false))
+        }
     }
 }

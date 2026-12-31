@@ -191,6 +191,7 @@ private fun GraphicalApplication(
     val settingsFocus = remember { SettingsEntryFocus() }
     settingsFocus.RestoreOnClose(frame.popup)
     var rightMounted by remember { mutableStateOf(false) }
+    var rightContextUncovered by remember { mutableStateOf(true) }
     val leftRailFocus = remember { FocusRequester() }
     val rightRailFocus = remember { FocusRequester() }
     val toolRailRequesters = remember { ToolWindowId.entries.associateWith { FocusRequester() } }
@@ -229,6 +230,8 @@ private fun GraphicalApplication(
     }
     val rightSide = SessionSidebarSide.Right
     val currentAgent by rememberUpdatedState(frame.selectedAgent)
+    val contextInspectionHost = rememberComposeContextInspectionHost()
+    val contextInspectionRenderer = rememberComposeContextInspectionRenderer(contextInspectionHost)
     val rightRenderer = rememberComposeSessionSidebarRenderer(
         onShellHoverChanged = { origin, entered -> overlays.hoverChanged(ApplicationOverlayHover.Shell(rightSide, origin), entered) },
         onOpenShellOutput = { opening ->
@@ -240,6 +243,7 @@ private fun GraphicalApplication(
         onOpenShellMenu = { overlays.openMenu(ApplicationOverlayMenu.Shell(rightSide, it)) },
         onIndexHoverChanged = { origin, entered -> overlays.hoverChanged(ApplicationOverlayHover.Index(rightSide, origin), entered) },
         onOpenIndexMenu = { overlays.openMenu(ApplicationOverlayMenu.Index(rightSide, it)) },
+        contextInspectionRenderer = contextInspectionRenderer,
     )
 
     val indexNavigation = rememberApplicationIndexNavigation(viewModel, frame, onOperationFailure)
@@ -449,6 +453,14 @@ private fun GraphicalApplication(
                         previewFocusPending.value = true
                     }
                     val modalCovered = scene?.isTop == false
+                    val contextHoverObscured = !overlaysUncovered || hasEnlargedPreview || modalCovered ||
+                        isUiEditorObscured() || rightPreview.value != null
+                    SideEffect { rightContextUncovered = !contextHoverObscured }
+                    LaunchedEffect(contextHoverObscured) {
+                        if (contextHoverObscured && overlays.hover is ApplicationOverlayHover.ContextAxis) {
+                            overlays.clearSide(SessionSidebarSide.Right)
+                        }
+                    }
                     fun openEnlargedMermaid(
                         origin: EnlargedPreviewOrigin,
                         source: String,
@@ -731,7 +743,15 @@ private fun GraphicalApplication(
                                     }
                                 }
                             } else {
-                                SessionSidebarContent(rightSide, rightBody, frame.selectedAgent, rightRenderer, onCollapse)
+                                SessionSidebarContent(
+                                    frame = frame,
+                                    side = rightSide,
+                                    content = rightBody,
+                                    renderer = rightRenderer,
+                                    onToggleExpanded = onCollapse,
+                                    contextInspectionRenderer = contextInspectionRenderer,
+                                    overlays = overlays,
+                                )
                             }
                         }
                     }
@@ -1059,11 +1079,15 @@ private fun GraphicalApplication(
             }
             ApplicationSidebarOverlaysContent(
                 overlays, frame.selectedAgent, rightRenderer, rememberComposeHistoryIndexRenderer(),
-                isSideVisible = { side -> side == rightSide && rightBody != null && rightMounted },
+                isSideVisible = { side ->
+                    side == rightSide && rightBody != null && rightMounted &&
+                        (rightBody != ToolWindowId.ContextInspection || rightContextUncovered)
+                },
                 onShellOutputFallback = { focusRail(ToolWindowSide.Right) },
                 application = viewModel,
                 focusEditedComposer = { owner -> if (frame.selectedAgent === owner) composerFocus.requestFocus() },
                 onOperationFailure = onOperationFailure,
+                contextInspectionRenderer = contextInspectionRenderer,
             )
             ApplicationMenusContent(
                 viewModel, frame.navigation, frame.selectedAgent, overlays, applicationMenuRenderer,

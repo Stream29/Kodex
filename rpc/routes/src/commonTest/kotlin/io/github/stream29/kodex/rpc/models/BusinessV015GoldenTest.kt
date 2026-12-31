@@ -7,13 +7,23 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwaitRe
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingInvalidToolCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingInvalidToolInvocation
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTerminalAwait
-import io.github.stream29.kodex.agentstorage.contract.RevertClock
-import io.github.stream29.kodex.agentstorage.contract.TimelineHead
-import io.github.stream29.kodex.agentstorage.contract.TurnClock
-import io.github.stream29.kodex.agentturn.contract.ControlsSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.AwaitTimeoutAnchor
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionCut
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.HistoryPosition
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ResumeReason
+import io.github.stream29.kodex.agentstorage.contract.AgentHistoryQuery
+import io.github.stream29.kodex.agentstorage.contract.AgentHistoryResult
+import io.github.stream29.kodex.agentstorage.contract.Boundary
+import io.github.stream29.kodex.agentstorage.contract.HistoryDisplayRow
+import io.github.stream29.kodex.agentstorage.contract.PageContinuation
+import io.github.stream29.kodex.agentstorage.contract.RevertClock
+import io.github.stream29.kodex.agentstorage.contract.Span
+import io.github.stream29.kodex.agentstorage.contract.TimelineHead
+import io.github.stream29.kodex.agentstorage.contract.TurnClock
+import io.github.stream29.kodex.agentstorage.contract.UnitRow
+import io.github.stream29.kodex.agentstorage.contract.WindowView
+import io.github.stream29.kodex.agentturn.contract.ControlsSnapshot
 import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
 import io.github.stream29.kodex.agentturn.contract.TurnPhase
@@ -40,6 +50,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertNotEquals
 import kotlin.test.assertTrue
+import kotlin.time.Duration.Companion.seconds
 import kotlin.time.Instant
 
 class BusinessV015GoldenTest {
@@ -324,6 +335,120 @@ class BusinessV015GoldenTest {
             AgentStateValue.AwaitPending(listOf(await)),
             BusinessJson.decode(AgentStateValue.serializer(), legacy),
         )
+    }
+
+    @Test
+    fun cachedOlderQueryAndResultEnforceStrictWireContract() {
+        val querySer = AgentHistoryQuery.serializer()
+        val resultSer = AgentHistoryResult.serializer()
+        val head = TimelineHead(RevertClock(7L), 100L)
+        val anchorPos = HistoryPosition(80L, 0)
+        val olderAnchorPos = HistoryPosition(30L, 0)
+        val candidate = AgentHistoryQuery.CachedOlder.Candidate(
+            anchorPosition = anchorPos,
+            firstPosition = HistoryPosition(40L, 1),
+            lastPosition = HistoryPosition(79L, 2),
+        )
+        val query: AgentHistoryQuery = AgentHistoryQuery.CachedOlder(
+            atHead = head,
+            beforeInclusive = 90L,
+            size = 32,
+            candidates = listOf(candidate),
+        )
+        val queryWire = """{"type":"cached_older","atHead":{"revertClock":"7","headIndex":"100"},"beforeInclusive":"90","size":32,"candidates":[{"anchorPosition":{"commitIndex":"80","partIndex":0},"firstPosition":{"commitIndex":"40","partIndex":1},"lastPosition":{"commitIndex":"79","partIndex":2}}]}"""
+        golden(querySer, query, queryWire)
+
+        val tooManyCandidates = (1..33).joinToString(",") { idx ->
+            val base = (idx * 2).toLong()
+            """{"anchorPosition":{"commitIndex":"${base + 1}","partIndex":0},"firstPosition":{"commitIndex":"$base","partIndex":0},"lastPosition":{"commitIndex":"$base","partIndex":0}}"""
+        }
+        for (invalidQueryWire in listOf(
+            queryWire.replace("""[{"anchorPosition":{"commitIndex":"80","partIndex":0},"firstPosition":{"commitIndex":"40","partIndex":1},"lastPosition":{"commitIndex":"79","partIndex":2}}]""", "[]"),
+            """{"type":"cached_older","atHead":{"revertClock":"7","headIndex":"100"},"beforeInclusive":"90","size":32,"candidates":[$tooManyCandidates]}""",
+            queryWire.replace(
+                """}]}""",
+                """},{"anchorPosition":{"commitIndex":"80","partIndex":0},"firstPosition":{"commitIndex":"41","partIndex":0},"lastPosition":{"commitIndex":"78","partIndex":0}}]}""",
+            ),
+            queryWire.replace(""""firstPosition":{"commitIndex":"40","partIndex":1}""", """"firstPosition":{"commitIndex":"79","partIndex":3}"""),
+            queryWire.replace(""""lastPosition":{"commitIndex":"79","partIndex":2}""", """"lastPosition":{"commitIndex":"80","partIndex":0}"""),
+            queryWire.replace(""""anchorPosition":{"commitIndex":"80","partIndex":0}""", """"anchorPosition":{"commitIndex":"91","partIndex":0}"""),
+            queryWire.replace(""""beforeInclusive":"90"""", """"beforeInclusive":"101""""),
+            queryWire.replace(""""beforeInclusive":"90"""", """"beforeInclusive":90"""),
+            queryWire.replace(""""size":32""", """"size":0"""),
+            queryWire.replace(""""size":32""", """"size":129"""),
+            queryWire.replace(""""lastPosition":{"commitIndex":"79","partIndex":2}""", """"lastPosition":{"commitIndex":"79","partIndex":2},"itemCount":32"""),
+        )) {
+            assertFailsWith<IllegalArgumentException>(invalidQueryWire) {
+                BusinessJson.decode(querySer, invalidQueryWire)
+            }
+        }
+
+        val ts = Instant.parse("2026-12-31T00:00:00Z")
+        val newestStable = UnitRow.Stable(HistoryDisplayRow(80L, CompactionCut.Native, ts, 0), 4.seconds, null)
+        val olderStable = UnitRow.Stable(HistoryDisplayRow(30L, CompactionCut.Native, ts, 0), 2.seconds, null)
+        val window = WindowView(
+            items = listOf(newestStable, olderStable),
+            scannedRange = Span(1L, 90L),
+            older = PageContinuation.Exhausted,
+            newer = PageContinuation.MoreVisible(90L),
+            openBoundary = Boundary(sealedThrough = anchorPos),
+            targetResolution = null,
+            expandedGroups = emptyList(),
+        )
+        val hitResult: AgentHistoryResult = AgentHistoryResult.CachedOlder(
+            head = head,
+            window = window,
+            lastStreamInvalidatingIndex = 80L,
+            reusedAnchors = listOf(anchorPos, olderAnchorPos),
+        )
+        val hitWire = BusinessJson.encode(resultSer, hitResult)
+        val hitNode = Json.parseToJsonElement(hitWire).jsonObject
+        assertEquals(JsonPrimitive("cached_older"), hitNode["type"])
+        assertEquals(hitResult, BusinessJson.decode(resultSer, hitWire))
+
+        val missResult: AgentHistoryResult = AgentHistoryResult.CachedOlder(
+            head = head,
+            window = window,
+            lastStreamInvalidatingIndex = null,
+            reusedAnchors = emptyList(),
+        )
+        val missWire = BusinessJson.encode(resultSer, missResult)
+        assertTrue("reusedAnchors" in Json.parseToJsonElement(missWire).jsonObject)
+        assertEquals(missResult, BusinessJson.decode(resultSer, missWire))
+
+        assertFailsWith<IllegalArgumentException> {
+            BusinessJson.decode(resultSer, JsonObject(hitNode - "reusedAnchors").toString())
+        }
+        assertFailsWith<IllegalArgumentException> {
+            BusinessJson.decode(resultSer, JsonObject(hitNode - "lastStreamInvalidatingIndex").toString())
+        }
+        assertFailsWith<IllegalArgumentException> {
+            AgentHistoryResult.CachedOlder(head, window, 80L, listOf(olderAnchorPos, anchorPos))
+        }
+        assertFailsWith<IllegalArgumentException> {
+            AgentHistoryResult.CachedOlder(head, window, 80L, listOf(anchorPos, anchorPos))
+        }
+        assertFailsWith<IllegalArgumentException> {
+            AgentHistoryResult.CachedOlder(head, window, 80L, listOf(HistoryPosition(50L, 0)))
+        }
+        val collidingWindow = window.copy(
+            items = listOf(
+                newestStable,
+                UnitRow.WorkGroup(candidate.positionRange, itemCount = 32, elapsed = 3.seconds, anchorPosition = anchorPos),
+                olderStable,
+            ),
+        )
+        assertFailsWith<IllegalArgumentException> {
+            AgentHistoryResult.CachedOlder(head, collidingWindow, 80L, listOf(anchorPos))
+        }
+        assertFailsWith<IllegalArgumentException> {
+            AgentHistoryResult.CachedOlder(
+                head,
+                window.copy(openBoundary = Boundary(sealedThrough = olderAnchorPos)),
+                80L,
+                listOf(anchorPos),
+            )
+        }
     }
 
     private fun <T> golden(serializer: KSerializer<T>, value: T, wire: String) {

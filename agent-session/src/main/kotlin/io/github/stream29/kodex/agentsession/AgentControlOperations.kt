@@ -207,6 +207,11 @@ public class AgentControlOperations(
             val head = query.atHead ?: current
             current.requireHistoryBoundary(head)
             storage.readLastCommitIndexAt(head, SettingsCommitTypes) ?: notInitialized()
+            if (query is AgentHistoryQuery.ContextAxis || query is AgentHistoryQuery.ContextHover) {
+                check(storage.agentId == agentId) {
+                    "Context inspection requires snapshot storage bound to Agent #$agentId."
+                }
+            }
             storage.readHistory(query, current)
         }
     }

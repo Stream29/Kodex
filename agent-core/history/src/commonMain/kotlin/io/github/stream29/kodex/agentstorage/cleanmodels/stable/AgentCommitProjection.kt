@@ -200,28 +200,19 @@ private fun AgentCommit.project(handoff: CompactionPoint.Handoff.() -> String): 
 private fun saturatingAdd(left: Long, right: Long): Long =
     if (left > Long.MAX_VALUE - right) Long.MAX_VALUE else left + right
 
-private fun utf8ByteCount(text: String): Long = text.encodeToByteArray().size.toLong()
-
-private fun textTokens(text: String): Long = textTokens(utf8ByteCount(text))
-
-private fun textTokens(bytes: Long): Long {
-    // ceil(3 * bytes / 10), using quotient and remainder so 3 * bytes cannot overflow first.
-    val quotient = bytes / 10L
-    val remainder = bytes % 10L
-    return 3L * quotient + (3L * remainder + 9L) / 10L
-}
+private fun textTokens(text: String): Long = estimateUtf8BytesTokens(utf8ByteLength(text))
 
 private fun historyItemTokens(item: ResponseItem.HistoryItem): Long = when (item) {
     is ResponseItem.Message -> {
         var bytes = 0L
         for (part in item.content) {
             when (part) {
-                is ContentItem.InputText -> bytes = saturatingAdd(bytes, utf8ByteCount(part.text))
-                is ContentItem.OutputText -> bytes = saturatingAdd(bytes, utf8ByteCount(part.text))
+                is ContentItem.InputText -> bytes = saturatingAdd(bytes, utf8ByteLength(part.text))
+                is ContentItem.OutputText -> bytes = saturatingAdd(bytes, utf8ByteLength(part.text))
                 is ContentItem.InputImage -> Unit
             }
         }
-        saturatingAdd(MessageStructureTokens, textTokens(bytes))
+        saturatingAdd(MessageStructureTokens, estimateUtf8BytesTokens(bytes))
     }
     is ResponseItem.AgentMessage -> {
         var tokens = ItemStructureTokens

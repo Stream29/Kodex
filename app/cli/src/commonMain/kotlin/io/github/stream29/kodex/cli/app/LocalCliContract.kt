@@ -242,7 +242,7 @@ private val localLeaves: List<LocalCliLeaf> = listOf(
     ) { nonBlank("--config") },
     LocalCliLeaf(
         ConfigLogout,
-        "Clear saved client credentials from ~/.kodex/auth.yml (removing the file if no daemon section exists).",
+        "Clear saved client credentials from ~/.kodex/auth.yml (removing the file if no daemon section exists). Offline logout does not delete shared local history cache partitions.",
         options = listOf(configOption),
     ) { nonBlank("--config") },
     LocalCliLeaf(

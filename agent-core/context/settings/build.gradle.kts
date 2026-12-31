@@ -18,5 +18,8 @@ kotlin {
                 api(libs.kotlinx.io.core)
             }
         }
+        commonMain.dependencies {
+            implementation(project(":cli-usage"))
+        }
     }
 }

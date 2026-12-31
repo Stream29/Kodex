@@ -21,6 +21,8 @@ import io.github.stream29.kodex.clientagent.runWindowsForegroundDaemonParent
 import io.github.stream29.kodex.clientagent.runWindowsForegroundEnrollUpgradeParent
 import io.github.stream29.kodex.clientagent.verifyWindowsEnrollChildLaunch
 import io.github.stream29.kodex.env.protocol.selectDaemonEnrollTarget
+import io.github.stream29.kodex.frontend.rpc.cache.ClientCacheClearOutcome
+import io.github.stream29.kodex.frontend.rpc.cache.WorkspaceCacheSlot
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem
 import io.github.stream29.kodex.utils.osenvironment.environmentVariable
 import io.github.stream29.kodex.utils.osenvironment.processId
@@ -559,10 +561,24 @@ private suspend fun runLocalTui(home: Path, cliReentryState: CliReentryStartupSt
                 loggingInitialized = true
             }
             val source = config.credentialSource
+            val cacheLocation = resolveNativeClientCacheLocation(defaultHome = { home })
+            var signOutCacheOutcome: ClientCacheClearOutcome? = null
             val result = retryTuiStartup { started ->
+                signOutCacheOutcome = null
+                val cacheSlot = WorkspaceCacheSlot()
+                val workspaceCache = createNativeWorkspaceCache(
+                    rawBackendUrl = config.backendUrl,
+                    location = cacheLocation,
+                    slot = cacheSlot,
+                )
                 withCloudNativeBusinessClient(config.backendUrl, config.token) { http ->
                     withFrontendApplication(
-                        httpFrontendServices(http, onlineWakeups = emptyFlow(), refreshProfileRole = true),
+                        httpFrontendServices(
+                            http,
+                            onlineWakeups = emptyFlow(),
+                            refreshProfileRole = true,
+                            cache = workspaceCache,
+                        ),
                         backendUrl = config.backendUrl,
                     ) { application ->
                         started()
@@ -577,11 +593,15 @@ private suspend fun runLocalTui(home: Path, cliReentryState: CliReentryStartupSt
                             },
                             signOut = if (source is CloudCredentialSource.File) {
                                 {
-                                    when (ClientAgentConfigStore.clearSavedClientAuth(source.path, config.backendUrl, config.token)) {
+                                    val cleared = when (ClientAgentConfigStore.clearSavedClientAuth(source.path, config.backendUrl, config.token)) {
                                         ClientAuthClearResult.Cleared -> TuiSignOutResult.Cleared
                                         ClientAuthClearResult.AlreadyAbsent -> TuiSignOutResult.AlreadyAbsent
                                         ClientAuthClearResult.Replaced -> TuiSignOutResult.Replaced
                                     }
+                                    if (workspaceCache != null) {
+                                        signOutCacheOutcome = revokeNativeWorkspaceCacheOnSignOut(cacheSlot)
+                                    }
+                                    cleared
                                 }
                             } else null,
                         )
@@ -590,11 +610,7 @@ private suspend fun runLocalTui(home: Path, cliReentryState: CliReentryStartupSt
             }
             if (result == null || source !is CloudCredentialSource.File) return@withStartupInterrupt null
             printCliMessage(
-                when (result) {
-                    TuiSignOutResult.Cleared -> "Signed out. The saved local login was cleared."
-                    TuiSignOutResult.AlreadyAbsent -> "Signed out. The saved local login was already cleared."
-                    TuiSignOutResult.Replaced -> "Signed out of this workspace. The replacement local login was preserved."
-                },
+                formatTuiSignOutMessage(result, signOutCacheOutcome),
                 true,
             )
             config.backendUrl to source.path

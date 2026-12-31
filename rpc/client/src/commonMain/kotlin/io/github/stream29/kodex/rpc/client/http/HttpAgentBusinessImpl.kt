@@ -10,24 +10,39 @@ import io.github.stream29.kodex.rpc.contract.http.AgentBusinessRoutes as A
 import io.github.stream29.kodex.rpc.contract.http.BusinessHttpRoute
 import io.github.stream29.kodex.rpc.contract.http.BusinessParameters as P
 import io.github.stream29.kodex.rpc.contract.http.BusinessRequests as B
+import io.github.stream29.kodex.rpc.contract.http.ContextSourcesQuery
+import io.github.stream29.kodex.rpc.contract.http.ContextSourcesResult
 import io.github.stream29.kodex.rpc.contract.http.StatelessAgentRoutes as R
 import io.github.stream29.kodex.rpc.models.AgentControlStopRequest
 import io.github.stream29.kodex.rpc.models.AgentSnapshotQuery
+import io.github.stream29.kodex.rpc.models.AuthSession
 import io.github.stream29.kodex.rpc.models.CompactResult
 import io.github.stream29.kodex.rpc.models.CompactResultQuery
 import io.github.stream29.kodex.rpc.models.StreamingCursor
 import io.github.stream29.kodex.rpc.models.TurnControlAccepted
 import io.github.stream29.kodex.rpc.models.TurnControlRequests
+import kotlinx.coroutines.withContext
 
-public actual fun httpAgentBusiness(client: BusinessHttpClient): AgentBusiness = HttpAgentBusinessAdapter(client)
+public actual fun httpAgentBusiness(client: BusinessHttpClient): AgentBusiness =
+    HttpAgentBusinessAdapter(client, ExpectedSubject(null))
+
+public actual fun httpAgentBusiness(client: BusinessHttpClient, session: AuthSession): AgentBusiness =
+    HttpAgentBusinessAdapter(client, expectedSubject(session))
 
 private class HttpAgentBusinessAdapter(
     private val client: BusinessHttpClient,
+    private val subject: ExpectedSubject,
 ) : AgentBusiness {
     override suspend fun snapshot(agentId: AgentId, query: AgentSnapshotQuery) =
-        client.unary(A.snapshot, P.Agent(agentId), query)
+        withContext(subject) { client.unary(A.snapshot, P.Agent(agentId), query) }
     override suspend fun history(agentId: AgentId, query: AgentHistoryQuery) =
-        client.unary(A.history, P.Agent(agentId), query)
+        withContext(subject) {
+            client.unary(A.history, P.Agent(agentId), query, mayRetry = { query !is AgentHistoryQuery.ContextAxis })
+        }
+    override suspend fun contextSources(agentId: AgentId, query: ContextSourcesQuery): ContextSourcesResult =
+        withContext(subject) {
+            client.unary(A.contextSources, P.Agent(agentId), query, mayRetry = { false })
+        }
     override fun observeHead(agentId: AgentId) = client.snapshots(R.headChanges, P.Agent(agentId), Unit)
     override fun observeTurnState(agentId: AgentId) = client.snapshots(R.turnState, P.Agent(agentId), Unit)
     override fun observeControlsSnapshot(agentId: AgentId) = client.snapshots(R.controlsSnapshot, P.Agent(agentId), Unit)

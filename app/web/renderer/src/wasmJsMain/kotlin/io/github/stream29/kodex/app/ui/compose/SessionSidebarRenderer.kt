@@ -43,15 +43,19 @@ internal fun rememberComposeSessionSidebarRenderer(
     onOpenShellMenu: (SidebarShellMenuOpening) -> Unit = {},
     onIndexHoverChanged: (HistoryIndexInteraction, Boolean) -> Unit = { _, _ -> },
     onOpenIndexMenu: (HistoryIndexMenuOpening) -> Unit = {},
+    contextInspectionRenderer: ContextInspectionRenderer? = null,
 ): SessionSidebarRenderer {
     val shellHover = rememberUpdatedState(onShellHoverChanged)
     val shellOutput = rememberUpdatedState(onOpenShellOutput)
     val shellMenu = rememberUpdatedState(onOpenShellMenu)
     val indexHover = rememberUpdatedState(onIndexHoverChanged)
     val indexMenu = rememberUpdatedState(onOpenIndexMenu)
+    val contextInspection = rememberUpdatedState(contextInspectionRenderer)
     val scope = rememberCoroutineScope()
     return remember(scope) {
-        ComposeSessionSidebarRenderer(shellHover, shellOutput, shellMenu, indexHover, indexMenu, RowMenuFocusRestoration(scope))
+        ComposeSessionSidebarRenderer(
+            shellHover, shellOutput, shellMenu, indexHover, indexMenu, contextInspection, RowMenuFocusRestoration(scope),
+        )
     }
 }
 
@@ -98,9 +102,12 @@ private class ComposeSessionSidebarRenderer(
     private val menu: State<(SidebarShellMenuOpening) -> Unit>,
     private val indexHover: State<(HistoryIndexInteraction, Boolean) -> Unit>,
     private val indexMenu: State<(HistoryIndexMenuOpening) -> Unit>,
+    private val contextInspection: State<ContextInspectionRenderer?>,
     private val restoration: RowMenuFocusRestoration,
 ) : SessionSidebarRenderer {
     override val canShowHover: Boolean get() = true
+    override val contextInspectionRenderer: ContextInspectionRenderer?
+        get() = contextInspection.value
 
     @Composable override fun Frame(side: SessionSidebarSide, header: @Composable () -> Unit, body: @Composable () -> Unit) {
         val fallback = remember(side) { FocusRequester() }

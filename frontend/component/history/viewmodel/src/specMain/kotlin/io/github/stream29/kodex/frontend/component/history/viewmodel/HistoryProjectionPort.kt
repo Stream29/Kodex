@@ -15,4 +15,5 @@ public interface HistoryProjectionPort {
     public val initialWindow: AgentHistoryResult.Window?
     public val publishedCore: StateFlow<AgentSnapshotResult?>
     public suspend fun read(query: AgentHistoryQuery): AgentHistoryResult
+    public fun onOlderResultSettled(result: AgentHistoryResult, accepted: Boolean): Unit = Unit
 }

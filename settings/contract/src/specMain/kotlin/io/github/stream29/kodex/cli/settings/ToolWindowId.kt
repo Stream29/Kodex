@@ -14,7 +14,22 @@ import kotlinx.serialization.descriptors.SerialDescriptor
 import kotlinx.serialization.encoding.Decoder
 import kotlinx.serialization.encoding.Encoder
 
-public enum class ToolWindowSide { Left, Right }
+public enum class ToolWindowSide {
+    Left,
+    Right;
+
+    /**
+     * Canonical sidebar rail order for this side.
+     *
+     * Hosts filter this order to their supported tools without changing relative placement
+     * ([ToolWindowId.ContextInspection] immediately follows [ToolWindowId.HistoryIndex]).
+     */
+    public val canonicalOrder: List<ToolWindowId>
+        get() = when (this) {
+            Left -> ToolWindowRailOrder.Left
+            Right -> ToolWindowRailOrder.Right
+        }
+}
 
 /** A tool's side determines its layout, not its state owner. */
 @OptIn(ExperimentalSerializationApi::class)
@@ -25,6 +40,8 @@ public enum class ToolWindowId(public val side: ToolWindowSide) {
     Sessions(ToolWindowSide.Left),
     @SerialName("history_index")
     HistoryIndex(ToolWindowSide.Right),
+    @SerialName("context_inspection")
+    ContextInspection(ToolWindowSide.Right),
     @SerialName("terminal_sessions")
     TerminalSessions(ToolWindowSide.Right),
     @SerialName("tasks")
@@ -79,4 +96,21 @@ public object ToolWindowPreferenceSerializer : KSerializer<ToolWindowId?> {
 
     override fun deserialize(decoder: Decoder): ToolWindowId? =
         wire.deserialize(decoder)?.let(ToolWindowIdSerializer::find)
+}
+
+private object ToolWindowRailOrder {
+    val Left: List<ToolWindowId> = listOf(
+        ToolWindowId.Sessions,
+        ToolWindowId.Tasks,
+        ToolWindowId.Schedules,
+        ToolWindowId.Files,
+    )
+    val Right: List<ToolWindowId> = listOf(
+        ToolWindowId.SessionConfig,
+        ToolWindowId.HistoryIndex,
+        ToolWindowId.ContextInspection,
+        ToolWindowId.Subagents,
+        ToolWindowId.TerminalSessions,
+        ToolWindowId.Preview,
+    )
 }

@@ -35,6 +35,7 @@ kotlin {
             implementation(project(":frontend-component-history-viewmodel"))
             implementation(project(":frontend-component-request-user-input-viewmodel"))
             implementation(project(":frontend-component-runtime-configuration-viewmodel"))
+            implementation(project(":utils-sqlite"))
             implementation(libs.kotlin.logging)
         }
     }

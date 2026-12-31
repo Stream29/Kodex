@@ -5,6 +5,13 @@ plugins {
     alias(libs.plugins.compose.multiplatform)
 }
 
+val releaseVersion = kodexReleaseVersion
+val generateApplicationViewVersion = tasks.register<GenerateKodexVersion>("generateApplicationViewVersion") {
+    applicationVersion.set(releaseVersion)
+    packageName.set("io.github.stream29.kodex.cli.app")
+    outputFile.set(layout.buildDirectory.file("generated/version/ApplicationViewVersion.kt"))
+}
+
 kotlin {
     sourceSets {
         named("specMain").dependencies {
@@ -18,7 +25,11 @@ kotlin {
             api(libs.kotlinx.datetime)
             api(compose.runtime)
         }
+        commonMain {
+            kotlin.srcDir(generateApplicationViewVersion.map { it.outputFile.get().asFile.parentFile })
+        }
         commonMain.dependencies {
+            implementation(project(":agent-core-context-settings"))
             implementation(project(":frontend-component-settings-view"))
         }
     }

@@ -12,14 +12,14 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Snapshot
 import io.github.stream29.kodex.agentstate.contract.isProviderWriteOwnershipLost
 
 import io.github.oshai.kotlinlogging.KotlinLogging
-import io.github.stream29.kodex.agentcontext.contract.AgentContextCustomSource
 import io.github.stream29.kodex.agentcontext.contract.AgentContextSourceSettings
 import io.github.stream29.kodex.agentcontext.contract.RemoteContextDocument
-import io.github.stream29.kodex.agentcontext.contract.mergeContextDocuments
+import io.github.stream29.kodex.agentcontext.contract.mergeContextDocumentsWithStatus
 import io.github.stream29.kodex.agentcontext.prefix.contract.AgentContextPrefix
 import io.github.stream29.kodex.agentcontext.prefix.impl.AgentContextPrefixResolver
-import io.github.stream29.kodex.env.protocol.UnknownEnvironmentLabel
-import io.github.stream29.kodex.env.protocol.formatEnvironmentDirectory
+import io.github.stream29.kodex.agentcontext.prefix.sources.groupContextTargets
+import io.github.stream29.kodex.agentcontext.prefix.sources.planBuiltInContextScan
+import io.github.stream29.kodex.agentcontext.prefix.sources.resolveAcpRemoteContextDocuments
 import io.github.stream29.kodex.provider.llm.*
 import io.github.stream29.kodex.agentturn.contract.TurnLease
 import io.github.stream29.kodex.agentruntime.contract.TurnExecutionObservation
@@ -979,7 +979,7 @@ internal class TurnRunner(
                     val targets = groupContextTargets(settings.cwd.environmentId, customContextRoots)
                     val participatingEnvIds = buildList(1 + targets.remoteGroups.size) {
                         add(settings.cwd.environmentId)
-                        for ((envId, _) in targets.remoteGroups) add(envId)
+                        for (group in targets.remoteGroups) add(group.environmentId)
                     }
                     val mount = remote.mount()
                     val initialOwners = mount?.let { lookupOwners(it, remote, participatingEnvIds) }
@@ -1018,17 +1018,7 @@ internal class TurnRunner(
                             prefixResolver.resolve(settings, agentId) scan@{ baseSources ->
                                 checkAccess()
                                 val workspaceEnvId = settings.cwd.environmentId
-                                val localRoots = targets.workspaceCustomRoots
-                                val workspaceSources = if (customContextRoots.isNotEmpty() || baseSources.customSources.isEmpty()) {
-                                    baseSources.copy(customSources = localRoots.map { AgentContextCustomSource(it.root.path) })
-                                } else {
-                                    baseSources
-                                }
-                                val localIndices = if (customContextRoots.isNotEmpty()) {
-                                    localRoots.map { it.globalIndex }
-                                } else {
-                                    workspaceSources.customSources.indices.toList()
-                                }
+                                val plan = planBuiltInContextScan(baseSources, workspaceEnvId, customContextRoots)
                                 val workspaceResult = scanOneContextTarget(
                                     mount = mount,
                                     remote = remote,
@@ -1041,9 +1031,9 @@ internal class TurnRunner(
                                     mount.scan(
                                         agentId = agentId,
                                         cwd = settings.cwd,
-                                        sources = workspaceSources,
+                                        sources = plan.workspaceSources,
                                         expectedGeneration = generation,
-                                        customRootIndices = localIndices,
+                                        customRootIndices = plan.workspaceCustomRootIndices,
                                         environmentName = owner.displayName,
                                     )
                                 }
@@ -1058,23 +1048,22 @@ internal class TurnRunner(
                                             "Context scan was truncated for agent $agentId on workspace environment; keeping projection request-local."
                                         }
                                     }
-                                    val nextMerged = mergeContextDocuments(mergedDocs, docs)
-                                    if (nextMerged.size < mergedDocs.size + docs.size) {
+                                    val merged = mergeContextDocumentsWithStatus(mergedDocs, docs)
+                                    if (merged.tailDropped) {
                                         mergeIncomplete = true
                                         logger.warn {
                                             "Context merge dropped tail entries for agent $agentId after scanning workspace environment."
                                         }
                                     }
-                                    mergedDocs = nextMerged
+                                    mergedDocs = merged.documents
                                     scannedGenerations[workspaceEnvId] = usedGeneration
                                     scannedDisplayNames[workspaceEnvId] = usedOwner.displayName
                                 } else {
                                     allTargetsSucceeded = false
                                 }
 
-                                for ((envId, group) in targets.remoteGroups) {
-                                    val customSources = group.map { AgentContextCustomSource(it.root.path) }
-                                    val customIndices = group.map { it.globalIndex }
+                                for (group in plan.remoteGroups) {
+                                    val envId = group.environmentId
                                     val remoteResult = scanOneContextTarget(
                                         mount = mount,
                                         remote = remote,
@@ -1087,8 +1076,8 @@ internal class TurnRunner(
                                         mount.scanCustomRoots(
                                             agentId = agentId,
                                             environmentId = envId,
-                                            customSources = customSources,
-                                            customRootIndices = customIndices,
+                                            customSources = group.customSources,
+                                            customRootIndices = group.customRootIndices,
                                             expectedGeneration = generation,
                                             environmentName = owner.displayName,
                                         )
@@ -1103,14 +1092,14 @@ internal class TurnRunner(
                                                 "Context scan was truncated for agent $agentId on remote custom root environment; keeping projection request-local."
                                             }
                                         }
-                                        val nextMerged = mergeContextDocuments(mergedDocs, docs)
-                                        if (nextMerged.size < mergedDocs.size + docs.size) {
+                                        val merged = mergeContextDocumentsWithStatus(mergedDocs, docs)
+                                        if (merged.tailDropped) {
                                             mergeIncomplete = true
                                             logger.warn {
                                                 "Context merge dropped tail entries for agent $agentId after scanning remote custom roots."
                                             }
                                         }
-                                        mergedDocs = nextMerged
+                                        mergedDocs = merged.documents
                                         scannedGenerations[envId] = usedGeneration
                                         scannedDisplayNames[envId] = usedOwner.displayName
                                     } else {
@@ -1149,7 +1138,7 @@ internal class TurnRunner(
                         return AcpRemoteSnapshot(complete = true)
                     }
                     val remote = workspace ?: return AcpRemoteSnapshot(complete = false)
-                    val remoteEnvIds = targets.remoteGroups.map { it.first }
+                    val remoteEnvIds = targets.remoteGroups.map { it.environmentId }
                     val mount = remote.mount() ?: return AcpRemoteSnapshot(complete = false)
                     val initialOwners = lookupOwners(mount, remote, remoteEnvIds)
                     val initialGenerations = initialOwners.allOnlineGenerationsOrNull(remoteEnvIds)
@@ -1173,10 +1162,8 @@ internal class TurnRunner(
                         var mergedDocs: List<RemoteContextDocument> = emptyList()
                         val scannedGenerations = LinkedHashMap<String, Long>(remoteEnvIds.size)
                         val scannedDisplayNames = LinkedHashMap<String, String?>(remoteEnvIds.size)
-                        for ((index, entry) in targets.remoteGroups.withIndex()) {
-                            val (envId, group) = entry
-                            val customSources = group.map { AgentContextCustomSource(it.root.path) }
-                            val customIndices = group.map { it.globalIndex }
+                        for ((index, group) in targets.remoteGroups.withIndex()) {
+                            val envId = group.environmentId
                             val remoteResult = scanOneContextTarget(
                                 mount = mount,
                                 remote = remote,
@@ -1190,8 +1177,8 @@ internal class TurnRunner(
                                 mount.scanCustomRoots(
                                     agentId = agentId,
                                     environmentId = envId,
-                                    customSources = customSources,
-                                    customRootIndices = customIndices,
+                                    customSources = group.customSources,
+                                    customRootIndices = group.customRootIndices,
                                     expectedGeneration = generation,
                                     environmentName = owner.displayName,
                                 )
@@ -1201,14 +1188,14 @@ internal class TurnRunner(
                                 val docs = checkNotNull(scan.documents)
                                 val usedGeneration = checkNotNull(usedOwner.generation)
                                 if (scan.truncated) complete = false
-                                val nextMerged = mergeContextDocuments(mergedDocs, docs)
-                                if (nextMerged.size < mergedDocs.size + docs.size) {
+                                val merged = mergeContextDocumentsWithStatus(mergedDocs, docs)
+                                if (merged.tailDropped) {
                                     complete = false
                                     logger.warn {
                                         "ACP remote context merge dropped tail entries for agent $agentId."
                                     }
                                 }
-                                mergedDocs = nextMerged
+                                mergedDocs = merged.documents
                                 scannedGenerations[envId] = usedGeneration
                                 scannedDisplayNames[envId] = usedOwner.displayName
                             } else {
@@ -4086,40 +4073,10 @@ private data class ManualCompactControlOutcome(
     val returnFromTurn: Boolean = false,
 )
 
-private data class IndexedCustomRoot(
-    val globalIndex: Int,
-    val root: AgentCwd,
-)
-
-private data class GroupedContextTargets(
-    val workspaceCustomRoots: List<IndexedCustomRoot>,
-    val remoteGroups: List<Pair<String, List<IndexedCustomRoot>>>,
-)
-
 private data class ContextSourceSnapshotKey(
     val baseSources: AgentContextSourceSettings,
     val customContextRoots: List<AgentCwd>,
 )
-
-private fun groupContextTargets(
-    cwdEnvironmentId: String,
-    customRoots: List<AgentCwd>,
-): GroupedContextTargets {
-    val workspaceRoots = mutableListOf<IndexedCustomRoot>()
-    val remotes = LinkedHashMap<String, MutableList<IndexedCustomRoot>>()
-    for ((index, root) in customRoots.withIndex()) {
-        val entry = IndexedCustomRoot(index, root)
-        if (root.environmentId == cwdEnvironmentId) {
-            workspaceRoots += entry
-        } else {
-            remotes.getOrPut(root.environmentId) { mutableListOf() } += entry
-        }
-    }
-    return GroupedContextTargets(
-        workspaceCustomRoots = workspaceRoots,
-        remoteGroups = remotes.entries.map { it.key to it.value },
-    )
-}
 
 private suspend fun lookupOwners(
     mount: WorkspaceMount,
@@ -4199,74 +4156,10 @@ private fun buildAcpRemoteSnapshot(
     documents: List<RemoteContextDocument>,
     complete: Boolean,
 ): AcpRemoteSnapshot {
-    if (documents.isEmpty()) return AcpRemoteSnapshot(complete = complete)
-    val instructions = mutableListOf<AcpRemoteInstruction>()
-    val uniqueSkills = linkedMapOf<String, AcpRemoteSkill>()
-    for (doc in documents) {
-        val envLabel = doc.environmentName?.takeIf(String::isNotBlank) ?: UnknownEnvironmentLabel
-        val sourceLabel = formatEnvironmentDirectory(envLabel, doc.path)
-        when (doc.kind) {
-            "agents_md", "agents_override_md" -> {
-                if (doc.content.isNotBlank()) {
-                    instructions += AcpRemoteInstruction(source = sourceLabel, text = doc.content)
-                }
-            }
-            "skill" -> {
-                val parsed = parseRemoteSkillFrontmatter(doc.content, doc.path) ?: continue
-                uniqueSkills[parsed.first] = AcpRemoteSkill(
-                    name = parsed.first,
-                    description = parsed.second,
-                    source = sourceLabel,
-                )
-            }
-        }
-    }
-    val skills = uniqueSkills.values.sortedWith(
-        compareBy<AcpRemoteSkill> { it.name }.thenBy { it.source },
-    )
+    val resolved = resolveAcpRemoteContextDocuments(documents)
     return AcpRemoteSnapshot(
-        instructions = instructions,
-        skills = skills,
+        instructions = resolved.instructions.map { AcpRemoteInstruction(source = it.source, text = it.text) },
+        skills = resolved.skills.map { AcpRemoteSkill(name = it.name, description = it.description, source = it.source) },
         complete = complete,
     )
 }
-
-private fun parseRemoteSkillFrontmatter(contents: String, remotePath: String): Pair<String, String>? {
-    val lines = contents.lineSequence().toList()
-    if (lines.firstOrNull()?.trim() != "---") return null
-    val closing = (1 until lines.size).firstOrNull { lines[it].trim() == "---" } ?: return null
-    val fields = mutableMapOf<String, String>()
-    var index = 1
-    while (index < closing) {
-        val line = lines[index++]
-        val separator = line.indexOf(':')
-        if (separator <= 0) continue
-        val key = line.substring(0, separator).trim()
-        val rawValue = line.substring(separator + 1).trim()
-        fields[key] = if (rawValue == ">" || rawValue == "|") {
-            val block = mutableListOf<String>()
-            while (index < closing && lines[index].firstOrNull()?.isWhitespace() == true) {
-                block += lines[index++].trim()
-            }
-            block.joinToString(if (rawValue == ">") " " else "\n")
-        } else {
-            rawValue.removeSurrounding("\"").removeSurrounding("'")
-        }
-    }
-    val name = fields["name"]?.sanitizeRemoteSingleLine()?.takeIf(String::isNotEmpty)
-        ?: remoteParentDirectoryName(remotePath)?.sanitizeRemoteSingleLine().orEmpty().ifEmpty { "skill" }
-    val description = fields["description"]?.sanitizeRemoteSingleLine().orEmpty()
-    if (name.length > 64 || description.isEmpty() || description.length > 1024) return null
-    return name to description
-}
-
-private fun remoteParentDirectoryName(path: String): String? {
-    val lastSeparator = maxOf(path.lastIndexOf('/'), path.lastIndexOf('\\'))
-    if (lastSeparator <= 0) return null
-    val parent = path.substring(0, lastSeparator)
-    val parentSeparator = maxOf(parent.lastIndexOf('/'), parent.lastIndexOf('\\'))
-    return parent.substring(parentSeparator + 1).takeIf(String::isNotEmpty)
-}
-
-private fun String.sanitizeRemoteSingleLine(): String =
-    splitToSequence(Regex("\\s+")).filter(String::isNotEmpty).joinToString(" ")

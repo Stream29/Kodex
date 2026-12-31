@@ -20,6 +20,7 @@ import io.github.stream29.kodex.env.protocol.BackendInstanceId
 import io.github.stream29.kodex.env.protocol.DaemonAutoUpdateHandoffFlag
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.validateBackendEndpoint
+import io.github.stream29.kodex.frontend.rpc.cache.ClientCacheAccountScope
 import io.github.stream29.kodex.identity.ResourceScope
 import io.github.stream29.kodex.rpc.client.http.httpGlobalBusiness
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.CoroutineFileSystem
@@ -107,8 +108,10 @@ internal suspend fun executeCliConfigCommand(
         }
     },
     writeStdout: (String) -> Unit,
+    writeStderr: (String) -> Unit = { printCliMessage(it, true) },
     login: CliCloudLogin = CliCloudLogin(),
     currentWorkingDirectory: () -> String? = ::cliCurrentWorkingDirectory,
+    verifiedLogoutAccount: ClientCacheAccountScope? = null,
 ): Int {
     val configPath = resolveClientConfigPath(command.arguments.option("--config"), env, defaultHome)
     when (command.id) {
@@ -231,6 +234,16 @@ internal suspend fun executeCliConfigCommand(
         LocalCliCommandId.ConfigLogout -> {
             val removed = ClientAgentConfigStore.clearSavedClientAuth(configPath, fileSystem = fileSystem) ==
                 ClientAuthClearResult.Cleared
+            val cacheClearOutcome = if (removed) {
+                clearVerifiedNativeClientCacheAccount(
+                    accountScope = verifiedLogoutAccount,
+                    location = verifiedLogoutAccount?.let {
+                        resolveNativeClientCacheLocation(env = env, defaultHome = defaultHome)
+                    },
+                )
+            } else {
+                null
+            }
             writeStdout(
                 CliConfigReceiptJson.encodeToString(
                     CliConfigLogoutOutput.serializer(),
@@ -241,6 +254,15 @@ internal suspend fun executeCliConfigCommand(
                     ),
                 ),
             )
+            if (cacheClearOutcome != null && !cacheClearOutcome.confirmedPersistent) {
+                writeStderr(
+                    if (verifiedLogoutAccount == null) {
+                        OfflineLogoutCacheNotice
+                    } else {
+                        UnconfirmedCacheClearNotice
+                    },
+                )
+            }
         }
         else -> error("Not a config command: ${command.id}")
     }

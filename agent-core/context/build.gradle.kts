@@ -18,7 +18,6 @@ kotlin {
         }
         commonMain.dependencies {
             implementation(libs.kotlinx.datetime)
-            implementation(project(":cli-usage"))
         }
         commonTest.dependencies {
             implementation(project(":openai-models"))

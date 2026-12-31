@@ -31,6 +31,7 @@ import com.jakewharton.mosaic.focus.FocusRequester
 import com.jakewharton.mosaic.layout.KeyEvent
 import com.jakewharton.mosaic.layout.height
 import com.jakewharton.mosaic.layout.onPreviewKeyEvent
+import com.jakewharton.mosaic.layout.onPreviewPointerEvent
 import com.jakewharton.mosaic.layout.width
 import com.jakewharton.mosaic.modifier.Modifier
 import com.jakewharton.mosaic.ui.Box
@@ -49,6 +50,7 @@ import io.github.stream29.kodex.app.tui.components.TuiPopupHost
 import io.github.stream29.kodex.app.tui.components.TuiTheme
 import io.github.stream29.kodex.app.tui.components.TuiButton
 import io.github.stream29.kodex.app.tui.components.rememberScrollState
+import io.github.stream29.kodex.app.tui.components.rememberTuiPopupAnchor
 import io.github.stream29.kodex.app.tui.components.verticalScroll
 import io.github.stream29.kodex.app.tui.components.wrapToTerminalWidth
 import io.github.stream29.kodex.app.tui.components.tuiColorSchemeFor
@@ -167,9 +169,16 @@ public actual fun SessionTreeCliScreen(
     val composerFocusRequester = remember(selectedAgent) { FocusRequester() }
     val subagentsRailFocus = remember { FocusRequester() }
     val currentComposerFocusRequester by rememberUpdatedState(composerFocusRequester)
+    fun dismissContextAxisHover() {
+        val active = overlays.hover as? ApplicationOverlayHover.ContextAxis ?: return
+        overlays.dismissHover(active)
+    }
     val activeNewSession = if (navigation.selection == ApplicationTabSelection.NewSession) viewModel.newSession else null
     val runtimeConfiguration = selectedAgent?.runtimeConfiguration ?: activeNewSession?.runtimeConfiguration
-    val runtimeDropdowns = RuntimeConfigurationDropdowns.remember(runtimeConfiguration) { cancelSidebarResizes() }
+    val runtimeDropdowns = RuntimeConfigurationDropdowns.remember(runtimeConfiguration) {
+        cancelSidebarResizes()
+        dismissContextAxisHover()
+    }
 
     fun canResize(side: SessionSidebarSide, renderedWindow: ToolWindowId?): Boolean {
         val currentSettings = sidebarSettings.state.value
@@ -285,13 +294,33 @@ public actual fun SessionTreeCliScreen(
 
     val indexNavigation = rememberApplicationIndexNavigation(viewModel, frame, onOperationFailure)
     val historySubagentNavigation = rememberApplicationHistorySubagentNavigation(viewModel, frame, onOperationFailure)
+    val pointerMotionCapability = rememberTuiPointerMotionCapability()
     CompositionLocalProvider(
         LocalHistoryIndexNavigation provides indexNavigation,
         LocalHistorySubagentNavigation provides historySubagentNavigation,
+        LocalTuiPointerMotionCapability provides pointerMotionCapability,
     ) {
     TuiTheme(colorScheme = tuiColorSchemeFor(terminal.theme)) {
         TuiPopupHost {
             val menuRenderer = remember(this) { MosaicApplicationMenuRenderer(this) }
+            val contextAxisAnchor = rememberTuiPopupAnchor()
+            val contextInspectionPanelRenderer = if (rightPanelVisible && rightBody == ToolWindowId.ContextInspection) {
+                rememberMosaicContextInspectionRenderer(
+                    columns = (rightSidebarColumns - SessionSidebarSplitterColumns).coerceAtLeast(0),
+                    rows = (contentRows - 1).coerceAtLeast(0),
+                    side = SessionSidebarSide.Right,
+                    pointerCapability = pointerMotionCapability,
+                    axisAnchor = contextAxisAnchor,
+                    popupBudgetColumns = contentColumns,
+                    popupBudgetRows = contentRows,
+                )
+            } else null
+            val contextInspectionOverlayRenderer = rememberMosaicContextInspectionOverlayRenderer(
+                contentColumns = contentColumns,
+                contentRows = contentRows,
+                pointerCapability = pointerMotionCapability,
+                fallbackAxisAnchor = contextAxisAnchor,
+            )
             val groupsRenderer = if (leftPanelVisible &&
                 (activeLeft == ToolWindowId.Sessions || activeLeft == ToolWindowId.Tasks)
             ) key(activeLeft) {
@@ -299,13 +328,19 @@ public actual fun SessionTreeCliScreen(
                     columns = (leftSidebarColumns - SessionSidebarSplitterColumns).coerceAtLeast(0),
                     modifier = Modifier,
                     collapseOnEscape = true,
-                    onOpenInteractiveOverlay = { cancelSidebarResizes() },
+                    onOpenInteractiveOverlay = {
+                        cancelSidebarResizes()
+                        dismissContextAxisHover()
+                    },
                 )
             } else null
             val subagentsRenderer = if (rightPanelVisible && subagentsSelected) {
                 rememberMosaicSubagentsRenderer(
                     columns = (rightSidebarColumns - SessionSidebarSplitterColumns).coerceAtLeast(0),
-                    onOpenInteractiveOverlay = { cancelSidebarResizes() },
+                    onOpenInteractiveOverlay = {
+                        cancelSidebarResizes()
+                        dismissContextAxisHover()
+                    },
                 )
             } else null
             val schedulesRenderer = if (leftPanelVisible && activeLeft == ToolWindowId.Schedules) {
@@ -316,13 +351,25 @@ public actual fun SessionTreeCliScreen(
                         onCollapse = { collapseWindow(ToolWindowSide.Left) },
                         onFailure = onOperationFailure,
                         onCopyId = copyText,
-                        onOpenInteractiveOverlay = { cancelSidebarResizes() },
+                        onOpenInteractiveOverlay = {
+                            cancelSidebarResizes()
+                            dismissContextAxisHover()
+                        },
                     )
                 }
             } else null
-            Column(modifier = Modifier.width(columns).height(rows).onPreviewKeyEvent { event ->
-                event == Escape && cancelSidebarResizes()
-            }) {
+            Column(
+                modifier = Modifier
+                    .width(columns)
+                    .height(rows)
+                    .onPreviewPointerEvent { event ->
+                        pointerMotionCapability.recordPointerEvent(event.type, event.button)
+                        false
+                    }
+                    .onPreviewKeyEvent { event ->
+                        event == Escape && cancelSidebarResizes()
+                    },
+            ) {
                 MosaicApplicationTabBar(
                     viewModel = viewModel,
                     navigation = navigation,
@@ -369,6 +416,7 @@ public actual fun SessionTreeCliScreen(
                                 ) != null,
                                 onResizeStart = { currentColumns ->
                                     rightResizeHandle.cancel()
+                                    dismissContextAxisHover()
                                     val accepted = clampSessionSidebarResize(
                                         columns = columns,
                                         oppositeColumns = rightSidebarColumns,
@@ -555,6 +603,7 @@ public actual fun SessionTreeCliScreen(
                                 ) != null,
                                 onResizeStart = { currentColumns ->
                                     leftResizeHandle.cancel()
+                                    dismissContextAxisHover()
                                     val accepted = clampSessionSidebarResize(
                                         columns = columns,
                                         oppositeColumns = leftSidebarColumns,
@@ -602,6 +651,9 @@ public actual fun SessionTreeCliScreen(
                                         }
                                     }
                                 },
+                                applicationFrame = frame,
+                                contextInspectionRenderer = contextInspectionPanelRenderer,
+                                overlays = overlays,
                             )
                         }
                     }
@@ -627,6 +679,7 @@ public actual fun SessionTreeCliScreen(
                     if (currentSelectedAgent === owner) currentComposerFocusRequester.requestFocus()
                 },
                 onOperationFailure = onOperationFailure,
+                contextInspectionRenderer = contextInspectionOverlayRenderer,
             )
             groupsRenderer?.Overlays()
             subagentsRenderer?.Overlays()

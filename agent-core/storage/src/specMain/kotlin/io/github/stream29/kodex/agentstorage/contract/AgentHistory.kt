@@ -116,6 +116,125 @@ public sealed interface AgentHistoryQuery {
     public data class IndexPage(
         override val atHead: TimelineHead, public val range: Span, public val limit: Int?,
     ) : AgentHistoryQuery
+
+    /**
+     * Conditional older-page query carrying up to [MaxCandidates] locally cached sealed work groups
+     * for server-side range matching without trusting client counts, durations or range selection.
+     */
+    @Serializable @SerialName("cached_older")
+    public data class CachedOlder(
+        override val atHead: TimelineHead,
+        public val beforeInclusive: Long,
+        public val size: Int,
+        public val candidates: List<Candidate>,
+    ) : AgentHistoryQuery {
+        /**
+         * Client hint for one sealed work group: only its unique outer anchor and exact inclusive
+         * work bounds, never counts or durations.
+         */
+        @Serializable
+        public data class Candidate(
+            public val anchorPosition: HistoryPosition,
+            public val firstPosition: HistoryPosition,
+            public val lastPosition: HistoryPosition,
+        ) {
+            init {
+                require(firstPosition <= lastPosition) {
+                    "Invalid cached work group range: $firstPosition..$lastPosition."
+                }
+                require(lastPosition < anchorPosition) {
+                    "Cached work group range $firstPosition..$lastPosition must strictly precede anchor $anchorPosition."
+                }
+            }
+
+            public val positionRange: PositionSpan
+                get() = PositionSpan(firstPosition, lastPosition)
+        }
+
+        init {
+            require(beforeInclusive in 1L..atHead.headIndex) {
+                "Invalid cached older boundary: beforeInclusive=$beforeInclusive, headIndex=${atHead.headIndex}."
+            }
+            require(size in 1..HistoryPaging.MaxSize) {
+                "Invalid history window size: $size."
+            }
+            require(candidates.size in 1..MaxCandidates) {
+                "CachedOlder requires 1..$MaxCandidates candidates, got ${candidates.size}."
+            }
+            val seenAnchors = HashSet<HistoryPosition>(candidates.size)
+            for (candidate in candidates) {
+                require(candidate.anchorPosition.commitIndex <= beforeInclusive) {
+                    "Candidate anchor ${candidate.anchorPosition} exceeds beforeInclusive=$beforeInclusive."
+                }
+                require(seenAnchors.add(candidate.anchorPosition)) {
+                    "Duplicate candidate anchorPosition: ${candidate.anchorPosition}."
+                }
+            }
+        }
+
+        public fun toPlainOlder(): WindowQuery.Older = WindowQuery.Older(atHead, beforeInclusive, size)
+
+        public companion object {
+            public const val MaxCandidates: Int = 32
+        }
+    }
+
+    /**
+     * Ordered context-axis structure query at fixed [atHead].
+     *
+     * Supplying a non-null [baseHead] requests an incremental direct suffix for the same revert
+     * generation (`1 <= baseHead.headIndex <= atHead.headIndex`); the server verifies authorization,
+     * timeline head, and latest compaction cut in the same read snapshot and returns `Full`
+     * whenever a newer compaction occurred after `baseHead.headIndex`.
+     */
+    @Serializable @SerialName("context_axis")
+    public data class ContextAxis(
+        override val atHead: TimelineHead,
+        public val baseHead: TimelineHead?,
+    ) : AgentHistoryQuery {
+        init {
+            require(atHead.headIndex > 0L) {
+                "ContextAxis requires a positive headIndex, got ${atHead.headIndex}."
+            }
+            if (baseHead != null) {
+                require(baseHead.revertClock == atHead.revertClock) {
+                    "ContextAxis baseHead revertClock ${baseHead.revertClock.value} does not match atHead ${atHead.revertClock.value}."
+                }
+                require(baseHead.headIndex in 1L..atHead.headIndex) {
+                    "ContextAxis baseHead.headIndex=${baseHead.headIndex} must be in 1..${atHead.headIndex}."
+                }
+            }
+        }
+    }
+
+    /**
+     * On-demand hover body read for one real history key or saved-setting field at [atHead].
+     *
+     * [block] is required on the wire: a non-negative 0-based progressive block index, or explicit
+     * `null` to request the last block. Empty readable text accepts only `0` or `null`.
+     */
+    @Serializable @SerialName("context_hover")
+    public data class ContextHover(
+        override val atHead: TimelineHead,
+        public val target: ContextHoverTarget,
+        public val block: Int?,
+    ) : AgentHistoryQuery {
+        init {
+            require(atHead.headIndex > 0L) {
+                "ContextHover requires a positive headIndex, got ${atHead.headIndex}."
+            }
+            require(block == null || block >= 0) {
+                "ContextHover block must be null or non-negative, got $block."
+            }
+            val targetCommitIndex = when (target) {
+                is ContextHoverTarget.History -> target.key.commitIndex
+                is ContextHoverTarget.Setting -> target.position.commitIndex
+            }
+            require(targetCommitIndex <= atHead.headIndex) {
+                "ContextHover target commitIndex=$targetCommitIndex exceeds atHead.headIndex=${atHead.headIndex}."
+            }
+        }
+    }
 }
 
 /**
@@ -209,6 +328,145 @@ public sealed interface AgentHistoryResult {
         override val head: TimelineHead,
         public val resumeCursor: Long?,
     ) : AgentHistoryResult
+
+    /**
+     * Conditional older-page result for [AgentHistoryQuery.CachedOlder].
+     *
+     * Each entry in [reusedAnchors] identifies a sealed outer anchor in [window] whose preceding
+     * `UnitRow.WorkGroup` was omitted on the wire because the server matched the client's candidate
+     * range. [reusedAnchors] is required on the wire (empty list when no candidate matched),
+     * contains unique positions in strictly descending order matching [WindowView.items], and
+     * every reused anchor must appear as a `UnitRow.Stable` row at or before
+     * `window.openBoundary.sealedThrough` without an accompanying `UnitRow.WorkGroup` row.
+     */
+    @Serializable @SerialName("cached_older")
+    public data class CachedOlder(
+        override val head: TimelineHead,
+        public val window: WindowView,
+        public val lastStreamInvalidatingIndex: Long?,
+        public val reusedAnchors: List<HistoryPosition>,
+    ) : AgentHistoryResult {
+        init {
+            require(lastStreamInvalidatingIndex == null || lastStreamInvalidatingIndex in 1L..head.headIndex) {
+                "Invalid lastStreamInvalidatingIndex=$lastStreamInvalidatingIndex for head ${head.headIndex}."
+            }
+            require(reusedAnchors.size <= AgentHistoryQuery.CachedOlder.MaxCandidates) {
+                "Too many reused anchors: ${reusedAnchors.size}."
+            }
+            if (reusedAnchors.isNotEmpty()) {
+                val sealedThrough = window.openBoundary.sealedThrough
+                require(sealedThrough != null) {
+                    "Reused anchors require a non-null openBoundary.sealedThrough."
+                }
+                var previous: HistoryPosition? = null
+                for (anchor in reusedAnchors) {
+                    require(anchor.commitIndex <= head.headIndex) {
+                        "Reused anchor $anchor exceeds head ${head.headIndex}."
+                    }
+                    require(anchor <= sealedThrough) {
+                        "Reused anchor $anchor exceeds sealedThrough $sealedThrough."
+                    }
+                    require(previous == null || anchor < previous) {
+                        "Reused anchors must be unique and strictly descending: $previous then $anchor."
+                    }
+                    previous = anchor
+                }
+                val reusedSet = reusedAnchors.toSet()
+                val matchedInOrder = ArrayList<HistoryPosition>(reusedAnchors.size)
+                for (item in window.items) {
+                    when (item) {
+                        is UnitRow.WorkGroup -> require(item.anchorPosition !in reusedSet) {
+                            "Reused anchor ${item.anchorPosition} must not also include a WorkGroup row."
+                        }
+                        is UnitRow.Stable -> if (item.row.position in reusedSet) {
+                            matchedInOrder += item.row.position
+                        }
+                        is UnitRow.ProgressNote -> Unit
+                    }
+                }
+                require(matchedInOrder == reusedAnchors) {
+                    "Reused anchors must match Stable rows in window.items order."
+                }
+            }
+        }
+    }
+
+    /**
+     * Structure-only context-axis response for [AgentHistoryQuery.ContextAxis].
+     *
+     * Carries the confirmed [head], [meterId] (canonically [ContextInspectionContract.MeterId]),
+     * current [savedPrefix] at or before [head], and discriminated [body] (`Full`, `Append`, or
+     * `TooManyItems`). Never carries message bodies, previews, commands, paths, or credentials.
+     */
+    @Serializable @SerialName("context_axis")
+    public data class ContextAxis(
+        override val head: TimelineHead,
+        public val meterId: String,
+        public val savedPrefix: ContextSavedPrefix,
+        public val body: ContextAxisBody,
+    ) : AgentHistoryResult {
+        init {
+            require(head.headIndex > 0L) {
+                "ContextAxis result requires a positive headIndex, got ${head.headIndex}."
+            }
+            require(meterId.isNotBlank()) {
+                "ContextAxis meterId must not be blank."
+            }
+            require(savedPrefix.settingsPosition.commitIndex <= head.headIndex) {
+                "ContextAxis savedPrefix.settingsPosition ${savedPrefix.settingsPosition} exceeds head ${head.headIndex}."
+            }
+            when (body) {
+                is ContextAxisBody.Full -> {
+                    body.cut?.let { cut ->
+                        require(cut.position.commitIndex <= head.headIndex) {
+                            "ContextAxis cut ${cut.position} exceeds head ${head.headIndex}."
+                        }
+                    }
+                    body.items.lastOrNull()?.let { last ->
+                        require(last.commitIndex <= head.headIndex) {
+                            "ContextAxis item ${last.key} exceeds head ${head.headIndex}."
+                        }
+                    }
+                }
+                is ContextAxisBody.Append -> {
+                    require(body.baseHead.revertClock == head.revertClock) {
+                        "ContextAxis Append baseHead revertClock ${body.baseHead.revertClock.value} does not match head ${head.revertClock.value}."
+                    }
+                    require(body.baseHead.headIndex in 1L..head.headIndex) {
+                        "ContextAxis Append baseHead.headIndex=${body.baseHead.headIndex} outside 1..${head.headIndex}."
+                    }
+                    body.items.lastOrNull()?.let { last ->
+                        require(last.commitIndex <= head.headIndex) {
+                            "ContextAxis Append item ${last.key} exceeds head ${head.headIndex}."
+                        }
+                    }
+                }
+                is ContextAxisBody.TooManyItems -> Unit
+            }
+        }
+    }
+
+    /**
+     * Single-item hover response for [AgentHistoryQuery.ContextHover] at confirmed [head].
+     */
+    @Serializable @SerialName("context_hover")
+    public data class ContextHover(
+        override val head: TimelineHead,
+        public val found: ContextHoverFound,
+    ) : AgentHistoryResult {
+        init {
+            require(head.headIndex > 0L) {
+                "ContextHover result requires a positive headIndex, got ${head.headIndex}."
+            }
+            val foundCommitIndex = when (found) {
+                is ContextHoverFound.History -> found.key.commitIndex
+                is ContextHoverFound.Setting -> found.position.commitIndex
+            }
+            require(foundCommitIndex <= head.headIndex) {
+                "ContextHover result commitIndex=$foundCommitIndex exceeds head ${head.headIndex}."
+            }
+        }
+    }
 }
 
 @Serializable

@@ -10,6 +10,7 @@ import io.github.stream29.kodex.agentstorage.contract.InitialWindow
 import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
 import io.github.stream29.kodex.agentstorage.contract.TimelineHead
 import io.github.stream29.kodex.agentstorage.contract.TurnClock
+import io.github.stream29.kodex.agentstorage.contract.WindowQuery
 import io.github.stream29.kodex.agentstorage.contract.requireHistoryBoundary
 import io.github.stream29.kodex.agentturn.contract.ControlsSnapshot
 import io.github.stream29.kodex.agentturn.contract.TurnError
@@ -29,8 +30,8 @@ import io.github.stream29.kodex.backend.http.BusinessSseInitialBackoff
 import io.github.stream29.kodex.backend.http.BusinessSseKeepaliveInterval
 import io.github.stream29.kodex.backend.http.BusinessSseMaxBackoff
 import io.github.stream29.kodex.frontend.component.history.viewmodel.HistoryProjectionPort
-import io.github.stream29.kodex.rpc.client.http.BusinessHttpClient
-import io.github.stream29.kodex.rpc.client.http.httpAgentBusiness
+import io.github.stream29.kodex.frontend.rpc.cache.ContextAxisCachePort
+import io.github.stream29.kodex.frontend.rpc.cache.HistorySummaryCachePort
 import io.github.stream29.kodex.rpc.contract.http.AgentBusiness
 import io.github.stream29.kodex.rpc.contract.http.StatelessAgentRoutes
 import io.github.stream29.kodex.rpc.models.AgentSnapshotQuery
@@ -45,6 +46,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancelAndJoin
@@ -53,6 +55,7 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -75,14 +78,15 @@ internal fun SharedFlow<AgentTurnError>.forAgent(agentId: AgentId): Flow<TurnErr
 internal class BuiltInSessionCore(
     private val page: CoroutineScope,
     private val agentId: AgentId,
-    client: BusinessHttpClient,
+    val runtime: AgentBusiness,
     liveErrors: SharedFlow<AgentTurnError>? = null,
     private val invalidate: (Throwable) -> Unit,
     private val jitter: () -> Double = { Random.nextDouble(0.8, 1.2) },
     private val notifications: RpcReconnectNotifications = RpcReconnectNotifications(),
-    val runtime: AgentBusiness = httpAgentBusiness(client),
     private val derivedRefreshWindow: Duration = DefaultDerivedRefreshWindow,
     private val initialWindow: InitialWindow = InitialWindow.Latest(HistoryPaging.InitialLoadSize),
+    val historyCache: HistorySummaryCachePort? = null,
+    val contextAxisCache: ContextAxisCachePort? = null,
 ) {
     /** Each read publishes at its own cut. Only A50 can acknowledge a generation for writes. */
     private data class Projections(
@@ -160,6 +164,26 @@ internal class BuiltInSessionCore(
             runtime.observeStreamingContent(agentId, cursor)
     }
 
+    private val olderCache: OlderHistoryCacheCoordinator? = historyCache?.let { cache ->
+        OlderHistoryCacheCoordinator(
+            agentId = agentId,
+            historyCache = cache,
+            ensurePageActive = { page.coroutineContext.ensureActive() },
+            isAuthorizedAndActive = {
+                page.coroutineContext.isActive &&
+                    notifications.authenticationExpired.value == null &&
+                    !notifications.upgradeQuiesced.value
+            },
+            currentHead = { checkNotNull(projections.value.head) },
+            checkGeneration = { next -> projections.value.checkGeneration(next) },
+            acceptWindowHead = { next ->
+                projections.update { it.acceptWindow(next) }
+                contextAxisCoordinator.onGenerationChanged(next.revertClock)
+                contextCurrentSourcesCoordinator.onGenerationChanged(next.revertClock)
+            },
+        )
+    }
+
     val projection: HistoryProjectionPort = object : HistoryProjectionPort {
         override val agentId = this@BuiltInSessionCore.agentId
         override val head = subscriptions.head
@@ -173,6 +197,21 @@ internal class BuiltInSessionCore(
             }
 
         override suspend fun read(query: AgentHistoryQuery): AgentHistoryResult {
+            val coordinator = olderCache
+            if (coordinator != null) {
+                when (query) {
+                    is AgentHistoryQuery.Window -> {
+                        val windowQuery = query.query
+                        if (windowQuery is WindowQuery.Older) {
+                            return coordinator.readOlder(windowQuery) { runtime.history(agentId, it) }
+                        }
+                    }
+                    is AgentHistoryQuery.Group -> {
+                        return coordinator.readGroup(query) { runtime.history(agentId, it) }
+                    }
+                    else -> Unit
+                }
+            }
             page.coroutineContext.ensureActive()
             query.atHead?.let { currentHead().requireHistoryBoundary(it) }
             val result = runtime.history(agentId, query)
@@ -181,12 +220,61 @@ internal class BuiltInSessionCore(
             query.atHead?.let { check(result.head == it) { "History returned a different cut." } }
             if (result is AgentHistoryResult.Window || result is AgentHistoryResult.NoWindow) {
                 projections.update { it.acceptWindow(result.head) }
+                olderCache?.onGenerationChanged(result.head.revertClock)
+                contextAxisCoordinator.onGenerationChanged(result.head.revertClock)
+                contextCurrentSourcesCoordinator.onGenerationChanged(result.head.revertClock)
             } else {
                 projections.value.checkGeneration(result.head)
             }
             return result
         }
+
+        override fun onOlderResultSettled(result: AgentHistoryResult, accepted: Boolean) {
+            olderCache?.onOlderResultSettled(result, accepted)
+        }
     }
+
+    private val contextAxisCoordinator: ContextAxisCoordinator = ContextAxisCoordinator(
+        agentId = agentId,
+        projection = projection,
+        contextAxisCache = contextAxisCache,
+        ensureBindingActiveCheck = { page.coroutineContext.ensureActive() },
+        isAuthorizedAndActive = {
+            page.coroutineContext.isActive &&
+                notifications.authenticationExpired.value == null &&
+                !notifications.upgradeQuiesced.value
+        },
+        isAuthExpired = { notifications.authenticationExpired.value != null },
+        isUpgradeQuiesced = { notifications.upgradeQuiesced.value },
+        invokeContextSources = { query -> runtime.contextSources(agentId, query) },
+    )
+    val contextAxis: ContextAxisInspectionPort
+        get() = contextAxisCoordinator
+    val contextSourcesAccess: ContextSourcesBindingAccess
+        get() = contextAxisCoordinator.contextSourcesAccess
+    private val contextCurrentSourcesCoordinator: ContextCurrentSourcesCoordinator =
+        ContextCurrentSourcesCoordinator(
+            agentId = agentId,
+            scope = page,
+            runtime = runtime,
+            currentHead = { checkNotNull(projections.value.head) },
+            isBindingActive = { page.coroutineContext.isActive },
+            isAuthorized = {
+                page.coroutineContext.isActive && notifications.authenticationExpired.value == null
+            },
+            isUpgradeQuiesced = { notifications.upgradeQuiesced.value },
+            onAuthExpired = { failure ->
+                olderCache?.clearAllState()
+                contextAxisCoordinator.onBindingReset(ContextAxisResetReason.AuthExpired)
+                notifications.onAuthExpired(failure)
+            },
+            onUpgradeRequired = { _ ->
+                olderCache?.clearAllState()
+                contextAxisCoordinator.onBindingReset(ContextAxisResetReason.UpgradeRequired)
+            },
+        )
+    val contextCurrentSources: ContextCurrentSourcesCoordinator
+        get() = contextCurrentSourcesCoordinator
     val acpConfigOptions = publishedCore.projectState { it?.core?.acpConfigOptions.orEmpty() }
     val state = publishedCore.projectState { checkNotNull(it).core.state }
     val settings = publishedCore.projectState { checkNotNull(it).core.settings }
@@ -205,8 +293,40 @@ internal class BuiltInSessionCore(
     }
 
     init {
+        val disposeContextSourcesReset = contextAxisCoordinator.contextSourcesAccess.registerResetListener { reason ->
+            when (reason) {
+                ContextAxisResetReason.PanelClosed -> contextCurrentSourcesCoordinator.onPanelClosed()
+                ContextAxisResetReason.RevertClockChanged -> {
+                    contextCurrentSourcesCoordinator.releaseSources()
+                    projections.value.head?.let { current ->
+                        contextCurrentSourcesCoordinator.onGenerationChanged(current.revertClock)
+                    }
+                }
+                ContextAxisResetReason.AuthExpired ->
+                    contextCurrentSourcesCoordinator.onAuthorizationLost(ContextCurrentSourcesFailure.Unauthenticated)
+                ContextAxisResetReason.AccessDenied ->
+                    contextCurrentSourcesCoordinator.onAuthorizationLost(ContextCurrentSourcesFailure.Forbidden)
+                ContextAxisResetReason.UpgradeRequired ->
+                    contextCurrentSourcesCoordinator.onUpgradeRequired()
+                ContextAxisResetReason.TargetUnavailable ->
+                    contextCurrentSourcesCoordinator.onAuthorizationLost(ContextCurrentSourcesFailure.TargetNotFound)
+                ContextAxisResetReason.BindingClosed ->
+                    contextCurrentSourcesCoordinator.close()
+            }
+        }
+        page.coroutineContext[Job]?.invokeOnCompletion {
+            disposeContextSourcesReset()
+            olderCache?.clearAllState()
+            contextAxisCoordinator.onBindingReset(ContextAxisResetReason.BindingClosed)
+            contextCurrentSourcesCoordinator.close()
+        }
         page.launch { coordinate() }.invokeOnCompletion { failure ->
-            if (failure != null) initialized.completeExceptionally(failure)
+            if (failure != null) {
+                olderCache?.clearAllState()
+                contextAxisCoordinator.onBindingReset(ContextAxisResetReason.BindingClosed)
+                contextCurrentSourcesCoordinator.close()
+                initialized.completeExceptionally(failure)
+            }
         }
     }
 
@@ -284,16 +404,24 @@ internal class BuiltInSessionCore(
                 if (healthy) backoff.reset()
                 if (failure.recoveryState() == null) {
                     if (failure.hasBusinessErrorCode(BusinessErrorCode.UNAUTHENTICATED)) {
+                        olderCache?.clearAllState()
+                        contextAxisCoordinator.onBindingReset(ContextAxisResetReason.AuthExpired)
                         notifications.onAuthExpired(failure)
                         if (initialized.isCompleted && notifications.authenticationExpired.value != null) break
                     }
-                    if (notifications.upgradeQuiesced.value) break
+                    if (notifications.upgradeQuiesced.value) {
+                        olderCache?.clearAllState()
+                        contextAxisCoordinator.onBindingReset(ContextAxisResetReason.UpgradeRequired)
+                        break
+                    }
                     coreSyncLogger.warn(failure) { "Agent #${agentId.value} $stream observations stopped." }
                     val reason = when (failure.businessErrorCode) {
                         BusinessErrorCode.AGENT_NOT_FOUND -> AgentNotFound(failure)
                         BusinessErrorCode.SESSION_NOT_FOUND -> SessionNotFound(failure)
                         else -> failure
                     }
+                    olderCache?.clearAllState()
+                    contextAxisCoordinator.onBindingReset(reason.toContextAxisBindingResetReason())
                     initialized.completeExceptionally(reason)
                     invalidate(reason)
                     stopped.cancel()
@@ -310,15 +438,23 @@ internal class BuiltInSessionCore(
             }
             // Keep an opened binding alive for the host's exit drain, without admitting new commands.
             if (upgrading || (initialized.isCompleted && notifications.authenticationExpired.value != null)) {
+                olderCache?.clearAllState()
+                contextAxisCoordinator.onBindingReset(
+                    if (upgrading) ContextAxisResetReason.UpgradeRequired else ContextAxisResetReason.AuthExpired,
+                )
                 opening?.cancelAndJoin()
                 opening = null
                 outage.close()
                 awaitCancellation()
             }
             val expiredFailure = IllegalStateException(checkNotNull(notifications.authenticationExpired.value))
+            olderCache?.clearAllState()
+            contextAxisCoordinator.onBindingReset(ContextAxisResetReason.AuthExpired)
             initialized.completeExceptionally(expiredFailure)
             invalidate(expiredFailure)
         } finally {
+            olderCache?.clearAllState()
+            contextAxisCoordinator.onBindingReset(ContextAxisResetReason.BindingClosed)
             opening?.cancel()
             outage.close()
         }
@@ -421,6 +557,11 @@ internal class BuiltInSessionCore(
                         window.revertClock.value < it.revertClock.value
                     },
                 )
+            }
+            projections.value.head?.let { current ->
+                olderCache?.onGenerationChanged(current.revertClock)
+                contextAxisCoordinator.onGenerationChanged(current.revertClock)
+                contextCurrentSourcesCoordinator.onGenerationChanged(current.revertClock)
             }
             if (it.revertClock == projections.value.observedHead?.revertClock) haveHead.complete(Unit)
         }

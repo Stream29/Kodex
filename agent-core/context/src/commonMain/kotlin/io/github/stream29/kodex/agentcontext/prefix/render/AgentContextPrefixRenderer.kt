@@ -2,6 +2,8 @@ package io.github.stream29.kodex.agentcontext.prefix.render
 
 import io.github.stream29.kodex.agentcontext.prefix.agentsmd.contract.AgentsMdInstruction
 import io.github.stream29.kodex.agentcontext.prefix.contract.AgentContextPrefix
+import io.github.stream29.kodex.agentcontext.prefix.contract.BuiltInInstructions
+import io.github.stream29.kodex.agentcontext.prefix.contract.KodexCliInstructions
 import io.github.stream29.kodex.agentcontext.prefix.skill.contract.AvailableSkill
 import io.github.stream29.kodex.agentcontext.promptdsl.PromptXmlBuilder
 import io.github.stream29.kodex.agentcontext.promptdsl.promptXml
@@ -19,19 +21,6 @@ public actual fun AgentContextPrefix.renderBuiltIn(): String = listOfNotNull(
     agentMd.renderAgentsMd(),
     renderEnvironmentContext(),
 ).filter { it.isNotBlank() }.joinToString("\n\n")
-
-private val BuiltInInstructions = buildString {
-    appendLine("<built_in_session_runtime_instructions>")
-    appendProgressInstructions()
-    appendAgentInstructions()
-    appendLine("- Use `spawn_script(script, name, timeout, notify_on_exit?, workdir?, interpreter?, max_output_tokens?)` with the correct `interpreter`. For independent reads, prefer separate `spawn_script` calls in one response.")
-    appendLine("- When work is pending, use `await_event(message, timeout, event_ids?)`. Always provide a short, single-line `message` and a positive integer `timeout` in seconds.")
-    appendWaitTargets("event_ids")
-    appendLine("  Any listed event, another event, or the timeout can wake you. Never run `kodex event await` in `spawn_script` to suspend your own turn.")
-    appendQuestionInstructions("await_event")
-    appendSessionInstructions()
-    append("</built_in_session_runtime_instructions>")
-}
 
 private fun List<AvailableSkill>.renderSkills(): String? {
     if (isEmpty()) return null

@@ -36,12 +36,15 @@ import kotlin.coroutines.CoroutineContext
 
 public actual fun httpGlobalBusiness(client: BusinessHttpClient): GlobalBusiness = HttpGlobalBusiness(client, ExpectedSubject(null))
 
-public actual fun httpGlobalBusiness(client: BusinessHttpClient, session: AuthSession): GlobalBusiness {
+public actual fun httpGlobalBusiness(client: BusinessHttpClient, session: AuthSession): GlobalBusiness =
+    HttpGlobalBusiness(client, expectedSubject(session))
+
+internal fun expectedSubject(session: AuthSession): ExpectedSubject {
     require(session.authenticated)
     val encoded = encodeExpectedSubject(
         requireNotNull(session.backendInstanceId), requireNotNull(session.userId), requireNotNull(session.tenantId),
     )
-    return HttpGlobalBusiness(client, ExpectedSubject(encoded))
+    return ExpectedSubject(encoded)
 }
 
 internal class ExpectedSubject(val encoded: String?) : AbstractCoroutineContextElement(Key) {

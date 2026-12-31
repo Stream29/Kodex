@@ -24,6 +24,8 @@ public object AgentBusinessRoutes {
         a("A68", AgentBusiness::history, "/agents/{agentId}/history", HistoryWindow, errors = projectionErrors)
             .post(agentUrl, AgentHistoryQuery.serializer(), AgentHistoryResult.serializer(), QX,
                 recovery = BusinessRecovery.RetrySameQuery)
+    public val contextSources: BusinessHttpRoute<BusinessParameters.Agent, ContextSourcesQuery, ContextSourcesResult> =
+        AgentContextSourcesRoutes.contextSources
 
     public val renameAgent: BusinessHttpRoute<BusinessParameters.Agent, BusinessRequests.RenameAgent, Unit> =
         a("A43", AgentBusiness::renameAgent, "/agents/{agentId}/rename", AgentConfiguration,
@@ -31,7 +33,7 @@ public object AgentBusinessRoutes {
         .command(agentUrl, BusinessRequests.RenameAgent.serializer(), W)
 
     public val all: List<BusinessHttpRoute<*, *, *>> = listOf(
-        snapshot, history, renameAgent,
+        snapshot, history, contextSources, renameAgent,
     ) + StatelessAgentRoutes.routes
 }
 

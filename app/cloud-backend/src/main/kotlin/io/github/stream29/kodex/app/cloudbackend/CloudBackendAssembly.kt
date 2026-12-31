@@ -798,6 +798,18 @@ internal class CloudBackendAssembly(
                     hooks = hookStore,
                     executeHook = activeHub::executeFrontendErrorHook,
                 ).also { frontendHooks = it }
+                val contextSourcesSnapshotStore = ContextSourcesSnapshotStore(
+                    parentScope = owner,
+                    clock = clock,
+                )
+                val contextSources = ContextSourcesService(
+                    database = database,
+                    repository = repository,
+                    sharedSettings = { subject -> unified.read(subject).contextSources() },
+                    environmentBridge = environmentBridge,
+                    snapshotStore = contextSourcesSnapshotStore,
+                    checkAdmission = persistence::ensureAdmission,
+                )
 
                 val engine = embeddedServer(
                     factory = Jetty,
@@ -881,7 +893,7 @@ internal class CloudBackendAssembly(
                                 persistence.catalog,
                             )
                             business.registerEnvironmentFileContent { activeHub }
-                            business.registerAgentDomains(agent, sessions, asks)
+                            business.registerAgentDomains(agent, sessions, asks, contextSources)
                             business.registerOAuthDomains(oauth, configurations) {
                                 resolveMcpOAuthRedirectUri(resolvedBackendUrl.get())
                             }
@@ -928,9 +940,11 @@ internal class CloudBackendAssembly(
                 closeApi = {
                     closeBackendResources(null,
                         { engine.stopSuspend(gracePeriodMillis = 200, timeoutMillis = 2_000) },
+                        { contextSourcesSnapshotStore.close() },
                         { detachEnvTokenListener() }, { oauthAttemptStore.close() }, { catalogScope.cancelAndJoin() },
                     )
                 }
+                contextSourcesSnapshotStore.start()
                 frontendErrorHookDispatcher.start()
                 backgroundScope.launch(Dispatchers.IO + CoroutineName("cloud-auth-reverify")) {
                     monitorCloudCredentialRevocations(

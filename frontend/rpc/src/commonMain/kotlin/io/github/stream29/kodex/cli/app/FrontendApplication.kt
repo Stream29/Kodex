@@ -18,6 +18,9 @@ import io.github.stream29.kodex.frontend.component.settings.viewmodel.settings.c
 import io.github.stream29.kodex.backend.http.BusinessCallException
 import io.github.stream29.kodex.backend.http.BusinessCallFailure
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
+import io.github.stream29.kodex.frontend.rpc.cache.FrontendWorkspaceCache
+import io.github.stream29.kodex.frontend.rpc.cache.WorkspaceCacheRuntime
+import io.github.stream29.kodex.frontend.rpc.cache.openWorkspaceCacheRuntime
 import io.github.stream29.kodex.frontend.rpc.newsession.DefaultNewSessionViewModelFactory
 import io.github.stream29.kodex.frontend.component.application.viewmodel.newsession.ObservableNewSessionAcpClientsPort
 import io.github.stream29.kodex.cli.rpc.*
@@ -73,13 +76,18 @@ public actual fun httpFrontendServices(
     validateSession: (io.github.stream29.kodex.rpc.models.AuthSession) -> Unit,
     runPasswordChange: (suspend (UserContext, suspend () -> AccessPasswordChangeResult) -> AccessPasswordChangeResult)?,
     refreshProfileRole: Boolean,
+    cache: FrontendWorkspaceCache?,
 ): FrontendApplicationServices =
     FrontendApplicationServices { context ->
         context.onlineWakeups = onlineWakeups
         val frontendScope = context.scope
+        var workspaceCache: WorkspaceCacheRuntime? = null
         val observer: (BusinessCallException) -> Unit = { error ->
             when {
-                error.hasBusinessErrorCode(BusinessErrorCode.UNAUTHENTICATED) -> context.onAuthExpired(error)
+                error.hasBusinessErrorCode(BusinessErrorCode.UNAUTHENTICATED) -> {
+                    workspaceCache?.triggerAuthExpiredRevocation()
+                    context.onAuthExpired(error)
+                }
                 error.hasBusinessErrorCode(BusinessErrorCode.UPGRADE_REQUIRED) -> context.reportUnhandledError(error)
             }
         }
@@ -96,6 +104,29 @@ public actual fun httpFrontendServices(
             tenantName = checkNotNull(session.tenantName),
             role = checkNotNull(session.role),
         ))
+        if (cache != null) {
+            val runtimeCache = openWorkspaceCacheRuntime(
+                cache = cache,
+                contextBackendUrl = context.backendUrl,
+                session = session,
+                workspaceScope = frontendScope,
+            )
+            if (runtimeCache != null) {
+                workspaceCache = runtimeCache
+                // Registered before downstream bindings so reverse-order teardown runs this last
+                // (after tabs close), awaiting any in-flight 401 clear and closing an owned store.
+                context.onClose { runtimeCache.finishTeardown() }
+                cache.onBound(runtimeCache.handle)
+                if (context.authenticationExpired.value != null) {
+                    runtimeCache.triggerAuthExpiredRevocation()
+                } else {
+                    frontendScope.launch(start = CoroutineStart.UNDISPATCHED) {
+                        context.authenticationExpired.first { it != null }
+                        runtimeCache.triggerAuthExpiredRevocation()
+                    }
+                }
+            }
+        }
         suspend fun readProfileRole(caller: UserContext): UserContext {
             val read = currentCoroutineContext()
             val notifications = context.rpcReconnectNotifications()
@@ -120,12 +151,21 @@ public actual fun httpFrontendServices(
                 throw failure
             }
             requireCurrent(identity.value)
-            check(latest.authenticated) { "The session is no longer signed in." }
-            check(latest.backendInstanceId == session.backendInstanceId &&
-                latest.userId == session.userId && latest.tenantId == session.tenantId &&
-                latest.userId == caller.userId && latest.tenantId == caller.tenantId
-            ) { "The session no longer matches this workspace." }
+            if (!latest.authenticated) {
+                workspaceCache?.revokeForAuthOrSubjectChange()
+                error("The session is no longer signed in.")
+            }
+            if (latest.backendInstanceId != session.backendInstanceId ||
+                latest.userId != session.userId || latest.tenantId != session.tenantId ||
+                latest.userId != caller.userId || latest.tenantId != caller.tenantId
+            ) {
+                workspaceCache?.revokeForAuthOrSubjectChange()
+                error("The session no longer matches this workspace.")
+            }
             val role = checkNotNull(latest.role)
+            if (identity.value.role != role) {
+                workspaceCache?.revokeForRoleChange(role)
+            }
             val accepted = identity.updateAndGet { current ->
                 requireCurrent(current)
                 if (current.role == role) current else current.copy(role = role)
@@ -133,7 +173,7 @@ public actual fun httpFrontendServices(
             return UserContext(accepted.userId, accepted.tenantId, accepted.role)
         }
         val global = httpGlobalBusiness(observedClient, session)
-        val agent = httpAgentBusiness(observedClient)
+        val agent = httpAgentBusiness(observedClient, session)
         val liveErrors = resilientRpcFlow("Turn errors", global::turnErrors, context.rpcReconnectNotifications())
             .buffer(16, BufferOverflow.DROP_OLDEST)
             .shareIn(frontendScope, SharingStarted.Eagerly, replay = 0)
@@ -161,7 +201,6 @@ public actual fun httpFrontendServices(
             scope = frontendScope,
             global = global,
             agent = agent,
-            client = observedClient,
             liveErrors = liveErrors,
             reportUnhandledError = context.reportUnhandledError,
             environments = domains.settings.environments,
@@ -172,8 +211,15 @@ public actual fun httpFrontendServices(
             tabInvalidations = domains.tabInvalidations,
             tabReadiness = domains.catalogInvalidations?.let { it::currentReadiness },
             toastHost = context.toastHost,
+            historyCache = workspaceCache?.historyCache,
+            contextAxisCache = workspaceCache?.contextAxisCache,
         )
         context.onClose { views.close() }
+        // Registered after views.close() so reverse-order teardown detaches the local cache handle
+        // first, immediately blocking late writebacks while closing tabs.
+        workspaceCache?.let { runtimeCache ->
+            context.onClose { runtimeCache.detach() }
+        }
         val acpClientsPort = object : ObservableNewSessionAcpClientsPort {
             override val clientConfigs = domains.settings.draftAcpClientsOrNull
             override suspend fun listClientConfigs() = domains.settings.listAcpClientConfigs(global, forDraft = true)

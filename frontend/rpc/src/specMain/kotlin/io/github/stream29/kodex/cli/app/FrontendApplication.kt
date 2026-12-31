@@ -17,6 +17,7 @@ import io.github.stream29.kodex.frontend.component.session.contract.AgentTabRegi
 import io.github.stream29.kodex.app.settings.contract.OpenAiLoginViewModelFactory
 import io.github.stream29.kodex.app.settings.contract.SettingsViewModelFactory
 import io.github.stream29.kodex.cli.settings.NewLineKey
+import io.github.stream29.kodex.frontend.rpc.cache.FrontendWorkspaceCache
 import io.github.stream29.kodex.identity.UserContext
 import io.github.stream29.kodex.rpc.client.http.BusinessHttpClient
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusiness
@@ -42,6 +43,8 @@ public expect fun httpFrontendServices(
  * Check the host's preloaded partition before consuming seeds or starting business subscriptions.
  * @param refreshProfileRole Enable one session query per Profile entry for hosts that keep the
  * workspace open across role changes. Disabled by default.
+ * @param cache Optional host-injected client SQLite cache configuration bound strictly to this
+ * authenticated session's verified subject, canonical backend address, and role lifecycle.
  */
 public expect fun httpFrontendServices(
     client: BusinessHttpClient,
@@ -50,6 +53,7 @@ public expect fun httpFrontendServices(
     validateSession: (io.github.stream29.kodex.rpc.models.AuthSession) -> Unit = {},
     runPasswordChange: (suspend (UserContext, suspend () -> AccessPasswordChangeResult) -> AccessPasswordChangeResult)? = null,
     refreshProfileRole: Boolean = false,
+    cache: FrontendWorkspaceCache? = null,
 ): FrontendApplicationServices
 
 /** Returns whether a frontend startup read failed temporarily, rather than being rejected. */

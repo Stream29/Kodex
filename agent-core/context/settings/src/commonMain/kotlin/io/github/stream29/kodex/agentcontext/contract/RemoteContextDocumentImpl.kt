@@ -2,11 +2,29 @@ package io.github.stream29.kodex.agentcontext.contract
 
 import io.github.stream29.kodex.env.protocol.EnvironmentControlJson
 
+public actual fun orderContextDocuments(
+    documents: List<RemoteContextDocument>,
+): List<RemoteContextDocument> {
+    if (documents.size <= 1) return documents
+    val indexed = documents.mapIndexedTo(ArrayList(documents.size)) { index, document ->
+        IndexedContextDocument(document, document.mergeGroupOrder(), index)
+    }
+    indexed.sortWith(ContextDocumentComparator)
+    return indexed.map { it.document }
+}
+
 public actual fun mergeContextDocuments(
     current: List<RemoteContextDocument>,
     incoming: List<RemoteContextDocument>,
-): List<RemoteContextDocument> {
-    if (current.isEmpty() && incoming.isEmpty()) return emptyList()
+): List<RemoteContextDocument> = mergeContextDocumentsWithStatus(current, incoming).documents
+
+public actual fun mergeContextDocumentsWithStatus(
+    current: List<RemoteContextDocument>,
+    incoming: List<RemoteContextDocument>,
+): MergedContextDocuments {
+    if (current.isEmpty() && incoming.isEmpty()) {
+        return MergedContextDocuments(documents = emptyList(), tailDropped = false)
+    }
     val ordered = ArrayList<IndexedContextDocument>(current.size + incoming.size)
     var order = 0
     for (document in current) {
@@ -35,7 +53,10 @@ public actual fun mergeContextDocuments(
         remainingBytes -= encodedBytes + separatorBytes
         result += document
     }
-    return result
+    return MergedContextDocuments(
+        documents = result,
+        tailDropped = result.size < ordered.size,
+    )
 }
 
 private data class IndexedContextDocument(

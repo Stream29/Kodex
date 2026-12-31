@@ -126,6 +126,9 @@ public actual fun SessionSidebar(
     resizeHandle: SessionSidebarResizeHandle?,
     canResizeNow: () -> Boolean,
     onResizeCancel: () -> Unit,
+    applicationFrame: ApplicationFrame?,
+    contextInspectionRenderer: ContextInspectionRenderer?,
+    overlays: ApplicationOverlayState?,
 ) {
     val hoverModifier = if (onHoverChanged == null) Modifier else Modifier.onPointerHover(
         onPointerEnter = { onHoverChanged(true) },
@@ -139,18 +142,36 @@ public actual fun SessionSidebar(
             bodyOverride(contentColumns, rows)
             return@SessionSidebarFrame
         }
-        SessionSidebarContent(
-            side, content, selectedAgent,
-            MosaicSessionSidebarRenderer(
-                contentColumns, rows,
-                onOpenShellSessionMenu = onOpenShellSessionMenu,
-                onOpenShellSessionOutput = onOpenShellSessionOutput,
-                onShellSessionHoverChanged = onShellSessionHoverChanged,
-                onHistoryIndexHoverChanged = onHistoryIndexHoverChanged,
-                onOpenHistoryIndexMenu = onOpenHistoryIndexMenu,
-            ),
-            onToggleExpanded,
+        val sidebarRenderer = MosaicSessionSidebarRenderer(
+            contentColumns, rows,
+            onOpenShellSessionMenu = onOpenShellSessionMenu,
+            onOpenShellSessionOutput = onOpenShellSessionOutput,
+            onShellSessionHoverChanged = onShellSessionHoverChanged,
+            onHistoryIndexHoverChanged = onHistoryIndexHoverChanged,
+            onOpenHistoryIndexMenu = onOpenHistoryIndexMenu,
+            contextInspectionRenderer = contextInspectionRenderer,
         )
+        if (applicationFrame != null) {
+            SessionSidebarContent(
+                frame = applicationFrame,
+                side = side,
+                content = content,
+                renderer = sidebarRenderer,
+                onToggleExpanded = onToggleExpanded,
+                contextInspectionRenderer = contextInspectionRenderer,
+                overlays = overlays,
+            )
+        } else {
+            SessionSidebarContent(
+                side = side,
+                content = content,
+                selectedAgent = selectedAgent,
+                renderer = sidebarRenderer,
+                onToggleExpanded = onToggleExpanded,
+                contextInspectionRenderer = contextInspectionRenderer,
+                overlays = overlays,
+            )
+        }
     }
 }
 
@@ -660,6 +681,7 @@ private class MosaicSessionSidebarRenderer(
     private val onHistoryIndexHoverChanged: (HistoryIndexInteractionRequest, Boolean) -> Unit = { _, _ -> },
     private val onOpenHistoryIndexMenu: (HistoryIndexMenuRequest) -> Unit = {},
     private val popupScope: BoxScope? = null,
+    override val contextInspectionRenderer: ContextInspectionRenderer? = null,
 ) : SessionSidebarRenderer {
     override val canShowHover: Boolean get() = columns > 0 && rows > 0
     @Composable override fun Frame(side: SessionSidebarSide, header: @Composable () -> Unit, body: @Composable () -> Unit) {

@@ -33,6 +33,7 @@ import io.github.stream29.kodex.agentstorage.contract.TimelineHead
 import io.github.stream29.kodex.agentstorage.contract.UnitRow
 import io.github.stream29.kodex.agentstorage.contract.WindowQuery
 import io.github.stream29.kodex.agentstorage.contract.WorkItem
+import io.github.stream29.kodex.agentstorage.contract.requireHistoryBoundary
 import io.github.stream29.kodex.agentturn.contract.TurnPhase
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.agentturn.contract.TurnStream
@@ -1460,32 +1461,59 @@ internal class AgentHistoryViewModelImpl(
             val head = publishedWindowHead ?: return
             val prevProgress = progress
             showReadProgress(AgentHistoryLoadState.LoadingOlder)
-            val result = read(WindowQuery.Older(head, cursor, HistoryPaging.PageSize)) ?: return
-            if (shouldYieldInFlightWindow(
-                    current = urgentRead.value,
-                    preRead = null,
-                    generation = generation,
-                    followingLatest = followingTail(),
-                    isLoadOlder = true,
-                    windowCoverage = null,
-                    heldAnchor = null,
-                )
-            ) {
-                yielded = true
-                showReadProgress(prevProgress)
-                return
+            if (closed || generation != sourceGeneration) return
+            val request = AgentHistoryQuery.Window(WindowQuery.Older(head, cursor, HistoryPaging.PageSize))
+            projection.currentHead().requireHistoryBoundary(head)
+            val rawResult = projection.read(request)
+            var accepted = false
+            var primaryFailure: Throwable? = null
+            try {
+                check(rawResult.head == head) { "Expected history at $head, received ${rawResult.head}." }
+                projection.currentHead().requireHistoryBoundary(head)
+                val result = rawResult as AgentHistoryResult.Window
+                if (closed || generation != sourceGeneration) return
+                check(result.head.revertClock.value == generation) { "History window returned a different generation." }
+                if (shouldYieldInFlightWindow(
+                        current = urgentRead.value,
+                        preRead = null,
+                        generation = generation,
+                        followingLatest = followingTail(),
+                        isLoadOlder = true,
+                        windowCoverage = null,
+                        heldAnchor = null,
+                    )
+                ) {
+                    yielded = true
+                    showReadProgress(prevProgress)
+                    return
+                }
+                val next = result.window.older.cursorOrNull
+                check(next == null || next < cursor) { "Older history cursor did not advance." }
+                val all = chunks + materializePages(result).excluding(chunks)
+                val currentSeal = boundary?.sealedThrough ?: result.window.openBoundary.sealedThrough
+                chunks = trimPages(all, dropNewer = true, sealedThrough = currentSeal, openWorkGroup = openWorkGroupCache[currentSeal])
+                if (chunks.size < all.size) {
+                    newerCursor = chunks.first().newestStorageIndex
+                    publishedWindowAuthoritative = false
+                }
+                olderCursor = next
+                accept(result, updateBoundary = false)
+                accepted = true
+            } catch (failure: Throwable) {
+                primaryFailure = failure
+                throw failure
+            } finally {
+                try {
+                    projection.onOlderResultSettled(rawResult, accepted)
+                } catch (hookFailure: Throwable) {
+                    val existing = primaryFailure
+                    if (existing != null) {
+                        if (existing !== hookFailure) existing.addSuppressed(hookFailure)
+                    } else {
+                        throw hookFailure
+                    }
+                }
             }
-            val next = result.window.older.cursorOrNull
-            check(next == null || next < cursor) { "Older history cursor did not advance." }
-            val all = chunks + materializePages(result).excluding(chunks)
-            val currentSeal = boundary?.sealedThrough ?: result.window.openBoundary.sealedThrough
-            chunks = trimPages(all, dropNewer = true, sealedThrough = currentSeal, openWorkGroup = openWorkGroupCache[currentSeal])
-            if (chunks.size < all.size) {
-                newerCursor = chunks.first().newestStorageIndex
-                publishedWindowAuthoritative = false
-            }
-            olderCursor = next
-            accept(result, updateBoundary = false)
         }
 
         var withdrawn = false

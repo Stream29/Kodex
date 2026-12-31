@@ -19,6 +19,7 @@ kotlin {
         }
         commonMain.dependencies {
             implementation(project(":openai-json-codec"))
+            implementation(project(":utils-diagnostics"))
             implementation(libs.kotlinx.coroutines.core)
         }
         commonTest.dependencies {

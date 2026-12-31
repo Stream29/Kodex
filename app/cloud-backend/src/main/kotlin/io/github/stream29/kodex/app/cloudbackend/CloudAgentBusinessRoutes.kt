@@ -53,11 +53,12 @@ internal suspend fun PostgresDatabase.requireBusinessTarget(parameters: Any?, ac
     }
 }
 
-/** Wire the durable Agent services, history and ACP routes. */
+/** Wire the durable Agent services, history, current context sources and ACP routes. */
 internal fun CloudBusinessRoutes.registerAgentDomains(
     agent: AgentControlOperations,
     sessions: SessionOperations,
     asks: AskOperations,
+    contextSources: ContextSourcesService,
 ) {
 
     agentUnary(A.snapshot) { p, query ->
@@ -67,6 +68,10 @@ internal fun CloudBusinessRoutes.registerAgentDomains(
     agentUnary(A.history) { p, query ->
         requireProjectionOperator()
         agent.history(p.agentId, query)
+    }
+    agentUnary(A.contextSources) { p, query ->
+        requireProjectionOperator()
+        contextSources.handle(p.agentId, query) { call -> daemon(call) }
     }
     registerStatelessAgentSubscriptions(agent)
 

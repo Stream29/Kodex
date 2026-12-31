@@ -46,6 +46,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
+import io.github.stream29.kodex.cli.app.ContextInspectionUiSpec
 import io.github.stream29.kodex.cli.settings.ToolWindowId
 import io.github.stream29.kodex.cli.settings.ToolWindowSide
 import kotlinx.coroutines.delay
@@ -126,13 +127,7 @@ private fun ToolWindowItems(
     val outerOnStart = (side == ToolWindowSide.Left) == (LocalLayoutDirection.current == LayoutDirection.Ltr)
     val colors = MaterialTheme.colorScheme
     var focusedId by remember { mutableStateOf<ToolWindowId?>(null) }
-    val ordered = when (side) {
-        ToolWindowSide.Left -> listOf(ToolWindowId.Sessions, ToolWindowId.Tasks, ToolWindowId.Schedules, ToolWindowId.Files)
-        ToolWindowSide.Right -> listOf(
-            ToolWindowId.SessionConfig, ToolWindowId.HistoryIndex, ToolWindowId.Subagents,
-            ToolWindowId.TerminalSessions, ToolWindowId.Preview,
-        )
-    }
+    val ordered = side.canonicalOrder
     for (id in ordered) {
         if (!workspaceAvailable && (id == ToolWindowId.Files || id == ToolWindowId.Preview)) continue
         val label = when (id) {
@@ -141,6 +136,7 @@ private fun ToolWindowItems(
             ToolWindowId.Schedules -> "Schedules"
             ToolWindowId.SessionConfig -> "Session Config"
             ToolWindowId.HistoryIndex -> "History Index"
+            ToolWindowId.ContextInspection -> ContextInspectionUiSpec.PanelTitle
             ToolWindowId.Subagents -> "Subagents"
             ToolWindowId.TerminalSessions -> "Script Runs"
             ToolWindowId.Files -> "Files"
@@ -152,6 +148,7 @@ private fun ToolWindowItems(
             ToolWindowId.Schedules -> ToolWindowIcon.Schedules
             ToolWindowId.SessionConfig -> ToolWindowIcon.SessionConfig
             ToolWindowId.HistoryIndex -> ToolWindowIcon.History
+            ToolWindowId.ContextInspection -> ToolWindowIcon.ContextInspection
             ToolWindowId.Subagents -> ToolWindowIcon.Subagents
             ToolWindowId.TerminalSessions -> ToolWindowIcon.Terminal
             ToolWindowId.Files -> ToolWindowIcon.Folder
@@ -336,6 +333,14 @@ internal enum class ToolWindowIcon(val vector: ImageVector) {
         moveTo(3f, 5f); lineTo(3.1f, 5f)
         moveTo(3f, 10f); lineTo(3.1f, 10f)
         moveTo(3f, 15f); lineTo(3.1f, 15f)
+    }),
+    ContextInspection(toolWindowVector("Context Inspection") {
+        moveTo(4f, 3f); lineTo(8f, 3f); lineTo(8f, 17f); lineTo(4f, 17f); close()
+        moveTo(4f, 7f); lineTo(8f, 7f)
+        moveTo(4f, 12.5f); lineTo(8f, 12.5f)
+        moveTo(10.5f, 5f); lineTo(17f, 5f)
+        moveTo(10.5f, 10f); lineTo(16f, 10f)
+        moveTo(10.5f, 15f); lineTo(17f, 15f)
     }),
     Terminal(toolWindowVector("Terminal") {
         moveTo(2f, 4f); lineTo(18f, 4f); lineTo(18f, 16f); lineTo(2f, 16f); close()

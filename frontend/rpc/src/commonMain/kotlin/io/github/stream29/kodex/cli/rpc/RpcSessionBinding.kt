@@ -20,7 +20,8 @@ import io.github.stream29.kodex.backend.http.BusinessCallFailure
 import io.github.stream29.kodex.backend.http.BusinessEffect
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.frontend.component.history.viewmodel.HistoryProjectionPort
-import io.github.stream29.kodex.rpc.client.http.BusinessHttpClient
+import io.github.stream29.kodex.frontend.rpc.cache.ContextAxisCachePort
+import io.github.stream29.kodex.frontend.rpc.cache.HistorySummaryCachePort
 import io.github.stream29.kodex.rpc.contract.http.AgentBusiness
 import io.github.stream29.kodex.rpc.contract.http.BusinessRequests
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusiness
@@ -86,6 +87,9 @@ internal class RpcSessionBinding private constructor(
     lateinit var summaryName: StateFlow<String>
     val settings: StateFlow<KodexAgentSettings> = core.settings
     val projection: HistoryProjectionPort = agent.projection
+    internal val contextAxis: ContextAxisInspectionPort = agent.contextAxis
+    internal val contextSourcesAccess: ContextSourcesBindingAccess = agent.contextSourcesAccess
+    internal val contextCurrentSources: ContextCurrentSourcesCoordinator = agent.contextCurrentSources
     val publishedCore: StateFlow<AgentSnapshotResult?> = agent.publishedCore
     val initialOpen: AgentSnapshotResult.Open = agent.initialOpen
     val head: StateFlow<TimelineHead> = agent.subscriptions.head
@@ -182,25 +186,27 @@ internal class RpcSessionBinding private constructor(
         suspend fun createFromHttp(
             global: GlobalBusiness,
             runtime: AgentBusiness,
-            client: BusinessHttpClient,
             liveErrors: SharedFlow<AgentTurnError>? = null,
             scope: CoroutineScope,
             agentId: AgentId,
             invalidate: (Throwable) -> Unit,
             reconnectNotifications: RpcReconnectNotifications = RpcReconnectNotifications(),
+            historyCache: HistorySummaryCachePort? = null,
+            contextAxisCache: ContextAxisCachePort? = null,
         ): RpcSessionBinding {
             val owner = requireNotNull(scope.coroutineContext[Job])
             val terminalOwner = Job(owner)
             val httpBinding = scope.bindHttpRuntime(
-                agentId,
-                client,
-                liveErrors,
-                { reason ->
+                agentId = agentId,
+                runtime = runtime,
+                liveErrors = liveErrors,
+                onOwnerInvalid = { reason ->
                     terminalOwner.cancel()
                     invalidate(reason)
                 },
-                reconnectNotifications,
-                runtime = runtime,
+                notifications = reconnectNotifications,
+                historyCache = historyCache,
+                contextAxisCache = contextAxisCache,
             )
             val core = httpBinding.core
             val terminals = MutableStateFlow(TerminalSnapshot())

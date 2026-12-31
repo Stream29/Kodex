@@ -25,7 +25,10 @@ public enum class SessionSidebarSide { Left, Right }
  */
 public inline val ToolWindowId?.sharedSidebarTool: ToolWindowId?
     get() = when (this) {
-        ToolWindowId.HistoryIndex, ToolWindowId.TerminalSessions -> this
+        ToolWindowId.HistoryIndex,
+        ToolWindowId.ContextInspection,
+        ToolWindowId.TerminalSessions,
+        -> this
         else -> null
     }
 
@@ -109,6 +112,10 @@ public interface SidebarShellRenderer {
 }
 
 public interface SessionSidebarRenderer : SidebarShellRenderer {
+    /** Optional Context Inspection renderer attached directly to this sidebar renderer. */
+    public val contextInspectionRenderer: ContextInspectionRenderer?
+        get() = null
+
     @Composable public fun Frame(side: SessionSidebarSide, header: @Composable () -> Unit, body: @Composable () -> Unit)
     @Composable public fun Header(side: SessionSidebarSide, label: String, onToggleExpanded: () -> Unit)
     @Composable public fun NoAgent()
@@ -128,6 +135,23 @@ public interface SessionSidebarRenderer : SidebarShellRenderer {
 public expect fun SessionSidebarContent(
     side: SessionSidebarSide, content: ToolWindowId?, selectedAgent: AgentViewModel?,
     renderer: SessionSidebarRenderer, onToggleExpanded: () -> Unit,
+    contextInspectionRenderer: ContextInspectionRenderer? = null,
+    overlays: ApplicationOverlayState? = null,
+)
+
+/**
+ * Reuses [frame]'s exact selected-tab and persisted-child lifecycle across shared sidebar tools
+ * (`HistoryIndex`, `ContextInspection`, `TerminalSessions`) without inventing parallel bindings.
+ */
+@Composable
+public expect fun SessionSidebarContent(
+    frame: ApplicationFrame,
+    side: SessionSidebarSide,
+    content: ToolWindowId?,
+    renderer: SessionSidebarRenderer,
+    onToggleExpanded: () -> Unit,
+    contextInspectionRenderer: ContextInspectionRenderer? = null,
+    overlays: ApplicationOverlayState? = null,
 )
 
 @Composable

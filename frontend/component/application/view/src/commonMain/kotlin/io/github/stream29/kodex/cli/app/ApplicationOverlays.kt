@@ -34,6 +34,7 @@ internal class ApplicationOverlayStateImpl(private val scope: CoroutineScope) : 
         private set
     private var popupHovered = false
     private var indexPopupMounted = false
+    private var contextAxisPopupMounted = false
     private var popupOpen = false
     private var closeJob: Job? = null
 
@@ -86,21 +87,28 @@ internal class ApplicationOverlayStateImpl(private val scope: CoroutineScope) : 
             popupHovered = false
             if (!sameRow(hover, candidate)) {
                 indexPopupMounted = false
+                contextAxisPopupMounted = false
                 hover = candidate
             }
         } else if (sameRow(hover, candidate)) {
             val current = hover ?: return
-            if (current is ApplicationOverlayHover.Index) {
-                if (!indexPopupMounted) clearHover()
-                else if (!popupHovered) closeAfterGrace(current)
-            } else {
-                closeAfterGrace(current)
+            when (current) {
+                is ApplicationOverlayHover.Index -> {
+                    if (!indexPopupMounted) clearHover()
+                    else if (!popupHovered) closeAfterGrace(current)
+                }
+                is ApplicationOverlayHover.ContextAxis -> {
+                    if (!contextAxisPopupMounted) clearHover()
+                    else if (!popupHovered) closeAfterGrace(current)
+                }
+                is ApplicationOverlayHover.Shell -> closeAfterGrace(current)
             }
         }
     }
     override fun popupHoverChanged(expected: ApplicationOverlayHover, entered: Boolean) {
         if (hover !== expected) return
         if (expected is ApplicationOverlayHover.Index && (!indexPopupMounted || popupHovered == entered)) return
+        if (expected is ApplicationOverlayHover.ContextAxis && (!contextAxisPopupMounted || popupHovered == entered)) return
         popupHovered = entered
         closeJob?.cancel()
         closeJob = null
@@ -117,6 +125,20 @@ internal class ApplicationOverlayStateImpl(private val scope: CoroutineScope) : 
                 clearHover()
             } else {
                 indexPopupMounted = false
+            }
+        }
+    }
+    override fun contextAxisPopupMountChanged(expected: ApplicationOverlayHover.ContextAxis, mounted: Boolean) {
+        if (hover !== expected) return
+        if (mounted) {
+            if (contextAxisPopupMounted) return
+            contextAxisPopupMounted = true
+        } else {
+            if (!contextAxisPopupMounted) return
+            if (popupHovered || closeJob?.isActive == true) {
+                clearHover()
+            } else {
+                contextAxisPopupMounted = false
             }
         }
     }
@@ -148,12 +170,18 @@ internal class ApplicationOverlayStateImpl(private val scope: CoroutineScope) : 
         hover = null
         popupHovered = false
         indexPopupMounted = false
+        contextAxisPopupMounted = false
     }
     private fun closeAfterGrace(expected: ApplicationOverlayHover) {
         closeJob?.cancel()
         closeJob = scope.launch {
-            delay(180.milliseconds)
-            if (hover === expected && !popupHovered) clearHover()
+            delay(ContextInspectionUiSpec.HoverBridgeGraceMillis.milliseconds)
+            if (hover === expected && !popupHovered) {
+                clearHover()
+                if (expected is ApplicationOverlayHover.ContextAxis) {
+                    expected.onGraceExpired?.invoke()
+                }
+            }
         }
     }
 }
@@ -169,7 +197,8 @@ private fun ApplicationOverlayMenu.Shell.isAvailableFrom(agent: AgentViewModel):
 private fun sameRow(first: ApplicationOverlayHover?, second: ApplicationOverlayHover): Boolean =
     first != null && first.side == second.side && first.rowIdentity === second.rowIdentity &&
         (first is ApplicationOverlayHover.Shell && second is ApplicationOverlayHover.Shell ||
-            first is ApplicationOverlayHover.Index && second is ApplicationOverlayHover.Index)
+            first is ApplicationOverlayHover.Index && second is ApplicationOverlayHover.Index ||
+            first is ApplicationOverlayHover.ContextAxis && second is ApplicationOverlayHover.ContextAxis)
 
 @Composable
 public actual fun ApplicationSidebarOverlaysContent(
@@ -180,6 +209,7 @@ public actual fun ApplicationSidebarOverlaysContent(
     application: ApplicationViewModel?,
     focusEditedComposer: (AgentViewModel) -> Unit,
     onOperationFailure: (Throwable) -> Unit,
+    contextInspectionRenderer: ContextInspectionRenderer?,
 ) {
     val currentAgent by rememberUpdatedState(selectedAgent)
     val currentVisibility by rememberUpdatedState(isSideVisible)
@@ -216,6 +246,22 @@ public actual fun ApplicationSidebarOverlaysContent(
                         }
                     },
                 )
+            }
+        }
+        is ApplicationOverlayHover.ContextAxis -> {
+            val activeRenderer = contextInspectionRenderer
+            if (activeRenderer == null) {
+                LaunchedEffect(hover) { state.dismissHover(hover) }
+            } else {
+                key(hover) {
+                    ContextInspectionHoverOverlayContent(
+                        state = state,
+                        hover = hover,
+                        selectedAgent = selectedAgent,
+                        renderer = activeRenderer,
+                        isSideVisible = isSideVisible,
+                    )
+                }
             }
         }
         null -> Unit

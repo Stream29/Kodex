@@ -3907,6 +3907,150 @@ private abstract class AgentReads(
         }
     }
 
+    override suspend fun summarizeWorkIntervalsConditional(
+        requests: List<ConditionalWorkIntervalRequest>,
+        expectedRevertClock: RevertClock?,
+    ): List<ConditionalWorkIntervalResult> {
+        if (requests.isEmpty()) {
+            if (expectedRevertClock != null) read(expectedRevertClock) {}
+            return emptyList()
+        }
+        if (requests.none { it.expectedBounds != null }) {
+            return summarizeWorkIntervals(requests.map(ConditionalWorkIntervalRequest::range), expectedRevertClock)
+                .map(ConditionalWorkIntervalResult::Computed)
+        }
+        return read(expectedRevertClock) {
+            val clamped = requests.map { clampSpan(it.range) }
+            val activeIndices = clamped.indices.filter { clamped[it] != null }
+            if (activeIndices.isEmpty()) {
+                return@read List(requests.size) { ConditionalWorkIntervalResult.Computed(WorkIntervalSummary()) }
+            }
+            val activeSpans = activeIndices.map { checkNotNull(clamped[it]) }
+            val activeExpected = activeIndices.map { reqIdx ->
+                val clampedSpan = checkNotNull(clamped[reqIdx])
+                requests[reqIdx].expectedBounds?.takeIf { expected ->
+                    expected.firstInclusive >= clampedSpan.firstInclusive &&
+                        expected.lastInclusive <= clampedSpan.lastInclusive
+                }
+            }
+            val jdbc = connection.connection as Connection
+            val workSpanPredicate = HistoryProjectionScope.WorkSpan.sqlPredicate("c")
+            val progressNotesPredicate = HistoryProjectionScope.ProgressNotes.sqlPredicate("c")
+            val reuseMatchPredicate = """
+                r.expected_first_idx > 0
+                AND first_row.commit_index = r.expected_first_idx
+                AND first_row.part_index = r.expected_first_part
+                AND last_row.commit_index = r.expected_last_idx
+                AND last_row.part_index = r.expected_last_part
+            """.trimIndent()
+            val sql = """
+                SELECT
+                    first_row.commit_index AS first_idx,
+                    first_row.part_index AS first_part,
+                    last_row.commit_index AS last_idx,
+                    last_row.part_index AS last_part,
+                    COALESCE($reuseMatchPredicate, FALSE) AS reused,
+                    agg.total_count - agg.progress_note_count AS item_count,
+                    agg.progress_note_count,
+                    agg.last_created_at
+                FROM unnest(
+                    ?::int8[], ?::int4[], ?::int8[], ?::int4[],
+                    ?::int8[], ?::int4[], ?::int8[], ?::int4[]
+                ) WITH ORDINALITY AS r(
+                    start_idx, start_part, end_idx, end_part,
+                    expected_first_idx, expected_first_part, expected_last_idx, expected_last_part,
+                    ord
+                )
+                LEFT JOIN LATERAL (
+                    SELECT c.commit_index, c.part_index
+                    FROM agent_commits c
+                    WHERE c.agent_id = ?
+                      AND (c.commit_index, c.part_index) >= (r.start_idx, r.start_part)
+                      AND (c.commit_index, c.part_index) <= (r.end_idx, r.end_part)
+                      AND $workSpanPredicate
+                    ORDER BY c.commit_index ASC, c.part_index ASC
+                    LIMIT 1
+                ) first_row ON TRUE
+                LEFT JOIN LATERAL (
+                    SELECT c.commit_index, c.part_index
+                    FROM agent_commits c
+                    WHERE c.agent_id = ?
+                      AND (c.commit_index, c.part_index) >= (r.start_idx, r.start_part)
+                      AND (c.commit_index, c.part_index) <= (r.end_idx, r.end_part)
+                      AND $workSpanPredicate
+                    ORDER BY c.commit_index DESC, c.part_index DESC
+                    LIMIT 1
+                ) last_row ON TRUE
+                LEFT JOIN LATERAL (
+                    SELECT
+                        COUNT(*) AS total_count,
+                        COUNT(*) FILTER (WHERE $progressNotesPredicate) AS progress_note_count,
+                        MAX(c.created_at) AS last_created_at
+                    FROM agent_commits c
+                    WHERE first_row.commit_index IS NOT NULL
+                      AND NOT COALESCE($reuseMatchPredicate, FALSE)
+                      AND c.agent_id = ?
+                      AND (c.commit_index, c.part_index) >= (r.start_idx, r.start_part)
+                      AND (c.commit_index, c.part_index) <= (r.end_idx, r.end_part)
+                      AND $workSpanPredicate
+                ) agg ON TRUE
+                ORDER BY r.ord ASC
+            """.trimIndent()
+            jdbc.prepareStatement(sql).use { stmt ->
+                var idx = 1
+                stmt.setObject(idx++, LongArray(activeSpans.size) { activeSpans[it].firstInclusive.commitIndex })
+                stmt.setObject(idx++, IntArray(activeSpans.size) { activeSpans[it].firstInclusive.partIndex })
+                stmt.setObject(idx++, LongArray(activeSpans.size) { activeSpans[it].lastInclusive.commitIndex })
+                stmt.setObject(idx++, IntArray(activeSpans.size) { activeSpans[it].lastInclusive.partIndex })
+                stmt.setObject(idx++, LongArray(activeExpected.size) { activeExpected[it]?.firstInclusive?.commitIndex ?: -1L })
+                stmt.setObject(idx++, IntArray(activeExpected.size) { activeExpected[it]?.firstInclusive?.partIndex ?: -1 })
+                stmt.setObject(idx++, LongArray(activeExpected.size) { activeExpected[it]?.lastInclusive?.commitIndex ?: -1L })
+                stmt.setObject(idx++, IntArray(activeExpected.size) { activeExpected[it]?.lastInclusive?.partIndex ?: -1 })
+                repeat(2) { // first_row, last_row
+                    stmt.setInt(idx++, sqlAgentId)
+                    idx = HistoryProjectionScope.WorkSpan.bindPredicate(stmt, idx)
+                }
+                // agg: FILTER (WHERE ProgressNotes) appears before WHERE (agent_id + WorkSpan)
+                idx = HistoryProjectionScope.ProgressNotes.bindPredicate(stmt, idx)
+                stmt.setInt(idx++, sqlAgentId)
+                idx = HistoryProjectionScope.WorkSpan.bindPredicate(stmt, idx)
+                val results = MutableList<ConditionalWorkIntervalResult>(requests.size) {
+                    ConditionalWorkIntervalResult.Computed(WorkIntervalSummary())
+                }
+                stmt.executeQuery().use { rs ->
+                    var activePos = 0
+                    while (rs.next()) {
+                        val targetIndex = activeIndices[activePos++]
+                        if (rs.getBoolean("reused")) {
+                            results[targetIndex] = ConditionalWorkIntervalResult.Reused
+                        } else {
+                            val itemCount = rs.getInt("item_count")
+                            val progressNoteCount = rs.getInt("progress_note_count")
+                            if (itemCount > 0 || progressNoteCount > 0) {
+                                val ts = rs.getObject("last_created_at", OffsetDateTime::class.java)
+                                    ?.toInstant()
+                                    ?.toKotlinInstant()
+                                results[targetIndex] = ConditionalWorkIntervalResult.Computed(
+                                    WorkIntervalSummary(
+                                        firstPosition = HistoryPosition(rs.getLong("first_idx"), rs.getInt("first_part")),
+                                        lastPosition = HistoryPosition(rs.getLong("last_idx"), rs.getInt("last_part")),
+                                        itemCount = itemCount,
+                                        lastCreatedAt = ts,
+                                        progressNoteCount = progressNoteCount,
+                                    ),
+                                )
+                            }
+                        }
+                    }
+                    check(activePos == activeIndices.size) {
+                        "Expected ${activeIndices.size} conditional work interval summaries, got $activePos."
+                    }
+                }
+                results
+            }
+        }
+    }
+
     /** Takes ownership of [rows] and drops each raw JSON reference before decoding the next row. */
     private suspend fun <R> decodeRows(
         rows: ArrayDeque<RawIndexedCommitRow>,

@@ -24,7 +24,8 @@ import io.github.stream29.kodex.frontend.component.session.contract.AgentTabRegi
 import io.github.stream29.kodex.app.session.contract.AgentTabRole
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
-import io.github.stream29.kodex.rpc.client.http.BusinessHttpClient
+import io.github.stream29.kodex.frontend.rpc.cache.ContextAxisCachePort
+import io.github.stream29.kodex.frontend.rpc.cache.HistorySummaryCachePort
 import io.github.stream29.kodex.rpc.contract.http.AgentBusiness
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusiness
 import io.github.stream29.kodex.rpc.models.AgentSnapshotResult
@@ -105,7 +106,6 @@ internal fun openHttpSessionViews(
     scope: CoroutineScope,
     global: GlobalBusiness,
     agent: AgentBusiness,
-    client: BusinessHttpClient,
     liveErrors: SharedFlow<AgentTurnError>? = null,
     reportUnhandledError: (Throwable) -> Unit,
     environments: StateFlow<List<EnvironmentDescriptor>>,
@@ -116,9 +116,12 @@ internal fun openHttpSessionViews(
     tabInvalidations: Flow<Pair<CatalogInvalidation, Long?>>? = null,
     tabReadiness: (() -> Pair<Long, Boolean>)? = null,
     toastHost: FrontendToastHost? = null,
+    historyCache: HistorySummaryCachePort? = null,
+    contextAxisCache: ContextAxisCachePort? = null,
 ): RpcSessionViews = RpcSessionViews.createHttp(
-    scope, global, agent, client, liveErrors, reportUnhandledError, environments, providerCatalogs, acpClients,
-    reconnectNotifications, catalogChanges, tabInvalidations, tabReadiness, toastHost,
+    scope, global, agent, liveErrors, reportUnhandledError, environments, providerCatalogs, acpClients,
+    reconnectNotifications, catalogChanges, tabInvalidations, tabReadiness, toastHost, historyCache,
+    contextAxisCache,
 )
 
 internal class RpcSessionViews private constructor(
@@ -156,7 +159,6 @@ internal class RpcSessionViews private constructor(
             scope: CoroutineScope,
             global: GlobalBusiness,
             agent: AgentBusiness,
-            client: BusinessHttpClient,
             liveErrors: SharedFlow<AgentTurnError>? = null,
             reportUnhandledError: (Throwable) -> Unit,
             environments: StateFlow<List<EnvironmentDescriptor>>,
@@ -167,6 +169,8 @@ internal class RpcSessionViews private constructor(
             tabInvalidations: Flow<Pair<CatalogInvalidation, Long?>>? = null,
             tabReadiness: (() -> Pair<Long, Boolean>)? = null,
             toastHost: FrontendToastHost? = null,
+            historyCache: HistorySummaryCachePort? = null,
+            contextAxisCache: ContextAxisCachePort? = null,
         ): RpcSessionViews = RpcSessionViews(
             scope = scope,
             backend = object : SessionViewsBackend {
@@ -193,12 +197,13 @@ internal class RpcSessionViews private constructor(
                 ): RpcSessionBinding = RpcSessionBinding.createFromHttp(
                     global = global,
                     runtime = agent,
-                    client = client,
                     liveErrors = liveErrors,
                     scope = scope,
                     agentId = agentId,
                     invalidate = invalidate,
                     reconnectNotifications = reconnectNotifications,
+                    historyCache = historyCache,
+                    contextAxisCache = contextAxisCache,
                 )
             },
             reportUnhandledError = reportUnhandledError,

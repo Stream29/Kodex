@@ -76,6 +76,9 @@ public expect fun SessionSidebar(
     resizeHandle: SessionSidebarResizeHandle? = null,
     canResizeNow: () -> Boolean = { true },
     onResizeCancel: () -> Unit = {},
+    applicationFrame: ApplicationFrame? = null,
+    contextInspectionRenderer: ContextInspectionRenderer? = null,
+    overlays: ApplicationOverlayState? = null,
 ): Unit
 
 /**

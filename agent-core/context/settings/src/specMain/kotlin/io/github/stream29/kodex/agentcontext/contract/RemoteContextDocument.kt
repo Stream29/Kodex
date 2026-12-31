@@ -41,6 +41,25 @@ public data class RemoteContextDocument(
     }
 }
 
+/** Bounded canonical merge result distinguishing complete merges from tail-clipped ones. */
+public data class MergedContextDocuments(
+    public val documents: List<RemoteContextDocument>,
+    public val tailDropped: Boolean,
+)
+
+/**
+ * Orders [documents] into the canonical context-document order without applying merge bounds.
+ *
+ * Instructions precede skills. Instructions order built-in user roots, custom user roots by
+ * ascending global [RemoteContextDocument.customRootIndex], then project roots. Skills order
+ * built-in user roots, custom user roots by ascending [RemoteContextDocument.customRootIndex] and
+ * logical [RemoteContextDocument.path], then project roots. Unknown kinds follow skills; ties
+ * preserve original input order.
+ */
+public expect fun orderContextDocuments(
+    documents: List<RemoteContextDocument>,
+): List<RemoteContextDocument>
+
 /**
  * Merges [current] and [incoming] into one bounded, canonically ordered prefix.
  *
@@ -59,3 +78,12 @@ public expect fun mergeContextDocuments(
     current: List<RemoteContextDocument>,
     incoming: List<RemoteContextDocument>,
 ): List<RemoteContextDocument>
+
+/**
+ * Merges [current] and [incoming] under the exact same canonical ordering and tail-truncation
+ * bounds as [mergeContextDocuments], explicitly returning [MergedContextDocuments.tailDropped].
+ */
+public expect fun mergeContextDocumentsWithStatus(
+    current: List<RemoteContextDocument>,
+    incoming: List<RemoteContextDocument>,
+): MergedContextDocuments

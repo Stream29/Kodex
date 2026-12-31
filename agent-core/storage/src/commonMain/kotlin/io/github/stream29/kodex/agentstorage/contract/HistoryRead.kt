@@ -48,6 +48,19 @@ internal suspend fun KodexAgentStorage.readWindowResult(
     readLastCommitIndexAt(head, CommitType.DisplayStreamInvalidatingTypes),
 )
 
+internal suspend fun KodexAgentStorage.readCachedOlderResult(
+    query: AgentHistoryQuery.CachedOlder,
+    currentHead: TimelineHead,
+): AgentHistoryResult.CachedOlder {
+    val projected = readCachedOlderWindow(query, currentHead)
+    return AgentHistoryResult.CachedOlder(
+        head = query.atHead,
+        window = projected.window,
+        lastStreamInvalidatingIndex = readLastCommitIndexAt(query.atHead, CommitType.DisplayStreamInvalidatingTypes),
+        reusedAnchors = projected.reusedAnchors,
+    )
+}
+
 public actual suspend fun KodexAgentStorage.readHistory(
     query: AgentHistoryQuery, currentHead: TimelineHead,
 ): AgentHistoryResult {
@@ -58,6 +71,7 @@ public actual suspend fun KodexAgentStorage.readHistory(
     val clock = head.revertClock
     return when (query) {
         is AgentHistoryQuery.Window -> readWindowResult(head, readHistoryWindow(query.query, currentHead))
+        is AgentHistoryQuery.CachedOlder -> readCachedOlderResult(query, currentHead)
         is InitialWindow.Around -> readNavigationAround(query, currentHead)
         is AgentHistoryQuery.Group -> {
             head.checkIndex(query.groupRange.lastInclusive.commitIndex)
@@ -113,6 +127,11 @@ public actual suspend fun KodexAgentStorage.readHistory(
             require(limit == null || limit in 1..HistoryPaging.MaxSize) { "Invalid index limit: $limit." }
             val page = readHistoryIndexDisplay(query.range, limit ?: Int.MAX_VALUE, CommitGroupPageDirection.Last, clock)
             AgentHistoryResult.IndexPage(head, page.commits, page.hasMore)
+        }
+        is AgentHistoryQuery.ContextAxis -> readContextAxis(query)
+        is AgentHistoryQuery.ContextHover -> when (val target = query.target) {
+            is ContextHoverTarget.Setting -> readContextSettingHover(query.atHead, target, query.block)
+            is ContextHoverTarget.History -> readContextHover(query)
         }
     }
 }
