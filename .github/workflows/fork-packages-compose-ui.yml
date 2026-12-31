@@ -52,7 +52,7 @@ jobs:
       github.ref == 'refs/heads/main' &&
       ((github.event_name == 'push' && github.ref_protected) ||
        (github.event_name == 'workflow_dispatch' && inputs.reviewed))
-    runs-on: macos-15
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     permissions:
       contents: read
@@ -74,7 +74,7 @@ jobs:
           node-version: "24.12.0"
       - name: Stage and verify the exact binary publication
         env:
-          CHROME_BIN: /Applications/Google Chrome.app/Contents/MacOS/Google Chrome
+          CHROME_BIN: /usr/bin/google-chrome
           GITHUB_ACTOR: ${{ github.actor }}
           GITHUB_TOKEN: ${{ github.token }}
         run: |
