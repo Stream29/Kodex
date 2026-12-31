@@ -66,7 +66,7 @@ internal fun EnvironmentPreviewPane(
         }
     }
     val patch = review?.patches?.getOrNull(review.selectedIndex)
-    val detailsOwner = file?.location ?: review?.let { it.sourceAgentId to it.turnLabel }
+    val detailsOwner = file?.location ?: review?.turn
     var detailsOpen by remember(detailsOwner) { mutableStateOf(false) }
     val session = file?.editSession
     val identity = file?.identity
@@ -280,7 +280,7 @@ internal fun EnvironmentPreviewPane(
                 EnvironmentPaneMessage("No recorded file changes.")
             } else {
                 val fileKey = reviewFileKey(patch.changes.firstOrNull()?.event, patch.path)
-                key(state.sourceAgentId, state.turnLabel, state.selectedIndex, fileKey) {
+                key(state.turn, fileKey) {
                     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
                         EnvironmentPatchDiff(patch.changes, patch.path)
                     }
@@ -468,7 +468,7 @@ private fun EnvironmentReviewSelector(
             color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis,
         )
     } else {
-        var expanded by remember(review.sourceAgentId, review.turnLabel, review.patches) { mutableStateOf(false) }
+        var expanded by remember(review.turn.sourceAgentId, review.turnLabel, review.patches) { mutableStateOf(false) }
         val selectedPrefix = prefix(review.selectedIndex)
         Box(modifier) {
             CompactTextButton(

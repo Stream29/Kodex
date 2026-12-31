@@ -81,6 +81,19 @@ public sealed interface EnvironmentOpenLocalState {
     public data class Failed(val message: String) : EnvironmentOpenLocalState
 }
 
+/**
+ * Identity of a recorded turn, independent of the patch used to open it.
+ *
+ * @property sourceAgentId Agent whose recorded history supplied the turn.
+ * @property generation History generation of that agent, including generation zero.
+ * @property turnIndex Positive first commit index of the entire turn.
+ */
+public data class EnvironmentReviewTurn(
+    val sourceAgentId: AgentId,
+    val generation: Long,
+    val turnIndex: Long,
+)
+
 /** One change per occurrence of a patch event affecting this file, in turn order. */
 public data class EnvironmentReviewPatch(val path: String, val changes: List<EnvironmentReviewChange>)
 
@@ -119,8 +132,9 @@ public sealed interface EnvironmentPreviewState {
             get() = loadedPayload?.takeIf { editSession == null && it.kind.isDocument }
     }
 
+    /** @property environmentName Display name of the source environment, or `null` when unavailable. */
     public data class Review(
-        val sourceAgentId: AgentId,
+        val turn: EnvironmentReviewTurn,
         val sourceTitle: String,
         val environmentName: String?,
         val turnLabel: String,
@@ -178,31 +192,22 @@ public interface EnvironmentPreviewViewModel {
      */
     public fun openFile(location: EnvironmentFileLocation, htmlBundleRoot: String? = null)
 
-    /** Opens the supplied recorded turn, not the current session, after any [pendingReplacement] confirmation. */
-    public fun openReview(
-        sourceAgentId: AgentId,
-        sourceTitle: String,
-        environmentName: String?,
-        turnLabel: String,
-        patches: List<EnvironmentReviewPatch>,
-    )
-
     /**
-     * Selects the requested patch, falling back to the first for an invalid index.
-     * Implementations that defer opening for confirmation must capture the selection with the
-     * turn; the default open-then-select sequence only works for immediate opens.
+     * Opens the supplied recorded [turn], not the current session. Captures the files and
+     * selection together for a single replacement after any [pendingReplacement] confirmation.
+     * Ignores empty lists and requests while busy.
+     *
+     * @param environmentName Display name of the source environment, or `null` when unavailable.
+     * @param selectedIndex Initial file selection; an invalid index selects the first file.
      */
     public fun openReview(
-        sourceAgentId: AgentId,
+        turn: EnvironmentReviewTurn,
         sourceTitle: String,
         environmentName: String?,
         turnLabel: String,
         patches: List<EnvironmentReviewPatch>,
-        selectedIndex: Int,
-    ) {
-        openReview(sourceAgentId, sourceTitle, environmentName, turnLabel, patches)
-        selectReviewPatch(selectedIndex)
-    }
+        selectedIndex: Int = 0,
+    )
 
     /** Ignores an out-of-range index or a slot that no longer holds a Review. */
     public fun selectReviewPatch(index: Int)

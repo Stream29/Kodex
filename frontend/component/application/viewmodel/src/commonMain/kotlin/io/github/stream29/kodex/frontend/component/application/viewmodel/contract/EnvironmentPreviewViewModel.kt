@@ -2,7 +2,6 @@ package io.github.stream29.kodex.frontend.component.application.viewmodel.contra
 
 import io.github.stream29.kodex.frontend.component.sessioncatalog.viewmodel.contract.describeFrontendFailure
 
-import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.backend.http.EnvironmentTextMaxBytes
 import io.github.stream29.kodex.rpc.models.EnvironmentEntryKind
 import kotlinx.coroutines.CancellationException
@@ -242,15 +241,7 @@ internal class EnvironmentPreviewViewModelImpl(
     }
 
     override fun openReview(
-        sourceAgentId: AgentId,
-        sourceTitle: String,
-        environmentName: String?,
-        turnLabel: String,
-        patches: List<EnvironmentReviewPatch>,
-    ) = openReview(sourceAgentId, sourceTitle, environmentName, turnLabel, patches, selectedIndex = 0)
-
-    override fun openReview(
-        sourceAgentId: AgentId,
+        turn: EnvironmentReviewTurn,
         sourceTitle: String,
         environmentName: String?,
         turnLabel: String,
@@ -259,7 +250,7 @@ internal class EnvironmentPreviewViewModelImpl(
     ) {
         if (!acceptsInteraction() || patches.isEmpty()) return
         requestReplacement(Replacement.OpenReview(EnvironmentPreviewState.Review(
-            sourceAgentId, sourceTitle, environmentName, turnLabel,
+            turn, sourceTitle, environmentName, turnLabel,
             patches.map { file ->
                 file.copy(changes = file.changes.map { change -> change.copy(hunks = change.hunks.toList()) })
             },

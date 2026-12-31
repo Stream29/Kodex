@@ -7,7 +7,6 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.HistoryPosition
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAskUserEvent
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatch
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableReadMedia
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableReadMediaResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableReasoning
@@ -439,13 +438,14 @@ internal class AgentHistoryViewModelImpl(
             window.findSubagentRow(childAgentId, rowKey) != null
     }
 
-    override suspend fun readTurnPatches(generation: Long, patchIndex: Long): List<StablePatch> {
+    override suspend fun readTurnPatches(generation: Long, patchIndex: Long): AgentHistoryResult.TurnPatches? {
         check(contains(generation, patchIndex)) { "The recorded patch is no longer current." }
         val head = projection.currentHead()
         check(head.revertClock.value == generation) { "The recorded turn is no longer current." }
         val result = projection.readAt(AgentHistoryQuery.TurnPatches(head, patchIndex)) as AgentHistoryResult.TurnPatches
         check(contains(generation, patchIndex)) { "The recorded patch is no longer current." }
-        return result.patches
+        check(result.turnStartIndex <= patchIndex) { "The recorded turn starts after patch $patchIndex." }
+        return result
     }
 
     override suspend fun readRecordedImage(generation: Long, commitIndex: Long, attachmentIndex: Int?): String? {

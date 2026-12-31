@@ -161,8 +161,27 @@ public sealed interface AgentHistoryResult {
         public val progressNotes: List<UnitRow.ProgressNote> = emptyList(),
     ) : AgentHistoryResult
 
-    @Serializable @SerialName("turn_patches")
-    public data class TurnPatches(override val head: TimelineHead, public val patches: List<StablePatch>) : AgentHistoryResult
+    /**
+     * Successful patches in commit and part order through the requested [head].
+     * [turnStartIndex] is one past the last turn terminal strictly before the clicked
+     * commit, or 1 if there is none. A terminal in the clicked commit ends this turn.
+     * Encoded as `turn` with required fields `rev`, `cut`, `first` and `patches`;
+     * `rev` and `cut` reconstruct [head] without a nested head on the wire.
+     *
+     * @throws IllegalArgumentException if [headIndex] is negative or [turnStartIndex] is outside `1..headIndex`.
+     */
+    @Serializable @SerialName("turn")
+    public data class TurnPatches(
+        @SerialName("rev") private val revertClock: RevertClock,
+        @SerialName("cut") private val headIndex: Long,
+        @SerialName("first") public val turnStartIndex: Long,
+        public val patches: List<StablePatch>,
+    ) : AgentHistoryResult {
+        @kotlinx.serialization.Transient
+        override val head: TimelineHead = TimelineHead(revertClock, headIndex)
+
+        init { require(turnStartIndex in 1L..headIndex) }
+    }
 
     @Serializable @SerialName("child_event")
     public data class ChildEvent(

@@ -6,9 +6,9 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.HistoryPosition
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentAskEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCompletedEvent
-import io.github.stream29.kodex.agentstorage.contract.ChildKind
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatch
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
+import io.github.stream29.kodex.agentstorage.contract.AgentHistoryResult
+import io.github.stream29.kodex.agentstorage.contract.ChildKind
 import io.github.stream29.kodex.agentturn.contract.TurnStream
 import io.github.stream29.kodex.openai.MessagePhase
 import io.github.stream29.kodex.app.history.contract.item.HistoryItemViewModel
@@ -436,11 +436,13 @@ public interface AgentHistoryViewModel : AutoCloseable {
     /**
      * Reads the applied (succeeded) patches in the turn containing this materialized patch row,
      * oldest first. Failed patch attempts are excluded. This does not expand rows or read
-     * workspace files. An open turn is bounded by the head observed at invocation. Implementations
-     * without a recorded history source return none.
-     * @throws IllegalStateException if the captured row or history generation is no longer current.
+     * workspace files. An open turn is bounded by the head observed at invocation.
+     *
+     * @return The turn start, head and successful patches, or `null` without a recorded history source.
+     * @throws IllegalStateException if the captured row or history generation is no longer current
+     * or the returned turn starts after [patchIndex].
      */
-    public suspend fun readTurnPatches(generation: Long, patchIndex: Long): List<StablePatch> = emptyList()
+    public suspend fun readTurnPatches(generation: Long, patchIndex: Long): AgentHistoryResult.TurnPatches? = null
 
     /** Resolves an explicit media reference to one recorded commit, never to a device file. */
     public suspend fun readRecordedImage(generation: Long, commitIndex: Long, attachmentIndex: Int?): String? = null

@@ -18,6 +18,7 @@ import io.github.stream29.kodex.frontend.component.application.viewmodel.contrac
 import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.EnvironmentFileReader
 import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.EnvironmentReviewChange
 import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.EnvironmentReviewPatch
+import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.EnvironmentReviewTurn
 import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.FileReadCondition
 import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.resolveEnvironmentFileReference
 import io.github.stream29.kodex.app.history.contract.item.PatchHistoryItemViewModel
@@ -218,16 +219,17 @@ internal fun WithEnvironmentConversationPreview(
                     var failure: String? = null
                     try {
                         if (!canCommit()) return@launch
-                        val patches = agent.history.readTurnPatches(row.generation, patchIndex)
-                        val files = reviewFiles(patches)
-                        if (files.isEmpty()) {
+                        val result = agent.history.readTurnPatches(row.generation, patchIndex)
+                        val files = reviewFiles(result?.patches.orEmpty())
+                        if (!canCommit()) return@launch
+                        if (result == null || files.isEmpty()) {
                             failure = "No file changes were recorded for this turn."
                         } else {
                             val selectedIndex = files.indexOfFirst {
                                 reviewFileKey(it.changes.firstOrNull()?.event, it.path) in clickedFiles
                             }.coerceAtLeast(0)
-                            if (!canCommit()) return@launch
-                            preview.openReview(tab.agentId, sourceTitle, envName, "Turn containing patch #$patchIndex", files, selectedIndex)
+                            val turn = EnvironmentReviewTurn(tab.agentId, row.generation, result.turnStartIndex)
+                            preview.openReview(turn, sourceTitle, envName, "Turn containing patch #$patchIndex", files, selectedIndex)
                         }
                     } catch (cancelled: CancellationException) {
                         throw cancelled

@@ -87,7 +87,12 @@ public actual suspend fun KodexAgentStorage.readHistory(
                 }
                 addAll(pending)
             }
-            AgentHistoryResult.TurnPatches(head, successful)
+            AgentHistoryResult.TurnPatches(
+                revertClock = head.revertClock,
+                headIndex = head.headIndex,
+                turnStartIndex = first,
+                patches = successful,
+            )
         }
         is AgentHistoryQuery.ChildEvent -> {
             head.checkIndex(query.afterExclusive, 0)
