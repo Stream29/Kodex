@@ -12,14 +12,39 @@ package io.github.stream29.kodex.app.backend.persistence.schema
  * - Closed 9-policy set on the 4 RLS-enabled tables.
  *
  * Explicit honesty & non-guessing rules:
- * - Pending contract items (`PendingOwnerPolicy`, `PendingPg17Observation`,
- *   `RequiredPendingExactDeparse`, `ExistingFragmentsPendingExactObservation`, and
- *   `pendingPg17Confirmation = true`) always emit explicit [SchemaDifference] records rather than
- *   passing silently.
+ * - Trigger `WHEN` clauses pinned by `ExactTriggerDef` compare the full verbatim
+ *   `pg_get_triggerdef(oid, false)` definition (never existence-only or substring fragments).
+ * - Function ownership (`#3788:37013`): ONLY the 4 v29 functions assert `proowner == users.relowner`
+ *   ([SchemaCodeContract.FunctionOwnerExpectation.MatchesRelationOwner]); the other 14 functions use
+ *   per-object `pg_has_role(roleOid, proowner, 'USAGE')` in the ACL matrix without adding new startup
+ *   owner equalities, with co-created reference provenance exposed separately via
+ *   [diagnoseFunctionOwnerProvenance].
+ * - Optional `subagent_directory` may be absent as a complete suite, but orphan optional functions or
+ *   triggers left without the `subagent_directory` relation are reported explicitly.
+ * - View definitions (`PG54-SIX-27`, `#3788:37014:1`): always require a non-empty `pg_get_viewdef`
+ *   projection under the controlled target `search_path`; `PostgresLikePredicates` enforces exact
+ *   PostgreSQL `LIKE` / `NOT LIKE` semantics (where `_` matches any single code point, never
+ *   weakened to literal substring containment); `NonNullProjectionUnpinnedText` preserves baseline
+ *   metadata checks without adding full-text constraints.
+ * - Any pending contract items (`PendingPg17Observation`, `RequiredPendingExactDeparse`,
+ *   `ExistingFragmentsPendingExactObservation`, and `pendingPg17Confirmation = true`) always emit
+ *   explicit [SchemaDifference] records rather than passing silently.
  * - Use PostgreSQL's identifier spelling and type namespace, not search-path-dependent guesses.
  * - Does not define `SchemaDifference` (provided by sibling `SchemaContract.kt`).
- * - Does not touch ACLs, role grants, `aclexplode`, or unresolved privilege boundaries.
+ * - Does not touch ACLs, role grants, `aclexplode`, or privilege execution.
  */
+internal data class FunctionOwnerProvenanceDiagnostic(
+    val functionName: String,
+    val identityArguments: String,
+    val functionOid: Long,
+    val functionOwnerOid: Long,
+    val policyKind: String,
+    val coCreatedReferenceRelation: String?,
+    val referenceRelationOwnerOid: Long?,
+    val matchesReferenceOwner: Boolean?,
+    val note: String,
+)
+
 internal fun compareSchemaCode(projection: CatalogProjection): List<SchemaDifference> = buildList {
     val hasSubagentDirectory = SubagentDirectoryRelation in projection.objects.relations
     val functionsToCheck = if (hasSubagentDirectory) {
@@ -35,10 +60,72 @@ internal fun compareSchemaCode(projection: CatalogProjection): List<SchemaDiffer
 
     compareFunctions(projection, functionsToCheck, this)
     compareTriggers(projection, triggersToCheck, this)
+    if (!hasSubagentDirectory) {
+        compareOptionalSubagentDirectoryOrphans(projection, this)
+    }
     compareForeignKeyInternalTriggers(projection, this)
     compareViews(projection, SchemaCodeContract.REQUIRED_VIEWS, this)
     compareTableSecurity(projection, SchemaCodeContract.TABLE_SECURITY_CONTRACTS, this)
     compareRlsPolicies(projection, SchemaCodeContract.REQUIRED_RLS_POLICIES, this)
+}
+
+/**
+ * Pure read-only provenance diagnostic for managed function `proowner` OIDs (`#3788:37013`).
+ *
+ * Separates co-created relation provenance from effective runtime ownership/privileges (which are
+ * verified per object via `pg_has_role(roleOid, proowner, 'USAGE')` in `SchemaAclProjection` /
+ * `SchemaWriterPrivileges`). Never triggers startup rejection or auto-exemption on drift.
+ */
+internal fun diagnoseFunctionOwnerProvenance(
+    projection: CatalogProjection,
+): List<FunctionOwnerProvenanceDiagnostic> = buildList {
+    val namespaceOid = projection.objects.namespaceOid
+    val localFunctions = projection.functions.values.filter { it.namespaceOid == namespaceOid }
+    val allContracts = SchemaCodeContract.REQUIRED_FUNCTIONS +
+        SchemaCodeContract.OPTIONAL_SUBAGENT_DIRECTORY_FUNCTIONS
+
+    for (contract in allContracts) {
+        val matches = localFunctions
+            .filter { it.name == contract.name && it.identityArguments == contract.identityArguments }
+            .sortedBy { it.oid }
+        for (fn in matches) {
+            when (val ownerExpectation = contract.ownerExpectation) {
+                is SchemaCodeContract.FunctionOwnerExpectation.MatchesRelationOwner -> {
+                    val refRel = projection.objects.relations[ownerExpectation.relationName]
+                    add(
+                        FunctionOwnerProvenanceDiagnostic(
+                            functionName = fn.name,
+                            identityArguments = fn.identityArguments,
+                            functionOid = fn.oid,
+                            functionOwnerOid = fn.ownerOid,
+                            policyKind = "hard_relation_owner_equality",
+                            coCreatedReferenceRelation = ownerExpectation.relationName,
+                            referenceRelationOwnerOid = refRel?.ownerOid,
+                            matchesReferenceOwner = refRel?.let { fn.ownerOid == it.ownerOid },
+                            note = "Hard startup equality against '${ownerExpectation.relationName}.relowner' (v29).",
+                        ),
+                    )
+                }
+                is SchemaCodeContract.FunctionOwnerExpectation.PerObjectAclOwner -> {
+                    val refName = ownerExpectation.coCreatedReferenceRelation
+                    val refRel = refName?.let(projection.objects.relations::get)
+                    add(
+                        FunctionOwnerProvenanceDiagnostic(
+                            functionName = fn.name,
+                            identityArguments = fn.identityArguments,
+                            functionOid = fn.oid,
+                            functionOwnerOid = fn.ownerOid,
+                            policyKind = "per_object_acl_usage",
+                            coCreatedReferenceRelation = refName,
+                            referenceRelationOwnerOid = refRel?.ownerOid,
+                            matchesReferenceOwner = refRel?.let { fn.ownerOid == it.ownerOid },
+                            note = ownerExpectation.provenanceNote,
+                        ),
+                    )
+                }
+            }
+        }
+    }
 }
 
 private const val SubagentDirectoryRelation = "subagent_directory"
@@ -189,14 +276,18 @@ private fun compareSingleFunction(
                 )
             }
         }
-        is SchemaCodeContract.FunctionOwnerExpectation.PendingOwnerPolicy -> {
-            out.diff(
-                "function",
-                label,
-                "owner_policy_pending",
-                "resolved owner policy",
-                "pending (ownerOid=${actual.ownerOid}): ${ownerExpectation.reason}",
-            )
+        is SchemaCodeContract.FunctionOwnerExpectation.PerObjectAclOwner -> {
+            // #3788:37013: no startup equality against co-created relation owner; effective ownership
+            // is evaluated per object via pg_has_role(roleOid, proowner, 'USAGE') in the ACL matrix.
+            if (actual.ownerOid <= 0L) {
+                out.diff(
+                    "function",
+                    label,
+                    "owner",
+                    "valid positive pg_proc.proowner OID",
+                    "ownerOid=${actual.ownerOid}",
+                )
+            }
         }
     }
 
@@ -302,13 +393,14 @@ private fun compareTriggers(
                 continue
             }
         }
-        compareSingleTrigger(projection, contract, actual, label, out)
+        compareSingleTrigger(projection, contract, relation, actual, label, out)
     }
 }
 
 private fun compareSingleTrigger(
     projection: CatalogProjection,
     contract: SchemaCodeContract.TriggerContract,
+    relation: CatalogRelation,
     actual: CatalogTrigger,
     label: String,
     out: MutableList<SchemaDifference>,
@@ -366,8 +458,42 @@ private fun compareSingleTrigger(
 
     when (val whenClause = contract.whenClause) {
         SchemaCodeContract.TriggerWhenClauseExpectation.None -> {
-            if (actual.conditionTree != null) {
-                out.diff("trigger", label, "when_clause", "null", "present (conditionTree=${actual.conditionTree})")
+            if (actual.conditionTree != null || actual.definitionWithCondition != null) {
+                out.diff(
+                    "trigger",
+                    label,
+                    "when_clause",
+                    "null",
+                    "present (conditionTree=${actual.conditionTree}, definition=${actual.definitionWithCondition})",
+                )
+            }
+        }
+        is SchemaCodeContract.TriggerWhenClauseExpectation.ExactTriggerDef -> {
+            if (whenClause.deparseScope != SchemaCodeContract.DeparseSearchPathScope.PG_CATALOG_THEN_TEMP) {
+                out.diff(
+                    "trigger",
+                    label,
+                    "when_clause_deparse_scope",
+                    whenClause.deparseScope.name,
+                    SchemaCodeContract.DeparseSearchPathScope.PG_CATALOG_THEN_TEMP.name,
+                )
+            }
+            if (actual.conditionTree == null) {
+                out.diff("trigger", label, "when_clause", "non-null WHEN predicate", "null")
+            }
+            val expectedTriggerDef = whenClause.renderExpectedTriggerDef(
+                contract = contract,
+                sqlSchema = projection.objects.sqlSchema,
+                sqlTable = relation.sqlName,
+            )
+            if (actual.definitionWithCondition != expectedTriggerDef) {
+                out.diff(
+                    "trigger",
+                    label,
+                    "when_clause",
+                    expectedTriggerDef,
+                    actual.definitionWithCondition ?: "null",
+                )
             }
         }
         is SchemaCodeContract.TriggerWhenClauseExpectation.RequiredPendingExactDeparse -> {
@@ -413,6 +539,43 @@ private fun compareSingleTrigger(
             expectedFnLabel,
             "${boundFunction.schema}.${functionDisplayName(boundFunction.name, boundFunction.identityArguments)} (oid=${boundFunction.oid})",
         )
+    }
+}
+
+private fun compareOptionalSubagentDirectoryOrphans(
+    projection: CatalogProjection,
+    out: MutableList<SchemaDifference>,
+) {
+    val namespaceOid = projection.objects.namespaceOid
+    val optionalFunctionNames = SchemaCodeContract.OPTIONAL_SUBAGENT_DIRECTORY_FUNCTIONS
+        .mapTo(HashSet()) { it.name }
+    val orphanFunctions = projection.functions.values
+        .filter { it.namespaceOid == namespaceOid && it.name in optionalFunctionNames }
+        .sortedWith(compareBy({ it.name }, { it.identityArguments }, { it.oid }))
+    for (fn in orphanFunctions) {
+        out.diff(
+            "function",
+            functionDisplayName(fn.name, fn.identityArguments),
+            "orphan_optional_object",
+            "absent when '$SubagentDirectoryRelation' is absent",
+            "present (oid=${fn.oid}, ownerOid=${fn.ownerOid})",
+        )
+    }
+
+    for (contract in SchemaCodeContract.OPTIONAL_SUBAGENT_DIRECTORY_TRIGGERS) {
+        val relation = projection.objects.relations[contract.table] ?: continue
+        val orphanTriggers = projection.triggers
+            .filter { it.relationOid == relation.oid && it.name == contract.name }
+            .sortedBy { it.oid }
+        for (tg in orphanTriggers) {
+            out.diff(
+                "trigger",
+                "${contract.table}.${contract.name}",
+                "orphan_optional_object",
+                "absent when '$SubagentDirectoryRelation' is absent",
+                "present (oid=${tg.oid})",
+            )
+        }
     }
 }
 
@@ -511,11 +674,24 @@ private fun compareViews(
         }
 
         val viewDef = projection.viewDefinitions[relation.oid]
-        if (viewDef == null) {
-            out.diff("view", contract.name, "definition", "non-null pg_get_viewdef", "null")
+        if (viewDef == null || viewDef.isBlank()) {
+            out.diff("view", contract.name, "definition", "non-empty pg_get_viewdef", viewDef ?: "null")
             continue
         }
         when (val defExpectation = contract.definitionExpectation) {
+            is SchemaCodeContract.ViewDefinitionExpectation.PostgresLikePredicates -> {
+                for (pattern in defExpectation.requiredLikePatterns) {
+                    if (!SchemaCodeContract.matchesPostgresLike(viewDef, pattern)) {
+                        out.diff("view", contract.name, "definition.required_like", "LIKE '$pattern'", "not matched")
+                    }
+                }
+                for (pattern in defExpectation.forbiddenLikePatterns) {
+                    if (SchemaCodeContract.matchesPostgresLike(viewDef, pattern)) {
+                        out.diff("view", contract.name, "definition.forbidden_like", "NOT LIKE '$pattern'", "matched")
+                    }
+                }
+            }
+            is SchemaCodeContract.ViewDefinitionExpectation.NonNullProjectionUnpinnedText -> Unit
             is SchemaCodeContract.ViewDefinitionExpectation.ExistingFragmentsPendingExactObservation -> {
                 for (fragment in defExpectation.requiredFragments) {
                     if (fragment !in viewDef) {

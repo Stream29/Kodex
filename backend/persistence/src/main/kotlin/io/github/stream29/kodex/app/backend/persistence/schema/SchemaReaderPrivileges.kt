@@ -2,6 +2,8 @@ package io.github.stream29.kodex.app.backend.persistence.schema
 
 import io.github.stream29.kodex.agentstorage.postgres.CatalogPrivateFunctions
 import io.github.stream29.kodex.agentstorage.postgres.ReadOnlyFunctions
+import io.github.stream29.kodex.eventbus.postgres.quotePostgresIdentifier
+import java.sql.Connection
 
 /**
  * Separated verification outcome for `PUBLIC`, `WITH GRANT OPTION` (`is_grantable`),
@@ -28,6 +30,12 @@ internal data class ReaderPrivilegeReport(
 
     val isValid: Boolean
         get() = allDifferences.isEmpty()
+
+    fun formatSummary(schemaName: String): String =
+        formatAclDifferencesSummary(
+            header = "Read-only/PUBLIC privilege verification failed on schema '$schemaName'",
+            differences = allDifferences,
+        )
 }
 
 /**
@@ -52,10 +60,11 @@ internal data class ReaderPrivilegeReport(
  * Explicit exclusions:
  * - Performs no DDL, `GRANT`, `REVOKE`, or `ALTER ROLE` statements.
  * - Keeps reader/`PUBLIC`/`is_grantable` verification separate from non-owner runtime writer
- *   (`app_role`) verification, which lives in sibling [SchemaWriterPrivileges] in this file
- *   (reflecting `#3477:114475` / `#11078:4265:2` question 12).
- * - Does not enforce `aclexplode` unknown-grantee closure on private objects or bind the 14
- *   `PendingOwnerPolicy` function owners.
+ *   (`app_role`) verification and `aclexplode` grantee closure, which live in sibling
+ *   [SchemaWriterPrivileges] in this file (reflecting `#3477:114475` / `#11078:4265:2` question 12).
+ * - Per-object ownership uses `pg_has_role(roleOid, ownerOid, 'USAGE')` via [SchemaAclProjection]
+ *   (`#3788:37013`); only the 4 v29 functions keep `MatchesRelationOwner("users")` in
+ *   `SchemaCodeContract.kt`.
  * - Does not inspect `SchemaAclProjection.defaultAcls` directly (no policy rule defined for
  *   global/schema `pg_default_acl` entries); effective grants created by default privileges on
  *   managed objects are caught through the effective privilege and raw ACL checks here.
@@ -74,7 +83,7 @@ internal object SchemaReaderPrivileges {
     internal val PublicReadOnlyRelations: Set<String> =
         PublicReadOnlyTableNames + SchemaCodeContract.REQUIRED_VIEWS.map(SchemaCodeContract.ViewContract::name)
 
-    private val PolicyFunctionSignatures: List<String> = listOf(
+    internal val PolicyFunctionSignatures: List<String> = listOf(
         "agent_sql_owner_ids()",
         "agent_sql_owner_token(text)",
     )
@@ -276,7 +285,12 @@ internal object SchemaReaderPrivileges {
                 }
             }
         }
-        for (sig in CatalogPrivateFunctions) {
+        val forbiddenFallbackSignatures =
+            CatalogPrivateFunctions.toSet() +
+                SchemaWriterPrivileges.V29ValidatorFunctionSignatures +
+                SchemaWriterPrivileges.ExistingTriggerFunctionSignatures +
+                SchemaWriterPrivileges.SubagentDirectoryFunctionSignatures
+        for (sig in forbiddenFallbackSignatures) {
             val matches = projection.functionsBySignature[sig].orEmpty()
             for (fn in matches) {
                 if (fn.oid !in matchedOids) {
@@ -591,6 +605,37 @@ internal object SchemaReaderPrivileges {
                 actual = unsafeAttributes.joinToString(","),
             )
         }
+        if (!role.isSuperuser) {
+            val ownedManagedObjects = buildList {
+                if (projection.isSchemaOwner(role.oid)) {
+                    add("schema:${projection.schema.schemaName}")
+                }
+                for (rel in publicRelations + privateRelations) {
+                    if (projection.isRelationOwner(role.oid, rel.oid)) {
+                        add("relation:${rel.name}")
+                    }
+                }
+                for (seq in sequences) {
+                    if (projection.isSequenceOwner(role.oid, seq.oid)) {
+                        add("sequence:${seq.name}")
+                    }
+                }
+                for (fn in allowedFunctions + forbiddenFunctions) {
+                    if (projection.isFunctionOwner(role.oid, fn.oid)) {
+                        add("function:${fn.regSignature}")
+                    }
+                }
+            }
+            if (ownedManagedObjects.isNotEmpty()) {
+                diff(
+                    objectType = roleKindLabel,
+                    objectName = roleName,
+                    field = "owned_managed_objects",
+                    expected = "none",
+                    actual = ownedManagedObjects.joinToString(","),
+                )
+            }
+        }
 
         val eff = projection.rolePrivilegesByOid[role.oid]
         if (eff == null) {
@@ -750,7 +795,7 @@ internal object SchemaReaderPrivileges {
         }
     }
 
-    private fun collectUnsafeReaderAttributes(role: RoleProjection): List<String> = buildList {
+    internal fun collectUnsafeReaderAttributes(role: RoleProjection): List<String> = buildList {
         if (role.isSuperuser) add("SUPERUSER")
         if (role.bypassesRls) add("BYPASSRLS")
         if (role.canCreateRole) add("CREATEROLE")
@@ -838,8 +883,24 @@ internal data class PendingAclItem(
 )
 
 /**
- * Pure declarative initial-grant specification for fresh empty databases.
- * Never executes DDL/GRANT/REVOKE and is not wired into `PostgresSchema.kt`.
+ * Controls how `aclexplode` grantee closure handles non-owner, non-writer roles on the
+ * 5 public read-only relations and 5 reader/policy functions (kanban L42):
+ * - [ALLOW_SAFE_NON_PRIVILEGED_READERS]: used by `requireKodexPostgresSchema` (which does not
+ *   accept a `ro_role` parameter), allowing safe non-privileged read-only roles holding only
+ *   `SELECT`/`EXECUTE` on public relations and reader/policy functions (and zero access on
+ *   private tables, sequences, or non-reader functions).
+ * - [STRICT_WHITELIST]: used by `verifyReadOnlySqlRole` and `migrate`, allowing only object
+ *   owners, authorized writers (within policy upper bounds), `kodex_sql_ro` (when present), and
+ *   the explicitly supplied `customReadOnlyRole`.
+ */
+internal enum class ReaderClosureMode {
+    ALLOW_SAFE_NON_PRIVILEGED_READERS,
+    STRICT_WHITELIST,
+}
+
+/**
+ * Pure declarative initial-grant specification for fresh empty databases (non-owner `app_role`).
+ * Never executes DDL/GRANT/REVOKE directly; consumed by [SchemaAclFreshInitializer].
  */
 internal data class FreshWriterGrantSpec(
     val schemaPrivileges: Set<SchemaPrivilege>,
@@ -847,6 +908,88 @@ internal data class FreshWriterGrantSpec(
     val sequencePrivileges: Map<String, Set<SequencePrivilege>>,
     val functionExecuteSignatures: Set<String>,
     val functionDoNotGrantSignatures: Set<String>,
+)
+
+/**
+ * Pure declarative initial-grant specification for fresh empty databases (`kodex_sql_ro` and
+ * optional custom `ro_role`). Never executes DDL/GRANT/REVOKE directly; consumed by
+ * [SchemaAclFreshInitializer].
+ */
+internal data class FreshReaderGrantSpec(
+    val schemaPrivileges: Set<SchemaPrivilege>,
+    val relationPrivileges: Map<String, Set<TablePrivilege>>,
+    val sequencePrivileges: Map<String, Set<SequencePrivilege>>,
+    val functionExecuteSignatures: Set<String>,
+    val functionDoNotGrantSignatures: Set<String>,
+)
+
+/**
+ * Pure SQL plan produced by [SchemaAclFreshInitializer] for one fresh-initialization step.
+ * Inspection and planning never write to PostgreSQL.
+ */
+internal data class FreshAclStatementPlan(
+    val stepName: String,
+    val targetRoleName: String?,
+    val statements: List<String>,
+    val skippedOwnedObjects: List<String> = emptyList(),
+    val missingRequiredObjects: List<String> = emptyList(),
+    val missingTargetRole: String? = null,
+    val unsafeTargetRoleAttributes: List<String> = emptyList(),
+) {
+    val isReady: Boolean
+        get() = missingRequiredObjects.isEmpty() &&
+            missingTargetRole == null &&
+            unsafeTargetRoleAttributes.isEmpty()
+}
+
+/**
+ * Combined fresh-database privilege bootstrap plan following kanban L43 order:
+ * 1. [defaultRevokes] (`PUBLIC` and default `kodex_sql_ro` across all managed objects)
+ * 2. [writerGrants] (per-object non-owner `app_role` grants, unifying `agent_frozen_outcomes`
+ *    and the 4 v29 functions with `CoreRelations`, 7 sequences without `UPDATE`, and 3 historical
+ *    functions; never granting 4 triggers, 4 catalog private, or 3 `subagent_directory` functions)
+ * 3. [defaultReaderGrants] (`kodex_sql_ro` when present)
+ * 4. [customReaderGrants] (optional `readOnlyRole` when distinct from `kodex_sql_ro` or missing)
+ */
+internal data class FreshAclBootstrapPlan(
+    val schemaName: String,
+    val defaultRevokes: FreshAclStatementPlan,
+    val writerGrants: FreshAclStatementPlan?,
+    val defaultReaderGrants: FreshAclStatementPlan?,
+    val customReaderGrants: FreshAclStatementPlan?,
+) {
+    val steps: List<FreshAclStatementPlan>
+        get() = listOfNotNull(defaultRevokes, writerGrants, defaultReaderGrants, customReaderGrants)
+
+    val allStatements: List<String>
+        get() = steps.flatMap(FreshAclStatementPlan::statements)
+
+    val isReady: Boolean
+        get() = steps.all(FreshAclStatementPlan::isReady)
+
+    fun formatNotReadyReasons(): String = steps
+        .filterNot(FreshAclStatementPlan::isReady)
+        .joinToString("; ") { step ->
+            val parts = buildList {
+                step.missingTargetRole?.let { add("missing role '$it'") }
+                if (step.unsafeTargetRoleAttributes.isNotEmpty()) {
+                    add("unsafe reader role '${step.targetRoleName}': ${step.unsafeTargetRoleAttributes.joinToString(",")}")
+                }
+                if (step.missingRequiredObjects.isNotEmpty()) {
+                    add("missing managed objects: ${step.missingRequiredObjects.joinToString(",")}")
+                }
+            }
+            "${step.stepName}: ${parts.joinToString(", ")}"
+        }
+}
+
+/**
+ * Result of applying a fresh empty-schema ACL bootstrap inside a caller-owned write transaction
+ * and immediately rereading [SchemaAclProjection] before verification (kanban L15, L43).
+ */
+internal data class FreshAclApplyResult(
+    val plan: FreshAclBootstrapPlan,
+    val updatedProjection: SchemaAclProjection,
 )
 
 internal data class WriterPrivilegeReport(
@@ -872,6 +1015,12 @@ internal data class WriterPrivilegeReport(
 
     val isWriterValid: Boolean
         get() = allWriterDifferences.isEmpty()
+
+    fun formatSummary(schemaName: String): String =
+        formatAclDifferencesSummary(
+            header = "Runtime writer '$writerRoleName' privilege verification failed on schema '$schemaName'",
+            differences = allWriterDifferences,
+        )
 }
 
 internal data class FullAclMatrixReport(
@@ -879,14 +1028,25 @@ internal data class FullAclMatrixReport(
     val writerReport: WriterPrivilegeReport,
     val legacyConflictDiagnostics: List<LegacyConflictDiagnostic>,
     val pendingItems: List<PendingAclItem>,
+    val closureDifferences: List<SchemaDifference> = emptyList(),
 ) {
+    val allDifferences: List<SchemaDifference>
+        get() = readerReport.allDifferences + writerReport.allWriterDifferences + closureDifferences
+
     val isValid: Boolean
-        get() = readerReport.isValid && writerReport.isWriterValid
+        get() = readerReport.isValid && writerReport.isWriterValid && closureDifferences.isEmpty()
+
+    fun formatSummary(schemaName: String): String =
+        formatAclDifferencesSummary(
+            header = "Full ACL matrix verification failed for writer '${writerReport.writerRoleName}' on schema '$schemaName'",
+            differences = allDifferences,
+        )
 }
 
 /**
- * Independent pure matrix and diagnostics for non-owner runtime writer (`app_role`) privileges
- * and fresh-database grant rules, incorporating `#3477:114475` / `#11078:4265:2` (question 12):
+ * Independent pure matrix, `aclexplode` closure, and diagnostics for non-owner runtime writer
+ * (`app_role`) privileges and fresh-database grant rules, incorporating `#3477:114475` /
+ * `#11078:4265:2` (question 12) and kanban L37-L43:
  * - Existing 4 trigger functions `EXECUTE` and 6 non-audit sequences `UPDATE`:
  *   NOT granted on fresh empty databases; OPTIONAL on existing non-owner runtime writers
  *   (presence or absence alone never produces a difference or startup rejection).
@@ -898,17 +1058,26 @@ internal data class FullAclMatrixReport(
  *   private functions and 3 optional `subagent_directory` functions forbid `EXECUTE`;
  *   read-only relations, `subagent_directory`, `cloud_admin_audit_logs`, `cloud_system_policy`,
  *   `agent_frozen_outcomes`, and writable business tables keep their decided boundaries).
+ * - `aclexplode` unknown-grantee closure ([verifyAclClosure] / [verifyFullMatrix]) aligns with
+ *   `cloud-v29-verify.sql:81-98` and kanban L42: schema `CREATE` allows only owners/superusers;
+ *   private relations, sequences, and non-reader functions allow only owners or authorized writers
+ *   within their privilege upper bounds; 5 public relations and 5 reader/policy functions accept
+ *   safe non-privileged readers when `customReadOnlyRole == null` ([ReaderClosureMode.ALLOW_SAFE_NON_PRIVILEGED_READERS])
+ *   and enforce the explicit reader whitelist in [ReaderClosureMode.STRICT_WHITELIST].
  * - Conflicts with decided zero-privilege rules only produce read-only [LegacyConflictDiagnostic]
  *   records requiring separately approved explicit maintenance, dependency checks, convergence,
  *   and ACL reread — never startup/verify-only privilege mutation or automatic exemption.
  *
- * Explicit exclusions / unresolved items (kept in [pendingItems], never guessed or dropped):
- * - Does not bind the 14 `PendingOwnerPolicy` functions (4 v29 functions remain bound to `users`
- *   owner in `SchemaCodeContract.kt`).
- * - Does not delete `FO30` (`agent_frozen_outcomes` or its validators).
- * - Does not guess historical structural evidence (v18 12 items, `#9185:198` directory 3 items,
- *   or 3 trigger `WHEN` exact deparses).
- * - Not wired into `PostgresSchema.kt` or `PostgresSchemaCatalog.kt`; performs no DDL or SQL.
+ * Ownership & scope boundaries (`#3788:37013` and `#3477:15151` resolved items cleared from [pendingItems]):
+ * - Only the 4 v29 functions keep hard startup `proowner == users.relowner` in `SchemaCodeContract.kt`;
+ *   the other 14 functions use per-object `pg_has_role(roleOid, proowner, 'USAGE')` via
+ *   [SchemaAclProjection], separating effective `EXECUTE` and ACL verification from co-created
+ *   relation provenance (never adding 13 new startup equalities, never reversing membership, never
+ *   using `current_user = ?` or single-table shortcuts).
+ * - `FO30` (`agent_frozen_outcomes` and its validator functions) remains unapproved and is kept
+ *   explicitly in [pendingItems] (never removed).
+ * - Verification functions perform no DDL or SQL; fresh empty-schema ACL application lives
+ *   strictly in [SchemaAclFreshInitializer] and is never called from startup or verify-only paths.
  */
 internal object SchemaWriterPrivileges {
     private const val SubagentDirectoryRelation: String = "subagent_directory"
@@ -943,12 +1112,13 @@ internal object SchemaWriterPrivileges {
 
     internal val HistoricalReadOnlyFunctionSignatures: Set<String> = ReadOnlyFunctions.toSet()
 
-    internal val V29PolicyAndValidatorFunctionSignatures: Set<String> = setOf(
-        "agent_sql_owner_ids()",
-        "agent_sql_owner_token(text)",
+    internal val V29ValidatorFunctionSignatures: Set<String> = setOf(
         "agent_frozen_outcome_valid(jsonb)",
         "agent_pending_items_valid(jsonb,boolean)",
     )
+
+    internal val V29PolicyAndValidatorFunctionSignatures: Set<String> =
+        SchemaReaderPrivileges.PolicyFunctionSignatures.toSet() + V29ValidatorFunctionSignatures
 
     internal val CatalogPrivateFunctionSignatures: Set<String> = CatalogPrivateFunctions.toSet()
 
@@ -1042,27 +1212,6 @@ internal object SchemaWriterPrivileges {
     )
 
     internal val pendingItems: List<PendingAclItem> = listOf(
-        PendingAclItem(
-            category = "owner_policy",
-            target = "14 PendingOwnerPolicy functions (3 historical, 4 catalog revision, 4 existing trigger, 3 optional subagent_directory)",
-            reason = "Question 12 does not decide proowner bindings; verify per installation/upgrade chain before pinning. " +
-                "The 4 v29 functions keep MatchesRelationOwner(\"users\") in SchemaCodeContract.kt.",
-        ),
-        PendingAclItem(
-            category = "structural_evidence",
-            target = "v18 original 12 items (3 defaults, 7 CHECKs, 2 predicates)",
-            reason = "Require independent full definitions or frozen historical proof; fresh samples do not substitute.",
-        ),
-        PendingAclItem(
-            category = "structural_evidence",
-            target = "#9185:198 optional subagent_directory 3 items (child_count>=0 CHECK, idx_subagent_waiting and idx_subagent_history predicates)",
-            reason = "Tracked separately from v18 original 12 items; awaiting frozen PG17 deparse evidence.",
-        ),
-        PendingAclItem(
-            category = "structural_evidence",
-            target = "3 trigger WHEN clauses (tenants_fixed_identity, users_fixed_identity, optional subagent_moved)",
-            reason = "Exact PG17 deparsed WHEN expressions remain pending; definitions/presence bits do not substitute.",
-        ),
         PendingAclItem(
             category = "scope_gate",
             target = "FO30 (agent_frozen_outcomes and validator functions)",
@@ -1214,22 +1363,462 @@ internal object SchemaWriterPrivileges {
         writerRoleName: String,
         customReadOnlyRole: String? = null,
         migrationRoleName: String? = null,
+        readerClosureMode: ReaderClosureMode =
+            if (customReadOnlyRole != null) {
+                ReaderClosureMode.STRICT_WHITELIST
+            } else {
+                ReaderClosureMode.ALLOW_SAFE_NON_PRIVILEGED_READERS
+            },
     ): FullAclMatrixReport {
         val readerReport = SchemaReaderPrivileges.verify(projection, customReadOnlyRole)
         val writerReport = verify(projection, writerRoleName, migrationRoleName)
+        val closureDifferences = verifyAclClosure(
+            projection = projection,
+            writerRoleName = writerRoleName,
+            customReadOnlyRole = customReadOnlyRole,
+            readerClosureMode = readerClosureMode,
+        )
         val combinedConflicts = buildList {
             addAll(readerReport.publicDifferences.map(::toLegacyConflict))
             addAll(readerReport.grantableDifferences.map(::toLegacyConflict))
             addAll(readerReport.defaultReaderDifferences.map(::toLegacyConflict))
             addAll(readerReport.customReaderDifferences.map(::toLegacyConflict))
             addAll(writerReport.legacyConflictDiagnostics)
+            addAll(closureDifferences.map(::toLegacyConflict))
         }
         return FullAclMatrixReport(
             readerReport = readerReport,
             writerReport = writerReport,
             legacyConflictDiagnostics = combinedConflicts,
             pendingItems = writerReport.pendingItems,
+            closureDifferences = closureDifferences,
         )
+    }
+
+    /**
+     * Pure `aclexplode` unknown-grantee closure check across target schema `CREATE`, all managed
+     * private relations (table & column ACL), the 5 public relations (table & column ACL), all
+     * target-schema sequences, and all managed functions.
+     *
+     * Aligns with `cloud-v29-verify.sql:81-98` and kanban L42:
+     * - `PUBLIC` and `is_grantable` entries are reported by [SchemaReaderPrivileges.verify] and
+     *   combined in [verifyFullMatrix]; this verifier enforces non-`PUBLIC` grantee authorization
+     *   and per-entry privilege upper bounds.
+     * - Never uses `current_user = ?` shortcuts and never uses `pg_has_role(superuser, target, 'USAGE')`
+     *   to authorize third-party grantees.
+     */
+    fun verifyAclClosure(
+        projection: SchemaAclProjection,
+        writerRoleName: String,
+        customReadOnlyRole: String? = null,
+        readerClosureMode: ReaderClosureMode =
+            if (customReadOnlyRole != null) {
+                ReaderClosureMode.STRICT_WHITELIST
+            } else {
+                ReaderClosureMode.ALLOW_SAFE_NON_PRIVILEGED_READERS
+            },
+    ): List<SchemaDifference> {
+        require(writerRoleName.isNotBlank()) { "Runtime writer role name must not be blank." }
+        require('\u0000' !in writerRoleName) { "Runtime writer role name must not contain NUL bytes." }
+        if (customReadOnlyRole != null) {
+            require(customReadOnlyRole.isNotBlank()) { "Custom read-only role name must not be blank." }
+            require('\u0000' !in customReadOnlyRole) { "Custom read-only role name must not contain NUL bytes." }
+        }
+
+        val diffs = mutableListOf<SchemaDifference>()
+        val writerRole = projection.rolesByName[writerRoleName]
+        val hasSubagentDirectory = SubagentDirectoryRelation in projection.relationsByName
+        val publicRelations = SchemaReaderPrivileges.PublicReadOnlyRelations
+            .sorted()
+            .mapNotNull(projection.relationsByName::get)
+        val privateRelations = (relationPolicies.keys - SchemaReaderPrivileges.PublicReadOnlyRelations)
+            .sorted()
+            .mapNotNull(projection.relationsByName::get)
+        val allSequences = projection.sequencesByName.values.sortedBy(RelationAcl::name)
+        val resolvedFunctions = resolveManagedFunctionPolicies(projection, hasSubagentDirectory)
+        val readerForbiddenFunctions = resolvedFunctions.values
+            .filter { (fn, _) -> fn.regSignature !in SchemaReaderPrivileges.ReaderAllowedFunctionSignatures }
+            .map { (fn, _) -> fn }
+        val agentsRelation = projection.relationsByName["agents"]
+
+        // 1. Schema CREATE closure: only superusers or schema owners via pg_has_role(..., 'USAGE').
+        for (entry in projection.schema.aclEntries) {
+            if (entry.isPublic) continue
+            if (entry.privilegeType == SchemaPrivilege.USAGE.name) continue
+            val granteeRole = projection.rolesByOid[entry.granteeOid]
+            val allowed = granteeRole != null &&
+                !isNamedReaderRole(granteeRole, customReadOnlyRole) &&
+                (granteeRole.isSuperuser || projection.isSchemaOwner(granteeRole.oid))
+            if (!allowed) {
+                diffs.diff(
+                    objectType = "acl_closure",
+                    objectName = projection.schema.schemaName,
+                    field = "schema_acl_grantee",
+                    expected = "schema owner or superuser only for ${entry.privilegeType}",
+                    actual = formatAclEntry(projection, entry),
+                )
+            }
+        }
+
+        if (writerRole == null) {
+            diffs.diff(
+                objectType = "acl_closure",
+                objectName = writerRoleName,
+                field = "writer_role",
+                expected = "present in projection for aclexplode closure",
+                actual = "missing",
+            )
+            return diffs
+        }
+
+        val allowedTablePrivs = relevantTablePrivileges(projection.supportsMaintainPrivilege)
+        val nonSelectAllowedTablePrivs = allowedTablePrivs - TablePrivilege.SELECT
+        val safeReaderCache = mutableMapOf<Long, Boolean>()
+
+        fun isSafeThirdPartyReader(role: RoleProjection): Boolean = safeReaderCache.getOrPut(role.oid) {
+            if (SchemaReaderPrivileges.collectUnsafeReaderAttributes(role).isNotEmpty()) return@getOrPut false
+            if (projection.isSchemaOwner(role.oid)) return@getOrPut false
+            if (privateRelations.any { projection.isRelationOwner(role.oid, it.oid) }) return@getOrPut false
+            if (publicRelations.any { projection.isRelationOwner(role.oid, it.oid) }) return@getOrPut false
+            if (allSequences.any { projection.isSequenceOwner(role.oid, it.oid) }) return@getOrPut false
+            if (resolvedFunctions.values.any { (fn, _) -> projection.isFunctionOwner(role.oid, fn.oid) }) {
+                return@getOrPut false
+            }
+            val eff = projection.rolePrivilegesByOid[role.oid] ?: return@getOrPut false
+            if (SchemaPrivilege.CREATE in eff.schemaPrivileges) return@getOrPut false
+            for (privRel in privateRelations) {
+                val relEff = eff.relationPrivileges[privRel.oid] ?: continue
+                if (relEff.tablePrivileges.intersect(allowedTablePrivs).isNotEmpty()) return@getOrPut false
+                if (relEff.anyColumnPrivileges.isNotEmpty() || relEff.columnPrivileges.isNotEmpty()) return@getOrPut false
+            }
+            for (seq in allSequences) {
+                if (eff.sequencePrivileges[seq.oid].orEmpty().isNotEmpty()) return@getOrPut false
+            }
+            for (fn in readerForbiddenFunctions) {
+                if (FunctionPrivilege.EXECUTE in eff.functionPrivileges[fn.oid].orEmpty()) return@getOrPut false
+            }
+            for (pubRel in publicRelations) {
+                val relEff = eff.relationPrivileges[pubRel.oid] ?: continue
+                if (relEff.tablePrivileges.intersect(nonSelectAllowedTablePrivs).isNotEmpty()) return@getOrPut false
+                if (relEff.anyColumnPrivileges.any { it != ColumnPrivilege.SELECT }) return@getOrPut false
+                if (relEff.columnPrivileges.values.any { privs -> privs.any { it != ColumnPrivilege.SELECT } }) {
+                    return@getOrPut false
+                }
+            }
+            true
+        }
+
+        fun isAuthorizedReader(role: RoleProjection, requireAgentsSelect: Boolean): Boolean {
+            val isExplicitReader = isNamedReaderRole(role, customReadOnlyRole)
+            val roleAllowed = when (readerClosureMode) {
+                ReaderClosureMode.STRICT_WHITELIST -> isExplicitReader
+                ReaderClosureMode.ALLOW_SAFE_NON_PRIVILEGED_READERS -> isExplicitReader || isSafeThirdPartyReader(role)
+            }
+            if (!roleAllowed) return false
+            if (requireAgentsSelect && !isExplicitReader) {
+                val agentsOid = agentsRelation?.oid ?: return false
+                val eff = projection.rolePrivilegesByOid[role.oid] ?: return false
+                if (TablePrivilege.SELECT !in eff.relationPrivileges[agentsOid]?.tablePrivileges.orEmpty()) {
+                    return false
+                }
+            }
+            return true
+        }
+
+        // 2. Managed private relations: owner or authorized writer within policy upper bound only.
+        for (rel in privateRelations) {
+            val policy = relationPolicies.getValue(rel.name)
+            val writerAllowedTable = allowedWriterTablePrivilegeNames(policy)
+            val writerAllowedColumn = allowedWriterColumnPrivilegeNames(policy)
+
+            for (entry in rel.aclEntries) {
+                if (entry.isPublic) continue
+                val grantee = projection.rolesByOid[entry.granteeOid]
+                if (grantee == null) {
+                    diffs.diff(
+                        objectType = "acl_closure",
+                        objectName = rel.name,
+                        field = "private_relation_grantee",
+                        expected = "existing owner or authorized writer only",
+                        actual = formatAclEntry(projection, entry),
+                    )
+                    continue
+                }
+                val isReader = isNamedReaderRole(grantee, customReadOnlyRole)
+                if (!isReader && projection.isRelationOwner(grantee.oid, rel.oid)) continue
+                if (isAuthorizedWriterGrantee(projection, writerRole, grantee, customReadOnlyRole)) {
+                    if (entry.privilegeType !in writerAllowedTable) {
+                        diffs.diff(
+                            objectType = "acl_closure",
+                            objectName = rel.name,
+                            field = "private_relation_writer_bound",
+                            expected = formatAllowedPrivilegeNames(writerAllowedTable),
+                            actual = formatAclEntry(projection, entry),
+                        )
+                    }
+                } else {
+                    diffs.diff(
+                        objectType = "acl_closure",
+                        objectName = rel.name,
+                        field = "private_relation_grantee",
+                        expected = "owner or authorized writer '$writerRoleName' only",
+                        actual = formatAclEntry(projection, entry),
+                    )
+                }
+            }
+
+            for (colEntry in rel.columnAclEntries) {
+                if (colEntry.grant.isPublic) continue
+                val targetName = "${rel.name}.${colEntry.columnName}"
+                if (policy == RelationWriterPolicy.FROZEN_OUTCOME_SELECT_INSERT_NO_COLUMN_ACL) {
+                    diffs.diff(
+                        objectType = "acl_closure",
+                        objectName = targetName,
+                        field = "private_column_acl",
+                        expected = "no explicit column ACL on $AgentFrozenOutcomesRelation",
+                        actual = formatAclEntry(projection, colEntry.grant),
+                    )
+                    continue
+                }
+                val grantee = projection.rolesByOid[colEntry.grant.granteeOid]
+                if (grantee == null) {
+                    diffs.diff(
+                        objectType = "acl_closure",
+                        objectName = targetName,
+                        field = "private_column_grantee",
+                        expected = "existing owner or authorized writer only",
+                        actual = formatAclEntry(projection, colEntry.grant),
+                    )
+                    continue
+                }
+                val isReader = isNamedReaderRole(grantee, customReadOnlyRole)
+                if (!isReader && projection.isRelationOwner(grantee.oid, rel.oid)) continue
+                if (isAuthorizedWriterGrantee(projection, writerRole, grantee, customReadOnlyRole)) {
+                    if (colEntry.grant.privilegeType !in writerAllowedColumn) {
+                        diffs.diff(
+                            objectType = "acl_closure",
+                            objectName = targetName,
+                            field = "private_column_writer_bound",
+                            expected = formatAllowedPrivilegeNames(writerAllowedColumn),
+                            actual = formatAclEntry(projection, colEntry.grant),
+                        )
+                    }
+                } else {
+                    diffs.diff(
+                        objectType = "acl_closure",
+                        objectName = targetName,
+                        field = "private_column_grantee",
+                        expected = "owner or authorized writer '$writerRoleName' only",
+                        actual = formatAclEntry(projection, colEntry.grant),
+                    )
+                }
+            }
+        }
+
+        // 3. 5 public read-only relations: owner, authorized writer (within bound), or authorized reader (SELECT only).
+        for (rel in publicRelations) {
+            val policy = relationPolicies.getValue(rel.name)
+            val writerAllowedTable = allowedWriterTablePrivilegeNames(policy)
+            val writerAllowedColumn = allowedWriterColumnPrivilegeNames(policy)
+
+            for (entry in rel.aclEntries) {
+                if (entry.isPublic) continue
+                val grantee = projection.rolesByOid[entry.granteeOid]
+                if (grantee == null) {
+                    diffs.diff(
+                        objectType = "acl_closure",
+                        objectName = rel.name,
+                        field = "public_relation_grantee",
+                        expected = "existing owner, authorized writer, or authorized reader only",
+                        actual = formatAclEntry(projection, entry),
+                    )
+                    continue
+                }
+                val isReader = isNamedReaderRole(grantee, customReadOnlyRole)
+                if (!isReader && projection.isRelationOwner(grantee.oid, rel.oid)) continue
+                if (isAuthorizedWriterGrantee(projection, writerRole, grantee, customReadOnlyRole)) {
+                    if (entry.privilegeType !in writerAllowedTable) {
+                        diffs.diff(
+                            objectType = "acl_closure",
+                            objectName = rel.name,
+                            field = "public_relation_writer_bound",
+                            expected = formatAllowedPrivilegeNames(writerAllowedTable),
+                            actual = formatAclEntry(projection, entry),
+                        )
+                    }
+                } else if (isAuthorizedReader(grantee, requireAgentsSelect = false)) {
+                    if (entry.privilegeType != TablePrivilege.SELECT.name) {
+                        diffs.diff(
+                            objectType = "acl_closure",
+                            objectName = rel.name,
+                            field = "public_relation_reader_bound",
+                            expected = "SELECT only",
+                            actual = formatAclEntry(projection, entry),
+                        )
+                    }
+                } else {
+                    diffs.diff(
+                        objectType = "acl_closure",
+                        objectName = rel.name,
+                        field = "public_relation_grantee",
+                        expected = formatExpectedPublicReaderClosure(writerRoleName, customReadOnlyRole, readerClosureMode),
+                        actual = formatAclEntry(projection, entry),
+                    )
+                }
+            }
+
+            for (colEntry in rel.columnAclEntries) {
+                if (colEntry.grant.isPublic) continue
+                val targetName = "${rel.name}.${colEntry.columnName}"
+                val grantee = projection.rolesByOid[colEntry.grant.granteeOid]
+                if (grantee == null) {
+                    diffs.diff(
+                        objectType = "acl_closure",
+                        objectName = targetName,
+                        field = "public_column_grantee",
+                        expected = "existing owner, authorized writer, or authorized reader only",
+                        actual = formatAclEntry(projection, colEntry.grant),
+                    )
+                    continue
+                }
+                val isReader = isNamedReaderRole(grantee, customReadOnlyRole)
+                if (!isReader && projection.isRelationOwner(grantee.oid, rel.oid)) continue
+                if (isAuthorizedWriterGrantee(projection, writerRole, grantee, customReadOnlyRole)) {
+                    if (colEntry.grant.privilegeType !in writerAllowedColumn) {
+                        diffs.diff(
+                            objectType = "acl_closure",
+                            objectName = targetName,
+                            field = "public_column_writer_bound",
+                            expected = formatAllowedPrivilegeNames(writerAllowedColumn),
+                            actual = formatAclEntry(projection, colEntry.grant),
+                        )
+                    }
+                } else if (isAuthorizedReader(grantee, requireAgentsSelect = false)) {
+                    if (colEntry.grant.privilegeType != ColumnPrivilege.SELECT.name) {
+                        diffs.diff(
+                            objectType = "acl_closure",
+                            objectName = targetName,
+                            field = "public_column_reader_bound",
+                            expected = "SELECT only",
+                            actual = formatAclEntry(projection, colEntry.grant),
+                        )
+                    }
+                } else {
+                    diffs.diff(
+                        objectType = "acl_closure",
+                        objectName = targetName,
+                        field = "public_column_grantee",
+                        expected = formatExpectedPublicReaderClosure(writerRoleName, customReadOnlyRole, readerClosureMode),
+                        actual = formatAclEntry(projection, colEntry.grant),
+                    )
+                }
+            }
+        }
+
+        // 4. Sequences: owner or authorized writer (respecting audit vs Q12 non-audit UPDATE boundary).
+        for (seq in allSequences) {
+            val policy = sequencePolicies[seq.name]
+            val writerAllowedSeqPrivs = when (policy) {
+                SequenceWriterPolicy.AUDIT_USAGE_SELECT_FORBID_UPDATE -> setOf(
+                    SequencePrivilege.USAGE.name,
+                    SequencePrivilege.SELECT.name,
+                )
+                SequenceWriterPolicy.NON_AUDIT_USAGE_SELECT_UPDATE_OPTIONAL -> setOf(
+                    SequencePrivilege.USAGE.name,
+                    SequencePrivilege.SELECT.name,
+                    SequencePrivilege.UPDATE.name,
+                )
+                null -> emptySet()
+            }
+
+            for (entry in seq.aclEntries) {
+                if (entry.isPublic) continue
+                val grantee = projection.rolesByOid[entry.granteeOid]
+                if (grantee == null) {
+                    diffs.diff(
+                        objectType = "acl_closure",
+                        objectName = seq.name,
+                        field = "sequence_grantee",
+                        expected = "existing owner or authorized writer only",
+                        actual = formatAclEntry(projection, entry),
+                    )
+                    continue
+                }
+                val isReader = isNamedReaderRole(grantee, customReadOnlyRole)
+                if (!isReader && projection.isSequenceOwner(grantee.oid, seq.oid)) continue
+                if (policy != null && isAuthorizedWriterGrantee(projection, writerRole, grantee, customReadOnlyRole)) {
+                    if (entry.privilegeType !in writerAllowedSeqPrivs) {
+                        diffs.diff(
+                            objectType = "acl_closure",
+                            objectName = seq.name,
+                            field = "sequence_writer_bound",
+                            expected = formatAllowedPrivilegeNames(writerAllowedSeqPrivs),
+                            actual = formatAclEntry(projection, entry),
+                        )
+                    }
+                } else {
+                    diffs.diff(
+                        objectType = "acl_closure",
+                        objectName = seq.name,
+                        field = "sequence_grantee",
+                        expected = "owner or authorized writer '$writerRoleName' only",
+                        actual = formatAclEntry(projection, entry),
+                    )
+                }
+            }
+        }
+
+        // 5. Managed functions: enforce per-function closure across reader/policy, v29 validators,
+        //    existing triggers (Q12 optional for writer), and catalog private / subagent_directory (owner only).
+        for ((fn, policy) in resolvedFunctions.values) {
+            val fnLabel = "${fn.name}(${fn.identityArguments})"
+            val isReaderAllowedFn = fn.regSignature in SchemaReaderPrivileges.ReaderAllowedFunctionSignatures
+            val isV29PolicyFn = fn.regSignature in SchemaReaderPrivileges.PolicyFunctionSignatures
+
+            for (entry in fn.aclEntries) {
+                if (entry.isPublic) continue
+                val grantee = projection.rolesByOid[entry.granteeOid]
+                if (grantee == null) {
+                    diffs.diff(
+                        objectType = "acl_closure",
+                        objectName = fnLabel,
+                        field = "function_grantee",
+                        expected = "existing authorized role only",
+                        actual = formatAclEntry(projection, entry),
+                    )
+                    continue
+                }
+                val isReader = isNamedReaderRole(grantee, customReadOnlyRole)
+                if (!isReader && projection.isFunctionOwner(grantee.oid, fn.oid)) continue
+
+                val privOk = entry.privilegeType == FunctionPrivilege.EXECUTE.name
+                val granteeAllowed = when {
+                    !privOk -> false
+                    policy == FunctionWriterPolicy.FORBID_EXECUTE -> false
+                    isAuthorizedWriterGrantee(projection, writerRole, grantee, customReadOnlyRole) -> true
+                    isReaderAllowedFn && isAuthorizedReader(grantee, requireAgentsSelect = isV29PolicyFn) -> true
+                    else -> false
+                }
+                if (!granteeAllowed) {
+                    val expected = when {
+                        policy == FunctionWriterPolicy.FORBID_EXECUTE -> "function owner only"
+                        isReaderAllowedFn ->
+                            formatExpectedPublicReaderClosure(writerRoleName, customReadOnlyRole, readerClosureMode) +
+                                " (EXECUTE only)"
+                        else -> "function owner or authorized writer '$writerRoleName' only (EXECUTE)"
+                    }
+                    diffs.diff(
+                        objectType = "acl_closure",
+                        objectName = fnLabel,
+                        field = "function_grantee",
+                        expected = expected,
+                        actual = formatAclEntry(projection, entry),
+                    )
+                }
+            }
+        }
+
+        return diffs
     }
 
     private fun verifySchemaForWriter(
@@ -1419,7 +2008,7 @@ internal object SchemaWriterPrivileges {
                 continue
             }
             val label = "${role.name}:${seq.name}"
-            if (projection.isRelationOwner(role.oid, seq.oid)) {
+            if (projection.isSequenceOwner(role.oid, seq.oid)) {
                 observations.observe("sequence_acl", label, "owner_exempt", "sequence owner via pg_has_role(..., 'USAGE')")
                 continue
             }
@@ -1669,21 +2258,24 @@ internal object SchemaWriterPrivileges {
 
     /**
      * Attributes effective `EXECUTE` strictly without relying on `PUBLIC` or substituting migrator.
-     * Direct and inherited non-owner grants are both accepted through `pg_has_role(..., 'USAGE')`.
+     *
+     * Separates ACL grants from object ownership (`#3788:37013`): for non-superusers, even a
+     * function owner must hold a non-`PUBLIC` `EXECUTE` ACL entry (default or explicit, direct or
+     * inherited via `pg_has_role(..., 'USAGE')`) rather than relying on `PUBLIC`.
      */
     private fun resolveNonPublicExecuteSource(
         projection: SchemaAclProjection,
         role: RoleProjection,
         fn: FunctionAcl,
-    ): String? = when {
-        projection.isFunctionOwner(role.oid, fn.oid) -> "owner"
-        role.isSuperuser -> "superuser"
-        fn.aclEntries.any { entry ->
+    ): String? {
+        if (role.isSuperuser) return "superuser"
+        val hasNonPublicExecuteEntry = fn.aclEntries.any { entry ->
             !entry.isPublic &&
                 entry.privilegeType == FunctionPrivilege.EXECUTE.name &&
                 projection.hasRoleUsage(role.oid, entry.granteeOid)
-        } -> "non_public_grant"
-        else -> null
+        }
+        if (!hasNonPublicExecuteEntry) return null
+        return if (projection.isFunctionOwner(role.oid, fn.oid)) "owner" else "non_public_grant"
     }
 
     private fun toLegacyConflict(difference: SchemaDifference): LegacyConflictDiagnostic =
@@ -1713,6 +2305,135 @@ internal object SchemaWriterPrivileges {
             .sortedBy(Map.Entry<String, Set<ColumnPrivilege>>::key)
             .joinToString("; ") { (col, privs) -> "$col:${formatPrivileges(privs)}" }
 
+    private fun resolveManagedFunctionPolicies(
+        projection: SchemaAclProjection,
+        hasSubagentDirectory: Boolean,
+    ): Map<Long, Pair<FunctionAcl, FunctionWriterPolicy>> {
+        val localFunctions = projection.functionsByOid.values.sortedWith(
+            compareBy(FunctionAcl::name, FunctionAcl::identityArguments, FunctionAcl::oid),
+        )
+        val matchedOids = mutableSetOf<Long>()
+        val resolved = linkedMapOf<Long, Pair<FunctionAcl, FunctionWriterPolicy>>()
+
+        fun record(fn: FunctionAcl, policy: FunctionWriterPolicy) {
+            matchedOids += fn.oid
+            resolved[fn.oid] = fn to policy
+        }
+
+        val contracts = if (hasSubagentDirectory) {
+            SchemaCodeContract.REQUIRED_FUNCTIONS + SchemaCodeContract.OPTIONAL_SUBAGENT_DIRECTORY_FUNCTIONS
+        } else {
+            SchemaCodeContract.REQUIRED_FUNCTIONS
+        }
+        for (contract in contracts) {
+            val matches = localFunctions.filter {
+                it.name == contract.name && it.identityArguments == contract.identityArguments
+            }
+            for (fn in matches) {
+                val policy = functionPolicies[fn.regSignature]
+                if (policy != null) record(fn, policy)
+            }
+        }
+        if (!hasSubagentDirectory) {
+            for (contract in SchemaCodeContract.OPTIONAL_SUBAGENT_DIRECTORY_FUNCTIONS) {
+                val matches = localFunctions.filter {
+                    it.name == contract.name && it.identityArguments == contract.identityArguments
+                }
+                for (fn in matches) {
+                    record(fn, FunctionWriterPolicy.FORBID_EXECUTE)
+                }
+            }
+        }
+        for ((sig, policy) in functionPolicies) {
+            for (fn in projection.functionsBySignature[sig].orEmpty()) {
+                if (fn.oid !in matchedOids) {
+                    record(fn, policy)
+                }
+            }
+        }
+        return resolved
+    }
+
+    private fun isNamedReaderRole(role: RoleProjection, customReadOnlyRole: String?): Boolean =
+        role.name == DefaultReadOnlyRoleName || (customReadOnlyRole != null && role.name == customReadOnlyRole)
+
+    private fun isAuthorizedWriterGrantee(
+        projection: SchemaAclProjection,
+        writerRole: RoleProjection,
+        granteeRole: RoleProjection,
+        customReadOnlyRole: String?,
+    ): Boolean {
+        if (isNamedReaderRole(granteeRole, customReadOnlyRole)) return false
+        if (granteeRole.oid == writerRole.oid) return true
+        // In PostgreSQL pg_has_role(superuser, any_role, 'USAGE') is always true; never use it
+        // to attribute third-party non-owner grants to a superuser writer.
+        if (writerRole.isSuperuser) return false
+        return projection.hasRoleUsage(writerRole.oid, granteeRole.oid)
+    }
+
+    private fun allowedWriterTablePrivilegeNames(policy: RelationWriterPolicy): Set<String> = when (policy) {
+        RelationWriterPolicy.READ_ONLY_SELECT,
+        RelationWriterPolicy.OPTIONAL_DIRECTORY_SELECT_ONLY,
+        -> setOf(TablePrivilege.SELECT.name)
+        RelationWriterPolicy.AUDIT_SELECT_INSERT,
+        RelationWriterPolicy.FROZEN_OUTCOME_SELECT_INSERT_NO_COLUMN_ACL,
+        -> setOf(TablePrivilege.SELECT.name, TablePrivilege.INSERT.name)
+        RelationWriterPolicy.POLICY_SELECT_UPDATE -> setOf(TablePrivilege.SELECT.name, TablePrivilege.UPDATE.name)
+        RelationWriterPolicy.WRITABLE_CRUD -> setOf(
+            TablePrivilege.SELECT.name,
+            TablePrivilege.INSERT.name,
+            TablePrivilege.UPDATE.name,
+            TablePrivilege.DELETE.name,
+        )
+    }
+
+    private fun allowedWriterColumnPrivilegeNames(policy: RelationWriterPolicy): Set<String> = when (policy) {
+        RelationWriterPolicy.READ_ONLY_SELECT,
+        RelationWriterPolicy.OPTIONAL_DIRECTORY_SELECT_ONLY,
+        -> setOf(ColumnPrivilege.SELECT.name)
+        RelationWriterPolicy.AUDIT_SELECT_INSERT -> setOf(ColumnPrivilege.SELECT.name, ColumnPrivilege.INSERT.name)
+        RelationWriterPolicy.POLICY_SELECT_UPDATE -> setOf(ColumnPrivilege.SELECT.name, ColumnPrivilege.UPDATE.name)
+        RelationWriterPolicy.FROZEN_OUTCOME_SELECT_INSERT_NO_COLUMN_ACL -> emptySet()
+        RelationWriterPolicy.WRITABLE_CRUD -> setOf(
+            ColumnPrivilege.SELECT.name,
+            ColumnPrivilege.INSERT.name,
+            ColumnPrivilege.UPDATE.name,
+        )
+    }
+
+    private fun relevantTablePrivileges(supportsMaintain: Boolean): Set<TablePrivilege> =
+        if (supportsMaintain) TablePrivilege.entries.toSet() else TablePrivilege.entries.toSet() - TablePrivilege.MAINTAIN
+
+    private fun formatAllowedPrivilegeNames(names: Set<String>): String =
+        if (names.isEmpty()) "none" else names.sorted().joinToString(",")
+
+    private fun formatExpectedPublicReaderClosure(
+        writerRoleName: String,
+        customReadOnlyRole: String?,
+        mode: ReaderClosureMode,
+    ): String = when (mode) {
+        ReaderClosureMode.ALLOW_SAFE_NON_PRIVILEGED_READERS ->
+            "owner, authorized writer '$writerRoleName', or safe non-privileged read-only role"
+        ReaderClosureMode.STRICT_WHITELIST -> buildList {
+            add("owner")
+            add("authorized writer '$writerRoleName'")
+            add("'$DefaultReadOnlyRoleName'")
+            if (customReadOnlyRole != null && customReadOnlyRole != DefaultReadOnlyRoleName) {
+                add("'$customReadOnlyRole'")
+            }
+        }.joinToString(", ")
+    }
+
+    private fun formatAclEntry(projection: SchemaAclProjection, entry: AclGrantEntry): String {
+        val grantee = if (entry.isPublic) {
+            "PUBLIC"
+        } else {
+            projection.rolesByOid[entry.granteeOid]?.name ?: "oid=${entry.granteeOid}"
+        }
+        val grantOption = if (entry.isGrantable) " WITH GRANT OPTION" else ""
+        return "$grantee:${entry.privilegeType}$grantOption"
+    }
+
     private fun MutableList<SchemaDifference>.diff(
         objectType: String,
         objectName: String,
@@ -1730,4 +2451,502 @@ internal object SchemaWriterPrivileges {
             ),
         )
     }
+}
+
+/**
+ * Fresh empty-schema ACL planning and fresh-initialization-only execution closure (kanban L37-L43
+ * and `#3477:114475` / `#11078:4265:2` question 12).
+ *
+ * Strict usage boundaries:
+ * - Pure `plan*` functions produce exact SQL statements without touching PostgreSQL.
+ * - [applyFreshBootstrapAndReread] MUST ONLY be called from fresh empty-schema initialization in
+ *   `migrateKodexPostgresSchema` AFTER `coreDdlForSchema` and optional `installSubagentDirectory`
+ *   complete, inside the caller's read-write transaction.
+ * - NEVER call [applyFreshBootstrapAndReread] during startup (`requireKodexPostgresSchema`),
+ *   `verifyReadOnlySqlRole`, or verify-only `migrate` re-entry on an existing schema.
+ * - Per-object ownership is checked strictly via `pg_has_role(..., 'USAGE')` (no `current_user = ?`
+ *   shortcut and no single-table `catalog_owner_revision` batch shortcut).
+ * - Fresh empty DBs NEVER grant `UPDATE` on any sequence (audit or non-audit) and NEVER grant
+ *   `EXECUTE` on the 4 existing trigger functions, 4 catalog private functions, or 3 optional
+ *   `subagent_directory` functions.
+ */
+internal object SchemaAclFreshInitializer {
+    private const val SubagentDirectoryRelation: String = "subagent_directory"
+
+    internal val freshReaderGrantSpec: FreshReaderGrantSpec = FreshReaderGrantSpec(
+        schemaPrivileges = setOf(SchemaPrivilege.USAGE),
+        relationPrivileges = SchemaWriterPrivileges.relationPolicies.keys.sorted().associateWith { name ->
+            if (name in SchemaReaderPrivileges.PublicReadOnlyRelations) setOf(TablePrivilege.SELECT) else emptySet()
+        },
+        sequencePrivileges = emptyMap(),
+        functionExecuteSignatures = SchemaReaderPrivileges.ReaderAllowedFunctionSignatures.toSortedSet(),
+        functionDoNotGrantSignatures = (
+            SchemaWriterPrivileges.functionPolicies.keys - SchemaReaderPrivileges.ReaderAllowedFunctionSignatures
+            ).toSortedSet(),
+    )
+
+    fun planDefaultRevokes(projection: SchemaAclProjection): FreshAclStatementPlan {
+        val quotedSchema = quotePostgresIdentifier(projection.schema.schemaName)
+        val defaultReader = projection.defaultReaderRole
+        val hasSubagentDirectory = SubagentDirectoryRelation in projection.relationsByName
+
+        val missing = mutableListOf<String>()
+        val skipped = mutableListOf<String>()
+        val statements = mutableListOf<String>()
+
+        if (canManageSchemaAcl(projection)) {
+            statements += "REVOKE CREATE ON SCHEMA $quotedSchema FROM PUBLIC"
+            if (defaultReader != null) {
+                if (projection.isSchemaOwner(defaultReader.oid)) {
+                    skipped += "schema:${projection.schema.schemaName}"
+                } else {
+                    val quotedDefaultReader = quotePostgresIdentifier(defaultReader.name)
+                    statements += "REVOKE CREATE ON SCHEMA $quotedSchema FROM $quotedDefaultReader"
+                }
+            }
+        }
+
+        val presentManagedRelations = collectManagedRelationsForPlanning(projection, hasSubagentDirectory, missing)
+        if (presentManagedRelations.isNotEmpty()) {
+            statements += "REVOKE ALL PRIVILEGES ON TABLE ${formatQualifiedRelations(quotedSchema, presentManagedRelations)} FROM PUBLIC"
+            if (defaultReader != null) {
+                val revokableForReader = presentManagedRelations.filter { rel ->
+                    if (projection.isRelationOwner(defaultReader.oid, rel.oid)) {
+                        skipped += "relation:${rel.name}"
+                        false
+                    } else {
+                        true
+                    }
+                }
+                if (revokableForReader.isNotEmpty()) {
+                    val quotedDefaultReader = quotePostgresIdentifier(defaultReader.name)
+                    statements += "REVOKE ALL PRIVILEGES ON TABLE ${formatQualifiedRelations(quotedSchema, revokableForReader)} FROM $quotedDefaultReader"
+                }
+            }
+        }
+
+        val presentSequences = projection.sequencesByName.values.sortedBy(RelationAcl::name)
+        for (seqName in SchemaWriterPrivileges.sequencePolicies.keys.sorted()) {
+            if (seqName !in projection.sequencesByName) {
+                missing += "sequence:$seqName"
+            }
+        }
+        if (presentSequences.isNotEmpty()) {
+            statements += "REVOKE ALL PRIVILEGES ON SEQUENCE ${formatQualifiedRelations(quotedSchema, presentSequences)} FROM PUBLIC"
+            if (defaultReader != null) {
+                val revokableSeqs = presentSequences.filter { seq ->
+                    if (projection.isSequenceOwner(defaultReader.oid, seq.oid)) {
+                        skipped += "sequence:${seq.name}"
+                        false
+                    } else {
+                        true
+                    }
+                }
+                if (revokableSeqs.isNotEmpty()) {
+                    val quotedDefaultReader = quotePostgresIdentifier(defaultReader.name)
+                    statements += "REVOKE ALL PRIVILEGES ON SEQUENCE ${formatQualifiedRelations(quotedSchema, revokableSeqs)} FROM $quotedDefaultReader"
+                }
+            }
+        }
+
+        val presentFunctions = collectManagedFunctionsForPlanning(projection, hasSubagentDirectory, missing)
+        for (fn in presentFunctions) {
+            val fnTarget = formatQualifiedFunction(quotedSchema, fn)
+            statements += "REVOKE ALL PRIVILEGES ON FUNCTION $fnTarget FROM PUBLIC"
+            if (defaultReader != null) {
+                if (projection.isFunctionOwner(defaultReader.oid, fn.oid)) {
+                    skipped += "function:${fn.regSignature}"
+                } else {
+                    val quotedDefaultReader = quotePostgresIdentifier(defaultReader.name)
+                    statements += "REVOKE ALL PRIVILEGES ON FUNCTION $fnTarget FROM $quotedDefaultReader"
+                }
+            }
+        }
+
+        return FreshAclStatementPlan(
+            stepName = "default_revokes",
+            targetRoleName = defaultReader?.name,
+            statements = statements,
+            skippedOwnedObjects = skipped,
+            missingRequiredObjects = missing,
+        )
+    }
+
+    fun planWriterGrants(
+        projection: SchemaAclProjection,
+        writerRoleName: String,
+    ): FreshAclStatementPlan {
+        require(writerRoleName.isNotBlank()) { "Writer role name must not be blank." }
+        require('\u0000' !in writerRoleName) { "Writer role name must not contain NUL bytes." }
+        require(writerRoleName != DefaultReadOnlyRoleName) {
+            "Default read-only role '$DefaultReadOnlyRoleName' cannot be used as runtime writer role."
+        }
+
+        val role = projection.rolesByName[writerRoleName]
+            ?: return FreshAclStatementPlan(
+                stepName = "writer_grants",
+                targetRoleName = writerRoleName,
+                statements = emptyList(),
+                missingTargetRole = writerRoleName,
+            )
+
+        val quotedSchema = quotePostgresIdentifier(projection.schema.schemaName)
+        val quotedRole = quotePostgresIdentifier(role.name)
+        val hasSubagentDirectory = SubagentDirectoryRelation in projection.relationsByName
+        val spec = SchemaWriterPrivileges.freshWriterGrantSpec
+
+        val missing = mutableListOf<String>()
+        val skipped = mutableListOf<String>()
+        val statements = mutableListOf<String>()
+
+        if (projection.isSchemaOwner(role.oid)) {
+            skipped += "schema:${projection.schema.schemaName}"
+        } else {
+            if (canManageSchemaAcl(projection)) {
+                statements += "REVOKE CREATE ON SCHEMA $quotedSchema FROM $quotedRole"
+            }
+            statements += "GRANT USAGE ON SCHEMA $quotedSchema TO $quotedRole"
+        }
+
+        val presentManagedRelations = collectManagedRelationsForPlanning(projection, hasSubagentDirectory, missing)
+        val nonOwnedRelations = presentManagedRelations.filter { rel ->
+            if (projection.isRelationOwner(role.oid, rel.oid)) {
+                skipped += "relation:${rel.name}"
+                false
+            } else {
+                true
+            }
+        }
+        if (nonOwnedRelations.isNotEmpty()) {
+            statements += "REVOKE ALL PRIVILEGES ON TABLE ${formatQualifiedRelations(quotedSchema, nonOwnedRelations)} FROM $quotedRole"
+            val groupedByPrivileges = linkedMapOf<Set<TablePrivilege>, MutableList<RelationAcl>>()
+            for (rel in nonOwnedRelations) {
+                val grants = spec.relationPrivileges[rel.name].orEmpty()
+                if (grants.isNotEmpty()) {
+                    groupedByPrivileges.getOrPut(grants) { mutableListOf() }.add(rel)
+                }
+            }
+            for ((grants, rels) in groupedByPrivileges) {
+                val privSql = grants.sortedBy(TablePrivilege::ordinal).joinToString(", ", transform = TablePrivilege::name)
+                statements += "GRANT $privSql ON TABLE ${formatQualifiedRelations(quotedSchema, rels)} TO $quotedRole"
+            }
+        }
+
+        val nonOwnedSequences = mutableListOf<RelationAcl>()
+        for (seqName in SchemaWriterPrivileges.sequencePolicies.keys.sorted()) {
+            val seq = projection.sequencesByName[seqName]
+            if (seq == null) {
+                missing += "sequence:$seqName"
+                continue
+            }
+            if (projection.isSequenceOwner(role.oid, seq.oid)) {
+                skipped += "sequence:${seq.name}"
+            } else {
+                nonOwnedSequences += seq
+            }
+        }
+        if (nonOwnedSequences.isNotEmpty()) {
+            // Fresh empty DBs grant USAGE, SELECT only; never add UPDATE on audit or non-audit sequences.
+            statements += "REVOKE ALL PRIVILEGES ON SEQUENCE ${formatQualifiedRelations(quotedSchema, nonOwnedSequences)} FROM $quotedRole"
+            statements += "GRANT USAGE, SELECT ON SEQUENCE ${formatQualifiedRelations(quotedSchema, nonOwnedSequences)} TO $quotedRole"
+        }
+
+        val presentFunctions = collectManagedFunctionsForPlanning(projection, hasSubagentDirectory, missing)
+        for (fn in presentFunctions) {
+            if (projection.isFunctionOwner(role.oid, fn.oid)) {
+                skipped += "function:${fn.regSignature}"
+                continue
+            }
+            val fnTarget = formatQualifiedFunction(quotedSchema, fn)
+            statements += "REVOKE ALL PRIVILEGES ON FUNCTION $fnTarget FROM $quotedRole"
+            if (fn.regSignature in spec.functionExecuteSignatures) {
+                statements += "GRANT EXECUTE ON FUNCTION $fnTarget TO $quotedRole"
+            }
+        }
+
+        return FreshAclStatementPlan(
+            stepName = "writer_grants",
+            targetRoleName = role.name,
+            statements = statements,
+            skippedOwnedObjects = skipped,
+            missingRequiredObjects = missing,
+        )
+    }
+
+    fun planReaderGrants(
+        projection: SchemaAclProjection,
+        readOnlyRoleName: String,
+        enforceReadOnlyRole: Boolean = false,
+    ): FreshAclStatementPlan {
+        require(readOnlyRoleName.isNotBlank()) { "Read-only role name must not be blank." }
+        require('\u0000' !in readOnlyRoleName) { "Read-only role name must not contain NUL bytes." }
+
+        val role = projection.rolesByName[readOnlyRoleName]
+            ?: return FreshAclStatementPlan(
+                stepName = "reader_grants[$readOnlyRoleName]",
+                targetRoleName = readOnlyRoleName,
+                statements = emptyList(),
+                missingTargetRole = readOnlyRoleName,
+            )
+
+        val unsafeAttrs = SchemaReaderPrivileges.collectUnsafeReaderAttributes(role).toMutableList()
+        val hasSubagentDirectory = SubagentDirectoryRelation in projection.relationsByName
+        val missing = mutableListOf<String>()
+
+        val presentManagedRelations = collectManagedRelationsForPlanning(projection, hasSubagentDirectory, missing)
+        val presentSequences = projection.sequencesByName.values.sortedBy(RelationAcl::name)
+        for (seqName in SchemaWriterPrivileges.sequencePolicies.keys.sorted()) {
+            if (seqName !in projection.sequencesByName) {
+                missing += "sequence:$seqName"
+            }
+        }
+        val presentFunctions = collectManagedFunctionsForPlanning(projection, hasSubagentDirectory, missing)
+
+        if (projection.isSchemaOwner(role.oid)) {
+            unsafeAttrs += "OWNS_SCHEMA(${projection.schema.schemaName})"
+        }
+        for (rel in presentManagedRelations) {
+            if (projection.isRelationOwner(role.oid, rel.oid)) {
+                unsafeAttrs += "OWNS_RELATION(${rel.name})"
+            }
+        }
+        for (seq in presentSequences) {
+            if (projection.isSequenceOwner(role.oid, seq.oid)) {
+                unsafeAttrs += "OWNS_SEQUENCE(${seq.name})"
+            }
+        }
+        for (fn in presentFunctions) {
+            if (projection.isFunctionOwner(role.oid, fn.oid)) {
+                unsafeAttrs += "OWNS_FUNCTION(${fn.regSignature})"
+            }
+        }
+        if (unsafeAttrs.isNotEmpty()) {
+            return FreshAclStatementPlan(
+                stepName = "reader_grants[${role.name}]",
+                targetRoleName = role.name,
+                statements = emptyList(),
+                missingRequiredObjects = missing,
+                unsafeTargetRoleAttributes = unsafeAttrs,
+            )
+        }
+
+        val quotedSchema = quotePostgresIdentifier(projection.schema.schemaName)
+        val quotedRole = quotePostgresIdentifier(role.name)
+        val statements = mutableListOf<String>()
+
+        if (canManageSchemaAcl(projection)) {
+            statements += "REVOKE CREATE ON SCHEMA $quotedSchema FROM $quotedRole"
+        }
+        if (presentManagedRelations.isNotEmpty()) {
+            statements += "REVOKE ALL PRIVILEGES ON TABLE ${formatQualifiedRelations(quotedSchema, presentManagedRelations)} FROM $quotedRole"
+        }
+        if (presentSequences.isNotEmpty()) {
+            statements += "REVOKE ALL PRIVILEGES ON SEQUENCE ${formatQualifiedRelations(quotedSchema, presentSequences)} FROM $quotedRole"
+        }
+        for (fn in presentFunctions) {
+            statements += "REVOKE ALL PRIVILEGES ON FUNCTION ${formatQualifiedFunction(quotedSchema, fn)} FROM $quotedRole"
+        }
+
+        statements += "GRANT USAGE ON SCHEMA $quotedSchema TO $quotedRole"
+        val publicRelations = presentManagedRelations.filter { it.name in SchemaReaderPrivileges.PublicReadOnlyRelations }
+        if (publicRelations.isNotEmpty()) {
+            statements += "GRANT SELECT ON TABLE ${formatQualifiedRelations(quotedSchema, publicRelations)} TO $quotedRole"
+        }
+        for (fn in presentFunctions) {
+            if (fn.regSignature in freshReaderGrantSpec.functionExecuteSignatures) {
+                statements += "GRANT EXECUTE ON FUNCTION ${formatQualifiedFunction(quotedSchema, fn)} TO $quotedRole"
+            }
+        }
+        if (enforceReadOnlyRole) {
+            statements += "ALTER ROLE $quotedRole SET default_transaction_read_only = on"
+        }
+
+        return FreshAclStatementPlan(
+            stepName = "reader_grants[${role.name}]",
+            targetRoleName = role.name,
+            statements = statements,
+            missingRequiredObjects = missing,
+        )
+    }
+
+    fun planFreshBootstrap(
+        projection: SchemaAclProjection,
+        appRole: String? = null,
+        readOnlyRole: String? = null,
+    ): FreshAclBootstrapPlan {
+        if (appRole != null) {
+            require(appRole.isNotBlank()) { "App role name must not be blank." }
+            require('\u0000' !in appRole) { "App role name must not contain NUL bytes." }
+        }
+        if (readOnlyRole != null) {
+            require(readOnlyRole.isNotBlank()) { "Read-only role name must not be blank." }
+            require('\u0000' !in readOnlyRole) { "Read-only role name must not contain NUL bytes." }
+        }
+        if (appRole != null && readOnlyRole != null) {
+            require(appRole != readOnlyRole) {
+                "Configured app role and read-only SQL role must be distinct (both were '$appRole')."
+            }
+        }
+
+        val defaultRevokes = planDefaultRevokes(projection)
+        val writerGrants = appRole?.let { planWriterGrants(projection, it) }
+        val defaultReaderGrants = if (projection.defaultReaderRole != null) {
+            planReaderGrants(projection, DefaultReadOnlyRoleName, enforceReadOnlyRole = false)
+        } else {
+            null
+        }
+        val customReaderGrants = when {
+            readOnlyRole == null -> null
+            readOnlyRole == DefaultReadOnlyRoleName && projection.defaultReaderRole != null -> null
+            else -> planReaderGrants(projection, readOnlyRole, enforceReadOnlyRole = false)
+        }
+
+        return FreshAclBootstrapPlan(
+            schemaName = projection.schema.schemaName,
+            defaultRevokes = defaultRevokes,
+            writerGrants = writerGrants,
+            defaultReaderGrants = defaultReaderGrants,
+            customReaderGrants = customReaderGrants,
+        )
+    }
+
+    /**
+     * Fresh empty-schema initialization ONLY. Applies [planFreshBootstrap] inside the caller's
+     * active read-write transaction under a scoped `pg_catalog, pg_temp` `search_path`, then
+     * immediately rereads [SchemaAclProjection] so callers never verify against stale ACL state.
+     *
+     * Must NEVER be invoked from startup gates (`requireKodexPostgresSchema`), `verifyReadOnlySqlRole`,
+     * or verify-only `migrate` re-entry on an existing schema.
+     */
+    fun applyFreshBootstrapAndReread(
+        connection: Connection,
+        projection: SchemaAclProjection,
+        appRole: String? = null,
+        readOnlyRole: String? = null,
+    ): FreshAclApplyResult {
+        check(!connection.autoCommit) {
+            "Fresh ACL bootstrap requires an active transaction (autoCommit = false)."
+        }
+        check(!connection.isReadOnly) {
+            "Fresh ACL bootstrap must not run on a read-only connection."
+        }
+        check(projection.includeDefaultReaderIfPresent || DefaultReadOnlyRoleName in projection.requestedRoleNames) {
+            "Fresh ACL bootstrap requires a projection that loaded '$DefaultReadOnlyRoleName' when present."
+        }
+
+        val plan = planFreshBootstrap(projection, appRole, readOnlyRole)
+        check(plan.isReady) {
+            "Cannot apply fresh ACL bootstrap on schema '${projection.schema.schemaName}': ${plan.formatNotReadyReasons()}."
+        }
+
+        if (plan.allStatements.isNotEmpty()) {
+            val hasSubagentDirectory = SubagentDirectoryRelation in projection.relationsByName
+            val managedRelOids = SchemaWriterPrivileges.relationPolicies.keys
+                .mapNotNull { projection.relationsByName[it]?.takeIf { rel -> rel.kind != "S" }?.oid }
+            val managedSeqOids = projection.sequencesByName.values.map(RelationAcl::oid)
+            val managedFnOids = collectManagedFunctionsForPlanning(projection, hasSubagentDirectory, mutableListOf())
+                .map(FunctionAcl::oid)
+            check(projection.canCurrentUserManageObjects(managedRelOids, managedSeqOids, managedFnOids)) {
+                "Current role '${projection.currentUserName}' lacks ownership required to apply fresh ACL bootstrap on schema '${projection.schema.schemaName}'."
+            }
+            withCatalogSearchPath(connection) {
+                connection.createStatement().use { stmt ->
+                    for (sql in plan.allStatements) {
+                        stmt.execute(sql)
+                    }
+                }
+            }
+        }
+
+        val extraRoles = buildSet {
+            if (appRole != null) add(appRole)
+            if (readOnlyRole != null) add(readOnlyRole)
+        }
+        val updatedProjection = projection.reread(connection, extraRoleNames = extraRoles)
+        return FreshAclApplyResult(plan = plan, updatedProjection = updatedProjection)
+    }
+
+    private fun collectManagedRelationsForPlanning(
+        projection: SchemaAclProjection,
+        hasSubagentDirectory: Boolean,
+        missing: MutableList<String>,
+    ): List<RelationAcl> = buildList {
+        for ((name, policy) in SchemaWriterPrivileges.relationPolicies) {
+            val rel = projection.relationsByName[name]?.takeIf { it.kind != "S" }
+            if (rel == null) {
+                if (policy != RelationWriterPolicy.OPTIONAL_DIRECTORY_SELECT_ONLY || hasSubagentDirectory) {
+                    missing += "relation:$name"
+                }
+            } else {
+                add(rel)
+            }
+        }
+    }
+
+    private fun collectManagedFunctionsForPlanning(
+        projection: SchemaAclProjection,
+        hasSubagentDirectory: Boolean,
+        missing: MutableList<String>,
+    ): List<FunctionAcl> {
+        val localFunctions = projection.functionsByOid.values.sortedWith(
+            compareBy(FunctionAcl::name, FunctionAcl::identityArguments, FunctionAcl::oid),
+        )
+        val matchedOids = mutableSetOf<Long>()
+        val result = linkedMapOf<Long, FunctionAcl>()
+
+        fun record(fn: FunctionAcl) {
+            matchedOids += fn.oid
+            result[fn.oid] = fn
+        }
+
+        val contracts = if (hasSubagentDirectory) {
+            SchemaCodeContract.REQUIRED_FUNCTIONS + SchemaCodeContract.OPTIONAL_SUBAGENT_DIRECTORY_FUNCTIONS
+        } else {
+            SchemaCodeContract.REQUIRED_FUNCTIONS
+        }
+        for (contract in contracts) {
+            val matches = localFunctions.filter {
+                it.name == contract.name && it.identityArguments == contract.identityArguments
+            }
+            if (matches.isEmpty()) {
+                missing += "function:${contract.name}(${contract.identityArguments})"
+            } else {
+                for (fn in matches) record(fn)
+            }
+        }
+        if (!hasSubagentDirectory) {
+            for (contract in SchemaCodeContract.OPTIONAL_SUBAGENT_DIRECTORY_FUNCTIONS) {
+                val matches = localFunctions.filter {
+                    it.name == contract.name && it.identityArguments == contract.identityArguments
+                }
+                for (fn in matches) record(fn)
+            }
+        }
+        for (sig in SchemaWriterPrivileges.functionPolicies.keys.sorted()) {
+            for (fn in projection.functionsBySignature[sig].orEmpty()) {
+                if (fn.oid !in matchedOids) record(fn)
+            }
+        }
+        return result.values.toList()
+    }
+
+    private fun canManageSchemaAcl(projection: SchemaAclProjection): Boolean =
+        projection.currentUserRole?.isSuperuser == true || projection.isSchemaOwner(projection.currentUserOid)
+
+    private fun formatQualifiedRelations(quotedSchema: String, relations: List<RelationAcl>): String =
+        relations.joinToString(", ") { "$quotedSchema.${quotePostgresIdentifier(it.name)}" }
+
+    private fun formatQualifiedFunction(quotedSchema: String, fn: FunctionAcl): String =
+        "$quotedSchema.${quotePostgresIdentifier(fn.name)}(${fn.argumentTypeNames.joinToString(", ")})"
+}
+
+private fun formatAclDifferencesSummary(
+    header: String,
+    differences: List<SchemaDifference>,
+): String {
+    if (differences.isEmpty()) return "$header: no differences."
+    val details = differences.joinToString("; ") { diff ->
+        "[${diff.objectType}] ${diff.objectName}.${diff.field}: expected=${diff.expected}, actual=${diff.actual}"
+    }
+    return "$header (${differences.size} difference(s)): $details"
 }

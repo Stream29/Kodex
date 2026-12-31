@@ -93,13 +93,35 @@ internal object SchemaCodeContract {
         data class ContainsSearchPathEntry(val note: String) : ProconfigExpectation
     }
 
-    /** How `pg_proc.proowner` is validated for a function. */
+    /** How `pg_proc.proowner` is validated for a function (`#3788:37013`). */
     internal sealed interface FunctionOwnerExpectation {
-        /** Matches `pg_class.relowner` of [relationName] (e.g. `users` in `cloud-v29-verify.sql:72`). */
+        /**
+         * Hard startup equality matching `pg_class.relowner` of [relationName].
+         * Retained ONLY for the 4 v29 functions (`users.relowner`, `cloud-v29-verify.sql:72`).
+         */
         data class MatchesRelationOwner(val relationName: String) : FunctionOwnerExpectation
 
-        /** Not pinned by existing runtime checks; kept unpinned pending owner policy / PG17 confirmation. */
-        data class PendingOwnerPolicy(val reason: String) : FunctionOwnerExpectation
+        /**
+         * Per-object ownership evaluated strictly against this function's own `pg_proc.proowner`
+         * OID via `pg_has_role(roleOid, proowner, 'USAGE')` in the ACL matrix (`#3788:37013`).
+         *
+         * Does NOT add a startup `proowner == relowner` equality. [coCreatedReferenceRelation],
+         * when non-null, is provenance diagnostic metadata only — never a startup rejection
+         * equality, reverse role check, or privilege substitute.
+         */
+        data class PerObjectAclOwner(
+            val coCreatedReferenceRelation: String?,
+            val provenanceNote: String,
+        ) : FunctionOwnerExpectation {
+            init {
+                require(coCreatedReferenceRelation == null || coCreatedReferenceRelation.isNotBlank()) {
+                    "coCreatedReferenceRelation must be null or non-blank."
+                }
+                require(provenanceNote.isNotBlank()) {
+                    "provenanceNote must not be blank."
+                }
+            }
+        }
     }
 
     /**
@@ -172,6 +194,68 @@ internal object SchemaCodeContract {
     internal sealed interface TriggerWhenClauseExpectation {
         data object None : TriggerWhenClauseExpectation
 
+        /**
+         * Verifies the complete verbatim `pg_get_triggerdef(oid, false)` output (never existence-only
+         * or substring fragments) under [deparseScope], pinning the full PG17 deparsed `WHEN (...)`
+         * condition together with the trigger header, `OF` column order, target relation, and bound
+         * trigger function.
+         */
+        data class ExactTriggerDef(
+            /** Exact PG17 deparsed inner `WHEN` predicate rendered inside `WHEN (<expr>)`. */
+            val deparsedWhenExpression: String,
+            /** Exact `OF <cols>` column list in `pg_trigger.tgattr` declaration order. */
+            val definitionColumnsInOrder: List<String>,
+            val deparseScope: DeparseSearchPathScope = DeparseSearchPathScope.PG_CATALOG_THEN_TEMP,
+            val note: String? = null,
+        ) : TriggerWhenClauseExpectation {
+            init {
+                require(deparsedWhenExpression.isNotBlank()) {
+                    "deparsedWhenExpression must not be blank."
+                }
+                require(definitionColumnsInOrder.none(String::isBlank)) {
+                    "definitionColumnsInOrder must not contain blank column names."
+                }
+            }
+
+            /**
+             * Renders the complete expected `pg_get_triggerdef(oid, false)` text for [contract]
+             * using PostgreSQL `quote_ident`-formatted [sqlSchema] and [sqlTable].
+             */
+            fun renderExpectedTriggerDef(
+                contract: TriggerContract,
+                sqlSchema: String,
+                sqlTable: String,
+            ): String {
+                val timingSql = when (contract.timing) {
+                    TriggerTiming.BEFORE -> "BEFORE"
+                    TriggerTiming.AFTER -> "AFTER"
+                }
+                val orderedEvents = listOf(
+                    TriggerEvent.INSERT,
+                    TriggerEvent.DELETE,
+                    TriggerEvent.UPDATE,
+                    TriggerEvent.TRUNCATE,
+                ).filter { it in contract.events }
+                val eventsSql = orderedEvents.joinToString(" OR ") { event ->
+                    if (event == TriggerEvent.UPDATE && definitionColumnsInOrder.isNotEmpty()) {
+                        "UPDATE OF ${definitionColumnsInOrder.joinToString(", ")}"
+                    } else {
+                        event.name
+                    }
+                }
+                val levelSql = when (contract.level) {
+                    TriggerLevel.ROW -> "FOR EACH ROW"
+                    TriggerLevel.STATEMENT -> "FOR EACH STATEMENT"
+                }
+                val functionTarget = when (deparseScope) {
+                    DeparseSearchPathScope.PG_CATALOG_THEN_TEMP -> "$sqlSchema.${contract.functionName}()"
+                    DeparseSearchPathScope.TARGET_SCHEMA_THEN_PG_CATALOG_THEN_TEMP -> "${contract.functionName}()"
+                }
+                return "CREATE TRIGGER ${contract.name} $timingSql $eventsSql ON $sqlSchema.$sqlTable " +
+                    "$levelSql WHEN ($deparsedWhenExpression) EXECUTE FUNCTION $functionTarget"
+            }
+        }
+
         /** Existing check asserts `tgqual IS NOT NULL`; exact PG17 deparser text still pending observation. */
         data class RequiredPendingExactDeparse(val note: String) : TriggerWhenClauseExpectation
     }
@@ -206,6 +290,15 @@ internal object SchemaCodeContract {
         val introducedInVersion: Int,
         val sourceNote: String,
     ) {
+        init {
+            if (whenClause is TriggerWhenClauseExpectation.ExactTriggerDef) {
+                require(whenClause.definitionColumnsInOrder.sorted() == columnsSortedC) {
+                    "Trigger '$table.$name' ExactTriggerDef columns ${whenClause.definitionColumnsInOrder} " +
+                        "do not match columnsSortedC $columnsSortedC."
+                }
+            }
+        }
+
         internal val expectedTgtype: Int
             get() {
                 var mask = 0
@@ -230,6 +323,39 @@ internal object SchemaCodeContract {
 
     /** How `pg_get_viewdef(oid)` is validated under [DeparseSearchPathScope.TARGET_SCHEMA_THEN_PG_CATALOG_THEN_TEMP]. */
     internal sealed interface ViewDefinitionExpectation {
+        /**
+         * Requires a non-empty `pg_get_viewdef(oid, false)` projection under the controlled target
+         * `search_path` and checks PostgreSQL `LIKE` / `NOT LIKE` patterns with exact SQL `LIKE`
+         * semantics (`%` = zero or more code points, `_` = any single code point including newlines,
+         * `\` = escape), never downgrading `NOT LIKE` to literal substring containment
+         * (`PG54-SIX-27`, `#3788:37014:1`).
+         */
+        data class PostgresLikePredicates(
+            val requiredLikePatterns: List<String>,
+            val forbiddenLikePatterns: List<String>,
+            val note: String,
+        ) : ViewDefinitionExpectation {
+            init {
+                require(requiredLikePatterns.isNotEmpty() || forbiddenLikePatterns.isNotEmpty()) {
+                    "PostgresLikePredicates must declare at least one LIKE or NOT LIKE pattern."
+                }
+                require(requiredLikePatterns.none(String::isBlank) && forbiddenLikePatterns.none(String::isBlank)) {
+                    "LIKE patterns must not be blank."
+                }
+                require(note.isNotBlank()) { "note must not be blank." }
+            }
+        }
+
+        /**
+         * Requires a non-empty `pg_get_viewdef(oid, false)` projection under the controlled target
+         * `search_path` without locking full deparsed view text (`PG54-SIX-27`, `#3788:37014:1`).
+         */
+        data class NonNullProjectionUnpinnedText(val note: String) : ViewDefinitionExpectation {
+            init {
+                require(note.isNotBlank()) { "note must not be blank." }
+            }
+        }
+
         /**
          * Preserves existing fragment assertions (`LIKE`/`NOT LIKE`) while marking the full exact
          * canonical `pg_get_viewdef` text pending isolated PG17 observation.
@@ -318,6 +444,72 @@ internal object SchemaCodeContract {
         rawPredicate.replace(POLICY_WHITESPACE_REGEX, " ").replace("( ", "(")
 
     /**
+     * Case-sensitive PostgreSQL `LIKE` matcher on Unicode code points (`standard_conforming_strings = on`,
+     * default escape `\`). Matches `%` against zero or more code points (including newlines) and `_`
+     * against any single code point (including newlines), preserving exact SQL `LIKE` / `NOT LIKE`
+     * behavior so `NOT LIKE` is never weakened to literal substring containment (`PG54-SIX-27`).
+     */
+    internal fun matchesPostgresLike(
+        text: String,
+        pattern: String,
+        escape: Char = '\\',
+    ): Boolean {
+        val textCps = text.codePoints().toArray()
+        val patCps = pattern.codePoints().toArray()
+        val escCp = escape.code
+        // Token encoding: -1 = '%', -2 = '_', >= 0 = literal Unicode code point.
+        val tokens = IntArray(patCps.size)
+        var tokenCount = 0
+        var i = 0
+        while (i < patCps.size) {
+            val cp = patCps[i]
+            if (cp == escCp) {
+                require(i + 1 < patCps.size) {
+                    "PostgreSQL LIKE pattern must not end with escape character '$escape'."
+                }
+                tokens[tokenCount++] = patCps[i + 1]
+                i += 2
+            } else if (cp == '%'.code) {
+                if (tokenCount == 0 || tokens[tokenCount - 1] != -1) {
+                    tokens[tokenCount++] = -1
+                }
+                i += 1
+            } else if (cp == '_'.code) {
+                tokens[tokenCount++] = -2
+                i += 1
+            } else {
+                tokens[tokenCount++] = cp
+                i += 1
+            }
+        }
+
+        var ti = 0
+        var pi = 0
+        var starPi = -1
+        var starTi = 0
+        while (ti < textCps.size) {
+            if (pi < tokenCount && (tokens[pi] == -2 || tokens[pi] == textCps[ti])) {
+                ti++
+                pi++
+            } else if (pi < tokenCount && tokens[pi] == -1) {
+                starPi = pi
+                starTi = ti
+                pi++
+            } else if (starPi != -1) {
+                pi = starPi + 1
+                starTi++
+                ti = starTi
+            } else {
+                return false
+            }
+        }
+        while (pi < tokenCount && tokens[pi] == -1) {
+            pi++
+        }
+        return pi == tokenCount
+    }
+
+    /**
      * Enabled states required for ALL managed tables' internal FK constraint triggers
      * (generalizing `cloud-v29-verify.sql:40-43` from `agent_frozen_outcomes` to all managed tables;
      * kanban L25-L26).
@@ -368,8 +560,12 @@ internal object SchemaCodeContract {
             leakproof = false,
             strict = false,
             requireNullSqlBody = true,
-            ownerExpectation = FunctionOwnerExpectation.PendingOwnerPolicy(
-                "cloud-v29-isolation.sql:74-99 does not assert proowner for the 3 v18 history functions.",
+            ownerExpectation = FunctionOwnerExpectation.PerObjectAclOwner(
+                coCreatedReferenceRelation = "pending_events",
+                provenanceNote =
+                    "#3788:37013: invoker v18 history function; co-created pending_events is provenance " +
+                        "diagnostic only (not a startup equality or privilege substitute; CREATE OR REPLACE " +
+                        "preserves existing owner); per-object ownership checked via pg_has_role(roleOid, proowner, 'USAGE').",
             ),
             proconfigExpectation = ProconfigExpectation.ExactSingleSearchPathOneOf(
                 allowed = listOf(SearchPathConfigSpec.TargetSchemaThenPgCatalogThenTemp),
@@ -399,8 +595,12 @@ internal object SchemaCodeContract {
             leakproof = false,
             strict = false,
             requireNullSqlBody = true,
-            ownerExpectation = FunctionOwnerExpectation.PendingOwnerPolicy(
-                "cloud-v29-isolation.sql:74-99 does not assert proowner for the 3 v18 history functions.",
+            ownerExpectation = FunctionOwnerExpectation.PerObjectAclOwner(
+                coCreatedReferenceRelation = "pending_events",
+                provenanceNote =
+                    "#3788:37013: invoker v18 history function; co-created pending_events is provenance " +
+                        "diagnostic only (not a startup equality or privilege substitute; CREATE OR REPLACE " +
+                        "preserves existing owner); per-object ownership checked via pg_has_role(roleOid, proowner, 'USAGE').",
             ),
             proconfigExpectation = ProconfigExpectation.ExactSingleSearchPathOneOf(
                 allowed = listOf(SearchPathConfigSpec.TargetSchemaThenPgCatalogThenTemp),
@@ -426,8 +626,12 @@ internal object SchemaCodeContract {
             leakproof = false,
             strict = false,
             requireNullSqlBody = true,
-            ownerExpectation = FunctionOwnerExpectation.PendingOwnerPolicy(
-                "cloud-v29-isolation.sql:74-99 does not assert proowner for the 3 v18 history functions.",
+            ownerExpectation = FunctionOwnerExpectation.PerObjectAclOwner(
+                coCreatedReferenceRelation = "pending_events",
+                provenanceNote =
+                    "#3788:37013: invoker v18 history function; co-created pending_events is provenance " +
+                        "diagnostic only (not a startup equality or privilege substitute; CREATE OR REPLACE " +
+                        "preserves existing owner); per-object ownership checked via pg_has_role(roleOid, proowner, 'USAGE').",
             ),
             proconfigExpectation = ProconfigExpectation.ExactSingleSearchPathOneOf(
                 allowed = listOf(SearchPathConfigSpec.PgCatalogOnly),
@@ -557,15 +761,22 @@ internal object SchemaCodeContract {
             leakproof = false,
             strict = false,
             requireNullSqlBody = true,
-            ownerExpectation = FunctionOwnerExpectation.PendingOwnerPolicy(
-                "Existing PostgresSchema.kt:2241-2252 does not assert proowner; confirm owner policy before pinning.",
+            ownerExpectation = FunctionOwnerExpectation.PerObjectAclOwner(
+                coCreatedReferenceRelation = "catalog_owner_revision",
+                provenanceNote =
+                    "#3788:37013: v27 SECURITY DEFINER catalog revision function; co-created catalog_owner_revision " +
+                        "is provenance diagnostic only (not a startup equality); access, invocation, and grants " +
+                        "checked separately via per-object pg_has_role(roleOid, proowner, 'USAGE').",
             ),
             proconfigExpectation = ProconfigExpectation.ExactSingleSearchPathOneOf(
                 allowed = listOf(SearchPathConfigSpec.PgCatalogThenTargetSchemaThenTemp),
                 note = "Tightened from proconfig @> containment (PostgresSchema.kt:2249) to exact single-entry equality.",
             ),
-            bodyHashPolicy = FunctionBodyHashPolicy.PendingPg17Observation(
-                "Body references target schema identifier (%1\$I); hash varies per schema and must not be synthesized from SQL/DDL.",
+            bodyHashPolicy = FunctionBodyHashPolicy.UnpinnedByContract(
+                "PG54-SIX-27 (#3788:37014:1): body interpolates target schema identifier (%1\$I); " +
+                    "normalized prosrc SHA projection is retained while hash is unpinned by contract " +
+                    "(verified via exact signature uniqueness, language/return/attributes, prosqlbody IS NULL, " +
+                    "SECURITY DEFINER, exact target search_path, trigger bindings, per-object owner, and ACL).",
             ),
             introducedInVersion = 27,
             sourceNote = "PostgresSchema.kt:2241-2252 (tightened from name-only count & proconfig @>)",
@@ -585,15 +796,22 @@ internal object SchemaCodeContract {
             leakproof = false,
             strict = false,
             requireNullSqlBody = true,
-            ownerExpectation = FunctionOwnerExpectation.PendingOwnerPolicy(
-                "Existing PostgresSchema.kt:2241-2252 does not assert proowner; confirm owner policy before pinning.",
+            ownerExpectation = FunctionOwnerExpectation.PerObjectAclOwner(
+                coCreatedReferenceRelation = "catalog_owner_revision",
+                provenanceNote =
+                    "#3788:37013: v27 SECURITY DEFINER catalog revision function; co-created catalog_owner_revision " +
+                        "is provenance diagnostic only (not a startup equality); access, invocation, and grants " +
+                        "checked separately via per-object pg_has_role(roleOid, proowner, 'USAGE').",
             ),
             proconfigExpectation = ProconfigExpectation.ExactSingleSearchPathOneOf(
                 allowed = listOf(SearchPathConfigSpec.PgCatalogThenTargetSchemaThenTemp),
                 note = "Tightened from proconfig @> containment (PostgresSchema.kt:2249) to exact single-entry equality.",
             ),
-            bodyHashPolicy = FunctionBodyHashPolicy.PendingPg17Observation(
-                "Body references target schema identifier (%1\$I); hash varies per schema and must not be synthesized from SQL/DDL.",
+            bodyHashPolicy = FunctionBodyHashPolicy.UnpinnedByContract(
+                "PG54-SIX-27 (#3788:37014:1): body interpolates target schema identifier (%1\$I); " +
+                    "normalized prosrc SHA projection is retained while hash is unpinned by contract " +
+                    "(verified via exact signature uniqueness, language/return/attributes, prosqlbody IS NULL, " +
+                    "SECURITY DEFINER, exact target search_path, trigger bindings, per-object owner, and ACL).",
             ),
             introducedInVersion = 27,
             sourceNote = "PostgresSchema.kt:2241-2252 (tightened from name-only count & proconfig @>)",
@@ -613,15 +831,22 @@ internal object SchemaCodeContract {
             leakproof = false,
             strict = false,
             requireNullSqlBody = true,
-            ownerExpectation = FunctionOwnerExpectation.PendingOwnerPolicy(
-                "Existing PostgresSchema.kt:2241-2252 does not assert proowner; confirm owner policy before pinning.",
+            ownerExpectation = FunctionOwnerExpectation.PerObjectAclOwner(
+                coCreatedReferenceRelation = "catalog_owner_revision",
+                provenanceNote =
+                    "#3788:37013: v27 SECURITY DEFINER catalog revision function; co-created catalog_owner_revision " +
+                        "is provenance diagnostic only (not a startup equality); access, invocation, and grants " +
+                        "checked separately via per-object pg_has_role(roleOid, proowner, 'USAGE').",
             ),
             proconfigExpectation = ProconfigExpectation.ExactSingleSearchPathOneOf(
                 allowed = listOf(SearchPathConfigSpec.PgCatalogThenTargetSchemaThenTemp),
                 note = "Tightened from proconfig @> containment (PostgresSchema.kt:2249) to exact single-entry equality.",
             ),
-            bodyHashPolicy = FunctionBodyHashPolicy.PendingPg17Observation(
-                "Body references target schema identifier (%1\$I); hash varies per schema and must not be synthesized from SQL/DDL.",
+            bodyHashPolicy = FunctionBodyHashPolicy.UnpinnedByContract(
+                "PG54-SIX-27 (#3788:37014:1): body interpolates target schema identifier (%1\$I); " +
+                    "normalized prosrc SHA projection is retained while hash is unpinned by contract " +
+                    "(verified via exact signature uniqueness, language/return/attributes, prosqlbody IS NULL, " +
+                    "SECURITY DEFINER, exact target search_path, trigger bindings, per-object owner, and ACL).",
             ),
             introducedInVersion = 27,
             sourceNote = "PostgresSchema.kt:2241-2252 (tightened from name-only count & proconfig @>)",
@@ -641,15 +866,22 @@ internal object SchemaCodeContract {
             leakproof = false,
             strict = false,
             requireNullSqlBody = true,
-            ownerExpectation = FunctionOwnerExpectation.PendingOwnerPolicy(
-                "Existing PostgresSchema.kt:2241-2252 does not assert proowner; confirm owner policy before pinning.",
+            ownerExpectation = FunctionOwnerExpectation.PerObjectAclOwner(
+                coCreatedReferenceRelation = "catalog_owner_revision",
+                provenanceNote =
+                    "#3788:37013: v27 SECURITY DEFINER catalog revision function; co-created catalog_owner_revision " +
+                        "is provenance diagnostic only (not a startup equality); access, invocation, and grants " +
+                        "checked separately via per-object pg_has_role(roleOid, proowner, 'USAGE').",
             ),
             proconfigExpectation = ProconfigExpectation.ExactSingleSearchPathOneOf(
                 allowed = listOf(SearchPathConfigSpec.PgCatalogThenTargetSchemaThenTemp),
                 note = "Tightened from proconfig @> containment (PostgresSchema.kt:2249) to exact single-entry equality.",
             ),
-            bodyHashPolicy = FunctionBodyHashPolicy.PendingPg17Observation(
-                "Body references target schema identifier (%1\$I); hash varies per schema and must not be synthesized from SQL/DDL.",
+            bodyHashPolicy = FunctionBodyHashPolicy.UnpinnedByContract(
+                "PG54-SIX-27 (#3788:37014:1): body interpolates target schema identifier (%1\$I); " +
+                    "normalized prosrc SHA projection is retained while hash is unpinned by contract " +
+                    "(verified via exact signature uniqueness, language/return/attributes, prosqlbody IS NULL, " +
+                    "SECURITY DEFINER, exact target search_path, trigger bindings, per-object owner, and ACL).",
             ),
             introducedInVersion = 27,
             sourceNote = "PostgresSchema.kt:2241-2252 (tightened from name-only count & proconfig @>)",
@@ -671,8 +903,12 @@ internal object SchemaCodeContract {
             leakproof = false,
             strict = false,
             requireNullSqlBody = true,
-            ownerExpectation = FunctionOwnerExpectation.PendingOwnerPolicy(
-                "Existing PostgresSchema.kt:1585-1591 does not assert proowner.",
+            ownerExpectation = FunctionOwnerExpectation.PerObjectAclOwner(
+                coCreatedReferenceRelation = "users",
+                provenanceNote =
+                    "#3788:37013: co-created with users/tenants (users is provenance diagnostic only, not a startup " +
+                        "equality; OR REPLACE preserves existing owner); per-object ownership checked via " +
+                        "pg_has_role(roleOid, proowner, 'USAGE').",
             ),
             proconfigExpectation = ProconfigExpectation.ContainsSearchPathEntry(
                 "RS16 (checklist/storage-evolution.md:5, kanban L32): accept any proconfig containing search_path=.",
@@ -698,8 +934,12 @@ internal object SchemaCodeContract {
             leakproof = false,
             strict = false,
             requireNullSqlBody = true,
-            ownerExpectation = FunctionOwnerExpectation.PendingOwnerPolicy(
-                "Existing PostgresSchema.kt:1122-1124 does not assert proowner.",
+            ownerExpectation = FunctionOwnerExpectation.PerObjectAclOwner(
+                coCreatedReferenceRelation = "users",
+                provenanceNote =
+                    "#3788:37013: co-created with users/tenants (users is provenance diagnostic only, not a startup " +
+                        "equality; OR REPLACE preserves existing owner); per-object ownership checked via " +
+                        "pg_has_role(roleOid, proowner, 'USAGE').",
             ),
             proconfigExpectation = ProconfigExpectation.ExactSingleSearchPathOneOf(
                 allowed = listOf(SearchPathConfigSpec.PgCatalogOnly),
@@ -732,8 +972,12 @@ internal object SchemaCodeContract {
             leakproof = false,
             strict = false,
             requireNullSqlBody = true,
-            ownerExpectation = FunctionOwnerExpectation.PendingOwnerPolicy(
-                "Existing PostgresSchema.kt:605-607 did not inspect tgfoid/function.",
+            ownerExpectation = FunctionOwnerExpectation.PerObjectAclOwner(
+                coCreatedReferenceRelation = "users",
+                provenanceNote =
+                    "#3788:37013: co-created with users/tenants (users is provenance diagnostic only, not a startup " +
+                        "equality; OR REPLACE preserves existing owner); per-object ownership checked via " +
+                        "pg_has_role(roleOid, proowner, 'USAGE').",
             ),
             proconfigExpectation = ProconfigExpectation.ExactSingleSearchPathOneOf(
                 allowed = listOf(SearchPathConfigSpec.TargetSchemaThenPgCatalogThenTemp),
@@ -766,19 +1010,23 @@ internal object SchemaCodeContract {
             leakproof = false,
             strict = false,
             requireNullSqlBody = true,
-            ownerExpectation = FunctionOwnerExpectation.PendingOwnerPolicy(
-                "Previously unchecked at runtime; confirm owner policy before pinning.",
+            ownerExpectation = FunctionOwnerExpectation.PerObjectAclOwner(
+                coCreatedReferenceRelation = null,
+                provenanceNote =
+                    "#3788:37013: invoker trigger function co-created with schedules on fresh DBs but added after " +
+                        "ALTER on legacy DBs; no uniform owner equality, retains invoker and both proconfig paths; " +
+                        "per-object ownership checked via pg_has_role(roleOid, proowner, 'USAGE').",
             ),
             proconfigExpectation = ProconfigExpectation.ExactSingleSearchPathOneOf(
                 allowed = listOf(
                     SearchPathConfigSpec.PgCatalogThenTemp,
                     SearchPathConfigSpec.TargetSchemaThenTemp,
                 ),
-                pendingPg17Confirmation = true,
+                pendingPg17Confirmation = false,
                 note =
-                    "Kanban L31: allow fresh schema (pg_catalog, pg_temp) and v12 upgrade FROM CURRENT " +
-                        "(<pgFormattedSchema>, pg_temp per v11-to-v12.sql:7); confirm historical DBs on PG17 " +
-                        "in case any installation captured pg_catalog between target schema and pg_temp.",
+                    "Confirmed on PG17 (#3477:15151 pg17-observed): historical.json (v12 upgrade FROM CURRENT " +
+                        "per v11-to-v12.sql:7) yields search_path=<pgFormattedSchema>, pg_temp; fresh.json and " +
+                        "memberddl.json (PostgresSchema.kt:270) yield search_path=pg_catalog, pg_temp (kanban L31).",
             ),
             bodyHashPolicy = FunctionBodyHashPolicy.UnpinnedByContract(
                 "Kanban L31: compatible with unqualified 'FROM agents' (v12 upgrade) and qualified '\$s.agents' (fresh).",
@@ -808,16 +1056,24 @@ internal object SchemaCodeContract {
             leakproof = false,
             strict = false,
             requireNullSqlBody = true,
-            ownerExpectation = FunctionOwnerExpectation.PendingOwnerPolicy(
-                "Optional subagent_directory was previously unchecked at runtime.",
+            ownerExpectation = FunctionOwnerExpectation.PerObjectAclOwner(
+                coCreatedReferenceRelation = "subagent_directory",
+                provenanceNote =
+                    "#3788:37013: optional subagent_directory function; co-created subagent_directory (not " +
+                        "users/agents/agent_commits; memberddl proves directory installer may differ and install-time " +
+                        "membership need not persist) is provenance diagnostic only, not a startup equality; " +
+                        "per-object ownership checked via pg_has_role(roleOid, proowner, 'USAGE').",
             ),
             proconfigExpectation = ProconfigExpectation.ExactSingleSearchPathOneOf(
                 allowed = listOf(
                     SearchPathConfigSpec.TargetSchemaThenTemp,
                     SearchPathConfigSpec.TargetSchemaThenPgCatalogThenTemp,
                 ),
-                pendingPg17Confirmation = true,
-                note = "Uses SET search_path FROM CURRENT; installSubagentDirectory currently sets <schema>, pg_temp.",
+                pendingPg17Confirmation = false,
+                note =
+                    "Confirmed on PG17 (#3477:15151 pg17-observed fresh.json & memberddl.json): " +
+                        "installSubagentDirectory (PostgresSchema.kt:507, subagent-directory.sql:1-2) produces " +
+                        "search_path=<pgFormattedSchema>, pg_temp; also accepts trusted-path <pgFormattedSchema>, pg_catalog, pg_temp.",
             ),
             bodyHashPolicy = FunctionBodyHashPolicy.ExactOneOf(
                 allowedHexDigests = setOf("7ee0d4a20d8e3b958745b6c1c4209c3c070b599e829438a9e4310043275c0da9"),
@@ -844,16 +1100,24 @@ internal object SchemaCodeContract {
             leakproof = false,
             strict = false,
             requireNullSqlBody = true,
-            ownerExpectation = FunctionOwnerExpectation.PendingOwnerPolicy(
-                "Optional subagent_directory was previously unchecked at runtime.",
+            ownerExpectation = FunctionOwnerExpectation.PerObjectAclOwner(
+                coCreatedReferenceRelation = "subagent_directory",
+                provenanceNote =
+                    "#3788:37013: optional subagent_directory function; co-created subagent_directory (not " +
+                        "users/agents/agent_commits; memberddl proves directory installer may differ and install-time " +
+                        "membership need not persist) is provenance diagnostic only, not a startup equality; " +
+                        "per-object ownership checked via pg_has_role(roleOid, proowner, 'USAGE').",
             ),
             proconfigExpectation = ProconfigExpectation.ExactSingleSearchPathOneOf(
                 allowed = listOf(
                     SearchPathConfigSpec.TargetSchemaThenTemp,
                     SearchPathConfigSpec.TargetSchemaThenPgCatalogThenTemp,
                 ),
-                pendingPg17Confirmation = true,
-                note = "Uses SET search_path FROM CURRENT; installSubagentDirectory currently sets <schema>, pg_temp.",
+                pendingPg17Confirmation = false,
+                note =
+                    "Confirmed on PG17 (#3477:15151 pg17-observed fresh.json & memberddl.json): " +
+                        "installSubagentDirectory (PostgresSchema.kt:507, subagent-directory.sql:1-2) produces " +
+                        "search_path=<pgFormattedSchema>, pg_temp; also accepts trusted-path <pgFormattedSchema>, pg_catalog, pg_temp.",
             ),
             bodyHashPolicy = FunctionBodyHashPolicy.ExactOneOf(
                 allowedHexDigests = setOf("48456d915dc99e5a404de165704f0bb8b11344fc9b85272db19985198ce3c088"),
@@ -880,16 +1144,24 @@ internal object SchemaCodeContract {
             leakproof = false,
             strict = false,
             requireNullSqlBody = true,
-            ownerExpectation = FunctionOwnerExpectation.PendingOwnerPolicy(
-                "Optional subagent_directory was previously unchecked at runtime.",
+            ownerExpectation = FunctionOwnerExpectation.PerObjectAclOwner(
+                coCreatedReferenceRelation = "subagent_directory",
+                provenanceNote =
+                    "#3788:37013: optional subagent_directory function; co-created subagent_directory (not " +
+                        "users/agents/agent_commits; memberddl proves directory installer may differ and install-time " +
+                        "membership need not persist) is provenance diagnostic only, not a startup equality; " +
+                        "per-object ownership checked via pg_has_role(roleOid, proowner, 'USAGE').",
             ),
             proconfigExpectation = ProconfigExpectation.ExactSingleSearchPathOneOf(
                 allowed = listOf(
                     SearchPathConfigSpec.TargetSchemaThenTemp,
                     SearchPathConfigSpec.TargetSchemaThenPgCatalogThenTemp,
                 ),
-                pendingPg17Confirmation = true,
-                note = "Uses SET search_path FROM CURRENT; installSubagentDirectory currently sets <schema>, pg_temp.",
+                pendingPg17Confirmation = false,
+                note =
+                    "Confirmed on PG17 (#3477:15151 pg17-observed fresh.json & memberddl.json): " +
+                        "installSubagentDirectory (PostgresSchema.kt:507, subagent-directory.sql:1-2) produces " +
+                        "search_path=<pgFormattedSchema>, pg_temp; also accepts trusted-path <pgFormattedSchema>, pg_catalog, pg_temp.",
             ),
             bodyHashPolicy = FunctionBodyHashPolicy.ExactOneOf(
                 allowedHexDigests = setOf("0dce4bad42843670ad51d138d8d5fee3cb8ceaff7e318ae78d6c86d7a11f614f"),
@@ -957,15 +1229,20 @@ internal object SchemaCodeContract {
             level = TriggerLevel.ROW,
             events = setOf(TriggerEvent.UPDATE),
             columnsSortedC = listOf("tenant_id"),
-            whenClause = TriggerWhenClauseExpectation.RequiredPendingExactDeparse(
-                "Existing PostgresSchema.kt:1116 checks tgqual IS NOT NULL; exact PG17 deparse pending observation.",
+            whenClause = TriggerWhenClauseExpectation.ExactTriggerDef(
+                deparsedWhenExpression = "(old.tenant_id IS DISTINCT FROM new.tenant_id)",
+                definitionColumnsInOrder = listOf("tenant_id"),
+                deparseScope = DeparseSearchPathScope.PG_CATALOG_THEN_TEMP,
+                note =
+                    "Confirmed verbatim pg_get_triggerdef(oid, false) under pg_catalog, pg_temp on PG17 " +
+                        "(#3477:15151 pg17-observed fresh.json & memberddl.json); sole origin cloud-v22.sql:23-24.",
             ),
             oldTable = null,
             newTable = null,
             functionName = "reject_identity_change",
             functionIdentityArguments = "",
             introducedInVersion = 22,
-            sourceNote = "PostgresSchema.kt:602-616, 1102-1134",
+            sourceNote = "PostgresSchema.kt:602-616, 1102-1134; pg17-observed (#3477:15151)",
         ),
         TriggerContract(
             table = "users",
@@ -979,15 +1256,22 @@ internal object SchemaCodeContract {
             level = TriggerLevel.ROW,
             events = setOf(TriggerEvent.UPDATE),
             columnsSortedC = listOf("tenant_id", "user_id"),
-            whenClause = TriggerWhenClauseExpectation.RequiredPendingExactDeparse(
-                "Existing PostgresSchema.kt:1116 checks tgqual IS NOT NULL; exact PG17 deparse pending observation.",
+            whenClause = TriggerWhenClauseExpectation.ExactTriggerDef(
+                deparsedWhenExpression =
+                    "((old.user_id IS DISTINCT FROM new.user_id) OR (old.tenant_id IS DISTINCT FROM new.tenant_id))",
+                definitionColumnsInOrder = listOf("user_id", "tenant_id"),
+                deparseScope = DeparseSearchPathScope.PG_CATALOG_THEN_TEMP,
+                note =
+                    "Confirmed verbatim pg_get_triggerdef(oid, false) under pg_catalog, pg_temp on PG17 " +
+                        "(#3477:15151 pg17-observed fresh.json & memberddl.json); sole origin cloud-v22.sql:25-27 " +
+                        "(PG17 expands row-constructor IS DISTINCT FROM into OR of per-column IS DISTINCT FROM).",
             ),
             oldTable = null,
             newTable = null,
             functionName = "reject_identity_change",
             functionIdentityArguments = "",
             introducedInVersion = 22,
-            sourceNote = "PostgresSchema.kt:602-616, 1102-1134",
+            sourceNote = "PostgresSchema.kt:602-616, 1102-1134; pg17-observed (#3477:15151)",
         ),
         TriggerContract(
             table = "users",
@@ -1142,8 +1426,13 @@ internal object SchemaCodeContract {
             level = TriggerLevel.ROW,
             events = setOf(TriggerEvent.UPDATE),
             columnsSortedC = listOf("parent_agent_id"),
-            whenClause = TriggerWhenClauseExpectation.RequiredPendingExactDeparse(
-                "WHEN (OLD.parent_agent_id IS DISTINCT FROM NEW.parent_agent_id); exact PG17 deparse pending observation.",
+            whenClause = TriggerWhenClauseExpectation.ExactTriggerDef(
+                deparsedWhenExpression = "(old.parent_agent_id IS DISTINCT FROM new.parent_agent_id)",
+                definitionColumnsInOrder = listOf("parent_agent_id"),
+                deparseScope = DeparseSearchPathScope.PG_CATALOG_THEN_TEMP,
+                note =
+                    "Confirmed verbatim pg_get_triggerdef(oid, false) under pg_catalog, pg_temp on PG17 " +
+                        "(#3477:15151 pg17-observed fresh.json & memberddl.json); sole origin subagent-directory.sql:68-70.",
             ),
             oldTable = null,
             newTable = null,
@@ -1151,7 +1440,7 @@ internal object SchemaCodeContract {
             functionIdentityArguments = "",
             optional = true,
             introducedInVersion = 20,
-            sourceNote = "subagent-directory.sql:68-70 (previously unverified at runtime)",
+            sourceNote = "subagent-directory.sql:68-70; pg17-observed (#3477:15151)",
         ),
         TriggerContract(
             table = "agent_commits",
@@ -1284,12 +1573,15 @@ internal object SchemaCodeContract {
                 ViewColumn("tenant_id", "text"),
             ),
             requiredReloptions = setOf("security_invoker=true", "security_barrier=true"),
-            definitionExpectation = ViewDefinitionExpectation.ExistingFragmentsPendingExactObservation(
-                requiredFragments = listOf("catalog_frontier"),
-                forbiddenFragments = listOf("agent_history_frontier"),
+            definitionExpectation = ViewDefinitionExpectation.PostgresLikePredicates(
+                requiredLikePatterns = listOf("%catalog_frontier%"),
+                forbiddenLikePatterns = listOf("%agent_history_frontier%"),
                 note =
-                    "Preserves PostgresSchema.kt:2211-2216 assertions; full canonical pg_get_viewdef text " +
-                        "must be observed on isolated PG17 (both fresh and upgraded paths) before replacing fragments.",
+                    "PG54-SIX-27 (#3788:37014:1): preserves f5706ac2a PostgresSchema.kt:2487-2492 exact SQL " +
+                        "LIKE '%catalog_frontier%' / NOT LIKE '%agent_history_frontier%' (where '_' matches " +
+                        "any single character, never weakened to literal contains), alongside controlled target " +
+                        "search_path non-empty viewdef projection, ordered 13 columns/types, v/p, no inheritance, " +
+                        "non-updatability, security_invoker/barrier, and ACL.",
             ),
             deparseScope = DeparseSearchPathScope.TARGET_SCHEMA_THEN_PG_CATALOG_THEN_TEMP,
             introducedInVersion = 12,
@@ -1311,9 +1603,10 @@ internal object SchemaCodeContract {
                 ViewColumn("preview", "text"),
             ),
             requiredReloptions = setOf("security_invoker=true", "security_barrier=true"),
-            definitionExpectation = ViewDefinitionExpectation.PendingPg17Observation(
-                "Previously unchecked beyond columns, non-updatability, and reloptions; exact pg_get_viewdef " +
-                    "must be observed on isolated PG17 before locking.",
+            definitionExpectation = ViewDefinitionExpectation.NonNullProjectionUnpinnedText(
+                "PG54-SIX-27 (#3788:37014:1): requires non-empty trusted-path pg_get_viewdef projection " +
+                    "without adding full-text constraints (preserving ordered 7 columns/types, v/p, no " +
+                    "inheritance, non-updatability, security_invoker/barrier, and ACL).",
             ),
             deparseScope = DeparseSearchPathScope.TARGET_SCHEMA_THEN_PG_CATALOG_THEN_TEMP,
             introducedInVersion = 18,

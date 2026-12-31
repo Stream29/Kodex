@@ -177,6 +177,9 @@ internal data class SchemaAclProjection(
     val roleUsageMemberships: Set<RoleMembershipPair>,
     val currentUserAdminMemberships: Set<Long>,
 ) {
+    val currentUserRole: RoleProjection?
+        get() = rolesByOid[currentUserOid]
+
     val defaultReaderRole: RoleProjection?
         get() = rolesByName[DefaultReadOnlyRoleName]
 
@@ -193,14 +196,59 @@ internal data class SchemaAclProjection(
     fun isSchemaOwner(roleOid: Long): Boolean =
         hasRoleUsage(roleOid, schema.ownerOid)
 
+    fun isSchemaOwner(roleName: String): Boolean {
+        val roleOid = rolesByName[roleName]?.oid ?: return false
+        return isSchemaOwner(roleOid)
+    }
+
     fun isRelationOwner(roleOid: Long, relationOid: Long): Boolean {
         val ownerOid = relationsByOid[relationOid]?.ownerOid ?: return false
         return hasRoleUsage(roleOid, ownerOid)
     }
 
+    fun isRelationOwner(roleName: String, relationOid: Long): Boolean {
+        val roleOid = rolesByName[roleName]?.oid ?: return false
+        return isRelationOwner(roleOid, relationOid)
+    }
+
+    fun isSequenceOwner(roleOid: Long, sequenceOid: Long): Boolean {
+        val seq = relationsByOid[sequenceOid] ?: return false
+        if (seq.kind != "S") return false
+        return hasRoleUsage(roleOid, seq.ownerOid)
+    }
+
+    fun isSequenceOwner(roleName: String, sequenceOid: Long): Boolean {
+        val roleOid = rolesByName[roleName]?.oid ?: return false
+        return isSequenceOwner(roleOid, sequenceOid)
+    }
+
     fun isFunctionOwner(roleOid: Long, functionOid: Long): Boolean {
         val ownerOid = functionsByOid[functionOid]?.ownerOid ?: return false
         return hasRoleUsage(roleOid, ownerOid)
+    }
+
+    fun isFunctionOwner(roleName: String, functionOid: Long): Boolean {
+        val roleOid = rolesByName[roleName]?.oid ?: return false
+        return isFunctionOwner(roleOid, functionOid)
+    }
+
+    fun canCurrentUserAlterRole(roleName: String): Boolean {
+        val current = currentUserRole ?: return false
+        val target = rolesByName[roleName] ?: return false
+        return current.isSuperuser || (current.canCreateRole && hasCurrentUserAdminOn(target.oid))
+    }
+
+    fun canCurrentUserManageObjects(
+        relationOids: Collection<Long>,
+        sequenceOids: Collection<Long>,
+        functionOids: Collection<Long>,
+    ): Boolean {
+        val current = currentUserRole ?: return false
+        if (current.isSuperuser) return true
+        if (!isSchemaOwner(current.oid)) return false
+        return relationOids.all { isRelationOwner(current.oid, it) } &&
+            sequenceOids.all { isSequenceOwner(current.oid, it) } &&
+            functionOids.all { isFunctionOwner(current.oid, it) }
     }
 
     fun effectivePrivilegesFor(roleName: String): EffectiveRolePrivileges? =
@@ -270,7 +318,7 @@ private fun normalizeRequestedRoles(requestedRoles: Set<String>): Set<String> = 
     }
 }
 
-private inline fun <T> withCatalogSearchPath(
+internal fun <T> withCatalogSearchPath(
     connection: Connection,
     block: () -> T,
 ): T {
@@ -480,11 +528,12 @@ private fun readSchemaAclProjectionInScopedPath(
         for (def in defaultAcls) {
             if (def.roleOid in rolesByOid) add(def.roleOid)
         }
-        // Include non-PUBLIC ACL grantee roles so effective privilege attribution can verify
-        // inherited non-owner grants (e.g. historical function EXECUTE) without direct GRANTs.
+        // Include non-PUBLIC ACL grantee roles and all probed roles so effective privilege attribution
+        // and aclexplode closure can verify inherited grants via pg_has_role(..., 'USAGE').
         for (granteeOid in aclGranteeOids) {
             if (granteeOid in rolesByOid) add(granteeOid)
         }
+        addAll(probeRoleOids)
     }
 
     val roleUsageMemberships = readRoleUsageMemberships(connection, probeRoleOids, usageTargetRoleOids)
@@ -671,6 +720,7 @@ private fun readRelations(connection: Connection, namespaceOid: Long): List<Rela
           AND a.attnum > 0
           AND NOT a.attisdropped
           AND a.attacl IS NOT NULL
+          AND pg_catalog.cardinality(a.attacl) > 0
         ORDER BY a.attrelid, a.attnum, e.grantee, e.privilege_type, e.grantor, e.is_grantable
         """.trimIndent(),
     ).use { stmt ->

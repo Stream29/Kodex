@@ -223,19 +223,61 @@ internal data class CatalogPolicy(
 )
 
 /**
- * Call after locking or completing installation. Trust is established by the caller for this exact
- * namespace, never inferred from its name or from a successful catalog read.
+ * Call after locking or completing installation. Trust is established by the caller (defaulting to
+ * [Connection.isTrustedSchemaNamespace]) for this exact namespace, never inferred from its name or
+ * from a successful catalog read.
  */
 internal fun readCatalogProjection(
     connection: Connection,
     targetSchema: String? = null,
-    isTrustedNamespace: (namespaceOid: Long, schema: String) -> Boolean,
+    isTrustedNamespace: (namespaceOid: Long, schema: String) -> Boolean = { oid, name ->
+        connection.isTrustedSchemaNamespace(oid, name)
+    },
 ): CatalogProjection = withCatalogReader(connection, targetSchema) {
+    readFullProjection(connection, isTrustedNamespace)
+}
+
+/**
+ * Re-reads the full structure projection for an already resolved ([namespaceOid], [schema]) pair
+ * after locking or completing installation, rejecting any namespace OID/name drift.
+ */
+internal fun readCatalogProjectionForNamespace(
+    connection: Connection,
+    namespaceOid: Long,
+    schema: String,
+    isTrustedNamespace: (namespaceOid: Long, schema: String) -> Boolean = { oid, name ->
+        connection.isTrustedSchemaNamespace(oid, name)
+    },
+): CatalogProjection = withNamespaceCatalogReader(connection, namespaceOid, schema) {
+    readFullProjection(connection, isTrustedNamespace)
+}
+
+internal fun readCatalogRelations(connection: Connection, targetSchema: String? = null): CatalogRelations =
+    withCatalogReader(connection, targetSchema) { readRelations() }
+
+/**
+ * Re-reads the catalog-only projection for an already resolved ([namespaceOid], [schema]) pair,
+ * rejecting any namespace OID/name drift.
+ */
+internal fun readCatalogRelationsForNamespace(
+    connection: Connection,
+    namespaceOid: Long,
+    schema: String,
+): CatalogRelations = withNamespaceCatalogReader(connection, namespaceOid, schema) {
+    readRelations()
+}
+
+private const val BuiltinPath = "pg_catalog, pg_temp"
+
+private fun CatalogReader.readFullProjection(
+    connection: Connection,
+    isTrustedNamespace: (namespaceOid: Long, schema: String) -> Boolean,
+): CatalogProjection {
     val objects = readRelations()
     val inheritance = readInheritance()
     val triggers = readTriggers()
     val functions = readFunctions()
-    connection.withTrustedSchemaSearchPath(namespaceOid, schema, isTrustedNamespace) {
+    return connection.withTrustedSchemaSearchPath(namespaceOid, schema, isTrustedNamespace) {
         CatalogProjection(
             objects = objects,
             inheritance = inheritance,
@@ -248,16 +290,12 @@ internal fun readCatalogProjection(
     }
 }
 
-internal fun readCatalogRelations(connection: Connection, targetSchema: String?): CatalogRelations =
-    withCatalogReader(connection, targetSchema) { readRelations() }
-
-private const val BuiltinPath = "pg_catalog, pg_temp"
-
 private fun <T> withCatalogReader(
     connection: Connection,
     targetSchema: String?,
     read: CatalogReader.() -> T,
 ): T {
+    check(!connection.autoCommit) { "A transaction is required for a local PostgreSQL search_path." }
     // The fallback must be resolved before changing the path.
     val requested = targetSchema?.takeIf(String::isNotBlank)
         ?: connection.schema?.takeIf(String::isNotBlank)
@@ -267,29 +305,89 @@ private fun <T> withCatalogReader(
                 checkNotNull(rows.getString(1)) { "No current PostgreSQL schema is active." }
             }
         }
+    require('\u0000' !in requested) { "PostgreSQL schema name must not contain NUL bytes." }
     return connection.withLocalSearchPath(BuiltinPath) {
         val reader = connection.prepareStatement(
-            "SELECT oid, pg_catalog.quote_ident(nspname) FROM pg_catalog.pg_namespace WHERE nspname::text = ?",
+            """
+            SELECT oid, pg_catalog.quote_ident(nspname)
+            FROM pg_catalog.pg_namespace
+            WHERE nspname::pg_catalog.text OPERATOR(pg_catalog.=) ?
+            """.trimIndent(),
         ).use { statement ->
             statement.setString(1, requested)
             statement.executeQuery().use { rows ->
                 check(rows.next()) { "PostgreSQL schema '$requested' does not exist." }
-                CatalogReader(connection, rows.getLong(1), requested, rows.getString(2))
+                val resolved = CatalogReader(connection, rows.getLong(1), requested, rows.getString(2))
+                check(!rows.next()) { "Ambiguous pg_namespace match for PostgreSQL schema '$requested'." }
+                resolved
             }
         }
         reader.read()
     }
 }
 
-/** Also usable for the isolation script. PostgreSQL silently skips inaccessible search path entries. */
+private fun <T> withNamespaceCatalogReader(
+    connection: Connection,
+    namespaceOid: Long,
+    schema: String,
+    read: CatalogReader.() -> T,
+): T {
+    require(namespaceOid > 0L) { "PostgreSQL namespace OID must be positive (actual=$namespaceOid)." }
+    require(schema.isNotBlank() && '\u0000' !in schema) {
+        "PostgreSQL schema name must not be blank or contain NUL bytes."
+    }
+    return connection.withLocalSearchPath(BuiltinPath) {
+        val reader = connection.prepareStatement(
+            """
+            SELECT oid, pg_catalog.quote_ident(nspname)
+            FROM pg_catalog.pg_namespace
+            WHERE oid OPERATOR(pg_catalog.=) ?::pg_catalog.oid
+              AND nspname::pg_catalog.text OPERATOR(pg_catalog.=) ?
+            """.trimIndent(),
+        ).use { statement ->
+            statement.setLong(1, namespaceOid)
+            statement.setString(2, schema)
+            statement.executeQuery().use { rows ->
+                check(rows.next()) {
+                    "PostgreSQL schema '$schema' (oid=$namespaceOid) no longer matches pg_namespace."
+                }
+                val resolved = CatalogReader(connection, rows.getLong(1), schema, rows.getString(2))
+                check(!rows.next()) {
+                    "Ambiguous pg_namespace match for PostgreSQL schema '$schema' (oid=$namespaceOid)."
+                }
+                resolved
+            }
+        }
+        reader.read()
+    }
+}
+
+/** Executes [block] under `SET LOCAL search_path = pg_catalog, pg_temp` with suppressed-safe restore. */
+internal fun <T> Connection.withBuiltinSearchPath(block: () -> T): T =
+    withLocalSearchPath(BuiltinPath, block)
+
+/**
+ * Executes [block] under `SET LOCAL search_path = <quoted schema>, pg_catalog, pg_temp` after
+ * verifying [isTrustedNamespace] under `pg_catalog, pg_temp` and confirming `current_schema()`
+ * resolves to [namespaceOid]. Restores the prior `search_path` in `finally` via `addSuppressed`.
+ *
+ * Also usable for the isolation script. PostgreSQL silently skips inaccessible search path entries.
+ */
 internal fun <T> Connection.withTrustedSchemaSearchPath(
     namespaceOid: Long,
     schema: String,
-    isTrustedNamespace: (Long, String) -> Boolean,
+    isTrustedNamespace: (namespaceOid: Long, schema: String) -> Boolean = { oid, name ->
+        isTrustedSchemaNamespace(oid, name)
+    },
     block: () -> T,
 ): T {
-    check(isTrustedNamespace(namespaceOid, schema)) { "Untrusted PostgreSQL schema '$schema'." }
-    return withLocalSearchPath("${quotePostgresIdentifier(schema)}, $BuiltinPath") {
+    require(namespaceOid > 0L) { "PostgreSQL namespace OID must be positive (actual=$namespaceOid)." }
+    require(schema.isNotBlank() && '\u0000' !in schema) {
+        "PostgreSQL schema name must not be blank or contain NUL bytes."
+    }
+    return withLocalSearchPath(BuiltinPath) {
+        check(isTrustedNamespace(namespaceOid, schema)) { "Untrusted PostgreSQL schema '$schema'." }
+        setLocalSearchPath("${quotePostgresIdentifier(schema)}, $BuiltinPath")
         createStatement().use { statement ->
             statement.executeQuery(
                 """
@@ -297,7 +395,7 @@ internal fun <T> Connection.withTrustedSchemaSearchPath(
                 WHERE nspname OPERATOR(pg_catalog.=) pg_catalog.current_schema()
                 """.trimIndent(),
             ).use { rows ->
-                check(rows.next() && rows.getLong(1) == namespaceOid) {
+                check(rows.next() && rows.getLong(1) == namespaceOid && !rows.next()) {
                     "PostgreSQL schema '$schema' is not the active namespace."
                 }
             }
@@ -557,7 +655,7 @@ private fun CatalogReader.readIndexSlots(): Map<Long, IndexSlots> {
             pg_catalog.unnest(x.indcollation::oid[]),
             pg_catalog.unnest(x.indclass::oid[])
         ) WITH ORDINALITY AS o(opt, collation_oid, class_oid, ord) ON o.ord = k.ord AND k.ord <= x.indnkeyatts
-        LEFT JOIN pg_catalog.pg_attribute a ON a.attrelid = x.indrelid AND a.attnum = k.attnum
+        LEFT JOIN pg_catalog.pg_attribute a ON a.attrelid = x.indrelid AND a.attnum = k.attnum AND k.attnum > 0
         LEFT JOIN pg_catalog.pg_attribute ia ON ia.attrelid = x.indexrelid AND ia.attnum = k.ord
         LEFT JOIN pg_catalog.pg_collation co ON co.oid = o.collation_oid
         LEFT JOIN pg_catalog.pg_namespace cn ON cn.oid = co.collnamespace
@@ -663,7 +761,7 @@ private const val TriggerScope = """
         FROM pg_catalog.pg_trigger t
         JOIN pg_catalog.pg_class c ON c.oid = t.tgrelid
         LEFT JOIN pg_catalog.pg_constraint k ON k.oid = t.tgconstraint
-        JOIN target ON target.oid IN (c.relnamespace, k.connamespace)
+        JOIN target ON (c.relnamespace = target.oid OR k.connamespace = target.oid)
     )
 """
 
@@ -674,7 +772,7 @@ private fun CatalogReader.readTriggers(): List<CatalogTrigger> = query(
            tgtype, tgattr::int2[] AS attributes, tgqual::text AS condition_tree, tgoldtable, tgnewtable,
            -- Only the trigger deparser has both OLD and NEW range-table entries for tgqual.
            CASE WHEN tgqual IS NOT NULL THEN pg_catalog.pg_get_triggerdef(oid, false) END AS definition_with_condition,
-           tgfoid, pg_catalog.encode(tgargs, 'hex') AS arguments_hex
+           tgfoid, COALESCE(pg_catalog.encode(tgargs, 'hex'), '') AS arguments_hex
     FROM scoped_triggers
     """,
 ) {
@@ -709,7 +807,7 @@ private fun CatalogReader.readFunctions(): Map<Long, CatalogFunction> = query(
            p.prolang, l.lanname, p.prokind, p.proparallel, p.prosecdef, p.proleakproof, p.proisstrict,
            p.provolatile, p.proowner, p.proconfig, p.prosqlbody::text AS sql_body,
            pg_catalog.encode(pg_catalog.sha256(pg_catalog.convert_to(
-               pg_catalog.replace(p.prosrc, E'\r\n', E'\n'), 'UTF8')), 'hex') AS source_sha256
+               pg_catalog.replace(COALESCE(p.prosrc, ''), E'\r\n', E'\n'), 'UTF8')), 'hex') AS source_sha256
     FROM pg_catalog.pg_proc p
     JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
     JOIN pg_catalog.pg_language l ON l.oid = p.prolang

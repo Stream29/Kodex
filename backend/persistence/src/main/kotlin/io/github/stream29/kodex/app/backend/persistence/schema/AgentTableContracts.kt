@@ -19,13 +19,13 @@ private val descNullsFirstOrder = IndexKeyOrder(descending = true, nullsFirst = 
  * - Expectations are authored manually from `PostgresSchema.kt`, `cloud-v29-verify.sql`,
  *   historical migration scripts, verified local Git history (`public-10702-67.txt`),
  *   `54-pg-observe` dual-schema PG17.12 facts
- *   (`facts_single_public.json` / `facts_custom_schema.json`), and `matrix.md` §5.3;
- *   never parsed or generated from DDL or facts.
- * - Expressions lacking both dual-schema PG17 agreement and a second independent historical DDL
- *   definition (e.g. single-source `agent-tables-v18.sql` reused verbatim by `V17ToV18MigrationMain`)
- *   remain
- *   `PendingObservation` / `PendingExpressionObservation` rather than guessed text or silent
- *   weakening.
+ *   (`facts_single_public.json` / `facts_custom_schema.json`), `unblock27/pg17-observed`
+ *   PG17.12 observations (`historical.json` from `v0.15.0` `ab7bbd742`, `fresh.json`, and
+ *   `memberddl.json`), and `matrix.md` §5.3; never parsed or generated from DDL or facts.
+ * - All 11 Agent tables' column defaults, CHECK constraints, and index predicates (including
+ *   the v18 12 items confirmed identical across `historical.json`/`fresh.json`/`memberddl.json`
+ *   and the 3 optional `subagent_directory` items confirmed across `fresh.json`/`memberddl.json`)
+ *   are now exact hand-written expectations (`ExactOneOf`).
  *
  * Historical naming and retirement notes:
  * - Unnamed PK/FK/UNIQUE constraints set `name = null` and bind backing indexes strictly via
@@ -110,15 +110,6 @@ private fun exactCheck(definition: String): CheckDefinitionExpectation.ExactOneO
 
 private fun exactPredicate(predicate: String): IndexPredicateExpectation.ExactOneOf =
     IndexPredicateExpectation.ExactOneOf(setOf(predicate))
-
-private fun pendingDefault(reason: String): ColumnDefaultExpectation.PendingObservation =
-    ColumnDefaultExpectation.PendingObservation(reason)
-
-private fun pendingCheck(reason: String): CheckDefinitionExpectation.PendingObservation =
-    CheckDefinitionExpectation.PendingObservation(reason)
-
-private fun pendingPredicate(reason: String): IndexPredicateExpectation.PendingObservation =
-    IndexPredicateExpectation.PendingObservation(reason)
 
 private fun pkConstraint(
     name: String? = null,
@@ -439,46 +430,44 @@ private fun agentCommitsContract(): TableStructureContract = TableStructureContr
             includeColumns = listOf(IndexIncludeContract(4, "commit_type")),
         ),
         // Unnamed CHECKs in agent-tables-v18.sql:4-6 (kanban L29: name = null, match by structure).
+        // Confirmed identical on PG17.12 across historical (v0.15.0 ab7bbd742), fresh, and memberddl.
         builtinCheck(
             name = null,
-            definition = pendingCheck(
-                "agent-tables-v18.sql:4 (fresh PG17 observed; reused by V17ToV18MigrationMain via temp table mig_schema/mig_commits). Earlier v1-v17 was INTEGER >= 0; no second independent v18 complete expression or frozen upgrade DB sample.",
-            ),
+            definition = exactCheck("CHECK ((commit_index > 0))"),
         ),
         builtinCheck(
             name = null,
-            definition = pendingCheck(
-                "agent-tables-v18.sql:5 (fresh PG17 observed; reused by V17ToV18MigrationMain via temp table mig_schema/mig_commits). Earlier v17 ordinal had no CHECK; no second independent complete expression or frozen upgrade DB sample.",
-            ),
+            definition = exactCheck("CHECK ((part_index >= 0))"),
         ),
         builtinCheck(
             name = null,
-            definition = pendingCheck(
-                "agent-tables-v18.sql:6-14 (fresh PG17 observed; reused by V17ToV18MigrationMain). 18 values corroborated by 9bb19556b:AgentCommit.kt:11-29 CommitType enum, but no second independent complete SQL expression or frozen upgrade DB sample.",
+            definition = exactCheck(
+                "CHECK ((commit_type = ANY (ARRAY['IndexEvent.Steer'::text, 'IndexEvent.NoSteer'::text, 'AssistantMessage.Commentary'::text, 'AssistantMessage.Final'::text, 'CompactionPoint'::text, 'Continuation'::text, 'Completed.Success'::text, 'Completed.Failure'::text, 'Resume'::text, 'Work.CompletedTool'::text, 'Work.Event'::text, 'Work.Reasoning'::text, 'Work.Unknown'::text, 'Snapshot.LlmSettings'::text, 'Snapshot.PendingTools'::text, 'Snapshot.AskUser'::text, 'Log.ProviderRequest'::text, 'Log.Other'::text])))",
             ),
         ),
+        // Named CHECKs in agent-tables-v18.sql:18-35; confirmed identical across historical, fresh, and memberddl.
         builtinCheck(
             name = "agent_commits_payload_type_check",
-            definition = pendingCheck(
-                "agent-tables-v18.sql:18-21 (fresh PG17 observed; reused by V17ToV18MigrationMain via temp table mig_schema/mig_commits). No second independent complete expression or frozen upgrade DB sample.",
+            definition = exactCheck(
+                "CHECK ((((jsonb_typeof((payload -> 'type'::text)) = 'string'::text) AND (((payload ->> 'type'::text) = commit_type) OR starts_with((payload ->> 'type'::text), (commit_type || '.'::text)))) IS TRUE))",
             ),
         ),
         builtinCheck(
             name = "agent_commits_pending_shape_check",
-            definition = pendingCheck(
-                "agent-tables-v18.sql:22-24 (fresh PG17 observed; reused by V17ToV18MigrationMain via temp table mig_schema/mig_commits). No second independent complete expression or frozen upgrade DB sample.",
+            definition = exactCheck(
+                "CHECK (((commit_type <> 'Snapshot.PendingTools'::text) OR ((jsonb_typeof((payload -> 'items'::text)) = 'array'::text) IS TRUE)))",
             ),
         ),
         builtinCheck(
             name = "agent_commits_ask_shape_check",
-            definition = pendingCheck(
-                "agent-tables-v18.sql:25-27 (fresh PG17 observed; reused by V17ToV18MigrationMain via temp table mig_schema/mig_commits). No second independent complete expression or frozen upgrade DB sample.",
+            definition = exactCheck(
+                "CHECK (((commit_type <> 'Snapshot.AskUser'::text) OR ((jsonb_typeof((payload -> 'entries'::text)) = 'array'::text) IS TRUE)))",
             ),
         ),
         builtinCheck(
             name = "agent_commits_responses_provider_id_check",
-            definition = pendingCheck(
-                "agent-tables-v18.sql:28-35 (fresh PG17 observed; reused by V17ToV18MigrationMain after dropping old v6 check). Earlier v6 require-responses-provider-id.sql:95-104 differed (type/payload_json/btrim); no second independent v18 complete expression or frozen upgrade DB sample.",
+            definition = exactCheck(
+                "CHECK (((commit_type <> 'Snapshot.LlmSettings'::text) OR ((payload #>> '{runner,type}'::text[]) IS DISTINCT FROM 'responses'::text) OR (((jsonb_typeof((payload #> '{runner,providerConfig,providerId}'::text[])) = 'string'::text) AND ((payload #>> '{runner,providerConfig,providerId}'::text[]) ~ '[^[:space:]]'::text)) IS TRUE)))",
             ),
         ),
         // Absorbed from cloud-v29-verify.sql:36-37; calls target-schema agent_pending_items_valid(jsonb, boolean).
@@ -513,8 +502,9 @@ private fun agentCommitsContract(): TableStructureContract = TableStructureContr
                 keySlot(1, "agent_id"),
                 keySlot(2, "commit_index"),
             ),
-            predicate = pendingPredicate(
-                "agent-tables-v18.sql:44-46 (fresh PG17 observed; executed directly by V17ToV18MigrationMain 0672ae0d1:107, v0.15.0:150). 3 values corroborated by AgentCommit.kt CommitType.isLifecycleDecision, but no second independent complete SQL predicate or frozen upgrade DB sample.",
+            // Confirmed identical on PG17.12 across historical (v0.15.0 ab7bbd742), fresh, and memberddl.
+            predicate = exactPredicate(
+                "(commit_type = ANY (ARRAY['Completed.Success'::text, 'Completed.Failure'::text, 'Resume'::text]))",
             ),
         ),
     ),
@@ -637,13 +627,14 @@ private fun subagentDirectoryContract(): TableStructureContract = TableStructure
     constraints = listOf(
         pkConstraint(keySlots = listOf(keySlot(1, "agent_id"))),
         fkCascade(listOf("agent_id"), "agents", listOf("agent_id")),
-        builtinCheck(null, pendingCheck("subagent_directory: child_count >= 0; exact PG17 spelling not frozen")),
+        // Unnamed CHECK in subagent-directory.sql:6; confirmed identical on PG17.12 across fresh and memberddl.
+        builtinCheck(name = null, definition = exactCheck("CHECK ((child_count >= 0))")),
     ),
     indexes = listOf(
         IndexContract(
             binding = IndexBinding.ByName("idx_subagent_waiting"),
             keySlots = listOf(keySlot(1, "parent_agent_id"), keySlot(2, "agent_id")),
-            predicate = pendingPredicate("idx_subagent_waiting: awaiting; exact PG17 spelling not frozen"),
+            predicate = exactPredicate("awaiting"),
         ),
         IndexContract(
             binding = IndexBinding.ByName("idx_subagent_history"),
@@ -652,7 +643,7 @@ private fun subagentDirectoryContract(): TableStructureContract = TableStructure
                 keySlot(2, "activity_at", order = descNullsLastOrder),
                 keySlot(3, "agent_id", order = descNullsFirstOrder),
             ),
-            predicate = pendingPredicate("idx_subagent_history: NOT awaiting AND parent_agent_id IS NOT NULL; exact PG17 spelling not frozen"),
+            predicate = exactPredicate("((NOT awaiting) AND (parent_agent_id IS NOT NULL))"),
         ),
     ),
 )
@@ -830,33 +821,13 @@ private fun pendingEventsContract(): TableStructureContract = TableStructureCont
     name = "pending_events",
     columns = setOf(
         textCol("event_id", notNull = true, collation = CollationKind.C),
-        nonTextCol(
-            "listeners",
-            "_int4",
-            notNull = true,
-            default = pendingDefault(
-                "agent-tables-v18.sql:51 (fresh PG17 observed; executed directly by V17ToV18MigrationMain 0672ae0d1:107, v0.15.0:150). V17Events.kt:27,37,68 only omits column on INSERT; no second independent default expression or frozen upgrade DB sample.",
-            ),
-        ),
+        // Confirmed identical on PG17.12 across historical (v0.15.0 ab7bbd742), fresh, and memberddl.
+        nonTextCol("listeners", "_int4", notNull = true, default = exactDefault("'{}'::integer[]")),
         nonTextCol("payload", "jsonb", notNull = false),
         nonTextCol("deadline", "timestamptz", notNull = false),
         textCol("tenant_id", notNull = true),
-        nonTextCol(
-            "created_at",
-            "timestamptz",
-            notNull = true,
-            default = pendingDefault(
-                "agent-tables-v18.sql:54 (fresh PG17 observed; executed directly by V17ToV18MigrationMain 0672ae0d1:107, v0.15.0:150). V17Events.kt:27,68 only omits column on INSERT; no second independent default expression or frozen upgrade DB sample.",
-            ),
-        ),
-        nonTextCol(
-            "updated_at",
-            "timestamptz",
-            notNull = true,
-            default = pendingDefault(
-                "agent-tables-v18.sql:55 (fresh PG17 observed; executed directly by V17ToV18MigrationMain 0672ae0d1:107, v0.15.0:150). V17Events.kt:27,68 only omits column on INSERT; no second independent default expression or frozen upgrade DB sample.",
-            ),
-        ),
+        nonTextCol("created_at", "timestamptz", notNull = true, default = exactDefault("now()")),
+        nonTextCol("updated_at", "timestamptz", notNull = true, default = exactDefault("now()")),
         // Absorbed from cloud-v29-verify.sql:12-18: nullable, no default, no identity/generated.
         textCol("terminal_environment_id", notNull = false),
     ),
@@ -868,9 +839,7 @@ private fun pendingEventsContract(): TableStructureContract = TableStructureCont
         IndexContract(
             binding = IndexBinding.ByName("idx_pending_events_gc"),
             keySlots = listOf(keySlot(1, "deadline")),
-            predicate = pendingPredicate(
-                "agent-tables-v18.sql:58 (fresh PG17 observed; executed directly by V17ToV18MigrationMain 0672ae0d1:107, v0.15.0:150). Note v19-to-v20.sql:237-238 creates a different index (idx_pending_events_empty_gc); no second independent predicate definition or frozen upgrade DB sample.",
-            ),
+            predicate = exactPredicate("(payload IS NOT NULL)"),
         ),
         IndexContract(
             binding = IndexBinding.ByName("idx_pending_events_empty_gc"),

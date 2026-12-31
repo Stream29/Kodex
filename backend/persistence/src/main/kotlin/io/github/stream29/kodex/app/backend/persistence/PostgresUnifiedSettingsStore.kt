@@ -5,7 +5,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Recorded
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentstorage.postgres.PostgresFailure
-import io.github.stream29.kodex.app.backend.persistence.schema.requireCloudSettingsSchema
+import io.github.stream29.kodex.app.backend.persistence.schema.requireKodexPostgresSchema
 import io.github.stream29.kodex.identity.ResourceOwner
 import io.github.stream29.kodex.identity.UserContext
 import io.github.stream29.kodex.provider.BoundSharedResources
@@ -23,24 +23,15 @@ import org.jetbrains.exposed.v1.jdbc.JdbcTransaction
 /** No process-wide effective value: callers and agents must supply their own identity. */
 public class PostgresUnifiedSettingsStore private constructor(
     private val database: PostgresDatabase,
-    private val providerManager: (() -> ProviderManager)?,
+    private val providerManager: () -> ProviderManager,
 ) {
     public companion object {
-        /** Database-only hosts validate resources without a local search catalog. */
-        public suspend fun open(database: PostgresDatabase): PostgresUnifiedSettingsStore =
-            initialize(database, null)
-
         /** Catalog hosts supply the same live manager that uses this store for runtime binding. */
         public suspend fun open(
             database: PostgresDatabase,
             providerManager: () -> ProviderManager,
-        ): PostgresUnifiedSettingsStore = initialize(database, providerManager)
-
-        private suspend fun initialize(
-            database: PostgresDatabase,
-            providerManager: (() -> ProviderManager)?,
         ): PostgresUnifiedSettingsStore {
-            withContext(database.ioDispatcher) { requireCloudSettingsSchema(database) }
+            withContext(database.ioDispatcher) { requireKodexPostgresSchema(database) }
             return PostgresUnifiedSettingsStore(database, providerManager)
         }
     }
@@ -136,7 +127,7 @@ public class PostgresUnifiedSettingsStore private constructor(
         val searchId = patch.webSearchProvider.selectedValue
         val runnerConfig = patch.defaultRunner.selectedValue.structuredOrNull()
         val titleConfig = patch.sessionTitle.selectedValue.structuredOrNull()
-        val manager = if (providerManager != null && (searchId != null || runnerConfig != null || titleConfig != null)) {
+        val manager = if (searchId != null || runnerConfig != null || titleConfig != null) {
             providerManager()
         } else null
         val checkSearch = if (manager != null && searchId != null) {

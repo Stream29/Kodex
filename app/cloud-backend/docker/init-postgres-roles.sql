@@ -26,7 +26,7 @@ ALTER ROLE kodex_sql_ro SET default_transaction_read_only = on;
 ALTER DEFAULT PRIVILEGES FOR ROLE kodex_app IN SCHEMA public
     REVOKE ALL ON TABLES FROM kodex_sql_ro;
 
--- On an empty volume the backend creates the v18 objects and calls grantReadOnlySqlRole.
+-- On an empty volume, migrate creates the v33 objects and grants read-only access.
 -- On reinitialization restrict an existing schema to the same read-only surface.
 ALTER DEFAULT PRIVILEGES FOR ROLE kodex_app REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC;
 REVOKE ALL ON ALL TABLES IN SCHEMA public FROM kodex_sql_ro;
@@ -39,7 +39,9 @@ BEGIN
     FOREACH signature IN ARRAY ARRAY[
         'public.agent_history_position(integer,bigint)',
         'public.agent_history_frontier(integer,bigint)',
-        'public.is_public_agent_commit(text,jsonb)'
+        'public.is_public_agent_commit(text,jsonb)',
+        'public.agent_sql_owner_ids()',
+        'public.agent_sql_owner_token(text)'
     ] LOOP
         IF to_regprocedure(signature) IS NOT NULL THEN
             EXECUTE format('GRANT EXECUTE ON FUNCTION %s TO kodex_sql_ro', signature);
