@@ -96,6 +96,18 @@ public enum class CliCommandId(
     HookAdd("hook add", "--name NAME --env ENV_NAME --command COMMAND [--scope ${CliHookSection.writeChoices}]"),
     HookRemove("hook remove", "--name NAME [--scope ${CliHookSection.writeChoices}]"),
     Image("image", "--prompt PROMPT [--image PATH]... [--env ENV_NAME] [--agent ID] [--gif]"),
+    ProviderList("llm list"),
+    ProviderAddCodexApi("llm add-codex-api", "--label LABEL --base-url URL (--api-key KEY | --file PATH) [--capability CAP]... $providerModelOverrides"),
+    ProviderAddDeepSeekResponses("llm add-deepseek-responses", "--label LABEL --file PATH [--base-url URL] [--capability CAP]... $providerModelOverrides"),
+    ProviderAddGeminiInteractions("llm add-gemini-interactions", "--label LABEL --file PATH [--store true|false] $providerModelOverrides"),
+    ProviderUpdate("llm update", "ID [--label LABEL] [--base-url URL] [--api-key KEY | --file PATH] [--capability CAP]... [--extra-model ID... | --clear-extra-models] [--model-override PATTERN:SPEC... | --model-override-json JSON | --clear-model-overrides]"),
+    ProviderDelete("llm delete", "ID"),
+    ProviderTest("llm test", "ID"),
+    ProviderRouting("llm routing", "[--web-search ID|none|default] [--image ID|none|default]"),
+    ProviderModelsList("llm models list", "ID"),
+    ProviderModelsRefresh("llm models refresh", "ID"),
+    ProviderLogin("llm login", "[--label LABEL | --relogin ID]"),
+    ProviderTransferScope("llm transfer-scope", "ID --target-scope user|tenant"),
     McpList("mcp list"),
     McpStatus("mcp status", "SERVER"),
     McpAdd("mcp add", "SERVER (--url URL [--oauth [--oauth-scope SCOPE]...] | --env ENV_NAME --command COMMAND) [--disabled]"),
@@ -106,18 +118,6 @@ public enum class CliCommandId(
     McpLogout("mcp logout", "SERVER"),
     McpLogin("mcp login", "SERVER"),
     McpTransferScope("mcp transfer-scope", "SERVER --target-scope user|tenant"),
-    ProviderList("provider list"),
-    ProviderAddCodexApi("provider add-codex-api", "--label LABEL --base-url URL (--api-key KEY | --file PATH) [--capability CAP]... $providerModelOverrides"),
-    ProviderAddDeepSeekResponses("provider add-deepseek-responses", "--label LABEL --file PATH [--base-url URL] [--capability CAP]... $providerModelOverrides"),
-    ProviderAddGeminiInteractions("provider add-gemini-interactions", "--label LABEL --file PATH [--store true|false] $providerModelOverrides"),
-    ProviderUpdate("provider update", "ID [--label LABEL] [--base-url URL] [--api-key KEY | --file PATH] [--capability CAP]... [--extra-model ID... | --clear-extra-models] [--model-override PATTERN:SPEC... | --model-override-json JSON | --clear-model-overrides]"),
-    ProviderDelete("provider delete", "ID"),
-    ProviderTest("provider test", "ID"),
-    ProviderRouting("provider routing", "[--web-search ID|none|default] [--image ID|none|default]"),
-    ProviderModelsList("provider models list", "ID"),
-    ProviderModelsRefresh("provider models refresh", "ID"),
-    ProviderLogin("provider login", "[--label LABEL | --relogin ID]"),
-    ProviderTransferScope("provider transfer-scope", "ID --target-scope user|tenant"),
     ScheduleCreate("schedule create", "[--agent ID] --description TEXT ($messageInput) ($triggerChoice)"),
     ScheduleList("schedule list", "[--agent ID | --all]"),
     ScheduleUpdate("schedule update", "SCHEDULE-ID [--description TEXT] [$messageInput] [--enabled true|false] [$triggerChoice]"),
@@ -196,7 +196,7 @@ public val cliTopLevelNamespaces: Map<String, CliNamespace> = buildCliTopLevelNa
 )
 
 /** Retired top-level CLI names kept reserved so MCP servers cannot claim them or intercept legacy invocations. */
-public val retiredCliTopLevelNames: Set<String> = setOf("shell", "terminal")
+public val retiredCliTopLevelNames: Set<String> = setOf("shell", "terminal", "provider")
 
 /** Active and retired top-level CLI names reserved against dynamic MCP mounting. */
 public val cliReservedTopLevelNames: Set<String> = buildSet {

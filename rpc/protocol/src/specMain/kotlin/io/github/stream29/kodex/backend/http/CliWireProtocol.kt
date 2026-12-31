@@ -125,7 +125,7 @@ public sealed interface CliOAuthResumeTarget {
 
 /**
  * Stream frames for `event await`, `terminal read --follow`, `ask create --wait`, `ask wait`, and OAuth
- * `provider login` / `mcp add` / `mcp login`.
+ * `llm login` / `mcp add` / `mcp login`.
  *
  * Only [TerminalResult] or [Exit] ends a stream. On interruption resume from the last complete
  * [Cursor] or [TerminalOutput], never from the original argv.

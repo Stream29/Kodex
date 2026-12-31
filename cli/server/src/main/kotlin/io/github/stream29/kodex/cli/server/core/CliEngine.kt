@@ -435,7 +435,22 @@ public class CliEngine internal constructor(
 
 internal fun String.withFinalNewline(): String = if (endsWith('\n')) this else "$this\n"
 
-private fun CliCommandId.defaultFailurePhase(): String = path.joinToString("_")
+private fun CliCommandId.defaultFailurePhase(): String = when (this) {
+    CliCommandId.ProviderList,
+    CliCommandId.ProviderAddCodexApi,
+    CliCommandId.ProviderAddDeepSeekResponses,
+    CliCommandId.ProviderAddGeminiInteractions,
+    CliCommandId.ProviderUpdate,
+    CliCommandId.ProviderDelete,
+    CliCommandId.ProviderTest,
+    CliCommandId.ProviderRouting,
+    CliCommandId.ProviderModelsList,
+    CliCommandId.ProviderModelsRefresh,
+    CliCommandId.ProviderLogin,
+    CliCommandId.ProviderTransferScope,
+    -> "provider_${path.drop(1).joinToString("_")}"
+    else -> path.joinToString("_")
+}
 
 public fun cliBusinessFailure(code: BusinessErrorCode): CliResult.Text = CliResult.Text(
     body = "${code.name}\n",

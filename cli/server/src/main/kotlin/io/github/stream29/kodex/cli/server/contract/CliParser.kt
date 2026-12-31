@@ -180,6 +180,8 @@ private fun retiredCommandUsageMessage(args: List<String>): String {
     val top = args[0]
     val sub = args.getOrNull(1)
     return when (top) {
+        "provider" ->
+            "Error: 'kodex provider' has been removed. Use 'kodex llm' instead."
         "shell" -> when (sub) {
             "list", "refresh", "add", "update", "remove" ->
                 "Error: 'kodex shell $sub' has been removed. Use 'kodex script $sub' instead."

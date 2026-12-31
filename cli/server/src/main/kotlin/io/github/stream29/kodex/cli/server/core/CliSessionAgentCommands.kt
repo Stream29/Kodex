@@ -621,6 +621,10 @@ internal suspend fun foldSpawnOptions(
             )
         }
         val config = buildStructuredConfig(entry.provider.protocol, entry.provider.id, model, spawn.reasoningEffort, spawn.serviceTier)
+        fun rejectInvalidConfiguration(): Nothing = throw CliOperationRejected(
+            "invalid_configuration",
+            "Ineligible or unsupported model, reasoning effort, or service tier for '${entry.provider.id}'. Check `kodex llm models list ${entry.provider.id}` for API/text capability and supported options (configured extra IDs are unverified; DeepSeek configured models also require --reasoning-effort).",
+        )
         when (val admission = entry.admit(config)) {
             is LlmAdmission.Ready -> admission.config
             is LlmAdmission.Blocked -> when (admission.reason) {
@@ -639,17 +643,11 @@ internal suspend fun foldSpawnOptions(
                 LlmBlockReason.ModelMissing,
                 LlmBlockReason.RowIneligible,
                 LlmBlockReason.ParameterUnsupported,
-                -> throw CliOperationRejected(
-                    "invalid_configuration",
-                    "Ineligible or unsupported model, reasoning effort, or service tier for '${entry.provider.id}'. Check `kodex provider models list ${entry.provider.id}` for API/text capability and supported options (configured extra IDs are unverified; DeepSeek configured models also require --reasoning-effort).",
-                )
+                -> rejectInvalidConfiguration()
             }
             LlmAdmission.Pending,
             LlmAdmission.Unknown,
-            -> throw CliOperationRejected(
-                "invalid_configuration",
-                "Ineligible or unsupported model, reasoning effort, or service tier for '${entry.provider.id}'. Check `kodex provider models list ${entry.provider.id}` for API/text capability and supported options (configured extra IDs are unverified; DeepSeek configured models also require --reasoning-effort).",
-            )
+            -> rejectInvalidConfiguration()
         }
     }
     return FoldedSpawnOptions(cwd, selected, conditions)

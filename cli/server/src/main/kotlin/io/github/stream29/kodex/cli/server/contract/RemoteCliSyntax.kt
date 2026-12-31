@@ -83,9 +83,9 @@ internal val cliGroupHelp: Map<List<String>, String> = mapOf(
     listOf("environment") to "Manage execution environments.",
     listOf("event") to "Wait for events or a timeout.",
     listOf("hook") to "Manage notification hooks.",
+    listOf("llm") to "Manage LLM and tool providers.",
+    listOf("llm", "models") to "Manage provider model catalogs.",
     listOf("mcp") to "Manage MCP servers.",
-    listOf("provider") to "Manage LLM and tool providers.",
-    listOf("provider", "models") to "Manage provider model catalogs.",
     listOf("schedule") to "Manage persisted schedules.",
     listOf("script") to "Manage interpreters, custom scripts, and script runs.",
     listOf("session") to "List and manage independent sessions.",
@@ -151,7 +151,7 @@ private val acpConfig = opt(
 private val model = opt(
     "model",
     "MODEL",
-    "Exact eligible model slug from provider models list ID (remote baseModels filtered by API/text capability and reasoning options, or effectiveExtraModelIds). Configured extra IDs are unverified and may fail or incur billing.",
+    "Exact eligible model slug from llm models list ID (remote baseModels filtered by API/text capability and reasoning options, or effectiveExtraModelIds). Configured extra IDs are unverified and may fail or incur billing.",
 )
 private val effort = opt(
     "reasoning-effort",
@@ -602,7 +602,7 @@ internal val remoteCliLeaves: List<CliLeaf> = listOf(
         opt("capability", "CAP", "Repeatable capability (llm, image). Defaults to llm.", repeat = true),
     ) + providerSecretOptions + fullProviderModelOptions,
         epilog = "Use either --model-override (ctx/pct/auto_compact shorthand) or strict --model-override-json (object or array; duplicate keys rejected). " +
-            "Extra IDs and overrides are unverified and may fail or incur billing. If creation outcome is unconfirmed, inspect 'provider list' in the same scope before creating again; do not blindly retry.",
+            "Extra IDs and overrides are unverified and may fail or incur billing. If creation outcome is unconfirmed, inspect 'llm list' in the same scope before creating again; do not blindly retry.",
     ) {
         required("--label", "--base-url")
         either("--api-key", "--file")
@@ -617,7 +617,7 @@ internal val remoteCliLeaves: List<CliLeaf> = listOf(
         providerKeyFile,
     ) + providerModelOptions,
         epilog = "Use either --model-override (ctx/pct/auto_compact shorthand) or strict --model-override-json (object or array; duplicate keys rejected). " +
-            "Extra IDs and overrides are unverified and may fail or incur billing. If creation outcome is unconfirmed, inspect 'provider list' in the same scope before creating again; do not blindly retry.",
+            "Extra IDs and overrides are unverified and may fail or incur billing. If creation outcome is unconfirmed, inspect 'llm list' in the same scope before creating again; do not blindly retry.",
     ) {
         required("--label", "--file")
         nonBlank("--base-url")
@@ -632,7 +632,7 @@ internal val remoteCliLeaves: List<CliLeaf> = listOf(
         "Configured --extra-model IDs and Gemini member override selectors must be exact single-segment model slugs (no 'models/' or '/'). " +
         "Use either --model-override (ctx/pct/auto_compact shorthand) or strict --model-override-json (object or array; duplicate keys rejected; supports member disable/allow). " +
         "Extras and overrides are unverified, allow the server default or a listed thinking level, and may fail or incur billing. " +
-        "If creation outcome is unconfirmed, inspect 'provider list' in the same scope before creating again; do not blindly retry.\n\n$GeminiStorageDisclosure") {
+        "If creation outcome is unconfirmed, inspect 'llm list' in the same scope before creating again; do not blindly retry.\n\n$GeminiStorageDisclosure") {
         required("--label", "--file")
         exclusive("--model-override", "--model-override-json")
         ParsedStaticArgs.None
@@ -650,7 +650,7 @@ internal val remoteCliLeaves: List<CliLeaf> = listOf(
         epilog = "Each supplied list replaces the entire stored column; omit to keep current, or use --clear-extra-models / --clear-model-overrides to empty it. " +
             "Use either --model-override (ctx/pct/auto_compact shorthand) or strict --model-override-json (object or array; duplicate keys rejected). " +
             "Overrides and extra IDs are shared, unverified, and may fail or incur billing. " +
-            "If an update outcome is unconfirmed, inspect 'provider list' and 'provider models list ID' in the same scope without assuming the current value proves the receipt; do not blindly retry.",
+            "If an update outcome is unconfirmed, inspect 'llm list' and 'llm models list ID' in the same scope without assuming the current value proves the receipt; do not blindly retry.",
     ) {
         exclusive("--api-key", "--file")
         exclusive("--image-model", "--clear-image-model")
@@ -685,7 +685,7 @@ internal val remoteCliLeaves: List<CliLeaf> = listOf(
         ProviderModelsRefresh,
         "Refresh the provider model catalog.",
         operands = providerId,
-        epilog = "Check outcome even on exit 0. Refresh also works for search-only providers, whose catalogs load on demand. This receipt describes the attempt; use 'provider models list ID' for the current backend's cached candidate and diagnostics. modelCount counts remote rows, excluding configured extras. Gemini counts distinct remote candidates, not verified models. An empty success replaces the cache; failure or cooldown retains the last complete list.",
+        epilog = "Check outcome even on exit 0. Refresh also works for search-only providers, whose catalogs load on demand. This receipt describes the attempt; use 'llm models list ID' for the current backend's cached candidate and diagnostics. modelCount counts remote rows, excluding configured extras. Gemini counts distinct remote candidates, not verified models. An empty success replaces the cache; failure or cooldown retains the last complete list.",
     ),
     CliLeaf(ProviderLogin, "Add or re-authenticate a ChatGPT OAuth provider.", listOf(
         opt("label", "LABEL", "Optional unique label for a newly created ChatGPT OAuth Provider."),

@@ -29,7 +29,7 @@ public sealed interface CliMcpOAuthRedirectUri {
 }
 
 /**
- * Decoupled server-side port backing streaming OAuth CLI commands (`provider login`,
+ * Decoupled server-side port backing streaming OAuth CLI commands (`llm login`,
  * `mcp add --oauth`, and `mcp login`).
  */
 public interface CliOAuthBackend {
@@ -57,7 +57,7 @@ internal data class CliMcpLoginOutput(
 )
 
 /**
- * Registers streaming OAuth CLI handlers (`provider login`, `mcp add --oauth`, and `mcp login`)
+ * Registers streaming OAuth CLI handlers (`llm login`, `mcp add --oauth`, and `mcp login`)
  * onto [CliHandlers].
  */
 public fun CliHandlers.registerCliOAuthCommands(backend: CliOAuthBackend): Unit {
@@ -78,7 +78,7 @@ public fun CliHandlers.registerCliOAuthCommands(backend: CliOAuthBackend): Unit 
             scope = scope,
             existingRef = existingRef,
             subjectLabel = if (mcpName == null) "ChatGPT OAuth sign-in" else "MCP OAuth login for ${formatCliArg(mcpName)}",
-            unconfirmedHint = if (mcpName == null) "check 'kodex provider list'." else "check:\n${formatMcpManagementCommand("status", mcpName)}",
+            unconfirmedHint = if (mcpName == null) "check 'kodex llm list'." else "check:\n${formatMcpManagementCommand("status", mcpName)}",
             resumeTarget = target,
             committedStdout = {
                 when (target) {

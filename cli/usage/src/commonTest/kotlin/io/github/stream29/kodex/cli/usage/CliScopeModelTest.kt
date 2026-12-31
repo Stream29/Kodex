@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.cli.usage
 
 import io.github.stream29.kodex.cli.usage.contract.CliCommandId
+import io.github.stream29.kodex.cli.usage.contract.CliNamespace
 import io.github.stream29.kodex.cli.usage.contract.CliScope
 import io.github.stream29.kodex.cli.usage.contract.cliReservedTopLevelNames
 import io.github.stream29.kodex.cli.usage.contract.cliTopLevelNamespaces
@@ -34,7 +35,7 @@ class CliScopeModelTest {
             "acp" to setOf("add", "probe", "usage", "delete"),
             "environment" to setOf("connect", "rename", "remove"),
             "mcp" to setOf("add", "remove", "reconnect", "enable", "disable", "login", "logout"),
-            "provider" to setOf(
+            "llm" to setOf(
                 "add-codex-api", "add-deepseek-responses", "add-gemini-interactions", "update",
                 "delete", "test", "routing", "refresh", "login",
             ),
@@ -49,8 +50,9 @@ class CliScopeModelTest {
 
     @Test
     fun retiredTopLevelNamesStayDisjointFromActiveAndIncludedInReservedSet() {
-        assertEquals(setOf("shell", "terminal"), retiredCliTopLevelNames)
+        assertEquals(setOf("shell", "terminal", "provider"), retiredCliTopLevelNames)
         assertTrue("script" in cliTopLevelNamespaces)
+        assertEquals(CliNamespace.RemoteStatic, cliTopLevelNamespaces["llm"])
         assertTrue(retiredCliTopLevelNames.none { it in cliTopLevelNamespaces })
         assertTrue(cliReservedTopLevelNames.all(String::isNotBlank))
         assertEquals(cliTopLevelNamespaces.keys + retiredCliTopLevelNames, cliReservedTopLevelNames)

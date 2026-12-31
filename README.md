@@ -112,12 +112,12 @@ history into a new independent Session. The JSON result contains the new
 
 Remote CLI commands are classified by deliverable (`X-Kodex-Cli-Result: operation` or `raw`):
 
-- Operation (single JSON envelope on stdout): `session`, `agent` (including `config get/set` and all `sql` modes), `environment`, `schedule`, `script` (`list/refresh/add/update/remove`, `spawn/runs/details/write/kill` in the unreleased Script R1 candidate `3494b467`; currently released builds still expose `shell` and `terminal`), `acp`, static `mcp`, `provider`, `settings`, `hook`, and `ask create` (without `--wait`), `ask get`, `ask list`, `ask answer`.
+- Operation (single JSON envelope on stdout): `session`, `agent` (including `config get/set` and all `sql` modes), `environment`, `schedule`, `script` (`list/refresh/add/update/remove`, `spawn/runs/details/write/kill` in the unreleased Script R1 candidate `3494b467`; currently released builds still expose `shell` and `terminal`), `acp`, static `mcp`, `llm` (replacing retired `provider` in the local `0.23.2` candidate), `settings`, `hook`, and `ask create` (without `--wait`), `ask get`, `ask list`, `ask answer`.
 - Content (raw text or empty output): single `script read` (released builds: `terminal read`), `tool list`, `search`, `image`; local `launcher status/update/clean`, `daemon register`, default `daemon status`, non-foreground `daemon enroll`.
 - Native result (direct protocol payload, no envelope): `ask create --wait`, `ask wait`, `event await`, dynamic MCP (`CallToolResult` / `isError`); local `config login/status/logout`, `daemon status --json`.
 - Stream or interactive: `script read --follow` (JSON lines; released builds: `terminal read --follow`); local `tui`, `daemon run`, `daemon enroll --foreground`.
 
-Operation responses emit one UTF-8 JSON line with mutually exclusive `result` or `error` (never emitting the opposite branch key or `null`). Empty results use `{}`, and list responses use `result.items` (including `session list`, `script runs`, and `provider list`, which retains `tool_routing` and `default_provider_id`). In the unreleased Script R1 candidate (`3494b467`), `script list/refresh/add/update/remove` return `result.interpreters` and `result.defaultInterpreter` (with `owner` preserved and `spec.type` projected as `built_in` or `custom_script`), while `script spawn/write/details/runs` project `command` to `script`, `shell` to `interpreter`, and `exited_event_id` to `script:<ref>:exited` (retaining `ref`, `lifecycle`, counts, and `output_issue`). `provider models list` retains `result.baseModels`.
+Operation responses emit one UTF-8 JSON line with mutually exclusive `result` or `error` (never emitting the opposite branch key or `null`). Empty results use `{}`, and list responses use `result.items` (including `session list`, `script runs`, and `llm list`, which retains `tool_routing` and `default_provider_id`). In the unreleased Script R1 candidate (`3494b467`), `script list/refresh/add/update/remove` return `result.interpreters` and `result.defaultInterpreter` (with `owner` preserved and `spec.type` projected as `built_in` or `custom_script`), while `script spawn/write/details/runs` project `command` to `script`, `shell` to `interpreter`, and `exited_event_id` to `script:<ref>:exited` (retaining `ref`, `lifecycle`, counts, and `output_issue`). `llm models list` retains `result.baseModels`.
 
 ```json
 {"ok":true,"result":{"items":[]}}
@@ -258,6 +258,23 @@ In the local Script R1 candidate (`3494b467`, `version.txt`: `0.21.2`, PG schema
 
 ### Switching ACP clients and model providers
 
+> Candidate migration notice (unreleased local candidate on `0.23.2`, not yet
+> deployed): the 12 static provider-management commands moved from
+> `kodex provider` to `kodex llm` (`list`, `add-codex-api`,
+> `add-deepseek-responses`, `add-gemini-interactions`, `update`, `delete`,
+> `test`, `routing`, `models list`, `models refresh`, `login`,
+> `transfer-scope`; `llm invoke` is not included in this change). There is no
+> `kodex provider` alias: bare `kodex provider`, subcommands, and `--help` exit
+> with code `2` at the remote syntax entry point and point to `kodex llm`
+> (auth, network, or protocol-version checks may reject earlier). Options such
+> as `--provider` and `--llm-kind`, response fields, and failure `phase` values
+> (`provider_*`) are unchanged. Both `llm` and retired `provider` are reserved
+> top-level CLI names: neither mounts as a dynamic MCP domain or can be newly
+> added/renamed as an MCP server, while existing `llm`/`provider` MCP entries
+> remain inspectable, editable in place, manually renamable, and removable and
+> report `reserved_name_conflict` in `kodex mcp list`/`status`. Coordinate
+> callers and backend/CLI upgrades together rather than mixing versions.
+
 You can delete a client or provider even if a root Agent, an archived Session
 or a subagent still references it. Deletion preserves the original ID in the
 Agent's current configuration and history. You can still list the Session,
@@ -280,8 +297,8 @@ For a provider, choose a model and supported options from its catalog. For
 example, to select a Codex model that supports high reasoning effort:
 
 ```sh
-kodex provider list
-kodex provider models list "$PROVIDER_ID"
+kodex llm list
+kodex llm models list "$PROVIDER_ID"
 kodex agent config set --agent 12 --provider "$PROVIDER_ID" --model "$MODEL" \
   --reasoning-effort high --resume false
 kodex agent config get --agent 12

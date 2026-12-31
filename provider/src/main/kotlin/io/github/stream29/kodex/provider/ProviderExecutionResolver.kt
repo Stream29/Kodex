@@ -237,7 +237,7 @@ public class ProviderExecutionResolver internal constructor(
             val snapshot = manager.catalogManager.currentSnapshot(id, store)
                 ?: reject(id, "The model catalog was replaced or retired.")
             val choice = snapshot.selectWebSearchModel(record.protocol, record.capabilities)
-                ?: reject(id, "${snapshot.status.webSearchUnavailableReason()} Check 'provider models refresh $id'.")
+                ?: reject(id, "${snapshot.status.webSearchUnavailableReason()} Check 'llm models refresh $id'.")
             context.ensureActive()
             WebSearchTarget(target, choice.model, choice.effort)
         }
