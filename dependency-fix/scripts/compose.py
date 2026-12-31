@@ -95,30 +95,30 @@ ACTIVE_RECIPE = {
     "leaf": "ui",
     "pinnedUiWasmVersion": PINNED_UI_WASM_VERSION,
     "pinnedUiTextWasmVersion": PINNED_UI_TEXT_WASM_VERSION,
-    "authorizedCommit": "b4093f1e8807a9f38207a060c1c85c462806e038",
+    "authorizedCommit": "22be01403d641145dfbcfab1828fbab685b0cc58",
     "authorizedFiles": {
-        "org/jetbrains/compose/ui/ui-wasm-js/1.11.1-kodex.b4093f1e8807/ui-wasm-js-1.11.1-kodex.b4093f1e8807-kotlin_resources.kotlin_resources.zip": {
+        "org/jetbrains/compose/ui/ui-wasm-js/1.11.1-kodex.22be01403d64/ui-wasm-js-1.11.1-kodex.22be01403d64-kotlin_resources.kotlin_resources.zip": {
             "size": 342,
             "sha256": "ed05e3212875af365fb5ad391fd3ec04864c3d79e868d038f683ff58551dcbaa",
         },
-        "org/jetbrains/compose/ui/ui-wasm-js/1.11.1-kodex.b4093f1e8807/ui-wasm-js-1.11.1-kodex.b4093f1e8807-sources.jar": {
-            "size": 855793,
-            "sha256": "fac9b60060865a1c906418980c608c3e509c7bb42047db1e52be2b82c75d3bcd",
+        "org/jetbrains/compose/ui/ui-wasm-js/1.11.1-kodex.22be01403d64/ui-wasm-js-1.11.1-kodex.22be01403d64-sources.jar": {
+            "size": 862915,
+            "sha256": "1a47a1d17e56a3c573c38cec78ac3263f1daf3d42dc534070682f908e9c668f4",
         },
-        "org/jetbrains/compose/ui/ui-wasm-js/1.11.1-kodex.b4093f1e8807/ui-wasm-js-1.11.1-kodex.b4093f1e8807.klib": {
-            "size": 2471473,
-            "sha256": "eb0426f87951138fd2a700e0b0305defc68d797179fc34d4c894f99185a1c748",
+        "org/jetbrains/compose/ui/ui-wasm-js/1.11.1-kodex.22be01403d64/ui-wasm-js-1.11.1-kodex.22be01403d64.klib": {
+            "size": 2492646,
+            "sha256": "a1bd253220db3a00a388c14b0703bc0b10ea17efae52c48c35e0e94321979635",
         },
-        "org/jetbrains/compose/ui/ui-wasm-js/1.11.1-kodex.b4093f1e8807/ui-wasm-js-1.11.1-kodex.b4093f1e8807.module": {
+        "org/jetbrains/compose/ui/ui-wasm-js/1.11.1-kodex.22be01403d64/ui-wasm-js-1.11.1-kodex.22be01403d64.module": {
             "size": 15189,
-            "sha256": "c399d4b861ff16987bf172ac12cf5bfda459c70059459cbadbb537d63265db29",
+            "sha256": "663b59a1beb418fa2281e2abe39f9cbde900ea60c359f398658431adeedd2eb9",
         },
-        "org/jetbrains/compose/ui/ui-wasm-js/1.11.1-kodex.b4093f1e8807/ui-wasm-js-1.11.1-kodex.b4093f1e8807.pom": {
+        "org/jetbrains/compose/ui/ui-wasm-js/1.11.1-kodex.22be01403d64/ui-wasm-js-1.11.1-kodex.22be01403d64.pom": {
             "size": 6142,
-            "sha256": "1cbdd6954267a0c3b9f57bd69b1bad16ba1230b0acf7f6e4252588fa6972c9da",
+            "sha256": "1d54bf92af17814640522192a3d7f823d0092eebb913c11557469a6fee9e1935",
         },
     },
-    "authorizedPayloadSha256": "7c5b30a81da6583b213a8f5dc2fccaec999e490ade21200550e1ebab818debed",
+    "authorizedPayloadSha256": "ead0c452c87ce05b27f8c97de46d3648ea1bf1601f57b9e16220fea03395cfa2",
 }
 
 
