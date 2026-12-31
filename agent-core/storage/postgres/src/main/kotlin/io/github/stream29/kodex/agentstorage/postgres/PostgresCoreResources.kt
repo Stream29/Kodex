@@ -24,5 +24,11 @@ public val PostgresV18HistorySql: String get() = postgresResource("/agent-histor
 public val PostgresV22OwnershipSql: String get() = postgresResource("/agent-ownership-v22.sql")
 public val PostgresV27CatalogSql: String get() = postgresResource("/agent-catalog-v27.sql")
 
+/** Final-state fresh-schema core tables DDL (stage 2: execute after backend identity under trusted search_path). */
+public val PostgresFreshCoreTablesSql: String get() = postgresResource("/kodex-fresh-core-tables.sql")
+
+/** Final-state fresh-schema core functions, views, catalog triggers, and core RLS DDL (stage 5: execute under trusted search_path). */
+public val PostgresFreshCoreCodeSql: String get() = postgresResource("/kodex-fresh-core-code.sql")
+
 private fun postgresResource(path: String): String =
     checkNotNull(PostgresDatabase::class.java.getResource(path)).readText()
