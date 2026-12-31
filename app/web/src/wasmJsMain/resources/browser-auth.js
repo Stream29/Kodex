@@ -3025,6 +3025,7 @@ ensureRendererFailureListener();
 let frameOwner = false;
 let frameHost = null;
 let surface = null;
+let surfaceAttachGeneration = 0;
 
 function isMainCanvas(canvas) {
     if (!app || !canvas?.isConnected) return false;
@@ -3058,9 +3059,31 @@ function cancelFrame(target) {
     const pending = target.pending;
     if (!pending) return;
     target.pending = null;
-    if (pending.raf != null) cancelAnimationFrame(pending.raf);
-    pending.resize?.disconnect();
-    if (pending.installed) setFrameCallback(pending.host, null);
+    pending.waiting = false;
+    pending.wakeQueued = false;
+    pending.layoutListener = null;
+    if (pending.raf != null) {
+        cancelAnimationFrame(pending.raf);
+        pending.raf = null;
+    }
+    if (pending.resize) {
+        const resize = pending.resize;
+        pending.resize = null;
+        resize.disconnect();
+    }
+    if (pending.unsubscribeLayout) {
+        const unsubscribe = pending.unsubscribeLayout;
+        pending.unsubscribeLayout = null;
+        try {
+            unsubscribe();
+        } catch {
+            // Ignore cleanup failure from a released or degraded canvas observer.
+        }
+    }
+    if (pending.installed) {
+        pending.installed = false;
+        setFrameCallback(pending.host, null);
+    }
 }
 
 function revokeWorkspaceFrame(retainWorkspace = false) {
@@ -3106,27 +3129,122 @@ function drawable(target) {
         !target.awaitingReattach && isMainCanvas(target.canvas) && !target.gl.isContextLost();
 }
 
+function hasAppBox() {
+    if (app.clientWidth > 0 && app.clientHeight > 0) return true;
+    const rect = app.getBoundingClientRect?.();
+    return Boolean(rect && rect.width > 0 && rect.height > 0);
+}
+
 function matchesLayout(canvas) {
-    const width = app.clientWidth;
-    const height = app.clientHeight;
-    const dpr = Math.fround(devicePixelRatio);
-    const backing = css => Math.trunc(Math.fround(css * dpr));
-    return width > 0 && height > 0 && canvas.width > 0 && canvas.height > 0 &&
-        canvas.style.width === `${width}px` && canvas.style.height === `${height}px` &&
-        canvas.width === backing(width) && canvas.height === backing(height);
+    if (!canvas || !Object.prototype.hasOwnProperty.call(canvas, "__kodexMatchesAttachedLayout")) {
+        return false;
+    }
+    const check = canvas.__kodexMatchesAttachedLayout;
+    if (typeof check !== "function") return false;
+    try {
+        return check.call(canvas) === true;
+    } catch {
+        return false;
+    }
+}
+
+function subscribeLayoutChanged(canvas, listener) {
+    if (!canvas || !Object.prototype.hasOwnProperty.call(canvas, "__kodexSubscribeLayoutChanged")) {
+        return null;
+    }
+    const subscribe = canvas.__kodexSubscribeLayoutChanged;
+    if (typeof subscribe !== "function") return null;
+    try {
+        const unsubscribe = subscribe.call(canvas, listener);
+        return typeof unsubscribe === "function" ? unsubscribe : null;
+    } catch {
+        return null;
+    }
 }
 
 function requestFrame() {
     const target = surface;
     if (!target || !frameHost || target.pending || pageHidden || rendererFailure || moduleFailure ||
         (target.opacity == null && (!frameOwner || signingOut || target.capturable))) return;
-    const pending = target.pending = { host: frameHost };
+    const pending = target.pending = {
+        host: frameHost,
+        waiting: false,
+        wakeQueued: false,
+        expectedWorkspace: null,
+        layoutListener: null,
+        unsubscribeLayout: null,
+        resize: null,
+        raf: null,
+        installed: false,
+    };
     const auth = authGeneration;
     const owner = workspaceOwnerGeneration;
     const activation = pageActivationGeneration;
+    const attach = target.attachGeneration;
     const current = () => target === surface && target.pending === pending && pending.host === frameHost &&
-        auth === authGeneration && owner === workspaceOwnerGeneration && activation === pageActivationGeneration;
+        auth === authGeneration && owner === workspaceOwnerGeneration && activation === pageActivationGeneration &&
+        attach === target.attachGeneration;
     const visible = () => document.visibilityState === "visible" && drawable(target);
+
+    function scheduleLayoutWake() {
+        if (!current() || !pending.waiting || pending.wakeQueued) return;
+        pending.wakeQueued = true;
+        queueMicrotask(() => {
+            pending.wakeQueued = false;
+            if (!current() || !pending.waiting) return;
+            if (!visible() || pending.expectedWorkspace !== workspaceActive) return cancelFrame(target);
+            if (pending.raf != null || !matchesLayout(target.canvas)) return;
+            cancelFrame(target);
+            requestFrame();
+        });
+    }
+
+    function armLayoutWait(isWorkspace) {
+        pending.waiting = true;
+        pending.expectedWorkspace = isWorkspace;
+        if (!pending.unsubscribeLayout) {
+            const onLayoutChanged = () => {
+                if (pending.layoutListener === onLayoutChanged) scheduleLayoutWake();
+            };
+            pending.layoutListener = onLayoutChanged;
+            const unsubscribe = subscribeLayoutChanged(target.canvas, onLayoutChanged);
+            if (!current()) {
+                if (pending.layoutListener === onLayoutChanged) pending.layoutListener = null;
+                if (unsubscribe) {
+                    try {
+                        unsubscribe();
+                    } catch {
+                        // Ignore cleanup failure from a released or degraded canvas observer.
+                    }
+                }
+                return;
+            }
+            if (unsubscribe) {
+                pending.unsubscribeLayout = unsubscribe;
+            } else if (pending.layoutListener === onLayoutChanged) {
+                pending.layoutListener = null;
+            }
+        }
+        // Re-observe app on every final mismatch so ResizeObserver delivers a fresh
+        // initial report even for a same-frame A->B->A bounce unseen by the producer.
+        if (pending.resize) {
+            const previous = pending.resize;
+            pending.resize = null;
+            previous.disconnect();
+        }
+        if (typeof ResizeObserver === "function") {
+            const observer = new ResizeObserver(() => {
+                if (pending.resize === observer) scheduleLayoutWake();
+            });
+            pending.resize = observer;
+            try {
+                observer.observe(app);
+            } catch {
+                observer.disconnect();
+                if (pending.resize === observer) pending.resize = null;
+            }
+        }
+    }
 
     // Activation precedes the Kotlin state assignment; a gate may also hide
     // the app later in this same stack. Never install a request for either old view.
@@ -3136,42 +3254,57 @@ function requestFrame() {
         pending.installed = true;
         setFrameCallback(pending.host, isWorkspace => {
             if (!current() || pending.raf != null || isWorkspace !== workspaceActive) return;
-            if (pending.resize && !matchesLayout(target.canvas)) return;
+            if (pending.waiting && !matchesLayout(target.canvas)) return;
             const { canvas } = target;
             const { width, height } = canvas;
+            let backingChanged = false;
             // The root draw precedes Skiko's flush. Confirm on the next frame,
             // not from inside drawContent or from a context-restored event.
             function confirm(retry) {
                 if (!current()) return;
                 pending.raf = null;
                 if (!visible() || isWorkspace !== workspaceActive) return cancelFrame(target);
-                const sameBacking = width > 0 && height > 0 && width === canvas.width && height === canvas.height;
-                if (!sameBacking || !matchesLayout(canvas)) {
-                    if (retry && app.clientWidth > 0 && app.clientHeight > 0) {
-                        pending.raf = requestAnimationFrame(() => confirm(false));
-                        return;
-                    }
-                    // Layout can bounce without a Skiko reattach. Keep the shot
-                    // and wait for layout or a new draw, never poll for a resize.
-                    if (sameBacking) {
-                        revealCanvas(target);
-                        if (!isWorkspace) return cancelFrame(target);
-                    }
-                    if (!pending.resize && typeof ResizeObserver === "function") {
-                        pending.resize = new ResizeObserver(() => {
-                            if (current() && pending.raf == null && matchesLayout(canvas)) {
-                                cancelFrame(target);
-                                requestFrame();
-                            }
-                        });
-                        pending.resize.observe(app);
-                    }
+                const sameBacking = !backingChanged && width > 0 && height > 0 &&
+                    width === canvas.width && height === canvas.height;
+                if (!sameBacking) backingChanged = true;
+                const matched = matchesLayout(canvas);
+                if (sameBacking && matched) {
+                    dropShot(target);
+                    revealCanvas(target);
+                    cancelFrame(target);
+                    target.capturable = target === surface &&
+                        frameHost === pending.host &&
+                        auth === authGeneration &&
+                        owner === workspaceOwnerGeneration &&
+                        activation === pageActivationGeneration &&
+                        attach === target.attachGeneration &&
+                        isWorkspace === workspaceActive &&
+                        isWorkspace &&
+                        frameOwner &&
+                        !signingOut &&
+                        !rendererFailure &&
+                        !moduleFailure &&
+                        !pageHidden &&
+                        !target.awaitingReattach;
                     return;
                 }
-                dropShot(target);
-                revealCanvas(target);
-                cancelFrame(target);
-                target.capturable = isWorkspace && frameOwner && !signingOut && frameHost === pending.host;
+                if (retry && hasAppBox()) {
+                    pending.raf = requestAnimationFrame(() => confirm(false));
+                    return;
+                }
+                if (matched) {
+                    // Layout already matches, but backing changed after the observed root draw.
+                    cancelFrame(target);
+                    requestFrame();
+                    return;
+                }
+                // Layout can bounce without a Skiko reattach. Keep the shot
+                // and wait for layout or a new draw, never poll for a resize.
+                if (sameBacking) {
+                    revealCanvas(target);
+                    if (!isWorkspace) return cancelFrame(target);
+                }
+                armLayoutWait(isWorkspace);
             }
             pending.raf = requestAnimationFrame(() => confirm(true));
         });
@@ -3183,9 +3316,9 @@ function captureHiddenFrame() {
     if (!target) return;
     const capture = target.capturable && frameOwner && workspaceActive && !signingOut && !target.shot &&
         document.visibilityState === "hidden" && (!veil || veil.hidden) && (!shell || shell.hidden) &&
-        drawable(target) && matchesLayout(target.canvas);
+        drawable(target) && target.canvas.width > 0 && target.canvas.height > 0 && matchesLayout(target.canvas);
     cancelFrame(target);
-    if (!capture) return;
+    if (!capture || target !== surface || !frameOwner || !workspaceActive || signingOut || pageHidden) return;
     try {
         const shot = target.shot = document.createElement("canvas");
         shot.id = "kodex-frame-snapshot";
@@ -3206,6 +3339,7 @@ function detachSurface() {
     const target = surface;
     if (!target) return;
     surface = null;
+    target.attachGeneration = ++surfaceAttachGeneration;
     target.canvas.removeEventListener("webglcontextlost", target.invalidate);
     target.canvas.removeEventListener("webglcontextrestored", target.invalidate);
     cancelFrame(target);
@@ -3225,14 +3359,17 @@ function attachSurface(canvas, gl) {
         return;
     }
     if (!surface) {
-        const target = surface = { canvas, gl };
+        const target = surface = { canvas, gl, attachGeneration: ++surfaceAttachGeneration };
         target.invalidate = () => {
+            target.attachGeneration = ++surfaceAttachGeneration;
             target.awaitingReattach = true;
             cancelFrame(target);
             maskCanvas(target);
         };
         canvas.addEventListener("webglcontextlost", target.invalidate);
         canvas.addEventListener("webglcontextrestored", target.invalidate);
+    } else {
+        surface.attachGeneration = ++surfaceAttachGeneration;
     }
     cancelFrame(surface);
     surface.awaitingReattach = false;
