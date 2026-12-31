@@ -6,6 +6,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Continuation
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.RecordedLlmConfig
@@ -17,6 +18,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentComm
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingToolDraft
+import io.github.stream29.kodex.agentstorage.contract.AcpDispatchReadback
 import io.github.stream29.kodex.agentstorage.contract.AcpNativeAskCleanupOutcome
 import io.github.stream29.kodex.agentstorage.contract.AcpNativeAskDispatchFence
 import io.github.stream29.kodex.agentstorage.contract.AskUserCreation
@@ -130,6 +132,11 @@ public expect class InMemoryKodexAgentStorage(
         ranges: List<PositionSpan>,
         expectedRevertClock: RevertClock?,
     ): List<WorkIntervalSummary>
+    override suspend fun readBackAcpDispatch(
+        before: MainTrackFrontier,
+        expectedCursor: Continuation.Acp,
+        verifyLease: () -> Unit,
+    ): AcpDispatchReadback
     override suspend fun commitInitial(expectedRevertClock: RevertClock, commits: List<AgentCommit>, timestamp: Instant)
     override suspend fun commitIfAt(
         revertClock: RevertClock,

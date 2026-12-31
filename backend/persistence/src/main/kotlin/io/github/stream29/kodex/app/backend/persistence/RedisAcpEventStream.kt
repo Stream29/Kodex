@@ -79,7 +79,7 @@ internal class RedisAcpEventStream(
                 binding.call.turnLeaseId,
                 binding.attachmentGeneration.toString(),
                 chunk.chunkSeq.toString(),
-                if (chunk.terminal) "1" else "0",
+                if (chunk.terminal && chunk.isLastChunk) "1" else "0",
                 windowChunks.toString(),
                 ttlMillis.toString(),
                 encodedChunk,

@@ -54,7 +54,15 @@ internal class TestTurnOwner(
     override val storage: MutableKodexAgentStorage,
     val clock: Clock = Clock.System,
 ) : RequestWrites, RequestControl, RemoteToolWrites {
+    @Volatile
     private var owner: MainTrackFrontier? = null
+
+    private fun requireSameOwner(expected: MainTrackFrontier) {
+        val current = checkNotNull(owner) { "No active turn bound" }
+        check(current.revertClock == expected.revertClock && current.turnClock == expected.turnClock) {
+            "Turn ownership changed: expected=$expected, actual=$current"
+        }
+    }
 
     fun modelRequest() = ModelRequest(this, this, this)
 
@@ -82,6 +90,41 @@ internal class TestTurnOwner(
 
     override suspend fun <T> withStreamingOutput(block: suspend ProviderStreamSink.() -> T): T =
         error("Unexpected provider stream in a storage transition")
+
+    override suspend fun readBackAcpDispatch(
+        before: MainTrackFrontier,
+        expectedCursor: Continuation.Acp,
+    ): AcpDispatchReadback {
+        require(before.mainTrackIndex >= 0L) { "Main track index ${before.mainTrackIndex} must be non-negative." }
+        val callerContext = currentCoroutineContext()
+        requireActiveTurn()
+        val bound = checkNotNull(owner) { "No active turn bound" }
+        if (before.revertClock != bound.revertClock) {
+            throw RevertClockMismatchException(before.revertClock, bound.revertClock)
+        }
+        if (before.turnClock != bound.turnClock) {
+            throw MainTrackFrontierMismatchException(before.turnClock, before.mainTrackIndex, currentFrontier())
+        }
+        val result = storage.readBackAcpDispatch(
+            before = before,
+            expectedCursor = expectedCursor,
+            verifyLease = {
+                callerContext.ensureActive()
+                requireSameOwner(bound)
+            },
+        )
+        requireActiveTurn()
+        requireSameOwner(bound)
+        if (result is AcpDispatchReadback.Unique) {
+            if (result.frontier.revertClock != bound.revertClock) {
+                throw RevertClockMismatchException(bound.revertClock, result.frontier.revertClock)
+            }
+            if (result.frontier.turnClock != bound.turnClock) {
+                throw MainTrackFrontierMismatchException(bound.turnClock, before.mainTrackIndex, result.frontier)
+            }
+        }
+        return result
+    }
 
     override suspend fun commit(
         expected: MainTrackFrontier,

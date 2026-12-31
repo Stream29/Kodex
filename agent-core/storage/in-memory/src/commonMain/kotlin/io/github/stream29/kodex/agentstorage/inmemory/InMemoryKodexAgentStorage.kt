@@ -551,6 +551,48 @@ public actual class InMemoryKodexAgentStorage private constructor(
         settleCurrentTurnLocked(turnClock)
     }
 
+    public actual override suspend fun readBackAcpDispatch(
+        before: MainTrackFrontier,
+        expectedCursor: Continuation.Acp,
+        verifyLease: () -> Unit,
+    ): AcpDispatchReadback {
+        require(before.mainTrackIndex >= 0L) { "Main track index ${before.mainTrackIndex} must be non-negative." }
+        return access {
+            requireRevertClock(before.revertClock)
+            val now = frontier()
+            val turnOpen = turn.value > 0L && lastStopped != turn
+            val stopped = turn == before.turnClock && before.turnClock.value > 0L && lastStopped == turn
+            if (turn != before.turnClock || !turnOpen) {
+                throw MainTrackFrontierMismatchException(
+                    before.turnClock,
+                    before.mainTrackIndex,
+                    now,
+                    stopped = stopped,
+                )
+            }
+            verifyLease()
+            if (
+                now.mainTrackIndex <= before.mainTrackIndex ||
+                expectedCursor.waitingForAskIds != emptySet<AskId>() ||
+                expectedCursor.lastDispatchedCommitIndex == null
+            ) {
+                return@access AcpDispatchReadback.fromLockedParts(before, now, expectedCursor, emptyList())
+            }
+            val parts = ArrayList<IndexedAgentCommit>(2)
+            for (pos in positionsIn((before.mainTrackIndex + 1L)..now.mainTrackIndex)) {
+                for (record in groups[pos].records) {
+                    if (record.commit.commitType in CommitType.DisplayStreamInvalidatingTypes) {
+                        parts.add(record)
+                        if (parts.size == 2) {
+                            return@access AcpDispatchReadback.fromLockedParts(before, now, expectedCursor, parts)
+                        }
+                    }
+                }
+            }
+            AcpDispatchReadback.fromLockedParts(before, now, expectedCursor, parts)
+        }
+    }
+
     public actual suspend fun getWorkspace(): AgentCwd = getExecutionBinding().first
 
     public actual suspend fun getExecutionBinding(): Pair<AgentCwd, RecordedLlmConfig> =

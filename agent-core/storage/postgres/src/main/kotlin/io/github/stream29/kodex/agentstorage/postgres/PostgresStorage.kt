@@ -1173,6 +1173,72 @@ public class PostgresAgentStorage private constructor(
         )
     }
 
+    public override suspend fun readBackAcpDispatch(
+        before: MainTrackFrontier,
+        expectedCursor: Continuation.Acp,
+        verifyLease: () -> Unit,
+    ): AcpDispatchReadback {
+        require(before.mainTrackIndex >= 0L) { "Main track index ${before.mainTrackIndex} must be non-negative." }
+        return writeTimeline(lockRecipient = false) { locked ->
+            checkRevertClock(before.revertClock, locked.revertClock)
+            val now = MainTrackFrontier(locked.revertClock, locked.turnClock, mainTrackIndex())
+            val stopped = locked.turnClock == before.turnClock && before.turnClock.value > 0L && !locked.turnOpen
+            if (locked.turnClock != before.turnClock || !locked.turnOpen) {
+                throw MainTrackFrontierMismatchException(
+                    before.turnClock,
+                    before.mainTrackIndex,
+                    now,
+                    stopped = stopped,
+                )
+            }
+            verifyLease()
+            val readback = if (
+                now.mainTrackIndex <= before.mainTrackIndex ||
+                expectedCursor.waitingForAskIds != emptySet<AskId>() ||
+                expectedCursor.lastDispatchedCommitIndex == null
+            ) {
+                AcpDispatchReadback.fromLockedParts(before, now, expectedCursor, emptyList())
+            } else {
+                val rows = AgentCommitsTable.select(
+                    AgentCommitsTable.commitIndex,
+                    AgentCommitsTable.partIndex,
+                    AgentCommitsTable.commitType,
+                    AgentCommitsTable.payload,
+                    AgentCommitsTable.createdAt,
+                ).where {
+                    (AgentCommitsTable.agentId eq sqlAgentId) and
+                        (AgentCommitsTable.commitIndex greater before.mainTrackIndex) and
+                        (AgentCommitsTable.commitIndex lessEq now.mainTrackIndex) and
+                        (AgentCommitsTable.commitType notInList NonMainTrackWireTypes)
+                }.orderBy(
+                    AgentCommitsTable.commitIndex to SortOrder.ASC,
+                    AgentCommitsTable.partIndex to SortOrder.ASC,
+                ).limit(2).toList()
+                val parts = try {
+                    rows.map { row ->
+                        val type = CommitType.fromWireName(row[AgentCommitsTable.commitType])
+                        IndexedAgentCommit(
+                            commitIndex = row[AgentCommitsTable.commitIndex],
+                            partIndex = row[AgentCommitsTable.partIndex],
+                            commit = type.decodePayloadJson(row[AgentCommitsTable.payload], OpenAiJsonCodec),
+                            createdAt = row[AgentCommitsTable.createdAt],
+                        )
+                    }
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    return@writeTimeline WriteOutcome(
+                        head = null,
+                        result = AcpDispatchReadback.Unknown,
+                        publishHead = false,
+                    )
+                }
+                AcpDispatchReadback.fromLockedParts(before, now, expectedCursor, parts)
+            }
+            WriteOutcome(head = null, result = readback, publishHead = false)
+        }
+    }
+
     public override suspend fun commitInitial(
         expectedRevertClock: RevertClock,
         commits: List<AgentCommit>,
@@ -2071,10 +2137,13 @@ public class PostgresAgentStorage private constructor(
         (connection.connection as Connection).isPendingSubagentAsk(agentId, event)
     }
 
-    private fun JdbcTransaction.checkOpenAcpDispatchFence(
+    // Both ask operations already have C's exact position. Resolve it under the
+    // same agent lock as the clock checks and the write; E alone is reusable.
+    private inline fun JdbcTransaction.requireOpenAcpDispatchOrigin(
         locked: LockedAgentMetadata,
         fence: AcpNativeAskDispatchFence,
-    ) {
+        onMismatch: (AcpNativeAskCleanupOutcome) -> Nothing,
+    ): IndexedContinuation<Continuation.Acp> {
         checkWriteFrontier(locked, fence.revertClock, fence.turnClock, expectedLeaseId = null)
         if (locked.turnClock.value <= 0L || !locked.turnOpen) {
             throw MainTrackFrontierMismatchException(
@@ -2084,6 +2153,25 @@ public class PostgresAgentStorage private constructor(
                 stopped = locked.turnClock.value > 0L && !locked.turnOpen,
             )
         }
+        val active = activeAcpContinuationInTx(sqlAgentId)
+        if (active == null || active.cursor.externalSessionId != fence.externalSessionId) {
+            onMismatch(AcpNativeAskCleanupOutcome.CursorInvalidated)
+        }
+        // A handover must retain its asks. A legacy null wait set is not a dispatch.
+        if (!active.cursor.waitingForAskIds.isNullOrEmpty()) {
+            onMismatch(AcpNativeAskCleanupOutcome.HandoverRetained)
+        }
+        if (active.cursor.waitingForAskIds == null) {
+            onMismatch(AcpNativeAskCleanupOutcome.CursorInvalidated)
+        }
+        val origin = resolveNonCompactionAcpOriginInTx(sqlAgentId, active)
+            ?: onMismatch(AcpNativeAskCleanupOutcome.CursorInvalidated)
+        if (origin.commitIndex != fence.cursorCommitIndex || origin.partIndex != fence.cursorPartIndex ||
+            origin.cursor.externalSessionId != fence.externalSessionId || origin.cursor.waitingForAskIds != emptySet<AskId>()
+        ) {
+            onMismatch(AcpNativeAskCleanupOutcome.CursorInvalidated)
+        }
+        return origin
     }
 
     private fun JdbcTransaction.createAskUserInTx(
@@ -2144,18 +2232,7 @@ public class PostgresAgentStorage private constructor(
         }
         return writeTimeline(lockParentAscending = true) { locked ->
             expectedRevertClock?.let { checkRevertClock(it, locked.revertClock) }
-            checkOpenAcpDispatchFence(locked, acpDispatchFence)
-            val active = activeAcpContinuationInTx(sqlAgentId)
-            val origin = active?.let { resolveNonCompactionAcpOriginInTx(sqlAgentId, it) }
-            if (active == null ||
-                origin == null ||
-                active.cursor.externalSessionId != acpDispatchFence.externalSessionId ||
-                active.cursor.waitingForAskIds != emptySet<AskId>() ||
-                origin.commitIndex != acpDispatchFence.cursorCommitIndex ||
-                origin.partIndex != acpDispatchFence.cursorPartIndex ||
-                origin.cursor.externalSessionId != acpDispatchFence.externalSessionId ||
-                origin.cursor.waitingForAskIds != emptySet<AskId>()
-            ) {
+            requireOpenAcpDispatchOrigin(locked, acpDispatchFence) {
                 throw AcpNativeAskFenceMismatchException(
                     "ACP dispatch cursor (${acpDispatchFence.cursorCommitIndex}, ${acpDispatchFence.cursorPartIndex}, '${acpDispatchFence.externalSessionId}') is no longer active.",
                 )
@@ -2168,25 +2245,12 @@ public class PostgresAgentStorage private constructor(
         fence: AcpNativeAskDispatchFence,
         timestamp: Instant,
     ): AcpNativeAskCleanupOutcome = writeTimeline(lockParentAscending = false) { locked ->
-        checkOpenAcpDispatchFence(locked, fence)
-        val active = activeAcpContinuationInTx(sqlAgentId)
-        if (active == null || active.cursor.externalSessionId != fence.externalSessionId) {
-            return@writeTimeline WriteOutcome(head = null, result = AcpNativeAskCleanupOutcome.CursorInvalidated)
+        val origin = requireOpenAcpDispatchOrigin(locked, fence) { outcome ->
+            return@writeTimeline WriteOutcome(head = null, result = outcome)
         }
-        if (!active.cursor.waitingForAskIds.isNullOrEmpty()) {
-            return@writeTimeline WriteOutcome(head = null, result = AcpNativeAskCleanupOutcome.HandoverRetained)
-        }
-        val origin = resolveNonCompactionAcpOriginInTx(sqlAgentId, active)
-            ?: return@writeTimeline WriteOutcome(head = null, result = AcpNativeAskCleanupOutcome.CursorInvalidated)
-        if (origin.commitIndex != fence.cursorCommitIndex ||
-            origin.partIndex != fence.cursorPartIndex ||
-            origin.cursor.waitingForAskIds != emptySet<AskId>()
-        ) {
-            return@writeTimeline WriteOutcome(head = null, result = AcpNativeAskCleanupOutcome.CursorInvalidated)
-        }
-        val baselineIds = latestAskUserEntriesAt(sqlAgentId, fence.cursorCommitIndex).mapTo(HashSet()) { it.askId }
+        val baselineIds = latestAskUserEntriesAt(sqlAgentId, origin.commitIndex).mapTo(HashSet()) { it.askId }
         val latestEntries = latestAskUserEntries(sqlAgentId)
-        val filtered = filterPendingAcpNativeAsks(latestEntries, fence.externalSessionId, baselineIds)
+        val filtered = filterPendingAcpNativeAsks(latestEntries, origin.cursor.externalSessionId, baselineIds)
             ?: return@writeTimeline WriteOutcome(head = null, result = AcpNativeAskCleanupOutcome.NoDiff)
         val index = nextIndex(tailUnsafe(sqlAgentId))
         appendBatch(

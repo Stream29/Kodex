@@ -42,6 +42,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTe
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTerminalAwait
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingToolDraft
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.hasImmediateOutcome
+import io.github.stream29.kodex.agentstorage.contract.AcpDispatchReadback
 import io.github.stream29.kodex.agentstorage.contract.AcpNativeAskCleanupOutcome
 import io.github.stream29.kodex.agentstorage.contract.AcpNativeAskDispatchFence
 import io.github.stream29.kodex.agentstorage.contract.BoundPendingSpawnTerminal
@@ -1386,6 +1387,37 @@ internal class TurnOwner(
             block()
         } finally {
             commitSource = previous
+        }
+    }
+
+    override suspend fun readBackAcpDispatch(
+        before: MainTrackFrontier,
+        expectedCursor: Continuation.Acp,
+    ): AcpDispatchReadback {
+        require(before.mainTrackIndex >= 0L) { "Main track index ${before.mainTrackIndex} must be non-negative." }
+        return writes.withLock {
+            ownState()
+            if (before.revertClock != revertClock) {
+                throw RevertClockMismatchException(before.revertClock, revertClock)
+            }
+            if (before.turnClock != turnClock) {
+                throw MainTrackFrontierMismatchException(before.turnClock, before.mainTrackIndex, checkedFrontier())
+            }
+            val result = mutableStorage.readBackAcpDispatch(
+                before = before,
+                expectedCursor = expectedCursor,
+                verifyLease = { runBlocking { withTimeout(2_000) { ownState() } } },
+            )
+            ownState()
+            if (result is AcpDispatchReadback.Unique) {
+                if (result.frontier.revertClock != revertClock) {
+                    throw RevertClockMismatchException(revertClock, result.frontier.revertClock)
+                }
+                if (result.frontier.turnClock != turnClock) {
+                    throw MainTrackFrontierMismatchException(turnClock, before.mainTrackIndex, result.frontier)
+                }
+            }
+            result
         }
     }
 

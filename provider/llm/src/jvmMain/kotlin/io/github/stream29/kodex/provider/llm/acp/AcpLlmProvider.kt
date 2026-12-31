@@ -105,6 +105,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessag
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAcpToolCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingPatch
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
+import io.github.stream29.kodex.agentstorage.contract.AcpDispatchReadback
 import io.github.stream29.kodex.agentstorage.contract.AcpNativeAskFenceMismatchException
 import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
@@ -1335,7 +1336,7 @@ internal class AcpLlmProvider(
         private var realProgressObservedInNormalPhase = false
         private var progressResetPersisted = false
         @Volatile private var committedCursor: AcpCommittedCursorCoordinate? = null
-        private var cursorCommitBeforeFrontier: MainTrackFrontier? = null
+        private var readbackFrontier: MainTrackFrontier? = null
 
         private suspend fun retireAttachmentUrgently() {
             onRetireRequested()
@@ -1426,7 +1427,6 @@ internal class AcpLlmProvider(
                                     host.requireActiveTurn()
                                     if (host.hasValidPreemptingControl()) throw PromptPreempted()
                                     val frontier = initialFrontierForIntent
-                                    cursorCommitBeforeFrontier = frontier
                                     try {
                                         val committedIndex = host.commit(frontier, listOf(cursor))
                                         AcpCommittedCursorCoordinate(committedIndex, 0, cursor).also {
@@ -1440,10 +1440,26 @@ internal class AcpLlmProvider(
                                         if (writeFailure is CancellationException || writeFailure.isWriteFenceLoss()) {
                                             throw writeFailure
                                         }
-                                        // Lost receipt: verify unique new main-track Continuation before authorizing send.
-                                        val verified = resolveCommittedCursorForRollback()
+                                        // Lost receipt: verify unique new main-track Continuation under the turn lock before authorizing send.
+                                        // NoMatch and Unknown never prove the write did not happen.
+                                        currentCoroutineContext().ensureActive()
+                                        host.requireActiveTurn()
+                                        if (committedCursor != null || sendEntered ||
+                                            cursor.externalSessionId != held.binding.externalSessionId ||
+                                            cursor.clientConfigId != held.binding.call.clientId ||
+                                            cursor.cwd.path != held.binding.call.cwd ||
+                                            cursor.cwd.environmentId != held.binding.call.environmentId.value
+                                        ) throw writeFailure
+                                        val verified = host.readBackAcpDispatch(frontier, cursor) as? AcpDispatchReadback.Unique
                                             ?: throw writeFailure
-                                        AcpPromptCommit(commitIntent, verified.commitIndex, verified.partIndex)
+                                        requireExpectedGeneration()
+                                        host.requireActiveTurn()
+                                        if (sendEntered || host.currentFrontier() != verified.frontier) throw writeFailure
+                                        currentCoroutineContext().ensureActive()
+                                        val position = verified.position
+                                        readbackFrontier = verified.frontier
+                                        committedCursor = AcpCommittedCursorCoordinate(position.commitIndex, position.partIndex, cursor)
+                                        AcpPromptCommit(commitIntent, position.commitIndex, position.partIndex)
                                     }
                                 },
                                 preemptingControlChanges = host.observePreemptingControl(),
@@ -1783,41 +1799,20 @@ internal class AcpLlmProvider(
             return diff != null
         }
 
-        private suspend fun resolveCommittedCursorForRollback(): AcpCommittedCursorCoordinate? {
-            committedCursor?.let { return it }
-            val before = cursorCommitBeforeFrontier ?: return null
-            val currentFrontier = host.currentFrontier()
-            if (currentFrontier.revertClock != before.revertClock ||
-                currentFrontier.turnClock != before.turnClock ||
-                currentFrontier.mainTrackIndex <= before.mainTrackIndex
-            ) {
-                return null
-            }
-            // Allow intervening snapshots/notes, but never infer dispatch from a partial view
-            // of the main track (e.g. a matching cursor adjacent to a Resume or a Steer).
-            val only = host.storage.getLastCommitsIn(
-                (before.mainTrackIndex + 1)..currentFrontier.mainTrackIndex,
-                CommitType.DisplayStreamInvalidatingTypes,
-                limit = 2,
-                expectedRevertClock = currentFrontier.revertClock,
-            ).singleOrNull() ?: return null
-            return if (only.partIndex == 0 && only.commit == cursor) {
-                AcpCommittedCursorCoordinate(only.commitIndex, only.partIndex, cursor).also {
-                    committedCursor = it
-                }
-            } else {
-                null
-            }
-        }
-
         private suspend fun persistRollbackAndOptionalRetry(
             disposition: AcpPromptDispatchDisposition,
             retryCommit: StableRetry?,
         ) {
             outputWriteMutex.withLock {
-                val expectedCommitted = resolveCommittedCursorForRollback()
+                val expectedCommitted = committedCursor
+                if (expectedCommitted == null && retryCommit == null) return
                 repeat(2) { attemptIdx ->
+                    host.requireActiveTurn()
                     val expected = host.currentFrontier()
+                    if (expected.revertClock != frozenFrontier.revertClock ||
+                        expected.turnClock != frozenFrontier.turnClock ||
+                        readbackFrontier?.let { it != expected } == true
+                    ) return
                     val beforeHead = host.storage.currentHead()
                     val settings = host.storage.acpSettingsAt(expected)
                     val currentActive = host.storage.activeAcpContinuationWithIndex(settings, expected)

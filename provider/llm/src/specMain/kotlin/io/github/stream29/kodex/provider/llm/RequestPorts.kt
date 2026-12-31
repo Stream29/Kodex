@@ -4,6 +4,7 @@ import io.github.stream29.kodex.agentstate.contract.AgentStreamEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingToolDraft
+import io.github.stream29.kodex.agentstorage.contract.AcpDispatchReadback
 import io.github.stream29.kodex.agentstorage.contract.AcpNativeAskCleanupOutcome
 import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
@@ -131,6 +132,16 @@ public interface RequestControl {
 public interface RequestWrites {
     public val storage: KodexAgentStorage
     public suspend fun currentFrontier(): MainTrackFrontier
+
+    /**
+     * Only the original writer may read back a lost commit(before, listOf(expectedCursor)).
+     * The caller must retain this prompt's binding, purpose and intent. A unique local
+     * position is valid only at its checked frontier, never a send or settlement receipt.
+     */
+    public suspend fun readBackAcpDispatch(
+        before: MainTrackFrontier,
+        expectedCursor: Continuation.Acp,
+    ): AcpDispatchReadback
 
     public suspend fun commit(
         expected: MainTrackFrontier,

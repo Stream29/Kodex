@@ -7,6 +7,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AssistantMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionPoint
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Completed
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Continuation
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSnapshot
@@ -623,6 +624,38 @@ public data class DeferredProgressNote(
     }
 }
 
+/** Local evidence only. Neither negative result proves that the original write did not happen. */
+public sealed interface AcpDispatchReadback {
+    public data class Unique(
+        public val position: HistoryPosition,
+        public val frontier: MainTrackFrontier,
+    ) : AcpDispatchReadback
+
+    public data object NoMatch : AcpDispatchReadback
+    public data object Unknown : AcpDispatchReadback
+
+    public companion object {
+        /** [parts] is the first two main-track parts in (before, now], without a cursor filter. */
+        public fun fromLockedParts(
+            before: MainTrackFrontier,
+            now: MainTrackFrontier,
+            expectedCursor: Continuation.Acp,
+            parts: List<IndexedAgentCommit>,
+        ): AcpDispatchReadback {
+            if (now.mainTrackIndex < before.mainTrackIndex || expectedCursor.waitingForAskIds != emptySet<AskId>() ||
+                expectedCursor.lastDispatchedCommitIndex == null
+            ) return Unknown
+            if (now.mainTrackIndex == before.mainTrackIndex) return NoMatch
+            if (parts.isEmpty()) return Unknown
+            val only = parts.singleOrNull() ?: return NoMatch
+            // The upper bound is itself a main-track position. A truncated range cannot prove C.
+            if (only.commitIndex != now.mainTrackIndex) return Unknown
+            if (only.partIndex != 0 || only.commit != expectedCursor) return NoMatch
+            return Unique(only.position, now)
+        }
+    }
+}
+
 public interface MutableKodexAgentStorage : KodexAgentStorage {
     public suspend fun beginTurn(
         expectedTurnClock: TurnClock? = null,
@@ -630,6 +663,17 @@ public interface MutableKodexAgentStorage : KodexAgentStorage {
     ): Pair<TimelineHead, MainTrackFrontier>
 
     public suspend fun stopTurn(turnClock: TurnClock): Boolean = false
+
+    /**
+     * Reconcile only a lost ordinary ACP dispatch commit on this writer's open turn.
+     * Under the agent lock, check both clocks and invoke the trusted, local-only
+     * [verifyLease] fence. The lower bound is not a current-frontier equality guard.
+     */
+    public suspend fun readBackAcpDispatch(
+        before: MainTrackFrontier,
+        expectedCursor: Continuation.Acp,
+        verifyLease: () -> Unit,
+    ): AcpDispatchReadback
 
     public suspend fun commitInitial(
         expectedRevertClock: RevertClock,
