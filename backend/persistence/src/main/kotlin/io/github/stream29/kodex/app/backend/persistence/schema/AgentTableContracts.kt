@@ -1,7 +1,12 @@
 package io.github.stream29.kodex.app.backend.persistence.schema
 
+private val ascOrder = IndexKeyOrder(descending = false, nullsFirst = false)
+private val descNullsLastOrder = IndexKeyOrder(descending = true, nullsFirst = false)
+private val descNullsFirstOrder = IndexKeyOrder(descending = true, nullsFirst = true)
+
 /**
- * Hand-written structural contracts for the 9 Agent tables listed in `matrix.md` §5.3:
+ * Hand-written structural contracts for the 9 Agent tables listed in `matrix.md` §5.3,
+ * the v33 compact receipts and the optional subagent directory (§5.6):
  * `agents`, `catalog_owner_revision`, `agent_commits`, `agent_frozen_outcomes`,
  * `acp_client_configs`, `scheduled_jobs`, `schedules`, `pending_events`, and `pg_wakeup_outbox`.
  *
@@ -47,16 +52,13 @@ internal val agentTableContracts: List<TableStructureContract> = listOf(
     agentCommitsContract(),
     agentFrozenOutcomesContract(),
     agentCompactReceiptsContract(),
+    subagentDirectoryContract(),
     acpClientConfigsContract(),
     scheduledJobsContract(),
     schedulesContract(),
     pendingEventsContract(),
     pgWakeupOutboxContract(),
 )
-
-private val ascOrder = IndexKeyOrder(descending = false, nullsFirst = false)
-private val descNullsLastOrder = IndexKeyOrder(descending = true, nullsFirst = false)
-private val descNullsFirstOrder = IndexKeyOrder(descending = true, nullsFirst = true)
 
 private fun nonTextCol(
     name: String,
@@ -121,11 +123,13 @@ private fun pendingPredicate(reason: String): IndexPredicateExpectation.PendingO
 private fun pkConstraint(
     name: String? = null,
     keySlots: List<IndexKeySlotContract>,
+    backingName: String? = null,
 ): PrimaryKeyConstraint = PrimaryKeyConstraint(
     name = name,
     columns = keySlots.map { (it.target as IndexKeyTarget.Column).name },
     backingIndex = IndexContract(
         binding = IndexBinding.ByConstraintOid,
+        requiredName = backingName,
         unique = true,
         primary = true,
         keySlots = keySlots,
@@ -558,6 +562,8 @@ private fun agentFrozenOutcomesContract(): TableStructureContract = TableStructu
 private fun agentCompactReceiptsContract(): TableStructureContract = TableStructureContract(
     // Added in v33 (cloud-v33.sql): narrow private receipt table for manual Compact commands.
     name = "agent_compact_receipts",
+    // Only these four contypes have exact counts in requireStrictV33Schema.
+    requiredConstraintCounts = mapOf("c" to 7, "p" to 1, "u" to 0, "f" to 1),
     columns = setOf(
         nonTextCol("agent_id", "int4", notNull = true),
         textCol("command_id", notNull = true),
@@ -573,7 +579,10 @@ private fun agentCompactReceiptsContract(): TableStructureContract = TableStruct
     constraints = listOf(
         pkConstraint(
             name = "agent_compact_receipts_pkey",
-            keySlots = listOf(keySlot(1, "agent_id"), keySlot(2, "command_id", CollationKind.Default)),
+            backingName = "agent_compact_receipts_pkey",
+            keySlots = listOf(keySlot(1, "agent_id"), keySlot(2, "command_id", CollationKind.Default)).map {
+                it.copy(requiredOption = 0, opclass = OpclassExpectation(requireExactInputType = true))
+            },
         ),
         fkCascade(
             columns = listOf("agent_id"),
@@ -613,6 +622,39 @@ private fun agentCompactReceiptsContract(): TableStructureContract = TableStruct
         ),
     ),
     indexes = emptyList(),
+)
+
+private fun subagentDirectoryContract(): TableStructureContract = TableStructureContract(
+    name = "subagent_directory",
+    optional = true,
+    columns = setOf(
+        nonTextCol("agent_id", "int4", notNull = true),
+        nonTextCol("parent_agent_id", "int4", notNull = false),
+        nonTextCol("child_count", "int8", notNull = true, default = exactDefault("0")),
+        nonTextCol("activity_at", "timestamptz", notNull = false),
+        nonTextCol("awaiting", "bool", notNull = true, default = exactDefault("false")),
+    ),
+    constraints = listOf(
+        pkConstraint(keySlots = listOf(keySlot(1, "agent_id"))),
+        fkCascade(listOf("agent_id"), "agents", listOf("agent_id")),
+        builtinCheck(null, pendingCheck("subagent_directory: child_count >= 0; exact PG17 spelling not frozen")),
+    ),
+    indexes = listOf(
+        IndexContract(
+            binding = IndexBinding.ByName("idx_subagent_waiting"),
+            keySlots = listOf(keySlot(1, "parent_agent_id"), keySlot(2, "agent_id")),
+            predicate = pendingPredicate("idx_subagent_waiting: awaiting; exact PG17 spelling not frozen"),
+        ),
+        IndexContract(
+            binding = IndexBinding.ByName("idx_subagent_history"),
+            keySlots = listOf(
+                keySlot(1, "parent_agent_id"),
+                keySlot(2, "activity_at", order = descNullsLastOrder),
+                keySlot(3, "agent_id", order = descNullsFirstOrder),
+            ),
+            predicate = pendingPredicate("idx_subagent_history: NOT awaiting AND parent_agent_id IS NOT NULL; exact PG17 spelling not frozen"),
+        ),
+    ),
 )
 
 private fun acpClientConfigsContract(): TableStructureContract = TableStructureContract(

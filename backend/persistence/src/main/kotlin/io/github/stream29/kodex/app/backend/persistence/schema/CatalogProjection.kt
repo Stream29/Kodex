@@ -19,6 +19,7 @@ internal class CatalogProjection(
 internal class CatalogRelations(
     val namespaceOid: Long,
     val schema: String,
+    val sqlSchema: String,
     val relations: Map<String, CatalogRelation>,
     val columns: Map<String, List<CatalogColumn>>,
     val constraints: Map<String, List<CatalogConstraint>>,
@@ -38,6 +39,7 @@ internal data class CatalogRelation(
     val updatable: Boolean,
     val securityInvoker: Boolean?,
     val securityBarrier: Boolean?,
+    val reloptions: List<String>?,
 )
 
 internal data class CatalogInheritance(
@@ -73,6 +75,7 @@ internal data class CatalogSequence(
     val oid: Long,
     val name: String,
     val typeOid: Long,
+    val typeSchema: String,
     val typeName: String,
     val cycle: Boolean,
     val ownerOid: Long,
@@ -174,6 +177,7 @@ internal data class CatalogTrigger(
     val type: Int,
     val attributes: List<Int>,
     val conditionTree: String?,
+    val definitionWithCondition: String?,
     val oldTable: String?,
     val newTable: String?,
     val functionOid: Long,
@@ -189,6 +193,8 @@ internal data class CatalogFunction(
     val identityArguments: String,
     val arguments: String,
     val returnTypeOid: Long,
+    val returnTypeSchema: String,
+    val returnTypeName: String,
     val returnsSet: Boolean,
     val result: String?,
     val languageOid: Long,
@@ -262,16 +268,16 @@ private fun <T> withCatalogReader(
             }
         }
     return connection.withLocalSearchPath(BuiltinPath) {
-        val oid = connection.prepareStatement(
-            "SELECT oid FROM pg_catalog.pg_namespace WHERE nspname::text = ?",
+        val reader = connection.prepareStatement(
+            "SELECT oid, pg_catalog.quote_ident(nspname) FROM pg_catalog.pg_namespace WHERE nspname::text = ?",
         ).use { statement ->
             statement.setString(1, requested)
             statement.executeQuery().use { rows ->
                 check(rows.next()) { "PostgreSQL schema '$requested' does not exist." }
-                rows.getLong(1)
+                CatalogReader(connection, rows.getLong(1), requested, rows.getString(2))
             }
         }
-        CatalogReader(connection, oid, requested).read()
+        reader.read()
     }
 }
 
@@ -332,7 +338,12 @@ private fun <T> Connection.withLocalSearchPath(path: String, block: () -> T): T 
     }
 }
 
-private class CatalogReader(private val jdbc: Connection, val namespaceOid: Long, val schema: String) {
+private class CatalogReader(
+    private val jdbc: Connection,
+    val namespaceOid: Long,
+    val schema: String,
+    val sqlSchema: String,
+) {
     fun <T> query(sql: String, decode: (ResultSet) -> T): List<T> =
         buildList { forEachRow(sql) { add(decode(it)) } }
 
@@ -370,7 +381,7 @@ private fun CatalogReader.readRelations(): CatalogRelations {
     val relations = query(
         """
         SELECT c.oid, c.relname, pg_catalog.quote_ident(c.relname) AS sql_name,
-               c.relkind, c.relpersistence, c.relrowsecurity, c.relforcerowsecurity,
+               c.relkind, c.relpersistence, c.relrowsecurity, c.relforcerowsecurity, c.reloptions,
                c.relowner, CASE WHEN c.relkind IN ('r', 'p', 'v', 'f')
                     THEN pg_catalog.pg_relation_is_updatable(c.oid, true) <> 0 ELSE false END AS updatable,
                (SELECT option_value::boolean FROM pg_catalog.pg_options_to_table(c.reloptions)
@@ -393,14 +404,16 @@ private fun CatalogReader.readRelations(): CatalogRelations {
             updatable = it.getBoolean("updatable"),
             securityInvoker = it.getObject("security_invoker") as Boolean?,
             securityBarrier = it.getObject("security_barrier") as Boolean?,
+            reloptions = it.strings("reloptions"),
         )
     }
     val sequences = query(
         """
-        SELECT s.seqrelid, c.relname, s.seqtypid, t.typname, s.seqcycle, c.relowner
+        SELECT s.seqrelid, c.relname, s.seqtypid, n.nspname AS type_schema, t.typname, s.seqcycle, c.relowner
         FROM pg_catalog.pg_sequence s
         JOIN pg_catalog.pg_class c ON c.oid = s.seqrelid
         JOIN pg_catalog.pg_type t ON t.oid = s.seqtypid
+        JOIN pg_catalog.pg_namespace n ON n.oid = t.typnamespace
         WHERE c.relnamespace = ?::oid
         """,
     ) {
@@ -408,6 +421,7 @@ private fun CatalogReader.readRelations(): CatalogRelations {
             oid = it.getLong("seqrelid"),
             name = it.getString("relname"),
             typeOid = it.getLong("seqtypid"),
+            typeSchema = it.getString("type_schema"),
             typeName = it.getString("typname"),
             cycle = it.getBoolean("seqcycle"),
             ownerOid = it.getLong("relowner"),
@@ -416,6 +430,7 @@ private fun CatalogReader.readRelations(): CatalogRelations {
     return CatalogRelations(
         namespaceOid = namespaceOid,
         schema = schema,
+        sqlSchema = sqlSchema,
         relations = relations.associateBy { it.name },
         columns = readColumns().groupBy { it.table },
         constraints = readConstraints().groupBy { it.table },
@@ -657,6 +672,8 @@ private fun CatalogReader.readTriggers(): List<CatalogTrigger> = query(
     $TriggerScope
     SELECT oid, tgrelid, tgname, tgisinternal, tgconstraint, tgdeferrable, tginitdeferred, tgenabled,
            tgtype, tgattr::int2[] AS attributes, tgqual::text AS condition_tree, tgoldtable, tgnewtable,
+           -- Only the trigger deparser has both OLD and NEW range-table entries for tgqual.
+           CASE WHEN tgqual IS NOT NULL THEN pg_catalog.pg_get_triggerdef(oid, false) END AS definition_with_condition,
            tgfoid, pg_catalog.encode(tgargs, 'hex') AS arguments_hex
     FROM scoped_triggers
     """,
@@ -673,6 +690,7 @@ private fun CatalogReader.readTriggers(): List<CatalogTrigger> = query(
         type = it.getInt("tgtype"),
         attributes = checkNotNull(it.numbers("attributes")),
         conditionTree = it.getString("condition_tree"),
+        definitionWithCondition = it.getString("definition_with_condition"),
         oldTable = it.getString("tgoldtable"),
         newTable = it.getString("tgnewtable"),
         functionOid = it.getLong("tgfoid"),
@@ -687,6 +705,7 @@ private fun CatalogReader.readFunctions(): Map<Long, CatalogFunction> = query(
            pg_catalog.pg_get_function_identity_arguments(p.oid) AS identity_arguments,
            pg_catalog.pg_get_function_arguments(p.oid) AS arguments,
            p.prorettype, p.proretset, pg_catalog.pg_get_function_result(p.oid) AS result,
+           rn.nspname AS return_type_schema, rt.typname AS return_type_name,
            p.prolang, l.lanname, p.prokind, p.proparallel, p.prosecdef, p.proleakproof, p.proisstrict,
            p.provolatile, p.proowner, p.proconfig, p.prosqlbody::text AS sql_body,
            pg_catalog.encode(pg_catalog.sha256(pg_catalog.convert_to(
@@ -694,6 +713,8 @@ private fun CatalogReader.readFunctions(): Map<Long, CatalogFunction> = query(
     FROM pg_catalog.pg_proc p
     JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
     JOIN pg_catalog.pg_language l ON l.oid = p.prolang
+    JOIN pg_catalog.pg_type rt ON rt.oid = p.prorettype
+    JOIN pg_catalog.pg_namespace rn ON rn.oid = rt.typnamespace
     WHERE p.pronamespace = (SELECT oid FROM target) OR p.oid IN (SELECT tgfoid FROM scoped_triggers)
     """,
 ) {
@@ -706,6 +727,8 @@ private fun CatalogReader.readFunctions(): Map<Long, CatalogFunction> = query(
         identityArguments = it.getString("identity_arguments"),
         arguments = it.getString("arguments"),
         returnTypeOid = it.getLong("prorettype"),
+        returnTypeSchema = it.getString("return_type_schema"),
+        returnTypeName = it.getString("return_type_name"),
         returnsSet = it.getBoolean("proretset"),
         result = it.getString("result"),
         languageOid = it.getLong("prolang"),

@@ -21,8 +21,6 @@ package io.github.stream29.kodex.app.backend.persistence.schema
  *   (functions, triggers, views, and RLS policies live in `SchemaCodeComparator`).
  * - Every `PendingObservation` / `PendingExpressionObservation` emits an explicit
  *   [SchemaDifference] and never passes silently.
- * - `CatalogSequence` does not currently project `typeSchema`; only `typeName`, `cycle`, and
- *   optional `ownerMatchesRelation` are compared here.
  */
 internal object SchemaComparator {
 
@@ -111,6 +109,9 @@ private fun compareSequences(
         if (sequence == null) {
             out.diff("sequence", expected.name, "pg_sequence_row", "present", "missing")
             continue
+        }
+        if (sequence.typeSchema != expected.typeSchema) {
+            out.diff("sequence", expected.name, "typeSchema", expected.typeSchema, sequence.typeSchema)
         }
         if (sequence.typeName != expected.typeName) {
             out.diff("sequence", expected.name, "typeName", expected.typeName, sequence.typeName)
@@ -360,8 +361,15 @@ private fun compareClosedConstraintCounts(
     consumedConstraintOids: Set<Long>,
     out: MutableList<SchemaDifference>,
 ) {
-    val expected = table.closedConstraintCounts ?: return
+    if (table.closedConstraintCounts == null && table.requiredConstraintCounts.isEmpty()) return
     val counts = actualConstraints.groupingBy(CatalogConstraint::type).eachCount()
+    for ((type, expectedCount) in table.requiredConstraintCounts) {
+        val actual = counts[type] ?: 0
+        if (actual != expectedCount) {
+            out.diff("constraint_counts", table.name, "count_$type", expectedCount.toString(), actual.toString())
+        }
+    }
+    val expected = table.closedConstraintCounts ?: return
     val checkCount = counts["c"] ?: 0
     val pkCount = counts["p"] ?: 0
     val uniqueCount = counts["u"] ?: 0
@@ -1018,6 +1026,9 @@ private fun compareIndexFields(
     actual: CatalogIndex,
     out: MutableList<SchemaDifference>,
 ) {
+    if (expected.requiredName != null && actual.name != expected.requiredName) {
+        out.diff(objectType, objectName, "${fieldPrefix}name", expected.requiredName, actual.name)
+    }
     if (actual.method != expected.method) {
         out.diff(objectType, objectName, "${fieldPrefix}method", expected.method, actual.method)
     }
@@ -1132,6 +1143,9 @@ private fun compareIndexKeySlots(
             continue
         }
         compareIndexKeyTarget(objectType, objectName, slotPrefix, expectedSlot.target, actualSlot, out)
+        if (expectedSlot.requiredOption != null && actualSlot.option != expectedSlot.requiredOption) {
+            out.diff(objectType, objectName, "$slotPrefix.option", expectedSlot.requiredOption.toString(), actualSlot.option.toString())
+        }
         if (actualSlot.order.descending != expectedSlot.order.descending) {
             out.diff(
                 objectType,
@@ -1234,7 +1248,9 @@ private fun compareOpclass(
     if (expected.requireDefault && !actual.default) {
         out.diff(objectType, objectName, "$slotPrefix.opclass.default", "true", actual.default.toString())
     }
-    if (expected.requireCompatibleInputType && !isCompatibleOpclassInput(actual)) {
+    if (expected.requireExactInputType && (actual.keyTypeOid == 0L || actual.inputTypeOid != actual.keyTypeOid)) {
+        out.diff(objectType, objectName, "$slotPrefix.opclass.inputTypeOid", actual.keyTypeOid.toString(), actual.inputTypeOid.toString())
+    } else if (expected.requireCompatibleInputType && !isCompatibleOpclassInput(actual)) {
         out.diff(
             objectType,
             objectName,

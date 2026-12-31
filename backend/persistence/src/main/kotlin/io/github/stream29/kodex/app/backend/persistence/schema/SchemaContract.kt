@@ -50,6 +50,8 @@ internal data class TableStructureContract(
     val indexes: List<IndexContract>,
     val retiredConstraints: Set<String> = emptySet(),
     val retiredIndexes: Set<String> = emptySet(),
+    /** Exact counts for specified contypes without closing the table to all other kinds. */
+    val requiredConstraintCounts: Map<String, Int> = emptyMap(),
 ) {
     init {
         require(name.isNotBlank()) { "Table name must not be blank." }
@@ -115,12 +117,12 @@ internal sealed interface ColumnDefaultExpectation {
 /**
  * Expected sequence metadata matching [CatalogSequence].
  *
- * Note: `CatalogSequence` currently projects `typeName` and `typeOid` (without `typeSchema`).
  * Set [ownerMatchesRelation] to assert `seq.ownerOid == relations[ownerMatchesRelation].ownerOid`
  * when ownership parity is required.
  */
 internal data class SequenceContract(
     val name: String,
+    val typeSchema: String = "pg_catalog",
     val typeName: String = "int8",
     val cycle: Boolean = false,
     val ownerMatchesRelation: String? = null,
@@ -326,6 +328,8 @@ internal data class IndexContract(
     val keySlots: List<IndexKeySlotContract>,
     val includeColumns: List<IndexIncludeContract> = emptyList(),
     val predicate: IndexPredicateExpectation = IndexPredicateExpectation.None,
+    /** Additional name check after binding by conindid, never a substitute for OID binding. */
+    val requiredName: String? = null,
 ) {
     init {
         require(method.isNotBlank()) { "Index method must not be blank." }
@@ -347,6 +351,7 @@ internal data class IndexKeySlotContract(
     val order: IndexKeyOrder = IndexKeyOrder(descending = false, nullsFirst = false),
     val collation: CollationKind,
     val opclass: OpclassExpectation = OpclassExpectation(),
+    val requiredOption: Int? = null,
 ) {
     init {
         require(ordinal >= 1) { "Index key slot ordinal must be >= 1." }
@@ -387,6 +392,7 @@ internal data class OpclassExpectation(
     val requireDefault: Boolean = true,
     val requireCompatibleInputType: Boolean = true,
     val expectedName: String? = null,
+    val requireExactInputType: Boolean = false,
 ) {
     init {
         require(schema.isNotBlank()) { "Opclass schema must not be blank." }

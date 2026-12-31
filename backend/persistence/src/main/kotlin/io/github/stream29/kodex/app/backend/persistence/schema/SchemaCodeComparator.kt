@@ -1,7 +1,5 @@
 package io.github.stream29.kodex.app.backend.persistence.schema
 
-import io.github.stream29.kodex.eventbus.postgres.quotePostgresIdentifier
-
 /**
  * Pure comparator between [CatalogProjection] and the hand-written expectations in
  * [SchemaCodeContract].
@@ -18,16 +16,7 @@ import io.github.stream29.kodex.eventbus.postgres.quotePostgresIdentifier
  *   `RequiredPendingExactDeparse`, `ExistingFragmentsPendingExactObservation`, and
  *   `pendingPg17Confirmation = true`) always emit explicit [SchemaDifference] records rather than
  *   passing silently.
- * - Missing projection fields are surfaced explicitly rather than inferred or relaxed:
- *   1. `CatalogRelations` lacks `sqlSchema` (`pg_catalog.quote_ident(nspname)`), so schema-dependent
- *      `search_path` rules on simple lowercase schemas other than `public` emit
- *      `schema_quote_ident_missing` (cannot prove keyword status without PostgreSQL `quote_ident`).
- *   2. `CatalogFunction` lacks `returnTypeSchema`/`returnTypeName`; when `resultSignature == null`,
- *      return type is checked via `pg_get_function_result` deparsed under `pg_catalog, pg_temp`.
- *   3. `CatalogTrigger` projects raw `conditionTree` (`tgqual::text`) instead of a deparsed `WHEN`
- *      expression.
- *   4. `CatalogRelation` projects only `securityInvoker`/`securityBarrier`, not the full raw
- *      `pg_class.reloptions` array (extra unexpected view options cannot currently be detected).
+ * - Use PostgreSQL's identifier spelling and type namespace, not search-path-dependent guesses.
  * - Does not define `SchemaDifference` (provided by sibling `SchemaContract.kt`).
  * - Does not touch ACLs, role grants, `aclexplode`, or unresolved privilege boundaries.
  */
@@ -53,8 +42,6 @@ internal fun compareSchemaCode(projection: CatalogProjection): List<SchemaDiffer
 }
 
 private const val SubagentDirectoryRelation = "subagent_directory"
-private const val PublicSchemaName = "public"
-private val SimplePgIdentifierRegex = Regex("^[a-z_][a-z0-9_$]*$")
 
 private fun MutableList<SchemaDifference>.diff(
     objectType: String,
@@ -76,14 +63,6 @@ private fun MutableList<SchemaDifference>.diff(
 
 private fun functionDisplayName(name: String, identityArguments: String): String =
     "$name($identityArguments)"
-
-private fun resolvePgFormattedSchema(schema: String): Pair<String, Boolean> = when {
-    !SimplePgIdentifierRegex.matches(schema) -> quotePostgresIdentifier(schema) to true
-    schema == PublicSchemaName -> PublicSchemaName to true
-    // Without `pg_catalog.quote_ident(nspname)` on `CatalogRelations`, we cannot prove whether
-    // an arbitrary simple lowercase identifier is a PostgreSQL reserved keyword.
-    else -> schema to false
-}
 
 private fun compareFunctions(
     projection: CatalogProjection,
@@ -149,6 +128,10 @@ private fun compareSingleFunction(
         out.diff("function", label, "arguments", contract.fullArguments, actual.arguments)
     }
 
+    val typeName = if (contract.returnType == "boolean") "bool" else contract.returnType
+    if (actual.returnTypeSchema != "pg_catalog" || actual.returnTypeName != typeName) {
+        out.diff("function", label, "prorettype", "pg_catalog.$typeName", "${actual.returnTypeSchema}.${actual.returnTypeName}")
+    }
     val expectedResult = contract.resultSignature ?: if (contract.returnsSet) {
         "SETOF ${contract.returnType}"
     } else {
@@ -217,7 +200,7 @@ private fun compareSingleFunction(
         }
     }
 
-    compareFunctionProconfig(projection.objects.schema, contract.proconfigExpectation, actual.config, label, out)
+    compareFunctionProconfig(projection.objects.sqlSchema, contract.proconfigExpectation, actual.config, label, out)
 
     when (val bodyPolicy = contract.bodyHashPolicy) {
         is SchemaCodeContract.FunctionBodyHashPolicy.ExactOneOf -> {
@@ -245,7 +228,7 @@ private fun compareSingleFunction(
 }
 
 private fun compareFunctionProconfig(
-    rawSchema: String,
+    formattedSchema: String,
     expectation: SchemaCodeContract.ProconfigExpectation,
     actualConfig: List<String>?,
     label: String,
@@ -253,18 +236,6 @@ private fun compareFunctionProconfig(
 ) {
     when (expectation) {
         is SchemaCodeContract.ProconfigExpectation.ExactSingleSearchPathOneOf -> {
-            val (formattedSchema, exactQuotingKnown) = resolvePgFormattedSchema(rawSchema)
-            val usesSchemaIdentifier = expectation.allowed.any {
-                when (it) {
-                    SchemaCodeContract.SearchPathConfigSpec.PgCatalogOnly,
-                    SchemaCodeContract.SearchPathConfigSpec.PgCatalogThenTemp,
-                    -> false
-                    SchemaCodeContract.SearchPathConfigSpec.TargetSchemaThenPgCatalogThenTemp,
-                    SchemaCodeContract.SearchPathConfigSpec.TargetSchemaThenTemp,
-                    SchemaCodeContract.SearchPathConfigSpec.PgCatalogThenTargetSchemaThenTemp,
-                    -> true
-                }
-            }
             val expectedEntries = expectation.allowed.map { listOf(it.render(formattedSchema)) }
             if (actualConfig == null || expectedEntries.none { it == actualConfig }) {
                 out.diff(
@@ -273,15 +244,6 @@ private fun compareFunctionProconfig(
                     "proconfig",
                     expectedEntries.joinToString(" | ") { it.toString() },
                     actualConfig?.toString() ?: "null",
-                )
-            }
-            if (usesSchemaIdentifier && !exactQuotingKnown) {
-                out.diff(
-                    "function",
-                    label,
-                    "schema_quote_ident_missing",
-                    "CatalogRelations.sqlSchema from pg_catalog.quote_ident(nspname)",
-                    "absent for schema '$rawSchema' (keyword quoting unverified; actual proconfig=$actualConfig)",
                 )
             }
             if (expectation.pendingPg17Confirmation) {
@@ -416,8 +378,8 @@ private fun compareSingleTrigger(
                 "trigger",
                 label,
                 "when_clause_exact_pending",
-                "PG17-verified deparsed WHEN expression (requires deparsed field on CatalogTrigger)",
-                "pending (raw conditionTree=${if (actual.conditionTree == null) "null" else "present"}): ${whenClause.note}",
+                "PG17-verified deparsed WHEN expression",
+                "pending (definition=${actual.definitionWithCondition}): ${whenClause.note}",
             )
         }
     }
@@ -532,13 +494,9 @@ private fun compareViews(
                 "security_barrier=true" -> if (relation.securityBarrier != true) {
                     out.diff("view", contract.name, "reloptions.security_barrier", "true", relation.securityBarrier?.toString() ?: "null")
                 }
-                else -> out.diff(
-                    "view",
-                    contract.name,
-                    "reloptions_projection_missing",
-                    option,
-                    "CatalogRelation only projects security_invoker and security_barrier",
-                )
+                else -> if (option !in relation.reloptions.orEmpty()) {
+                    out.diff("view", contract.name, "reloptions", option, relation.reloptions.toString())
+                }
             }
         }
 

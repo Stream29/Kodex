@@ -469,7 +469,7 @@ private fun readSchemaAclProjectionInScopedPath(
             if (granteeOid in rolesByOid) add(granteeOid)
         }
     }
-    val ownerRoleOids = buildSet {
+    val usageTargetRoleOids = buildSet {
         if (header.schemaOwnerOid in rolesByOid) add(header.schemaOwnerOid)
         for (rel in relations) {
             if (rel.ownerOid in rolesByOid) add(rel.ownerOid)
@@ -480,9 +480,14 @@ private fun readSchemaAclProjectionInScopedPath(
         for (def in defaultAcls) {
             if (def.roleOid in rolesByOid) add(def.roleOid)
         }
+        // Include non-PUBLIC ACL grantee roles so effective privilege attribution can verify
+        // inherited non-owner grants (e.g. historical function EXECUTE) without direct GRANTs.
+        for (granteeOid in aclGranteeOids) {
+            if (granteeOid in rolesByOid) add(granteeOid)
+        }
     }
 
-    val roleUsageMemberships = readRoleUsageMemberships(connection, probeRoleOids, ownerRoleOids)
+    val roleUsageMemberships = readRoleUsageMemberships(connection, probeRoleOids, usageTargetRoleOids)
     val currentUserAdminMemberships = readAdminMemberships(connection, header.currentUserOid, rolesByOid.keys)
     val publicPrivileges = readPublicEffectivePrivileges(connection, namespaceOid, supportsMaintain)
     val rolePrivilegesByOid = readNamedRolesEffectivePrivileges(

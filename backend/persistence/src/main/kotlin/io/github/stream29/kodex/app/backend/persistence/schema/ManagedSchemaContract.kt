@@ -1,7 +1,7 @@
 package io.github.stream29.kodex.app.backend.persistence.schema
 
 /**
- * Aggregates the four hand-written table contract groups (32 required tables), the three required
+ * Aggregates the four hand-written table contract groups (33 required tables, one optional), the three required
  * sequences (`matrix.md` §5.1), and caller-supplied single-source retired relations into a
  * [SchemaContract], and provides unified structural + code-object comparison helpers without wiring
  * into startup entrypoints.
@@ -12,10 +12,7 @@ package io.github.stream29.kodex.app.backend.persistence.schema
  *   (`rejectLegacySessions`). Callers must pass those single-source sets via `retiredRelations`.
  *
  * Explicit gaps and non-suppression notes:
- * - Optional `subagent_directory` (`matrix.md` §5.6) is not yet declared in any of the four table
- *   contract files; only its optional functions, triggers, and security rules exist in
- *   `SchemaCodeContract`.
- * - `CatalogSequence` does not currently project `typeSchema`; `scheduler_ticket_seq` and
+ * - `scheduler_ticket_seq` and
  *   `terminal_ref_seq` leave `ownerMatchesRelation = null` because no fixed owner role policy is
  *   finalized yet. `cloud_admin_audit_logs_audit_id_seq` asserts owner parity with its identity
  *   owning table `cloud_admin_audit_logs`.
