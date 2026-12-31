@@ -64,6 +64,8 @@ public enum class BusinessBudget(
     Q(256 * 1024, 4 * 1024 * 1024, 15.seconds, BusinessCancellation.ReadWaitOnly, BusinessRecovery.RetrySameQuery),
     QD(256 * 1024, 16 * 1024 * 1024, 30.seconds, BusinessCancellation.DaemonRead, BusinessRecovery.RetrySameQuery),
     QX(256 * 1024, 16 * 1024 * 1024, 30.seconds, BusinessCancellation.ReadWaitOnly, BusinessRecovery.RetrySameQuery),
+    /** G129 must accept the full text ID of any invitation returned on the preceding page. */
+    QI(16 * 1024 * 1024, 16 * 1024 * 1024, 30.seconds, BusinessCancellation.ReadWaitOnly, BusinessRecovery.RetrySameQuery),
     W(256 * 1024, 4 * 1024 * 1024, 30.seconds, BusinessCancellation.AcceptedWorkOwned, BusinessRecovery.NeverReplay),
     WX(16 * 1024 * 1024, 16 * 1024 * 1024, 30.seconds, BusinessCancellation.AcceptedWorkOwned, BusinessRecovery.NeverReplay),
     S(256 * 1024, 16 * 1024 * 1024, 15.seconds, BusinessCancellation.SubscriptionOnly, BusinessRecovery.RefreshSnapshot, 45.seconds),

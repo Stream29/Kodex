@@ -28,6 +28,8 @@ import io.github.stream29.kodex.backend.http.toBusinessRejected
 import io.github.stream29.kodex.provider.catalog.ProviderRejection
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRejection
 import io.github.stream29.kodex.backend.http.DeviceTokenRecord
+import io.github.stream29.kodex.backend.http.BusinessJson
+import io.github.stream29.kodex.backend.http.BusinessUtf8
 import io.github.stream29.kodex.backend.http.DeviceTokenTarget
 import io.github.stream29.kodex.backend.http.GlobalOperationRejected
 import io.github.stream29.kodex.backend.http.globalRejection
@@ -56,6 +58,7 @@ import io.github.stream29.kodex.rpc.models.AccessDeviceToken
 import io.github.stream29.kodex.rpc.models.AccessPasskey
 import io.github.stream29.kodex.rpc.models.AccessPasswordChangeResult
 import io.github.stream29.kodex.rpc.models.IssuedAccessDeviceToken
+import io.github.stream29.kodex.rpc.models.TenantInvitationInfo
 import io.github.stream29.kodex.rpc.models.normalizeDisplayName
 import io.github.stream29.kodex.shell.ShellCatalogService
 import io.github.stream29.kodex.utils.rpcexception.AgentNotActive
@@ -199,7 +202,9 @@ internal fun CloudBusinessRoutes.registerAccountAccessDomains(
     account(G.updateMemberRole, managerOnly = true) { membership.changeRole(identity.user, it.userId, it.role) }
     account(G.transferTenantOwnership, ownerOnly = true) { membership.transferOwnership(identity.user, it.targetUserId) }
     account(G.removeMember, managerOnly = true) { membership.remove(identity.user, it.userId) }
-    account(G.listTenantInvitations, managerOnly = true) { invitations.list(identity.user) }
+    account(G.listTenantInvitations, managerOnly = true) { query ->
+        invitationPagePrefix(invitations.list(identity.user, query))
+    }
     account(G.createTenantInvitation, managerOnly = true) {
         if (it.role == TenantRole.Owner) rejectBusiness(BusinessErrorCode.FORBIDDEN)
         if (it.expiresInHours <= 0) rejectBusiness(BusinessErrorCode.INVALID_REQUEST)
@@ -275,6 +280,18 @@ internal fun CloudBusinessRoutes.registerAccountAccessDomains(
     }
 
     account(G.logoutAllBrowserSessions) { withContext(io) { auth.logoutAllBrowserSessions(identity.user) } }
+}
+
+private fun invitationPagePrefix(rows: List<TenantInvitationInfo>): List<TenantInvitationInfo> {
+    val limit = G.listTenantInvitations.budget.responseBytes.toLong()
+    var bytes = 2L // Array brackets.
+    for ((index, row) in rows.withIndex()) {
+        if (index > 0) bytes++ // Comma.
+        bytes += BusinessUtf8.byteCount(BusinessJson.encode(TenantInvitationInfo.serializer(), row)).toLong()
+        // Never signal end for an oversized first row. serveUnary rechecks credentials before enforcing the limit.
+        if (bytes > limit) return rows.take(index.coerceAtLeast(1))
+    }
+    return rows
 }
 
 internal class InvalidAccessDeviceTarget : Exception()

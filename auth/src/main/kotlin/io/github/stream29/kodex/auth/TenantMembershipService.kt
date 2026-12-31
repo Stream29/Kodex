@@ -17,6 +17,7 @@ import io.github.stream29.kodex.rpc.models.MemberRemovalResult
 import io.github.stream29.kodex.rpc.models.TenantInfo
 import io.github.stream29.kodex.rpc.models.TenantInvitationInfo
 import io.github.stream29.kodex.rpc.models.TenantInvitationPreview
+import io.github.stream29.kodex.rpc.models.TenantInvitationQuery
 import io.github.stream29.kodex.rpc.models.TenantMemberInfo
 import io.github.stream29.kodex.rpc.models.TenantTransitionOutcome
 import io.github.stream29.kodex.rpc.models.canTransferTenantOwnership
@@ -205,7 +206,7 @@ public class TenantMembershipService(private val store: TenantStore, private val
 }
 
 public interface TenantInvitationStore {
-    public suspend fun list(caller: UserContext): List<TenantInvitationInfo>
+    public suspend fun list(caller: UserContext, query: TenantInvitationQuery): List<TenantInvitationInfo>
     public suspend fun revoke(caller: UserContext, inviteId: String): Boolean
     public suspend fun issue(caller: UserContext, request: CreateTenantInvitationRequest, hash: String): TenantInvitationInfo
     /**
@@ -290,9 +291,9 @@ public class TenantInvitationService(
 ) {
     private val permits = Semaphore(4)
 
-    public suspend fun list(caller: UserContext): List<TenantInvitationInfo> {
+    public suspend fun list(caller: UserContext, query: TenantInvitationQuery): List<TenantInvitationInfo> {
         if (!caller.role.canManageTenant) throw AuthRejected(AuthReason.FORBIDDEN)
-        return store.list(caller)
+        return store.list(caller, query)
     }
 
     public suspend fun revoke(caller: UserContext, inviteId: String): Boolean {

@@ -18,7 +18,8 @@ public interface GovernanceDataSource {
     public suspend fun updateMemberRole(request: UpdateMemberRoleRequest)
     public suspend fun transferTenantOwnership(request: TransferTenantOwnershipRequest)
     public suspend fun removeMember(request: RemoveMemberRequest): MemberRemovalResult
-    public suspend fun listTenantInvitations(): List<TenantInvitationInfo>
+    /** Reads one page. Only an empty response marks the end of the requested range. */
+    public suspend fun listTenantInvitations(query: TenantInvitationQuery): List<TenantInvitationInfo>
     public suspend fun createTenantInvitation(request: CreateTenantInvitationRequest): IssuedTenantInvitation
     public suspend fun revokeTenantInvitation(inviteId: String): Boolean
     public suspend fun listHooks(kind: UserNotificationHookKind): List<UserNotificationHook>
@@ -35,14 +36,18 @@ public sealed interface TenantInvitations {
     public data object Loading : TenantInvitations
 
     /**
-     * Terminal invitation list state for this mount.
+     * A settled invitation page for this mount.
      *
+     * @property query Request that produced this page or failed and can be retried.
+     * @property next Last received key, independent of local creates and revocations.
      * @property items Loaded and newly created invitations. Starts empty when [error] is non-null.
      * @property error Read failure message; `null` means the invitation read succeeded.
      * @property unconfirmedIssue Most recent unconfirmed invitation-creation notice to verify on this mount;
      *   `null` means no such notice is recorded and does not prove the previous request was not created.
      */
     public data class Settled(
+        public val query: TenantInvitationQuery,
+        public val next: TenantInvitationCursor?,
         public val items: List<TenantInvitationInfo>,
         public val error: String? = null,
         public val unconfirmedIssue: String? = null,
@@ -121,13 +126,20 @@ public interface GovernancePage<T, D> {
     public fun submit(token: Any)
 }
 
+public enum class InvitationNavigation { Filter, First, Retry, More }
+
+public interface TenantMembersPage : GovernancePage<TenantRoster, MemberEdit> {
+    /** Resolve the requested navigation against the displayed page, never a caller-supplied cursor. */
+    public fun navigateInvitations(token: Any, action: InvitationNavigation)
+}
+
 public interface HookPage : GovernancePage<List<UserNotificationHook>, HookEdit> {
     public fun refreshDraft(token: Any)
 }
 
 public interface GovernanceViewModel : AutoCloseable {
     public val profile: GovernancePage<Unit, String>
-    public val members: GovernancePage<TenantRoster, MemberEdit>
+    public val members: TenantMembersPage
     public val environments: StateFlow<List<EnvironmentDescriptor>>
     public fun hooks(kind: UserNotificationHookKind): HookPage
     override fun close()

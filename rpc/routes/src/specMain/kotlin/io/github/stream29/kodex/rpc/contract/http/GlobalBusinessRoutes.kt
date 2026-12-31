@@ -94,9 +94,9 @@ public object GlobalBusinessRoutes {
     public val removeMember: BusinessHttpRoute<Unit, RemoveMemberRequest, MemberRemovalResult> =
         g("G128", GlobalBusiness::removeMember, "/tenant/members/remove", Access, LAST_OWNER_PROTECTED)
             .post(RemoveMemberRequest.serializer(), MemberRemovalResult.serializer(), W)
-    public val listTenantInvitations: BusinessHttpRoute<Unit, Unit, List<TenantInvitationInfo>> =
-        g("G129", GlobalBusiness::listTenantInvitations, "/tenant/invitations", Access)
-            .get(ListSerializer(TenantInvitationInfo.serializer()), QX)
+    public val listTenantInvitations: BusinessHttpRoute<Unit, TenantInvitationQuery, List<TenantInvitationInfo>> =
+        g("G129", GlobalBusiness::listTenantInvitations, "/tenant/invitations/page", Access)
+            .post(TenantInvitationQuery.serializer(), ListSerializer(TenantInvitationInfo.serializer()), QI)
     public val createTenantInvitation: BusinessHttpRoute<Unit, CreateTenantInvitationRequest, IssuedTenantInvitation> =
         g("G130", GlobalBusiness::createTenantInvitation, "/tenant/invitations", Access, INVALID_INVITATION)
             .post(CreateTenantInvitationRequest.serializer(), IssuedTenantInvitation.serializer(), W)

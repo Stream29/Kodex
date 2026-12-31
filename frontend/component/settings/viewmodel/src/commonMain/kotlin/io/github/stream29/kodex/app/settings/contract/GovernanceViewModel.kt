@@ -175,7 +175,7 @@ private class GovernanceOwner(
         }
     }
 
-    override val members: GovernancePage<TenantRoster, MemberEdit> = object : Page<TenantRoster, MemberEdit>() {
+    override val members: TenantMembersPage = object : Page<TenantRoster, MemberEdit>(), TenantMembersPage {
         override suspend fun load(caller: UserContext): TenantRoster = coroutineScope {
             val tenant = async { source.getTenant() }
             val people = source.listTenantMembers()
@@ -211,26 +211,58 @@ private class GovernanceOwner(
             }
         }
 
-        override suspend fun afterLoad(
-            caller: UserContext,
-            start: TenantRoster?,
-            published: TenantRoster,
-        ): ((TenantRoster) -> TenantRoster)? {
+        override fun afterLoad(start: TenantRoster?, published: TenantRoster) {
             if (start?.invitations == TenantInvitations.Loading || published.invitations != TenantInvitations.Loading) {
-                return null
+                return
             }
-            val next = try {
-                val items = source.listTenantInvitations()
-                items.forEach { check(it.tenantId == caller.tenantId) }
-                TenantInvitations.Settled(items)
-            } catch (failure: Exception) {
-                currentCoroutineContext().ensureActive()
-                val priorIssue = (start?.invitations as? TenantInvitations.Settled)?.unconfirmedIssue
-                TenantInvitations.Settled(emptyList(), failure.governanceError(write = false), unconfirmedIssue = priorIssue)
+            readInvitations(
+                TenantInvitationQuery(unacceptedOnly = false, after = null),
+                (start?.invitations as? TenantInvitations.Settled)?.unconfirmedIssue,
+                fullRefresh = true,
+            )
+        }
+
+        override fun navigateInvitations(token: Any, action: InvitationNavigation) {
+            val old = current(token) ?: return
+            if (old.draft != null || !identity.value.role.canManageTenant) return
+            val roster = old.data ?: return
+            val page = roster.invitations as? TenantInvitations.Settled ?: return
+            val query = when (action) {
+                InvitationNavigation.Filter -> TenantInvitationQuery(!page.query.unacceptedOnly, after = null)
+                InvitationNavigation.First -> {
+                    if (page.query.after == null) return
+                    page.query.copy(after = null)
+                }
+                InvitationNavigation.Retry -> if (page.error != null) page.query else return
+                InvitationNavigation.More -> page.query.copy(after = page.next ?: return)
             }
-            return { latest ->
-                if (latest.invitations == TenantInvitations.Loading) latest.copy(invitations = next) else latest
-            }
+            publishSnapshot(old.copy(data = roster.copy(invitations = TenantInvitations.Loading), token = Any()))
+            readInvitations(query, page.unconfirmedIssue, fullRefresh = false)
+        }
+
+        private fun readInvitations(query: TenantInvitationQuery, priorIssue: String?, fullRefresh: Boolean) {
+            readPartition(
+                isLoading = { it.invitations == TenantInvitations.Loading },
+                read = { caller ->
+                    try {
+                        val items = source.listTenantInvitations(query)
+                        items.forEach {
+                            check(it.tenantId == caller.tenantId && (!query.unacceptedOnly || it.acceptedAt == null))
+                        }
+                        val next = items.lastOrNull()?.let { TenantInvitationCursor(it.createdAt, it.inviteId) }
+                        TenantInvitations.Settled(
+                            query, next, items, unconfirmedIssue = if (fullRefresh) null else priorIssue,
+                        )
+                    } catch (failure: Exception) {
+                        currentCoroutineContext().ensureActive()
+                        TenantInvitations.Settled(
+                            query, null, emptyList(), error = failure.governanceError(write = false),
+                            unconfirmedIssue = priorIssue,
+                        )
+                    }
+                },
+                merge = { latest, page -> latest.copy(invitations = page) },
+            )
         }
 
         override fun loadFailed(
@@ -709,11 +741,7 @@ private class GovernanceOwner(
             result: GovernanceState<T, D>,
             current: GovernanceState<T, D>,
         ): GovernanceState<T, D> = result
-        protected open suspend fun afterLoad(
-            caller: UserContext,
-            start: T?,
-            published: T,
-        ): ((T) -> T)? = null
+        protected open fun afterLoad(start: T?, published: T) {}
         protected open fun onMount(scope: CoroutineScope, caller: UserContext) {}
         protected open fun onUnmount(scope: CoroutineScope?) {}
         protected open fun onBeginAllowed(token: Any, draft: D) {}
@@ -760,6 +788,24 @@ private class GovernanceOwner(
 
         private fun CoroutineScope.isMountValid(mountedScope: CoroutineScope, caller: UserContext): Boolean =
             isActive && mountedScope === mount && mountedCaller == caller && identity.value.caller == caller
+
+        // Foreground commands may replace the token, draft or roster while this partition is loading.
+        protected fun <R> readPartition(
+            isLoading: (T) -> Boolean,
+            read: suspend (UserContext) -> R,
+            merge: (T, R) -> T,
+        ) {
+            val scope = mount ?: return
+            val caller = mountedCaller ?: return
+            scope.launch(start = CoroutineStart.UNDISPATCHED) {
+                if (!isMountValid(scope, caller) || snapshot.value.data?.let(isLoading) != true) return@launch
+                val result = read(caller)
+                if (!isMountValid(scope, caller)) return@launch
+                val latest = snapshot.value
+                val data = latest.data ?: return@launch
+                if (isLoading(data)) snapshot.value = latest.copy(data = merge(data, result))
+            }
+        }
 
         override fun begin(token: Any, draft: D, submitImmediately: Boolean) {
             val old = current(token) ?: return
@@ -849,12 +895,7 @@ private class GovernanceOwner(
                 if (!isLoad || !succeeded) return@launch
                 val publishedData = published.data ?: return@launch
                 if (!isMountValid(scope, caller)) return@launch
-                val transform = afterLoad(caller, old.data, publishedData) ?: return@launch
-                if (!isMountValid(scope, caller)) return@launch
-                val current = snapshot.value
-                val latestData = current.data ?: return@launch
-                val updatedData = transform(latestData)
-                if (updatedData !== latestData) snapshot.value = current.copy(data = updatedData)
+                afterLoad(old.data, publishedData)
             }
         }
     }

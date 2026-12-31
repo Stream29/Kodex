@@ -23,6 +23,31 @@ public data class TenantMemberInfo(
     public val createdAt: Instant,
 )
 
+/** Maximum rows before applying the response byte limit. */
+public const val TenantInvitationPageSize: Int = 50
+
+/** Pass null for [after] on the first page. Unaccepted invitations include expired ones. */
+@Serializable
+public data class TenantInvitationQuery(
+    public val unacceptedOnly: Boolean,
+    public val after: TenantInvitationCursor?,
+)
+
+/** Exact key of the last received row, in descending creation time and ascending ID order. */
+@Serializable
+public data class TenantInvitationCursor(
+    public val createdAt: Instant,
+    public val inviteId: String,
+) {
+    init {
+        // PostgreSQL finite timestamps have microsecond precision; never round a continuation key.
+        require(createdAt.epochSeconds in -210_866_803_200L until 9_224_318_016_000L &&
+            createdAt.nanosecondsOfSecond % 1_000 == 0
+        ) { "Invalid invitation cursor timestamp." }
+        require('\u0000' !in inviteId) { "Invalid invitation cursor ID." }
+    }
+}
+
 /** User references may disappear after hard deletion. Only [acceptedAt] records consumption. */
 @Serializable
 public data class TenantInvitationInfo(

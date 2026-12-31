@@ -20,7 +20,9 @@ import io.github.stream29.kodex.identity.UserId
 import io.github.stream29.kodex.rpc.models.CreateTenantInvitationRequest
 import io.github.stream29.kodex.rpc.models.LoginIdentity
 import io.github.stream29.kodex.rpc.models.TenantInvitationInfo
+import io.github.stream29.kodex.rpc.models.TenantInvitationPageSize
 import io.github.stream29.kodex.rpc.models.TenantInvitationPreview
+import io.github.stream29.kodex.rpc.models.TenantInvitationQuery
 import io.github.stream29.kodex.utils.redis.SharedRedisClient
 import java.sql.Connection
 import java.time.OffsetDateTime
@@ -39,10 +41,12 @@ import org.jetbrains.exposed.v1.core.eq
 import org.jetbrains.exposed.v1.core.greater
 import org.jetbrains.exposed.v1.core.innerJoin
 import org.jetbrains.exposed.v1.core.isNull
+import org.jetbrains.exposed.v1.core.less
 import org.jetbrains.exposed.v1.core.neq
 import org.jetbrains.exposed.v1.core.notExists
 import org.jetbrains.exposed.v1.core.or
 import org.jetbrains.exposed.v1.jdbc.JdbcTransaction
+import org.jetbrains.exposed.v1.jdbc.andWhere
 import org.jetbrains.exposed.v1.jdbc.deleteWhere
 import org.jetbrains.exposed.v1.jdbc.insert
 import org.jetbrains.exposed.v1.jdbc.select
@@ -70,12 +74,24 @@ public class PostgresTenantInvitationStore(private val database: PostgresDatabas
         )
     }
 
-    override suspend fun list(caller: UserContext): List<TenantInvitationInfo> = database.suspendTransaction {
+    override suspend fun list(
+        caller: UserContext,
+        query: TenantInvitationQuery,
+    ): List<TenantInvitationInfo> = database.suspendTransaction {
         lockTenant(caller.tenantId, forUpdate = false)
         lockCaller(caller, managerOnly = true)
         with(AuthInvitations) {
-            select(fields).where { tenantId eq caller.tenantId.value }
-                .orderBy(createdAt to SortOrder.DESC, inviteId to SortOrder.ASC).map(::invitation)
+            val page = select(fields).where { tenantId eq caller.tenantId.value }
+            if (query.unacceptedOnly) page.andWhere { acceptedAt.isNull() }
+            query.after?.let { cursor ->
+                page.andWhere {
+                    (createdAt less cursor.createdAt) or
+                        ((createdAt eq cursor.createdAt) and (inviteId greater cursor.inviteId))
+                }
+            }
+            page.orderBy(createdAt to SortOrder.DESC, inviteId to SortOrder.ASC)
+                .limit(TenantInvitationPageSize)
+                .map(::invitation)
         }
     }
 

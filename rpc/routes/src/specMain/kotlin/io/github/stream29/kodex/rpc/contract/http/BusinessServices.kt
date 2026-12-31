@@ -62,7 +62,14 @@ public interface GlobalBusiness {
     public suspend fun transferTenantOwnership(request: TransferTenantOwnershipRequest)
     public suspend fun transferResourceScope(resource: ResourceRef, targetScope: ResourceScope): ResourceOwner
     public suspend fun removeMember(request: RemoveMemberRequest): MemberRemovalResult
-    public suspend fun listTenantInvitations(): List<TenantInvitationInfo>
+
+    /**
+     * Reads one independent page of at most [TenantInvitationPageSize] rows, newest first,
+     * breaking ties by ascending ID. Continue from the last received row even on a short page:
+     * the byte limit may shorten a page, and only an empty result signals the end.
+     */
+    public suspend fun listTenantInvitations(query: TenantInvitationQuery): List<TenantInvitationInfo>
+
     public suspend fun createTenantInvitation(request: CreateTenantInvitationRequest): IssuedTenantInvitation
     public suspend fun revokeTenantInvitation(request: RevokeTenantInvitationRequest): Boolean
     /**

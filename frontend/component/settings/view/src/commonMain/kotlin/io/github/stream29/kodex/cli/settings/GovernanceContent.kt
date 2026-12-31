@@ -117,7 +117,7 @@ internal fun GovernancePage<Unit, String>.ProfileDialog(root: SettingsRootRender
 
 @Composable
 internal fun TenantMembersContent(
-    page: GovernancePage<TenantRoster, MemberEdit>, state: GovernanceState<TenantRoster, MemberEdit>,
+    page: TenantMembersPage, state: GovernanceState<TenantRoster, MemberEdit>,
     identity: SettingsIdentity, root: SettingsRootRenderer,
 ) {
     val renderer = root.fields.preferences
@@ -224,13 +224,43 @@ internal fun TenantMembersContent(
                 TenantInvitations.Hidden -> Unit
                 TenantInvitations.Loading -> UiText("Loading…", UiTextRole.Supporting)
                 is TenantInvitations.Settled -> {
+                    val unaccepted = invitations.query.unacceptedOnly
+                    val first = invitations.query.after == null
+                    val range = if (unaccepted) "Unaccepted only" else "All invitations"
+                    UiText(if (first) "$range · First page" else "$range · Continued", UiTextRole.Supporting)
+                    UiActions {
+                        UiAction(
+                            if (unaccepted) "All invitations" else "Unaccepted only",
+                            { page.navigateInvitations(shownToken, InvitationNavigation.Filter) },
+                            invitationsWritable,
+                        )
+                        if (!first) UiAction(
+                            "First page",
+                            { page.navigateInvitations(shownToken, InvitationNavigation.First) },
+                            invitationsWritable,
+                        )
+                        if (invitations.error != null) UiAction(
+                            "Retry",
+                            { page.navigateInvitations(shownToken, InvitationNavigation.Retry) },
+                            invitationsWritable,
+                        )
+                        if (invitations.next != null) UiAction(
+                            "Check for more",
+                            { page.navigateInvitations(shownToken, InvitationNavigation.More) },
+                            invitationsWritable,
+                        )
+                    }
                     invitations.error?.let { UiProse(it, UiTextRole.Error) }
                     if (invitations.error == null && invitations.items.isEmpty()) {
-                        if (invitations.unconfirmedIssue != null) {
-                            UiText("The invitation list may be outdated; refresh to verify.", UiTextRole.Supporting)
-                        } else {
-                            UiText("No invitations.", UiTextRole.Supporting)
+                        val message = when {
+                            invitations.unconfirmedIssue != null -> "The invitation list may be outdated; refresh to verify."
+                            invitations.next != null -> "No invitations left on this page."
+                            !first && unaccepted -> "No more unaccepted invitations."
+                            !first -> "No more invitations."
+                            unaccepted -> "No unaccepted invitations."
+                            else -> "No invitations."
                         }
+                        UiText(message, UiTextRole.Supporting)
                     }
                     invitations.items.forEach { invite ->
                         key(invite.inviteId) {

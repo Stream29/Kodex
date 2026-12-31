@@ -34,7 +34,7 @@ private class RpcGovernance(private val rpc: GlobalBusiness) : GovernanceDataSou
     override suspend fun updateMemberRole(request: UpdateMemberRoleRequest) = rpc.updateMemberRole(request)
     override suspend fun transferTenantOwnership(request: TransferTenantOwnershipRequest) = rpc.transferTenantOwnership(request)
     override suspend fun removeMember(request: RemoveMemberRequest) = rpc.removeMember(request)
-    override suspend fun listTenantInvitations() = rpc.listTenantInvitations()
+    override suspend fun listTenantInvitations(query: TenantInvitationQuery) = rpc.listTenantInvitations(query)
     override suspend fun createTenantInvitation(request: CreateTenantInvitationRequest) = rpc.createTenantInvitation(request)
     override suspend fun revokeTenantInvitation(inviteId: String) =
         rpc.revokeTenantInvitation(RevokeTenantInvitationRequest(inviteId))

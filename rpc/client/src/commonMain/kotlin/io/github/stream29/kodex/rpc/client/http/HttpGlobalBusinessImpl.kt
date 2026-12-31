@@ -79,7 +79,7 @@ private class HttpGlobalBusiness(
     override suspend fun transferResourceScope(resource: ResourceRef, targetScope: ResourceScope): ResourceOwner =
         call(G.transferResourceScope, B.TransferResourceScope(resource, targetScope))
     override suspend fun removeMember(request: RemoveMemberRequest) = call(G.removeMember, request)
-    override suspend fun listTenantInvitations() = call(G.listTenantInvitations)
+    override suspend fun listTenantInvitations(query: TenantInvitationQuery) = call(G.listTenantInvitations, query)
     override suspend fun createTenantInvitation(request: CreateTenantInvitationRequest) = call(G.createTenantInvitation, request)
     override suspend fun revokeTenantInvitation(request: RevokeTenantInvitationRequest) = call(G.revokeTenantInvitation, request)
 
