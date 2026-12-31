@@ -12,6 +12,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingPatch
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTerminal
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
+import io.github.stream29.kodex.agentstorage.contract.ResumeIntent
 import io.github.stream29.kodex.openai.ToolSpec
 
 /** Shared application resources. Only an acquired turn receives write capabilities. */
@@ -83,7 +84,6 @@ public class AutoMaintenanceBudget {
     public var cipherRecoveryAttempted: Boolean = false
     public val rejectedCosts: MutableMap<MaintenanceCostDomain, Long> = mutableMapOf()
     public var lastNoImprovementKey: String? = null
-    public var lastUnconfirmedEvidenceKey: String? = null
 }
 
 /**
@@ -203,6 +203,7 @@ public interface LlmTurn : AutoCloseable {
         checkpoint: CheckpointCommit,
         interruptedPending: Boolean = false,
         settledPendingCommits: List<AgentCommit.CompletedTool> = emptyList(),
+        compactionResumeIntent: ResumeIntent? = null,
     ): ManualCompactionStepResult =
         ManualCompactionStepResult.Compacted(compact(settings, prefix, commandId, checkpoint))
 

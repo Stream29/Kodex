@@ -20,9 +20,13 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Recorded
 import io.github.stream29.kodex.agentstorage.postgres.activeAgentOwner
 import io.github.stream29.kodex.env.protocol.EnvironmentId
+import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.environment.host.EnvironmentFileSystem
+import io.github.stream29.kodex.identity.AgentAction
+import io.github.stream29.kodex.identity.AgentScope
 import io.github.stream29.kodex.identity.UserContext
-import io.github.stream29.kodex.identity.currentUser
+import io.github.stream29.kodex.identity.currentUserOrNull
+import io.github.stream29.kodex.identity.reviewAgentAccess
 import io.github.stream29.kodex.identity.userContextElement
 import io.github.stream29.kodex.app.settings.contract.GeminiRowResult
 import io.github.stream29.kodex.app.settings.contract.ResponsesRowResult
@@ -62,20 +66,36 @@ private data class GeminiCatalogBasis(
     val threshold: Long?,
 )
 
+private fun requireReconfigureUser(): UserContext {
+    val caller = currentUserOrNull()
+        ?: throw RejectedControl("FORBIDDEN", "Execution principal is unavailable.")
+    if (reviewAgentAccess(caller, AgentAction.Configure) == AgentScope.None) {
+        throw RejectedControl("FORBIDDEN", "Execution principal is not permitted to configure execution.")
+    }
+    return caller
+}
+
 internal fun cloudExecutionAdmission(
     bridge: CloudEnvironmentRuntimeBridge,
     providers: ProviderManager,
     findAcpClient: suspend (UserContext, String) -> AcpClientConfig?,
 ): ExecutionAdmission = ExecutionAdmission(
-    resolveResponses = { providers.execution(currentUser()).resolveResponses(it) },
-    resolveGemini = { providers.execution(currentUser()).resolveGemini(it) },
+    resolveResponses = { providers.execution(requireReconfigureUser()).resolveResponses(it) },
+    resolveGemini = { providers.execution(requireReconfigureUser()).resolveGemini(it) },
     acpDefaultModel = { id, environment ->
-        fun reject(message: String): Nothing = throw RejectedControl(SwitchLlmRejection.AcpEnvironmentMismatch.name, message)
-        when (val binding = resolveAcpClientBinding(id, environment, findAcpClient(currentUser(), id))) {
+        val caller = requireReconfigureUser()
+        when (val binding = resolveAcpClientBinding(id, environment, findAcpClient(caller, id))) {
             is AcpClientBinding.Valid -> binding.config.defaults["model"]
-            is AcpClientBinding.Unknown -> reject(binding.message)
-            is AcpClientBinding.EnvironmentMismatch -> reject(binding.message)
-            AcpClientBinding.Unavailable -> reject(AcpClientBinding.Unavailable.message)
+            is AcpClientBinding.Unknown ->
+                throw RejectedControl(SwitchLlmRejection.TargetUnavailable.name, binding.message, unavailable = true)
+            is AcpClientBinding.EnvironmentMismatch ->
+                throw RejectedControl(SwitchLlmRejection.AcpEnvironmentMismatch.name, binding.message)
+            AcpClientBinding.Unavailable ->
+                throw RejectedControl(
+                    SwitchLlmRejection.TargetUnavailable.name,
+                    AcpClientBinding.Unavailable.message,
+                    unavailable = true,
+                )
         }
     },
     guardDirectory = bridge::guardDirectory,
@@ -101,7 +121,7 @@ private suspend fun ProviderManager.captureCatalogPair(
         }
         val previousRecorded = (previous.runner as? AgentRunnerSettings.Responses)?.providerConfig
         suspend fun resolvePair(): ResponsesCatalogPair {
-            val resolved = execution(currentUser()).resolveLlmExecutionTarget(config.providerId)?.takeIf {
+            val resolved = execution(requireReconfigureUser()).resolveLlmExecutionTarget(config.providerId)?.takeIf {
                 it.providerId == config.providerId &&
                     it.catalogIdentity != null &&
                     it.protocol != OpenAiResponsesProtocol.Unknown &&
@@ -175,7 +195,7 @@ private suspend fun ProviderManager.captureCatalogPair(
     is AgentRunnerSettings.Gemini -> {
         val config = runner.providerConfig.value
         suspend fun resolve(): GeminiCatalogBasis {
-            val resolved = execution(currentUser()).resolveGeminiExecutionTarget(config.providerId)?.takeIf {
+            val resolved = execution(requireReconfigureUser()).resolveGeminiExecutionTarget(config.providerId)?.takeIf {
                 it.providerId == config.providerId &&
                     it.apiKey.isNotBlank() &&
                     it.catalogIdentity != null
@@ -230,19 +250,41 @@ private suspend fun CloudEnvironmentRuntimeBridge.guardDirectory(
     previous: AgentCwd,
     target: AgentCwd,
 ): Pair<AgentCwd, () -> Unit> {
-    val hub = currentHub()
-        ?: throw RejectedControl(SwitchLlmRejection.TargetUnavailable.name, "No execution environment is connected.")
+    val caller = requireReconfigureUser()
     val id = try {
         EnvironmentId(target.environmentId)
     } catch (_: IllegalArgumentException) {
-        throw RejectedControl(SwitchLlmRejection.InvalidWorkspace.name, "Unknown target environment.")
+        throw RejectedControl(SwitchLlmRejection.InvalidWorkspace.name, "Invalid target environment.")
+    }
+    val hub = currentHub()
+        ?: throw RejectedControl(
+            SwitchLlmRejection.TargetUnavailable.name,
+            "No execution environment is connected.",
+            unavailable = true,
+        )
+    // Scope-checked visibility before lock allocation avoids existence and lock-contention side channels.
+    val visible = hub.channel.inventory.bindEnvironment(caller, id)
+    if (visible == null || visible.status == EnvironmentStatus.Revoked) {
+        throw RejectedControl(
+            SwitchLlmRejection.TargetUnavailable.name,
+            "Target environment is unavailable.",
+            unavailable = true,
+        )
     }
     val lock = hub.channel.admissionLockFor(id)
     lock.lock()
     var handoff = false
     try {
         val generation = hub.channel.activeGeneration(id)
-            ?: throw RejectedControl(SwitchLlmRejection.TargetUnavailable.name, "Target environment is offline.")
+            ?: run {
+                val stillVisible = hub.channel.inventory.bindEnvironment(caller, id)
+                val detail = if (stillVisible == null || stillVisible.status == EnvironmentStatus.Revoked) {
+                    "Target environment is unavailable."
+                } else {
+                    "Target environment is offline."
+                }
+                throw RejectedControl(SwitchLlmRejection.TargetUnavailable.name, detail, unavailable = true)
+            }
         val crossEnvironment = target.environmentId != previous.environmentId
         val validation = EnvironmentFileSystem.validateDirectory(
             hub.channel, id.value, DirectoryQuery(target.path, if (crossEnvironment) "" else previous.path),
@@ -250,18 +292,37 @@ private suspend fun CloudEnvironmentRuntimeBridge.guardDirectory(
             expectedGeneration = generation,
         )
         if (validation is DirectoryValidationResult.Failure) {
-            val reason = when (validation.reason) {
-                DirectoryQueryFailure.EnvironmentOffline, DirectoryQueryFailure.EnvironmentRevoked ->
-                    SwitchLlmRejection.TargetUnavailable
-                else -> SwitchLlmRejection.InvalidWorkspace
+            val (reason, detail) = when (validation.reason) {
+                DirectoryQueryFailure.UnknownEnvironment,
+                DirectoryQueryFailure.EnvironmentRevoked,
+                -> SwitchLlmRejection.TargetUnavailable to "Target environment is unavailable."
+                DirectoryQueryFailure.EnvironmentOffline ->
+                    SwitchLlmRejection.TargetUnavailable to "Target environment is offline."
+                DirectoryQueryFailure.InvalidPath,
+                DirectoryQueryFailure.InvalidLaunchBase,
+                DirectoryQueryFailure.HomeDirectoryUnavailable,
+                DirectoryQueryFailure.NotDirectory,
+                DirectoryQueryFailure.FileSystem,
+                DirectoryQueryFailure.LimitExceeded,
+                DirectoryQueryFailure.EnvironmentRequired,
+                -> SwitchLlmRejection.InvalidWorkspace to "Directory validation failed (${validation.reason})."
             }
-            throw RejectedControl(reason.name, "Directory validation failed (${validation.reason}).")
+            throw RejectedControl(
+                reason.name,
+                detail,
+                unavailable = reason == SwitchLlmRejection.TargetUnavailable,
+            )
         }
         val guard = object : RevalidatingDirectoryGuard {
             override fun invoke() = lock.unlock()
             override suspend fun revalidate() {
+                requireReconfigureUser()
                 if (currentHub() !== hub || !hub.channel.isCurrentDirectoryOwner(id, generation)) {
-                    throw RejectedControl(SwitchLlmRejection.TargetUnavailable.name, "Target environment connection changed.")
+                    throw RejectedControl(
+                        SwitchLlmRejection.TargetUnavailable.name,
+                        "Target environment connection changed.",
+                        unavailable = true,
+                    )
                 }
             }
         }

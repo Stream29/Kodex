@@ -9,6 +9,13 @@ import io.github.stream29.kodex.agentstorage.contract.ext.modelWindowAt
 import io.github.stream29.kodex.openai.ResponseItem
 import io.github.stream29.kodex.provider.llm.CompactionPrefix
 import io.github.stream29.kodex.provider.llm.CompactionSplit
+import io.github.stream29.kodex.provider.llm.acp.AcpBranchIdentity
+import io.github.stream29.kodex.provider.llm.acp.AcpInboundOriginSlotSpec
+import io.github.stream29.kodex.provider.llm.acp.buildInboundOriginCompactionGroups
+import io.github.stream29.kodex.provider.llm.acp.computeSuffixOriginalClosureThrough
+import io.github.stream29.kodex.provider.llm.acp.isAcpInboundType
+import io.github.stream29.kodex.provider.llm.acp.preserveCheckpointGroupForRecut
+import io.github.stream29.kodex.provider.llm.acp.resolvePendingEmptyByGroup
 import io.github.stream29.kodex.provider.llm.gemini.GEMINI_PURE_DISPATCH
 import io.github.stream29.kodex.provider.llm.gemini.GEMINI_STORED_DISPATCH
 import io.github.stream29.kodex.provider.llm.selectCompactionPrefix
@@ -21,7 +28,8 @@ internal fun String.isDeepSeekEmptyThinkingCallId(): Boolean =
 
 internal val ResponsesWindowTypes: Set<CommitType> =
     CommitType.IndexCommitTypes + CommitType.WorkCommitTypes + ResponsesReceiptTypes +
-        CommitType.SnapshotPendingTools + CommitType.Continuation + CommitType.CompletedSuccess
+        CommitType.SnapshotPendingTools + CommitType.Continuation + CommitType.CompletedSuccess +
+        CommitType.CompletedFailure
 
 /** Only a closed settlement set inherits the binding of its generating Success. */
 internal data class ReplayToolGroup(
@@ -73,6 +81,37 @@ internal data class ResponsesEvidence(
         )
     }
 
+    /**
+     * Legacy closed-range split used only by `acpSummaryAt` (`allowUnclosedInbound = true`):
+     * protects checkpoint active items, `UnknownWork`, non-inbound undelivered items, and
+     * settlement `Δ`, while allowing unclosed suffix inbound items to fold into `closed`.
+     */
+    fun splitAllowingUnclosedSuffixInbound(
+        checkpointActiveCount: Int,
+        settledCount: Int = 0,
+        spans: List<IntRange> = emptyList(),
+    ): CompactionSplit {
+        check(!ambiguous) { "Cannot split an ambiguous legacy checkpoint." }
+        val settledStart = (work.size - settledCount).coerceAtLeast(checkpointActiveCount)
+        val firstProtected = work.withIndex().indexOfFirst { (index, slot) ->
+            slot.item is UnknownWork ||
+                index >= settledStart ||
+                (!slot.delivered && (
+                    index < checkpointActiveCount ||
+                        slot.item is AgentCommit.CompletedTool ||
+                        slot.item is CompactionPoint.Summary ||
+                        (slot.item is AgentCommit.Steerable && !slot.item.isAcpInboundType())
+                    ))
+        }.takeIf { it >= 0 } ?: work.size
+        val filteredGroups = groups.filter { it.end <= checkpointActiveCount || it.role != CompactionRole.Inbound }
+        return splitCompaction(
+            work = work.map { it.item },
+            firstProtected = firstProtected,
+            groups = filteredGroups,
+            spans = work.generationSpans() + spans,
+        )
+    }
+
     fun prefix(split: CompactionSplit): CompactionPrefix {
         check(!ambiguous) { "Cannot re-cut an ambiguous legacy checkpoint." }
         val cut = split.closed.size
@@ -104,10 +143,21 @@ internal suspend fun KodexAgentStorage.responsesSlots(
     head: TimelineHead,
     settled: List<AgentCommit.CompletedTool> = emptyList(),
     throughPartIndex: Int = Int.MAX_VALUE,
-): ResponsesEvidence = modelWindowAt(head, ResponsesWindowTypes, throughPartIndex).responsesSlots(settled)
+    branch: AcpBranchIdentity? = null,
+): ResponsesEvidence {
+    val window = modelWindowAt(head, ResponsesWindowTypes, throughPartIndex)
+    val pendingByFinalGroup = resolvePendingEmptyByGroup(window, head.revertClock)
+    return window.responsesSlots(
+        settled = settled,
+        branch = branch,
+        pendingEmptyAtGroup = { groupIndex -> pendingByFinalGroup[groupIndex] == true },
+    )
+}
 
 internal fun ModelWindow.responsesSlots(
     settled: List<AgentCommit.CompletedTool> = emptyList(),
+    branch: AcpBranchIdentity? = null,
+    pendingEmptyAtGroup: (Long) -> Boolean = { true },
 ): ResponsesEvidence {
     val checkpointRow = checkpoint
     val checkpoint = checkpointRow?.commit as? CompactionPoint
@@ -175,24 +225,17 @@ internal fun ModelWindow.responsesSlots(
         (after + 1) until dispatch.commitIndex
     }
 
-    // ACP commits a dispatch cursor BEFORE entering the wire. A handover with observed
-    // asks proves receipt only through its watermark. A final/prompt measurement closes
-    // earlier groups, never concurrent parts or the synthetic settlement appended below.
-    var coveredThrough = (receipts.lastOrNull()?.commitIndex ?: 0L) - 1L
-    for (row in suffix) {
-        val prior = row.commitIndex - 1
-        val through = when (val commit = row.commit) {
-            is Continuation.Acp -> {
-                if (commit.waitingForAskIds.isNullOrEmpty()) continue
-                (commit.lastDispatchedCommitIndex ?: continue).takeIf { it <= prior } ?: continue
-            }
-            is LlmRequestMeta.Response ->
-                if (commit.timingScope == LlmRequestMeta.ResponseTimingScope.PromptTurn) prior else continue
-            is AssistantMessage.Final, is Completed.Success -> if (row.commitIndex !in geminiGroups) prior else continue
-            else -> continue
-        }
-        coveredThrough = maxOf(coveredThrough, through)
-    }
+    // Delivery is established strictly by original closure shared with AcpHistoryQueries and
+    // AcpContinuation: pre-wire C, legacy null-wait cursors, compaction copies, alert Finals,
+    // failed/aborted groups, non-empty pending tools, fake watermarks, and same-group items
+    // never prove receipt.
+    val coveredThrough = computeSuffixOriginalClosureThrough(
+        checkpointRow = checkpointRow,
+        suffix = suffix,
+        responsesSuccessCommitIndices = receipts.mapTo(mutableSetOf()) { it.commitIndex } - geminiGroups,
+        geminiGroups = geminiGroups,
+        pendingEmptyAtGroup = pendingEmptyAtGroup,
+    )
 
     fun isGeminiCoverable(item: AgentCommit): Boolean =
         item is AgentCommit.Steerable || item is CompactionPoint.Summary || item is AgentCommit.CompletedTool
@@ -212,6 +255,7 @@ internal fun ModelWindow.responsesSlots(
         for (i in g.first until g.end) groupIndexAt[i] = groupIndex
     }
 
+    val suffixOriginSpecs = mutableListOf<AcpInboundOriginSlotSpec>()
     val workSlots = buildList<ReplaySlot> {
         for ((index, item) in activeItems.withIndex()) {
             if (ambiguous) {
@@ -220,6 +264,7 @@ internal fun ModelWindow.responsesSlots(
             }
             val gi = groupIndexAt[index]
             val g = if (gi >= 0) rawGroups[gi] else null
+            // CompactionDelivery.Unknown is never treated as delivered or as a sent marker.
             val delivered = when {
                 item is UnknownWork -> false
                 g == null -> coveredBySuffixReceipt(item)
@@ -263,17 +308,29 @@ internal fun ModelWindow.responsesSlots(
             val owner = if (tool) generation else row.commitIndex.takeIf {
                 it in modelGroups && (item !is StableReasoning || ordinary[it]?.let { end -> row.position < end.position } == true)
             }
+            val delivered = deliveredInSuffix(item, row.position)
+            val generatedGroup = row.commitIndex in generated
+            val slotIndex = size
             add(
                 ReplaySlot(
                     item = item,
                     origin = row.position,
-                    delivered = deliveredInSuffix(item, row.position),
-                    inbound = item is StableUserMessage && row.commitIndex !in generated,
+                    delivered = delivered,
+                    inbound = item is StableUserMessage && !generatedGroup,
                     generation = owner,
                     group = if (tool) owners[owner] else null,
                     privateBinding = if (item is StableReasoning) provenance(row) else null,
                 ),
             )
+            if (branch != null) {
+                suffixOriginSpecs += AcpInboundOriginSlotSpec(
+                    slotIndex = slotIndex,
+                    commit = item,
+                    origin = row.position,
+                    delivered = delivered,
+                    generatedGroup = generatedGroup,
+                )
+            }
         }
 
         val frozenOwner = modelGroups.maxOrNull()
@@ -285,12 +342,12 @@ internal fun ModelWindow.responsesSlots(
     val resolvedGroups = if (ambiguous) {
         windowState?.groups.orEmpty()
     } else {
+        // Preserve businessId across re-cuts on Pending inbound groups; never promote Unknown.
         val checkpointGroups = rawGroups.map { g ->
-            if (g.status == CompactionDelivery.Pending &&
-                (g.first until g.end).all { workSlots[it].delivered }
-            ) g.copy(status = CompactionDelivery.Covered) else g
+            val allDelivered = (g.first until g.end).all { workSlots[it].delivered }
+            preserveCheckpointGroupForRecut(g, allDelivered)
         }
-        checkpointGroups + buildSuffixGroups(workSlots, activeItems.size)
+        checkpointGroups + buildSuffixGroups(workSlots, activeItems.size, suffixOriginSpecs, branch)
     }
 
     return ResponsesEvidence(
@@ -318,13 +375,28 @@ private fun List<ReplaySlot>.generationSpans(): List<IntRange> {
     return ranges.values.filter { it.first < it.last }
 }
 
-private fun buildSuffixGroups(work: List<ReplaySlot>, startIndex: Int): List<CompactionGroup> {
+private fun buildSuffixGroups(
+    work: List<ReplaySlot>,
+    startIndex: Int,
+    suffixOriginSpecs: List<AcpInboundOriginSlotSpec>,
+    branch: AcpBranchIdentity?,
+): List<CompactionGroup> {
     if (startIndex >= work.size) return emptyList()
     val result = mutableListOf<CompactionGroup>()
     val byGeneration = linkedMapOf<Long, MutableList<Int>>()
+    val activeOriginGroups = if (branch != null) {
+        buildInboundOriginCompactionGroups(suffixOriginSpecs, branch)
+    } else {
+        emptyList()
+    }
+    val coveredByOriginGroup = BooleanArray(work.size)
+    for (group in activeOriginGroups) {
+        result += group
+        for (i in group.first until group.end) coveredByOriginGroup[i] = true
+    }
     for (index in startIndex until work.size) {
         val slot = work[index]
-        if (slot.inbound) {
+        if (slot.inbound && !coveredByOriginGroup[index]) {
             result += CompactionGroup(
                 first = index,
                 end = index + 1,
@@ -339,7 +411,9 @@ private fun buildSuffixGroups(work: List<ReplaySlot>, startIndex: Int): List<Com
         val last = indices.last()
         val hasForeignSlot = (first..last).any { idx ->
             val slot = work[idx]
-            slot.generation != gen && (slot.generation != null || slot.inbound || slot.item is AgentCommit.Steerable)
+            coveredByOriginGroup[idx] ||
+                (slot.generation != gen &&
+                    (slot.generation != null || slot.inbound || slot.item is AgentCommit.Steerable || slot.item.isAcpInboundType()))
         }
         // Keep interrupted generations protected via generationSpans without mislabeling foreign steers.
         if (hasForeignSlot) continue

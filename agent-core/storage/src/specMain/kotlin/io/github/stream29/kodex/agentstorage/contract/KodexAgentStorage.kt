@@ -245,6 +245,35 @@ public interface KodexAgentStorage {
         direction: CommitGroupPageDirection = CommitGroupPageDirection.First,
     ): List<IndexedAgentCommit> = error("Part-bounded reads are unavailable on this storage.")
 
+    /**
+     * Reads one bounded page of typed narrow [DispatchFactRow] entries in the half-open part
+     * interval `(afterExclusive, (through.headIndex, throughPartIndex)]` (or from `(1, 0)` when
+     * [afterExclusive] is `null`), filtered by [kinds] and leaf discriminators before selecting
+     * [limit] parts from [direction].
+     *
+     * Returned [DispatchFactPage.items] are always sorted in strictly ascending `(commitIndex, partIndex)`
+     * order. [limit] counts projected parts, never whole commit groups; `0` still enforces
+     * [through.revertClock] and reports whether a matching part exists via [DispatchFactPage.hasMore];
+     * [Int.MAX_VALUE] means unlimited (`hasMore = false`).
+     *
+     * Backends must enforce [through.revertClock] even for empty reads, clamp the upper bound via
+     * [clampDispatchReadUpperBound], populate each row's complete intra-group [DispatchFactRow.groupParts]
+     * from index/type metadata without decoding unrelated sibling payloads, and never fall back to
+     * decoding full historical payloads (checkpoints, tools, message bodies, Gemini steps, or
+     * settings instructions/option catalogs) before filtering.
+     *
+     * @throws IllegalArgumentException if [throughPartIndex] < 0 or [limit] < 0.
+     * @throws RevertClockMismatchException if the storage's current revert clock differs from [through.revertClock].
+     */
+    public suspend fun readDispatchFactPage(
+        through: TimelineHead,
+        kinds: Set<DispatchFactKind>,
+        afterExclusive: HistoryPosition? = null,
+        throughPartIndex: Int = Int.MAX_VALUE,
+        limit: Int = DispatchReadPaging.DefaultPageSize,
+        direction: CommitGroupPageDirection = CommitGroupPageDirection.First,
+    ): DispatchFactPage = error("Dispatch fact projection reads are unavailable on this storage.")
+
     public suspend fun readCommitGroupPage(
         range: LongRange,
         types: Set<CommitType> = CommitType.entries.toSet(),

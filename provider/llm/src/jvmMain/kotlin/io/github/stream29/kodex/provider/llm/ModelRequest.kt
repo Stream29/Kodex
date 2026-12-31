@@ -5,6 +5,7 @@ import io.github.stream29.kodex.agentstate.contract.RequestFinish
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.*
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
+import io.github.stream29.kodex.agentstorage.contract.ResumeIntent
 import io.github.stream29.kodex.agentstorage.contract.getEffectivePendingCommitAt
 import io.github.stream29.kodex.openai.CompactionPhase
 import io.github.stream29.kodex.openai.CompactionReason
@@ -87,7 +88,13 @@ internal class ModelRequest(
     private val checkpoint: CheckpointCommit? = null,
     val interruptedPending: Boolean = false,
     val settledPendingCommits: List<AgentCommit.CompletedTool> = emptyList(),
+    val compactionResumeIntent: ResumeIntent? = null,
 ) : RequestWrites by writes, RequestControl by control, RemoteToolWrites by remote {
+    init {
+        require(compactionResumeIntent == null || !compactionCommandId.isNullOrBlank()) {
+            "compactionResumeIntent requires a non-blank compactionCommandId."
+        }
+    }
     private data class Confirmation(val position: MainTrackFrontier, val drafts: List<PendingToolDraft>)
 
     private var confirmation: Confirmation? = null

@@ -110,7 +110,6 @@ internal class ResponsesExitStep(
     private val primary: Boolean,
     private val writes: Int,
     private val cost: Long,
-    private val blocked: Boolean,
     private val traceStart: Int,
 ) {
     private fun physical(trace: ResponsesRequestTrace, facts: ResponsesExitFacts?): String {
@@ -133,7 +132,7 @@ internal class ResponsesExitStep(
         val d = failure.diagnostic
         val facts = failure.exitFacts
         val wire = runCatching { physical(trace, facts) }.getOrDefault("?")
-        return "r=$retries,primary=$primary,writes=$writes,cost=$cost,blocked=$blocked,next=$action" +
+        return "r=$retries,primary=$primary,writes=$writes,cost=$cost,next=$action" +
             ",rejected=${failure.rejected},retry=${failure.retryable},visible=${failure.emittedVisibleOutput}" +
             ",frame=${facts?.terminal?.name ?: "?"},diag=${status(d?.httpStatus)}/${d?.termination?.name ?: "-"}/${d?.reason?.name ?: "-"}" +
             ",code=${errorTag(d?.errorCode)},type=${errorTag(d?.errorType)},inc=${incompleteTag(d?.incompleteReason)},wire=$wire"
@@ -198,7 +197,6 @@ internal class ResponsesExitEvidence {
         val observation = when (outcome) {
             "OutcomeUnconfirmed" -> "OutcomeUnconfirmed"
             "Rejected" -> "Rejected"
-            "DispatchPending" -> "DispatchPending"
             else -> "?"
         }
         val bucket = runCatching { binding?.target?.observationProviderBucket() }.getOrNull() ?: "?"

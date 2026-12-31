@@ -1,6 +1,8 @@
 package io.github.stream29.kodex.provider.llm.responses
 
 import io.github.stream29.kodex.provider.llm.*
+import io.github.stream29.kodex.provider.llm.acp.AcpBranchIdentity
+import io.github.stream29.kodex.provider.llm.acp.resolvePendingEmptyByGroup
 import io.github.stream29.kodex.provider.llm.openai.*
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
@@ -73,14 +75,17 @@ internal class ResponsesLlmProvider(
     private var openAiSession: ResponsesTurnSession? = null
     private var openAiSessionCatalogIdentity: Any? = null
     private var confirmedUsage: Pair<ResponsesTurnScopeIdentity, ResponsesTurnUsageCommit>? = null
+    private var activeWsBaselineScope: Pair<ResponsesTurnScopeIdentity, Long>? = null
 
     private fun sessionFor(protocol: OpenAiResponsesProtocol, catalogIdentity: Any?): ResponsesTurnSession? {
         if (protocol.policy !== OpenAiResponses) {
+            activeWsBaselineScope = null
             openAiSession?.reset()
             return null
         }
         if (openAiSession != null && openAiSessionCatalogIdentity !== catalogIdentity) {
             confirmedUsage = null
+            activeWsBaselineScope = null
             openAiSession?.close()
             openAiSession = null
             openAiSessionCatalogIdentity = null
@@ -91,13 +96,22 @@ internal class ResponsesLlmProvider(
         }
     }
 
+    private fun finishTurnSessionWithoutBaseline(turnSession: ResponsesTurnSession?, requestToken: Long?) {
+        activeWsBaselineScope = null
+        if (requestToken != null) {
+            turnSession?.finishWithoutBaseline(requestToken)
+        }
+    }
+
     fun resetTurnSession() {
         confirmedUsage = null
+        activeWsBaselineScope = null
         openAiSession?.reset()
     }
 
     override fun close() {
         confirmedUsage = null
+        activeWsBaselineScope = null
         openAiSessionCatalogIdentity = null
         openAiSession?.close()
         openAiSession = null
@@ -129,6 +143,9 @@ internal class ResponsesLlmProvider(
         var everAttempted: Boolean = false,
         var sentAnyAttempt: Boolean = false,
         var logicalIdHasUnknown: Boolean = false,
+        var logicalIdHasUnprovenDispatch: Boolean = false,
+        var logicalIdHasUnprovenUnknown: Boolean = false,
+        var emittedVisibleOutput: Boolean = false,
         var submitted: Boolean = false,
         var exitFailure: Throwable? = null,
         var lastAttemptRejected: Boolean = false,
@@ -160,7 +177,6 @@ internal class ResponsesLlmProvider(
             when {
                 state.logicalIdHasUnknown -> "OutcomeUnconfirmed"
                 state.lastAttemptRejected || state.lastAttemptZeroSent -> "Rejected"
-                exitFailure == null -> "DispatchPending"
                 else -> "OutcomeUnconfirmed"
             },
             exitFailure?.javaClass?.simpleName ?: "Preempted",
@@ -237,13 +253,8 @@ internal class ResponsesLlmProvider(
         val runner = settings.responsesRunner()
         val modelWindow = storage.modelWindowAt(
             TimelineHead(frontier.revertClock, headIndex),
-            ResponsesWindowTypes + samplingEvidenceTypes,
+            ResponsesWindowTypes,
         )
-        val sampling = modelWindow.samplingEvidence()
-        if (sampling.blocksCompaction) {
-            budget.lastUnconfirmedEvidenceKey = sampling.unconfirmed.sorted().joinToString(",")
-            return AutoMaintenanceOutcome.NoOp
-        }
         val originalRequiresImage = modelWindow.checkpoint?.commit?.containsImageInput() == true ||
             modelWindow.suffix.containsImageRowInput()
         // Never block Steer admission or Final exit on network/catalog initialization.
@@ -282,8 +293,14 @@ internal class ResponsesLlmProvider(
             privateInvalidThrough = settings.privateInvalidThrough,
             privateBindingGeneration = binding.executionTarget.privateBindingGeneration,
         )
+        val pendingByFinalGroup = storage.resolvePendingEmptyByGroup(modelWindow, frontier.revertClock)
         val projectedCost = try {
-            replay.project(modelWindow.responsesSlots()).cost(binding.protocol)
+            replay.project(
+                modelWindow.responsesSlots(
+                    branch = storage.agentId?.let { AcpBranchIdentity(it, frontier.revertClock) },
+                    pendingEmptyAtGroup = { groupIndex -> pendingByFinalGroup[groupIndex] == true },
+                ),
+            ).cost(binding.protocol)
         } catch (failure: ReplayProjectionFailure) {
             if (failure.position < 0) throw failure
             null
@@ -460,15 +477,8 @@ internal class ResponsesLlmProvider(
             val headIndex = storage.contentHeadAt(state.frontier)
             val modelWindow = storage.modelWindowAt(
                 TimelineHead(state.frontier.revertClock, headIndex),
-                ResponsesWindowTypes + samplingEvidenceTypes,
+                ResponsesWindowTypes,
             )
-            val sampling = modelWindow.samplingEvidence().also { state.evidence = it }
-            if (!state.assessedRecovery) {
-                val initialRetries = sampling.decide(RemoteEffectMutability.Pure, MAX_RETRIES).requireRetries("Responses")
-                runCatching { state.exitEvidence.start(initialRetries, sampling.pending.size) }
-                state.retries = maxOf(state.retries, initialRetries)
-                state.assessedRecovery = true
-            }
             val windowRequiresImage = modelWindow.checkpoint?.commit?.containsImageInput() == true ||
                 modelWindow.suffix.containsImageRowInput()
             val binding = state.prepared?.also {
@@ -504,24 +514,6 @@ internal class ResponsesLlmProvider(
                 resolved
             }
             val hasRemoteWorkspace = prefix.hasRemoteWorkspace
-            if (compactionFallback.handoffWrites > 0) {
-                val point = modelWindow.checkpoint
-                // BeforeConsumeSteer writes the handoff before handleSteerCommand appends Snapshot.LlmSettings,
-                // so the effective settings entry can legitimately sit at or after the handoff commit index.
-                val expectedHandoff = state.budget.lastHandoffIndex
-                val validCheckpoint = point != null &&
-                    point.commitIndex <= state.settingsEntry.commitIndex &&
-                    (expectedHandoff == null || point.commitIndex >= expectedHandoff) &&
-                    when (val commit = point.commit) {
-                        is CompactionPoint.Handoff -> true
-                        is CompactionPoint.Pruned -> !commit.expandWindow().ambiguous
-                        is CompactionPoint.Repaired -> !commit.expandWindow().ambiguous
-                        else -> false
-                    }
-                check(validCheckpoint) {
-                    "Cannot confirm the committed Responses window; refusing to send."
-                }
-            }
             val replay = ResponsesWindow(
                 settings = state.settings,
                 config = config,
@@ -534,7 +526,11 @@ internal class ResponsesLlmProvider(
                 privateInvalidThrough = state.settings.privateInvalidThrough,
                 privateBindingGeneration = binding.executionTarget.privateBindingGeneration,
             )
-            val slots = modelWindow.responsesSlots()
+            val pendingByFinalGroup = storage.resolvePendingEmptyByGroup(modelWindow, state.frontier.revertClock)
+            val slots = modelWindow.responsesSlots(
+                branch = storage.agentId?.let { AcpBranchIdentity(it, state.frontier.revertClock) },
+                pendingEmptyAtGroup = { groupIndex -> pendingByFinalGroup[groupIndex] == true },
+            )
             val slotsRequireImage = windowRequiresImage || slots.containsImageInput()
             suspend fun refreshAfterCompaction() {
                 resetTurnSession()
@@ -620,8 +616,7 @@ internal class ResponsesLlmProvider(
                     fallback = compactionFallback,
                     handoffCapacity = binding.handoffLimit(state.budget),
                     initialRequiresImage = originalRequiresImage,
-                    allowEncryptedCompactionSelfHeal = !state.budget.cipherRecoveryAttempted &&
-                        !state.logicalIdHasUnknown && state.retries < MAX_RETRIES,
+                    allowEncryptedCompactionSelfHeal = !state.budget.cipherRecoveryAttempted,
                     onHealedEncryptedCompaction = { state.budget.cipherRecoveryAttempted = true },
                     onSettingsUpdated = { nextFrontier, nextSettingsEntry ->
                         state.frontier = nextFrontier
@@ -653,7 +648,7 @@ internal class ResponsesLlmProvider(
             }
             revalidate(state.settings, binding, BindingEntry.SamplingCheck, requireImage = requestRequiresImage)
             suspend fun recoverFromContextLengthExceeded(): Boolean {
-                if (isPureEmptyHandoff || sampling.blocksCompaction) return false
+                if (isPureEmptyHandoff) return false
                 val changed = when (binding.compactionMode) {
                     ResponsesCompactionMode.Disabled,
                     is ResponsesCompactionMode.LocalSummary,
@@ -675,26 +670,56 @@ internal class ResponsesLlmProvider(
             if (ceiling != null && requestCost > ceiling) {
                 val rejected = binding.costDomain in state.budget.rejectedCosts
                 val cause = if (rejected) HandoffCause.Rejected else HandoffCause.Soft
-                if (!isPureEmptyHandoff && !sampling.blocksCompaction &&
-                    changeWindow(localReplacement(cause))
-                ) {
+                if (!isPureEmptyHandoff && changeWindow(localReplacement(cause))) {
                     return yieldOutcome(SamplingYieldReason.WindowMaintenance)
                 }
                 throw ProviderUnavailableException(
                     state.providerId,
-                    when {
-                        sampling.blocksCompaction -> "An unresolved dispatch or retry prevents window replacement."
-                        rejected -> "The request cannot shrink below its previous rejection cost."
-                        else -> "The fixed request cannot fit the remaining context budget."
+                    if (rejected) {
+                        "The request cannot shrink below its previous rejection cost."
+                    } else {
+                        "The fixed request cannot fit the remaining context budget."
                     },
                 )
             }
+            // Complete unreadable/image/hard-limit maintenance first, then adjudicate whether sampling may send.
+            if (!state.assessedRecovery) {
+                val sampling = storage.samplingRecoveryForSend(state.frontier, state.settings)
+                state.evidence = sampling
+                val initialMutability = if (request.tools.all(ToolSpec::isLocalToolProposalOnly)) {
+                    RemoteEffectMutability.Pure
+                } else {
+                    RemoteEffectMutability.Stateful
+                }
+                val initialRetries = sampling.decide(initialMutability, MAX_RETRIES).requireRetries("Responses")
+                runCatching { state.exitEvidence.start(initialRetries, sampling.unconfirmed.size) }
+                state.retries = maxOf(state.retries, initialRetries)
+                state.assessedRecovery = true
+            } else {
+                val unconfirmedIds = buildList {
+                    addAll(state.evidence?.unconfirmed.orEmpty())
+                    if ((state.logicalIdHasUnknown || state.emittedVisibleOutput) && state.logicalId !in this) {
+                        add(state.logicalId)
+                    }
+                }
+                val priorUnprovenFence = state.evidence?.hasUnprovenDispatch == true ||
+                    state.logicalIdHasUnprovenUnknown ||
+                    (state.logicalIdHasUnprovenDispatch && state.logicalIdHasUnknown)
+                if (state.emittedVisibleOutput || priorUnprovenFence) {
+                    SamplingRecoveryDecision.FenceRemoteUnconfirmed(unconfirmedIds).requireRetries("Responses")
+                }
+                if (state.retries > MAX_RETRIES) {
+                    SamplingRecoveryDecision.FenceBudgetExhausted(state.retries, MAX_RETRIES)
+                        .requireRetries("Responses")
+                }
+            }
+            val attemptRetries = state.retries
             val scopeIdentity = target.turnScopeIdentity(state.frontier, state.settings, config)
             if (confirmedUsage?.first != scopeIdentity) confirmedUsage = null
             val step = runCatching {
                 ResponsesExitStep(
-                    state.retries, state.budget.primaryCompactionAttempted, state.budget.handoffWrites,
-                    requestCost, sampling.blocksCompaction, state.trace.snapshot().size,
+                    attemptRetries, state.budget.primaryCompactionAttempted, state.budget.handoffWrites,
+                    requestCost, state.trace.snapshot().size,
                 )
             }.getOrNull()
             val finish = try {
@@ -711,21 +736,40 @@ internal class ResponsesLlmProvider(
                             scopeIdentity = scopeIdentity,
                             request = request,
                             turnSession = turnSession,
-                            beforeCreateResponse = {
+                            beforeCreateResponse = { branchProven ->
                                 currentCoroutineContext().ensureActive()
                                 if (isPreempted() || host.hasValidPreemptingControl()) {
                                     throw SamplingPreemptedCancellation("Responses sampling preempted.")
                                 }
                                 revalidate(state.settings, binding, BindingEntry.SamplingCheck, requireImage = requestRequiresImage)
+                                val branchReason = if (branchProven) {
+                                    RESPONSES_BRANCH_PROVEN_REASON
+                                } else {
+                                    RESPONSES_BRANCH_UNPROVEN_REASON
+                                }
                                 // This non-main-track receipt survives a crash without changing the sampled frontier.
                                 host.commit(
                                     state.frontier,
-                                    listOf(state.standalone(pendingDispatch(state.logicalId, state.providerId, state.startedAt, state.trace.durationNs()))),
+                                    listOf(
+                                        state.standalone(
+                                            pendingDispatch(
+                                                id = state.logicalId,
+                                                provider = state.providerId,
+                                                startedAt = state.startedAt,
+                                                durationNs = state.trace.durationNs(),
+                                                reason = branchReason,
+                                            ),
+                                        ),
+                                    ),
                                     replayThrough = headIndex,
                                 )
                                 state.everAttempted = true
                                 state.lastAttemptRejected = false
                                 state.lastAttemptZeroSent = false
+                                state.retries += 1
+                                if (!branchProven) {
+                                    state.logicalIdHasUnprovenDispatch = true
+                                }
                                 host.requireActiveTurn()
                                 if (isPreempted()) throw SamplingPreemptedCancellation("Responses sampling preempted.")
                             },
@@ -748,13 +792,13 @@ internal class ResponsesLlmProvider(
                         var usageCommit: ResponsesTurnUsageCommit? = null
                         val hasPendingTools = try {
                             if (isPreempted() || host.hasValidPreemptingControl()) {
-                                result.requestToken?.let { turnSession?.finishWithoutBaseline(it) }
+                                finishTurnSessionWithoutBaseline(turnSession, result.requestToken)
                                 tokenSettled = true
                                 return@withStreamingOutput preemptedFinish()
                             }
                             // Serialize preemption win vs closed-batch commit win on the single request gate.
                             if (!tryWinCommit()) {
-                                result.requestToken?.let { turnSession?.finishWithoutBaseline(it) }
+                                finishTurnSessionWithoutBaseline(turnSession, result.requestToken)
                                 tokenSettled = true
                                 currentCoroutineContext().ensureActive()
                                 return@withStreamingOutput preemptedFinish()
@@ -768,7 +812,7 @@ internal class ResponsesLlmProvider(
                             val diagnostics = result.diagnostics(state.settings, config, summary)
                             revalidate(state.settings, binding, BindingEntry.SamplingCheck, requestRequiresImage)
                             val meta = result.requestMeta(
-                                retries = state.retries,
+                                retries = attemptRetries,
                                 diagnostics = diagnostics,
                                 privateBinding = replay.currentPrivateBinding().takeIf {
                                     stableCommits.any { it.containsPrivateContent() }
@@ -818,7 +862,7 @@ internal class ResponsesLlmProvider(
                             pendingDrafts != null
                         } catch (failure: Throwable) {
                             if (!tokenSettled) {
-                                result.requestToken?.let { turnSession?.finishWithoutBaseline(it) }
+                                finishTurnSessionWithoutBaseline(turnSession, result.requestToken)
                             }
                             throw failure
                         }
@@ -826,6 +870,9 @@ internal class ResponsesLlmProvider(
                             turnSession?.confirmRequest(
                                 it, state.frontier, result.stagedCandidate, result.confirmedTurnState,
                             )
+                            activeWsBaselineScope = result.stagedCandidate?.let { candidate ->
+                                candidate.scopeIdentity to candidate.connectionGeneration
+                            }
                         }
                         confirmedUsage = usageCommit?.let { scopeIdentity to it }
                         if (result.response.endTurn == false || hasPendingTools) {
@@ -845,8 +892,14 @@ internal class ResponsesLlmProvider(
                     runCatching { state.exitEvidence.ending(step, state.trace, failure, error, slots, request) }
                     throw error
                 }
+                if (failure.emittedVisibleOutput) {
+                    state.emittedVisibleOutput = true
+                }
                 if (!failure.rejected) {
                     state.logicalIdHasUnknown = true
+                    if (state.logicalIdHasUnprovenDispatch) {
+                        state.logicalIdHasUnprovenUnknown = true
+                    }
                 }
                 if (!failure.rejected && !failure.retryable) {
                     val exception = failure.exception
@@ -856,8 +909,15 @@ internal class ResponsesLlmProvider(
                     if (wrapWithDiagnostic) terminate(failure)
                     throw exception
                 }
-                val allowSpecialRecovery = !failure.diagnostic.blocksSpecialRecovery() &&
-                    !state.logicalIdHasUnknown && sampling.unconfirmed.isEmpty()
+                val priorAllBranchProven = !state.logicalIdHasUnprovenDispatch &&
+                    state.evidence?.hasUnprovenDispatch != true
+                val noUnknownOutcome = !state.logicalIdHasUnknown &&
+                    state.evidence?.unconfirmed.isNullOrEmpty() &&
+                    state.evidence?.hasUnprovenDispatch != true
+                val canResample = !state.emittedVisibleOutput &&
+                    !failure.emittedVisibleOutput &&
+                    !failure.diagnostic.blocksSpecialRecovery() &&
+                    (priorAllBranchProven || (failure.rejected && noUnknownOutcome))
                 if (failure.rejected) {
                     state.lastAttemptRejected = true
                     val cipherRejected = failure.sentPrivate && failure.isInvalidEncryptedContentFailure()
@@ -881,41 +941,45 @@ internal class ResponsesLlmProvider(
                     ) {
                         val costs = state.budget.rejectedCosts
                         costs[binding.costDomain] = minOf(costs[binding.costDomain] ?: Long.MAX_VALUE, requestCost)
-                        if (allowSpecialRecovery && recoverFromContextLengthExceeded()) {
+                        if (recoverFromContextLengthExceeded()) {
                             return yieldFailure(SamplingYieldReason.WindowMaintenance)
                         }
                     }
                     if (cipherRejected) {
-                        if (revoked && allowSpecialRecovery && !state.budget.cipherRecoveryAttempted && state.retries < MAX_RETRIES) {
+                        if (revoked && canResample && !state.budget.cipherRecoveryAttempted && state.retries <= MAX_RETRIES) {
                             state.budget.cipherRecoveryAttempted = true
-                            state.retries += 1
                             return yieldFailure(SamplingYieldReason.ProtocolRecovery)
                         }
                         terminate(failure)
                     }
                 }
-                val missingContinuation = allowSpecialRecovery &&
+                val missingContinuation = canResample &&
                     failure.rejected &&
                     failure.diagnostic.isExplicitMissingContinuationRejection()
                 if (missingContinuation &&
                     (failure.usedWebSocketContinuation || failure.usedTurnState) &&
                     !state.recoveredMissingWsContinuation &&
-                    state.retries < MAX_RETRIES
+                    state.retries <= MAX_RETRIES
                 ) {
                     // An explicit rejection permits one replay without the old in-memory ID or routing state.
                     state.recoveredMissingWsContinuation = true
-                    state.retries += 1
                     // Only a rejected turn state may also be bound to the connection by the handshake.
                     if (failure.diagnostic.isInvalidTurnState()) resetTurnSession()
                     return yieldFailure(SamplingYieldReason.ProtocolRecovery)
                 }
-                val retry = failure.nextRetry(state.retries)
+                val retry = if (canResample) {
+                    failure.nextRetry(
+                        previous = attemptRetries,
+                        recoveryScope = responsesRetryScope(state.logicalId),
+                    )
+                } else {
+                    null
+                }
                 if (retry != null) {
-                    state.retries = retry.attempt
                     host.commit(state.frontier, listOf(retry), replayThrough = headIndex)
                     return yieldFailure(SamplingYieldReason.RetryBackoff, failure.delayMillis(retry, clock))
                 }
-                if (failure.retryable) terminate(ResponsesRetriesExhausted(state.retries, failure))
+                if (canResample && failure.retryable) terminate(ResponsesRetriesExhausted(attemptRetries, failure))
                 terminate(failure)
             }
             return SamplingOutcome.Finished(ModelResponse(finish, null))
@@ -999,7 +1063,7 @@ internal class ResponsesLlmProvider(
         scopeIdentity: ResponsesTurnScopeIdentity,
         request: ResponsesRequestInput,
         turnSession: ResponsesTurnSession?,
-        beforeCreateResponse: suspend () -> Unit,
+        beforeCreateResponse: suspend (Boolean) -> Unit,
         beforeSend: suspend () -> Unit,
         onSent: () -> Unit,
         onZeroSentRejected: () -> Unit,
@@ -1010,9 +1074,19 @@ internal class ResponsesLlmProvider(
         val target = executionTarget.target
         val protocol = executionTarget.protocol
         val requestToken = turnSession?.beginRequest(scopeIdentity)
+        if (activeWsBaselineScope?.first != scopeIdentity) {
+            activeWsBaselineScope = null
+        }
         val requestTurnState = requestToken?.let { turnSession.turnStateFor(it) }
             .takeIf { protocol == OpenAiResponsesProtocol.ChatGptOAuth }
         val wsSession = turnSession?.openOrBorrowTransportSession(protocol = protocol)
+        val mayUseStatefulWsContinuation = wsSession != null &&
+            requestToken != null &&
+            !wsSession.isWebSocketDisabledForTurn &&
+            wsSession.isConnectionOpen &&
+            activeWsBaselineScope == (scopeIdentity to wsSession.currentConnectionGeneration)
+        val branchProven = request.tools.all(ToolSpec::isLocalToolProposalOnly) &&
+            !mayUseStatefulWsContinuation
         var lastWireSelection: OpenAiResponsesWireSelection? = null
         var lastDispatch: OpenAiResponsesDispatch? = null
         var headers: OpenAiResponseHeaders? = null
@@ -1060,7 +1134,7 @@ internal class ResponsesLlmProvider(
         }
 
         try {
-            beforeCreateResponse()
+            beforeCreateResponse(branchProven)
             val stream = if (wsSession != null && requestToken != null) {
                 wsSession.createResponse(
                     model = config.model,
@@ -1088,9 +1162,12 @@ internal class ResponsesLlmProvider(
                     target = target,
                     protocol = protocol,
                     selectWireRequest = { wsContext ->
-                        turnSession.selectWireRequest(requestToken, scopeIdentity, wsContext).also {
-                            lastWireSelection = it
+                        val selected = if (branchProven) {
+                            OpenAiResponsesWireSelection.Full
+                        } else {
+                            turnSession.selectWireRequest(requestToken, scopeIdentity, wsContext)
                         }
+                        selected.also { lastWireSelection = it }
                     },
                     onDispatch = { dispatch ->
                         lastDispatch = dispatch
@@ -1168,7 +1245,7 @@ internal class ResponsesLlmProvider(
             }
             onSent()
         } catch (failure: CancellationException) {
-            requestToken?.let { turnSession.finishWithoutBaseline(it) }
+            finishTurnSessionWithoutBaseline(turnSession, requestToken)
             if (beforeSendRejected) onZeroSentRejected() else if (passedBeforeSend) onSent()
             throw failure
         } catch (failure: Exception) {
@@ -1177,7 +1254,7 @@ internal class ResponsesLlmProvider(
                 failure is RevertClockMismatchException ||
                 failure.isProviderWriteOwnershipLost()
             ) {
-                requestToken?.let { turnSession.finishWithoutBaseline(it) }
+                finishTurnSessionWithoutBaseline(turnSession, requestToken)
                 if (beforeSendRejected) onZeroSentRejected() else if (passedBeforeSend) onSent()
                 throw failure
             }
@@ -1189,7 +1266,7 @@ internal class ResponsesLlmProvider(
             if (failure is OpenAiRetryableStreamException && lastDispatch?.transport == OpenAiResponsesTransport.WebSocketV2) {
                 resetTurnSession()
             } else {
-                requestToken?.let { turnSession.finishWithoutBaseline(it) }
+                finishTurnSessionWithoutBaseline(turnSession, requestToken)
             }
             throw ResponsesAttemptFailure(
                 diagnostic = details,
@@ -1205,7 +1282,7 @@ internal class ResponsesLlmProvider(
             )
         }
         if (evidence.conflict) {
-            requestToken?.let { turnSession.finishWithoutBaseline(it) }
+            finishTurnSessionWithoutBaseline(turnSession, requestToken)
             error("Duplicate or conflicting Responses WebSocket terminal events.")
         }
         val finished = evidence.terminal
@@ -1216,11 +1293,11 @@ internal class ResponsesLlmProvider(
                     try {
                         sink.emit(AgentStreamEvent.PartEnded)
                     } catch (failure: CancellationException) {
-                        requestToken?.let { turnSession.finishWithoutBaseline(it) }
+                        finishTurnSessionWithoutBaseline(turnSession, requestToken)
                         throw failure
                     } catch (failure: Exception) {
                         if (failure.isProviderWriteOwnershipLost() || failure is MainTrackFrontierMismatchException) {
-                            requestToken?.let { turnSession.finishWithoutBaseline(it) }
+                            finishTurnSessionWithoutBaseline(turnSession, requestToken)
                             throw failure
                         }
                         ResponsesStreamLogger.warn(failure) {
@@ -1268,7 +1345,7 @@ internal class ResponsesLlmProvider(
                 )
             }
             is ResponsesStreamEvent.Incomplete -> {
-                requestToken?.let { turnSession.finishWithoutBaseline(it) }
+                finishTurnSessionWithoutBaseline(turnSession, requestToken)
                 throw ResponsesAttemptFailure(
                     diagnostic = diagnostic,
                     exception = OpenAiResponseStreamIncompleteException(event.response.incompleteDetails),
@@ -1285,7 +1362,7 @@ internal class ResponsesLlmProvider(
                 ) {
                     resetTurnSession()
                 } else {
-                    requestToken?.let { turnSession.finishWithoutBaseline(it) }
+                    finishTurnSessionWithoutBaseline(turnSession, requestToken)
                 }
                 val allowUnmappedRetry = when (event) {
                     is ResponsesStreamEvent.Failed -> true
@@ -1326,11 +1403,8 @@ internal class ResponsesLlmProvider(
             val headIndex = storage.contentHeadAt(frontier)
             val modelWindow = storage.modelWindowAt(
                 TimelineHead(frontier.revertClock, headIndex),
-                ResponsesWindowTypes + samplingEvidenceTypes,
+                ResponsesWindowTypes,
             )
-            check(!modelWindow.samplingEvidence().blocksCompaction) {
-                "Cannot compact while unconfirmed dispatches or active retries exist."
-            }
             val originalRequiresImage = modelWindow.checkpoint?.commit?.containsImageInput() == true ||
                 modelWindow.suffix.containsImageRowInput()
             val binding = resolveResponsesBinding(
@@ -1387,12 +1461,16 @@ internal class ResponsesLlmProvider(
             }
             val modelWindow = storage.modelWindowAt(
                 TimelineHead(frontier.revertClock, headIndex),
-                ResponsesWindowTypes + samplingEvidenceTypes,
+                ResponsesWindowTypes,
             )
-            if (modelWindow.samplingEvidence().blocksCompaction) {
-                return@observeTurnWork ManualCompactionStepResult.Unchanged("blocked_by_sampling")
-            }
-            if (modelWindow.checkpoint == null && modelWindow.responsesSlots(host.settledPendingCommits).work.isEmpty()) {
+            val pendingByFinalGroup = storage.resolvePendingEmptyByGroup(modelWindow, frontier.revertClock)
+            if (modelWindow.checkpoint == null &&
+                modelWindow.responsesSlots(
+                    settled = host.settledPendingCommits,
+                    branch = storage.agentId?.let { AcpBranchIdentity(it, frontier.revertClock) },
+                    pendingEmptyAtGroup = { groupIndex -> pendingByFinalGroup[groupIndex] == true },
+                ).work.isEmpty()
+            ) {
                 return@observeTurnWork ManualCompactionStepResult.Unchanged("empty_history")
             }
             val originalRequiresImage = modelWindow.checkpoint?.commit?.containsImageInput() == true ||
@@ -1654,14 +1732,13 @@ internal class ResponsesLlmProvider(
         val headIndex = frozenHeadIndex ?: storage.contentHeadAt(frontier)
         val modelWindow = frozenWindow ?: storage.modelWindowAt(
             TimelineHead(frontier.revertClock, headIndex),
-            ResponsesWindowTypes + samplingEvidenceTypes,
+            ResponsesWindowTypes,
         )
-        val sampling = modelWindow.samplingEvidence()
-        if (sampling.blocksCompaction) {
-            onRefused?.invoke(HandoffRefusal.BlockedBySampling)
-            return null
-        }
-        val evidence = modelWindow.responsesSlots()
+        val pendingByFinalGroup = storage.resolvePendingEmptyByGroup(modelWindow, frontier.revertClock)
+        val evidence = modelWindow.responsesSlots(
+            branch = storage.agentId?.let { AcpBranchIdentity(it, frontier.revertClock) },
+            pendingEmptyAtGroup = { groupIndex -> pendingByFinalGroup[groupIndex] == true },
+        )
         val originalRequiresImage = initialRequiresImage ||
             modelWindow.checkpoint?.commit?.containsImageInput() == true ||
             modelWindow.suffix.containsImageRowInput() ||
@@ -1860,9 +1937,7 @@ internal class ResponsesLlmProvider(
                     beforeCommit = { writeRequiresImage ->
                         revalidate(settings, remoteRequestRequiresImage || writeRequiresImage)
                     },
-                    blocksCompaction = sampling.blocksCompaction,
                     through = frozenThrough,
-                    onRefused = onRefused,
                     wrapCheckpoint = { wrapRemoteCheckpoint(it) },
                     rebuild = { newHead, originalNative ->
                         val latestWindow = storage.modelWindowAt(
@@ -1947,11 +2022,33 @@ internal const val MAX_RETRIES = SAMPLING_MAX_RECOVERY_RETRIES
 
 private const val MAX_RETRY_DELAY_MS = 30_000L
 
-internal fun pendingDispatch(id: String, provider: String, startedAt: String, durationNs: Long) =
-    ResponsesRequestDiagnostics(id, provider, startedAt, durationNs, "DispatchPending", emptyList())
+private fun ToolSpec.isLocalToolProposalOnly(): Boolean = when (this) {
+    is ResponsesApiTool -> true
+    is FreeformTool -> true
+    is ResponsesApiNamespace -> tools.all { tool ->
+        when (tool) {
+            is ResponsesApiTool -> true
+        }
+    }
+}
 
-internal fun ResponsesAttemptFailure.nextRetry(previous: Int): StableRetry? =
-    if (retryable && previous < MAX_RETRIES) StableRetry(previous + 1, message) else null
+internal fun pendingDispatch(
+    id: String,
+    provider: String,
+    startedAt: String,
+    durationNs: Long,
+    reason: String? = null,
+) = ResponsesRequestDiagnostics(id, provider, startedAt, durationNs, "DispatchPending", emptyList(), reason)
+
+internal fun ResponsesAttemptFailure.nextRetry(
+    previous: Int,
+    recoveryScope: String? = null,
+): StableRetry? =
+    if (!emittedVisibleOutput && retryable && previous < MAX_RETRIES) {
+        StableRetry(previous + 1, message, recoveryScope = recoveryScope)
+    } else {
+        null
+    }
 
 internal fun ResponsesAttemptFailure.delayMillis(retry: StableRetry, clock: Clock): Long =
     responsesRetryDelayMillis(retry.attempt, retryAfter, clock)
@@ -2031,7 +2128,8 @@ internal class ResponsesAttemptFailure(
         ) && (diagnostic.termination != OpenAiFailureTermination.HttpError ||
             diagnostic.httpStatus?.let { it in 400..499 && it != 408 } == true)
 
-    val retryable = mayResample &&
+    val retryable = !emittedVisibleOutput &&
+        mayResample &&
         !diagnostic.isExplicitMissingContinuationRejection() &&
         when {
             diagnostic?.termination == OpenAiFailureTermination.HttpError ->

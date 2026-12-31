@@ -14,6 +14,7 @@ import io.github.stream29.kodex.agentsession.CreationConditions
 import io.github.stream29.kodex.agentsession.SessionOperations
 import io.github.stream29.kodex.agentsession.contract.AgentCatalogQuery
 import io.github.stream29.kodex.agentsession.postgres.PostgresKodexSessionRepository
+import io.github.stream29.kodex.agentstate.contract.SwitchLlmRejection
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CommitType
@@ -354,14 +355,20 @@ internal class CloudCliBackend(
             when (val match = resolved.match) {
                 is EnvironmentNameMatch.Unique -> ExecutionWorkspace(named.path, match.environment.environmentId.value)
                 EnvironmentNameMatch.Unknown ->
-                    throw CliOperationRejected("InvalidWorkspace", "Unknown environment '${named.environmentName}'.")
+                    throw CliOperationRejected(
+                        SwitchLlmRejection.TargetUnavailable.name,
+                        "Unknown environment '${named.environmentName}'.",
+                    )
                 EnvironmentNameMatch.Ambiguous ->
                     throw CliOperationRejected(
-                        "InvalidWorkspace",
+                        SwitchLlmRejection.InvalidWorkspace.name,
                         "Ambiguous environment '${named.environmentName}'; rename or remove duplicates in Settings first.",
                     )
                 EnvironmentNameMatch.Revoked ->
-                    throw CliOperationRejected("InvalidWorkspace", "Environment '${named.environmentName}' has been revoked.")
+                    throw CliOperationRejected(
+                        SwitchLlmRejection.TargetUnavailable.name,
+                        "Environment '${named.environmentName}' has been revoked.",
+                    )
             }
         }
         val intent = try {

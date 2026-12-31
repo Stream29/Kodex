@@ -6,30 +6,29 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSetti
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSource
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AssistantMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionAcpState
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionPoint
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Completed
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Continuation
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.HistoryPosition
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Resume
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ResumeReason
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Snapshot
 import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
 import io.github.stream29.kodex.agentstorage.contract.TimelineHead
 import io.github.stream29.kodex.agentstorage.contract.ext.ModelWindow
 import io.github.stream29.kodex.agentstorage.contract.ext.modelWindowAt
+import io.github.stream29.kodex.agentstorage.contract.isExplicitResumeSourceEventId
 import io.github.stream29.kodex.eventbus.contract.DynamicEventId
 import io.github.stream29.kodex.eventbus.contract.dynamicEventDeliveryCommandId
 import io.github.stream29.kodex.eventbus.contract.encode
 import io.github.stream29.kodex.provider.llm.ContinuationDecision
-
-private val AcpDispatchTerminalTypes: Set<CommitType> = setOf(
-    CommitType.AssistantMessageFinal,
-    CommitType.CompletedSuccess,
-    CommitType.CompletedFailure,
-)
 
 internal val AcpContinuationWindowTypes: Set<CommitType> = setOf(
     CommitType.Continuation,
@@ -40,6 +39,8 @@ internal val AcpContinuationWindowTypes: Set<CommitType> = setOf(
     CommitType.IndexEventSteer,
     CommitType.WorkEvent,
     CommitType.SnapshotLlmSettings,
+    CommitType.SnapshotPendingTools,
+    CommitType.LogProviderRequest,
 )
 
 /** Reduced ACP continuation facts strictly within one `[c, h]` window. */
@@ -76,15 +77,38 @@ internal suspend fun KodexAgentStorage.acpContinuationAt(
     replayThrough: Long,
     settings: KodexAgentSettings,
     stateCommit: IndexedAgentCommit?,
+    resumeSourceEventIds: Map<HistoryPosition, String> = emptyMap(),
+    provenUnwrittenRollbacks: List<AcpProvenUnwrittenRollback> = emptyList(),
 ): ContinuationDecision {
     val resume = stateCommit?.commit as? Resume
     if (settings.runner !is AgentRunnerSettings.Acp) return ContinuationDecision(resume)
     val window = modelWindowAt(TimelineHead(frontier.revertClock, frontier.mainTrackIndex), AcpContinuationWindowTypes)
-    val state = reduceAcpContinuationState(window, settings) ?: return ContinuationDecision(resume)
+    val pendingByFinalGroup = resolvePendingEmptyByGroup(window, frontier.revertClock)
+    val branch = agentId?.let { AcpBranchIdentity(it, frontier.revertClock) }
+    val state = reduceAcpContinuationState(
+        window = window,
+        settings = settings,
+        pendingEmptyAtGroup = { groupIndex -> pendingByFinalGroup[groupIndex] == true },
+        resumeSourceEventIds = resumeSourceEventIds,
+        provenUnwrittenRollbacks = provenUnwrittenRollbacks,
+        branch = branch,
+    ) ?: return ContinuationDecision(resume)
     val checkpoint = window.checkpoint
     val asks = acpAskWaitAt(frontier, replayThrough, state.externalSessionId, state.waitingForAskIds)
-    val watermarkValid = state.lastDispatchedCommitIndex == null ||
-        state.lastDispatchedCommitIndex in 0L..frontier.mainTrackIndex
+    val isHandover = state.origin == CompactionAcpState.Origin.Handover
+    val originPos = state.originPosition
+    val watermarkValid = when {
+        isHandover -> {
+            val w = state.lastDispatchedCommitIndex
+            w != null &&
+                w in 0L..frontier.mainTrackIndex &&
+                (originPos == null || w < originPos.commitIndex)
+        }
+        else -> {
+            val w = state.lastDispatchedCommitIndex
+            w == null || (w in 0L..frontier.mainTrackIndex && (originPos == null || w <= originPos.commitIndex))
+        }
+    }
     val canWait = (asks.unanswered.isNotEmpty() || asks.undelivered.isNotEmpty()) &&
         watermarkValid &&
         !state.inputAfterOrigin &&
@@ -92,8 +116,7 @@ internal suspend fun KodexAgentStorage.acpContinuationAt(
     val isDispatch = state.origin == CompactionAcpState.Origin.Dispatch ||
         (state.origin == CompactionAcpState.Origin.Unknown && state.waitingForAskIds?.isEmpty() == true)
     val openDispatch = isDispatch && !state.terminated
-    val isHandover = state.origin == CompactionAcpState.Origin.Handover
-    val handover = if (isHandover) (state.originPosition ?: checkpoint?.position) else null
+    val handover = if (isHandover) (originPos ?: checkpoint?.position) else null
     val stateResume = resume?.takeIf {
         stateCommit != null && (checkpoint == null || stateCommit.position > checkpoint.position)
     }
@@ -106,7 +129,7 @@ internal suspend fun KodexAgentStorage.acpContinuationAt(
         remaining != null -> state.explicitResumeAfterOrigin || (
             remaining.reason != ResumeReason.Recovery &&
                 stateCommit?.commit === remaining &&
-                isExplicitResumeInWindow(window, stateCommit)
+                isExplicitResumeInWindow(window, stateCommit, resumeSourceEventIds[stateCommit.position])
             )
         else -> false
     }
@@ -124,10 +147,18 @@ internal suspend fun KodexAgentStorage.acpContinuationAt(
  * Pure associative reducer for [ModelWindow]:
  * reducing `[c0, h]` matches reducing `[c0, m]` into [CompactionAcpState] and then `[m, h]`.
  * Never inspects commits before `window.checkpoint`.
+ *
+ * Uses the same original-closure rules as [AcpHistoryQueries] and [ResponsesWindowEvidence]:
+ * alert `AssistantMessage.Final`, failed/aborted groups, non-empty `PendingTools`, compaction
+ * copies, and unproven rollback watermarks never close an open dispatch.
  */
 internal fun reduceAcpContinuationState(
     window: ModelWindow,
     settings: KodexAgentSettings,
+    pendingEmptyAtGroup: (Long) -> Boolean = { true },
+    resumeSourceEventIds: Map<HistoryPosition, String> = emptyMap(),
+    provenUnwrittenRollbacks: List<AcpProvenUnwrittenRollback> = emptyList(),
+    branch: AcpBranchIdentity? = null,
 ): AcpContinuationReducerState? {
     val runner = settings.runner as? AgentRunnerSettings.Acp ?: return null
     val clientConfigId = runner.providerConfig.value.clientConfigId
@@ -181,6 +212,10 @@ internal fun reduceAcpContinuationState(
         } else {
             groupRows
         }
+        val groupInvalid = groupHasFailureAbortOrAlert(groupRows)
+        val inlinePending = groupRows.lastOrNull { it.commit is Snapshot.PendingTools }?.commit as? Snapshot.PendingTools
+        val groupPendingEmpty = if (inlinePending != null) inlinePending.items.isEmpty() else pendingEmptyAtGroup(groupIndex)
+
         for (row in groupRows) {
             when (val commit = row.commit) {
                 is Continuation.Invalid,
@@ -190,76 +225,195 @@ internal fun reduceAcpContinuationState(
                 is Continuation.Acp -> {
                     if (commit.clientConfigId != clientConfigId || commit.cwd != settings.cwd) {
                         state = null
-                    } else if (isCompactionGroup) {
-                        val current = state
-                        if (current != null &&
-                            current.externalSessionId == commit.externalSessionId &&
-                            current.waitingForAskIds == commit.waitingForAskIds
-                        ) {
-                            state = current.copy(
-                                lastDispatchedCommitIndex = commit.lastDispatchedCommitIndex,
-                                inputAfterWatermark = current.inputAfterWatermark ||
-                                    hasInboundAfterWatermark(commit.lastDispatchedCommitIndex, row.position),
-                            )
-                        } else {
-                            // Legacy checkpoint without window_state.acp cannot prove origin or termination.
-                            val origin = if (!commit.waitingForAskIds.isNullOrEmpty()) {
-                                CompactionAcpState.Origin.Handover
-                            } else {
-                                CompactionAcpState.Origin.Unknown
-                            }
-                            state = AcpContinuationReducerState(
-                                clientConfigId = commit.clientConfigId,
-                                cwd = commit.cwd,
-                                externalSessionId = commit.externalSessionId,
-                                lastDispatchedCommitIndex = commit.lastDispatchedCommitIndex,
-                                origin = origin,
-                                originPosition = row.position,
-                                terminated = false,
-                                inputAfterOrigin = false,
-                                inputAfterWatermark = hasInboundAfterWatermark(commit.lastDispatchedCommitIndex, row.position),
-                                explicitResumeAfterOrigin = false,
-                                waitingForAskIds = commit.waitingForAskIds,
-                                unconsumedResume = null,
-                            )
-                        }
                     } else {
-                        val origin = when {
-                            !commit.waitingForAskIds.isNullOrEmpty() -> CompactionAcpState.Origin.Handover
-                            commit.waitingForAskIds?.isEmpty() == true -> CompactionAcpState.Origin.Dispatch
-                            else -> CompactionAcpState.Origin.Unknown
+                        val kind = classifyAcpContinuation(commit, isCompactionGroup)
+                        when (kind) {
+                            AcpContinuationKind.CompactionCopyDispatch,
+                            AcpContinuationKind.CompactionCopyHandover,
+                            AcpContinuationKind.CompactionCopyLegacy,
+                            -> {
+                                val current = state
+                                if (current != null &&
+                                    current.externalSessionId == commit.externalSessionId &&
+                                    current.waitingForAskIds == commit.waitingForAskIds
+                                ) {
+                                    state = current.copy(
+                                        lastDispatchedCommitIndex = commit.lastDispatchedCommitIndex,
+                                        inputAfterWatermark = current.inputAfterWatermark ||
+                                            hasInboundAfterWatermark(commit.lastDispatchedCommitIndex, row.position),
+                                    )
+                                } else {
+                                    // Legacy checkpoint without window_state.acp cannot prove origin or termination.
+                                    val origin = if (kind == AcpContinuationKind.CompactionCopyHandover) {
+                                        CompactionAcpState.Origin.Handover
+                                    } else {
+                                        CompactionAcpState.Origin.Unknown
+                                    }
+                                    state = AcpContinuationReducerState(
+                                        clientConfigId = commit.clientConfigId,
+                                        cwd = commit.cwd,
+                                        externalSessionId = commit.externalSessionId,
+                                        lastDispatchedCommitIndex = commit.lastDispatchedCommitIndex,
+                                        origin = origin,
+                                        originPosition = row.position,
+                                        terminated = false,
+                                        inputAfterOrigin = false,
+                                        inputAfterWatermark = hasInboundAfterWatermark(commit.lastDispatchedCommitIndex, row.position),
+                                        explicitResumeAfterOrigin = false,
+                                        waitingForAskIds = commit.waitingForAskIds,
+                                        unconsumedResume = null,
+                                    )
+                                }
+                            }
+                            AcpContinuationKind.DispatchCursor -> {
+                                val exemptedRollback = branch != null &&
+                                    provenUnwrittenRollbacks.any { it.matches(branch, row.position, commit) }
+                                val current = state
+                                if (exemptedRollback) {
+                                    // An explicitly proven unwritten & closed C does not open a new
+                                    // dispatch and never erases an earlier unclosed dispatch on this session.
+                                    if (current == null || current.terminated || current.externalSessionId != commit.externalSessionId) {
+                                        state = AcpContinuationReducerState(
+                                            clientConfigId = commit.clientConfigId,
+                                            cwd = commit.cwd,
+                                            externalSessionId = commit.externalSessionId,
+                                            lastDispatchedCommitIndex = commit.lastDispatchedCommitIndex,
+                                            origin = CompactionAcpState.Origin.Dispatch,
+                                            originPosition = row.position,
+                                            terminated = true,
+                                            inputAfterOrigin = false,
+                                            inputAfterWatermark = hasInboundAfterWatermark(commit.lastDispatchedCommitIndex, row.position),
+                                            explicitResumeAfterOrigin = false,
+                                            waitingForAskIds = commit.waitingForAskIds,
+                                            unconsumedResume = null,
+                                        )
+                                    }
+                                    continue
+                                }
+                                val commitWatermark = commit.lastDispatchedCommitIndex
+                                val rollbackPreserved = current?.takeIf { prev ->
+                                    val prevWatermark = prev.lastDispatchedCommitIndex
+                                    prev.externalSessionId == commit.externalSessionId &&
+                                        prev.origin == CompactionAcpState.Origin.Dispatch &&
+                                        !prev.terminated &&
+                                        prevWatermark != null &&
+                                        commitWatermark != null &&
+                                        commitWatermark < prevWatermark
+                                }
+                                val effectiveWatermark = rollbackPreserved?.lastDispatchedCommitIndex
+                                    ?: commitWatermark
+                                state = AcpContinuationReducerState(
+                                    clientConfigId = commit.clientConfigId,
+                                    cwd = commit.cwd,
+                                    externalSessionId = commit.externalSessionId,
+                                    lastDispatchedCommitIndex = effectiveWatermark,
+                                    origin = CompactionAcpState.Origin.Dispatch,
+                                    originPosition = if (rollbackPreserved != null) rollbackPreserved.originPosition else row.position,
+                                    terminated = false,
+                                    inputAfterOrigin = rollbackPreserved?.inputAfterOrigin ?: false,
+                                    inputAfterWatermark = hasInboundAfterWatermark(effectiveWatermark, row.position),
+                                    explicitResumeAfterOrigin = false,
+                                    waitingForAskIds = commit.waitingForAskIds,
+                                    unconsumedResume = null,
+                                )
+                            }
+                            AcpContinuationKind.HandoverCursor -> {
+                                state = AcpContinuationReducerState(
+                                    clientConfigId = commit.clientConfigId,
+                                    cwd = commit.cwd,
+                                    externalSessionId = commit.externalSessionId,
+                                    lastDispatchedCommitIndex = commit.lastDispatchedCommitIndex,
+                                    origin = CompactionAcpState.Origin.Handover,
+                                    originPosition = row.position,
+                                    terminated = false,
+                                    inputAfterOrigin = false,
+                                    inputAfterWatermark = hasInboundAfterWatermark(commit.lastDispatchedCommitIndex, row.position),
+                                    explicitResumeAfterOrigin = false,
+                                    waitingForAskIds = commit.waitingForAskIds,
+                                    unconsumedResume = null,
+                                )
+                            }
+                            AcpContinuationKind.LegacyCursor -> {
+                                state = AcpContinuationReducerState(
+                                    clientConfigId = commit.clientConfigId,
+                                    cwd = commit.cwd,
+                                    externalSessionId = commit.externalSessionId,
+                                    lastDispatchedCommitIndex = commit.lastDispatchedCommitIndex,
+                                    origin = CompactionAcpState.Origin.Unknown,
+                                    originPosition = row.position,
+                                    terminated = false,
+                                    inputAfterOrigin = false,
+                                    inputAfterWatermark = hasInboundAfterWatermark(commit.lastDispatchedCommitIndex, row.position),
+                                    explicitResumeAfterOrigin = false,
+                                    waitingForAskIds = commit.waitingForAskIds,
+                                    unconsumedResume = null,
+                                )
+                            }
+                            AcpContinuationKind.Invalidated,
+                            AcpContinuationKind.ForeignContinuation,
+                            -> state = null
                         }
-                        state = AcpContinuationReducerState(
-                            clientConfigId = commit.clientConfigId,
-                            cwd = commit.cwd,
-                            externalSessionId = commit.externalSessionId,
-                            lastDispatchedCommitIndex = commit.lastDispatchedCommitIndex,
-                            origin = origin,
-                            originPosition = row.position,
-                            terminated = false,
-                            inputAfterOrigin = false,
-                            inputAfterWatermark = hasInboundAfterWatermark(commit.lastDispatchedCommitIndex, row.position),
-                            explicitResumeAfterOrigin = false,
-                            waitingForAskIds = commit.waitingForAskIds,
-                            unconsumedResume = null,
-                        )
                     }
                 }
                 is Resume -> {
                     val current = state ?: continue
-                    val explicit = isExplicitResumeInGroup(fullGroup, row)
+                    val explicit = isExplicitResumeInGroup(fullGroup, row, resumeSourceEventIds[row.position])
                     state = current.copy(
                         explicitResumeAfterOrigin = current.explicitResumeAfterOrigin || explicit,
                         unconsumedResume = commit,
                     )
                 }
+                is AssistantMessage.Final -> {
+                    val current = state ?: continue
+                    val afterOrigin = current.originPosition == null || row.position > current.originPosition
+                    if (!isCompactionGroup &&
+                        !groupInvalid &&
+                        commit.alertKind == null &&
+                        afterOrigin &&
+                        groupPendingEmpty
+                    ) {
+                        val tailSafe = groupRows.all { part ->
+                            part.position <= row.position || isSafeGenuineFinalTrailer(part.commit)
+                        }
+                        if (tailSafe) {
+                            state = current.copy(terminated = true, unconsumedResume = null)
+                        }
+                    }
+                }
+                is LlmRequestMeta.Response -> {
+                    val current = state ?: continue
+                    val afterOrigin = current.originPosition == null || row.position > current.originPosition
+                    if (!isCompactionGroup &&
+                        !groupInvalid &&
+                        commit.timingScope == LlmRequestMeta.ResponseTimingScope.PromptTurn &&
+                        afterOrigin &&
+                        groupPendingEmpty
+                    ) {
+                        val tailSafe = groupRows.all { part ->
+                            part.position <= row.position || isSafeGenuineFinalTrailer(part.commit)
+                        }
+                        if (tailSafe) {
+                            state = current.copy(terminated = true, unconsumedResume = null)
+                        }
+                    }
+                }
+                is Completed.Success -> {
+                    val current = state ?: continue
+                    val afterOrigin = current.originPosition == null || row.position > current.originPosition
+                    if (!isCompactionGroup && !groupInvalid && afterOrigin) {
+                        state = current.copy(terminated = true, unconsumedResume = null)
+                    }
+                }
+                is Completed.Failure -> {
+                    // Failure does not prove delivery closure of `u`; preserve `terminated = false`
+                    // so pending-verification (`InterruptedWork`) survives, while clearing stale Resume.
+                    val current = state ?: continue
+                    state = current.copy(unconsumedResume = null)
+                }
                 else -> {
                     val current = state ?: continue
-                    when {
-                        commit.commitType in AcpDispatchTerminalTypes ->
-                            state = current.copy(terminated = true, unconsumedResume = null)
-                        commit.isAcpInboundType() ->
-                            state = current.copy(inputAfterOrigin = true)
+                    if (commit.isAcpInboundType()) {
+                        state = current.copy(inputAfterOrigin = true)
                     }
                 }
             }
@@ -313,38 +467,24 @@ internal suspend fun KodexAgentStorage.acpAskWaitAt(
 }
 
 /**
- * Returns `true` when [resumeRow] inside [group] (ordered by `partIndex ASC`) represents an explicit
- * resume intent. `ResumeReason.Recovery` is never explicit. A `Resume(reason = null)` is treated as
- * attached only when it sits inside `CompactionStorage.appendCompaction`'s shape (preceded by a
- * `CompactionPoint` and followed by `Snapshot.LlmSettings` or `Continuation` in the same group);
- * tail command resumes from manual compaction, `SwitchLlm`, or `revertTo` remain explicit even when
- * non-main-track rows such as `Snapshot.AskUser` trail them.
+ * Returns `true` when [resumeRow] inside [group] (ordered by `partIndex ASC`) represents an
+ * independent explicit user resume intent. `ResumeReason.Recovery`, `ResumeReason.Handoff`, and
+ * compaction/switch-attached resumes never refresh recovery boundaries or clear `InterruptedWork`.
  */
 internal fun isExplicitResumeInGroup(
     group: List<IndexedAgentCommit>,
     resumeRow: IndexedAgentCommit,
-): Boolean {
-    val reason = (resumeRow.commit as Resume).reason
-    if (reason == ResumeReason.Recovery) return false
-    if (reason != null) return true
-    val hasCompactionBefore = group.any {
-        it.commit.commitType == CommitType.CompactionPoint && it.partIndex < resumeRow.partIndex
-    }
-    val hasSettingsOrContinuationAfter = group.any {
-        (it.commit.commitType == CommitType.SnapshotLlmSettings ||
-            it.commit.commitType == CommitType.Continuation) &&
-            it.partIndex > resumeRow.partIndex
-    }
-    return !(hasCompactionBefore && hasSettingsOrContinuationAfter)
-}
+    sourceEventId: String? = null,
+): Boolean = isIndependentExplicitResume(group, resumeRow, sourceEventId)
 
 private fun isExplicitResumeInWindow(
     window: ModelWindow,
     resumeRow: IndexedAgentCommit,
+    sourceEventId: String? = null,
 ): Boolean {
     val reason = (resumeRow.commit as Resume).reason
     if (reason == ResumeReason.Recovery) return false
-    if (reason != null) return true
+    if (sourceEventId != null) return isExplicitResumeSourceEventId(sourceEventId)
     val groupRows = window.suffix.filter { it.commitIndex == resumeRow.commitIndex }
     val checkpoint = window.checkpoint
     val fullGroup = if (checkpoint != null && checkpoint.commitIndex == resumeRow.commitIndex) {
@@ -352,5 +492,5 @@ private fun isExplicitResumeInWindow(
     } else {
         groupRows
     }
-    return if (fullGroup.isEmpty()) true else isExplicitResumeInGroup(fullGroup, resumeRow)
+    return if (fullGroup.isEmpty()) reason == ResumeReason.UserRequest else isExplicitResumeInGroup(fullGroup, resumeRow, sourceEventId)
 }

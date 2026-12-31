@@ -7,6 +7,8 @@ import io.github.stream29.kodex.agentstorage.contract.ext.modelWindowAt
 import io.github.stream29.kodex.openai.OpenAiResponsesProtocol
 import io.github.stream29.kodex.openai.ToolSpec
 import io.github.stream29.kodex.provider.llm.*
+import io.github.stream29.kodex.provider.llm.acp.AcpBranchIdentity
+import io.github.stream29.kodex.provider.llm.acp.resolvePendingEmptyByGroup
 
 internal enum class HandoffCause { Soft, Rejected, Unreadable, Cipher, Manual }
 
@@ -15,10 +17,6 @@ internal data class HandoffRefusal(
     val cause: Throwable? = null,
 ) {
     companion object {
-        val BlockedBySampling = HandoffRefusal(
-            "Cannot compact while unconfirmed dispatches or active retries exist.",
-        )
-
         fun unprojectable(summary: String, failure: ReplayProjectionFailure?): HandoffRefusal {
             val detail = failure?.message?.takeIf(String::isNotBlank)
             val text = if (detail != null) "$summary ($detail)." else "$summary."
@@ -67,14 +65,14 @@ internal suspend fun ModelRequest.replaceResponsesWindow(
         }
         val modelWindow = storage.modelWindowAt(
             TimelineHead(revertClock, head),
-            ResponsesWindowTypes + samplingEvidenceTypes,
+            ResponsesWindowTypes,
         )
-        val evidence = modelWindow.responsesSlots(settledPendingCommits)
-        val sampling = modelWindow.samplingEvidence()
-        if (sampling.blocksCompaction) {
-            onRefused?.invoke(HandoffRefusal.BlockedBySampling)
-            return null
-        }
+        val pendingByFinalGroup = storage.resolvePendingEmptyByGroup(modelWindow, revertClock)
+        val evidence = modelWindow.responsesSlots(
+            settled = settledPendingCommits,
+            branch = AcpBranchIdentity(agent, revertClock),
+            pendingEmptyAtGroup = { groupIndex -> pendingByFinalGroup[groupIndex] == true },
+        )
         val replay = ResponsesWindow(
             settings = settings,
             config = config,
@@ -94,7 +92,6 @@ internal suspend fun ModelRequest.replaceResponsesWindow(
                 cause = cause,
                 capacity = capacity,
                 allowImages = allowImages,
-                blocksCompaction = false,
                 onRefused = onRefused,
             )
         } catch (failure: ReplayProjectionFailure) {

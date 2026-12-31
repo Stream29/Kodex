@@ -15,6 +15,8 @@ import io.github.stream29.kodex.openai.*
 import io.github.stream29.kodex.openai.modelcatalog.OpenAiModelCatalogStore
 import io.github.stream29.kodex.openai.modelcatalog.storeSeq
 import io.github.stream29.kodex.provider.llm.*
+import io.github.stream29.kodex.provider.llm.acp.AcpBranchIdentity
+import io.github.stream29.kodex.provider.llm.acp.resolvePendingEmptyByGroup
 
 internal class SwitchTargetUnsupportedException(message: String) : IllegalArgumentException(message)
 
@@ -314,8 +316,12 @@ internal class ResponsesSwitchCodec(
         val allowImages = binding.supportsImage
         val capacity = binding.effectiveWindow
         val modelWindow = frozen.window
-        val evidence = modelWindow.responsesSlots(frozen.settled)
-        val sampling = modelWindow.samplingEvidence()
+        val pendingByFinalGroup = frozen.storage.resolvePendingEmptyByGroup(modelWindow, revertClock)
+        val evidence = modelWindow.responsesSlots(
+            settled = frozen.settled,
+            branch = agent?.let { AcpBranchIdentity(it, revertClock) },
+            pendingEmptyAtGroup = { groupIndex -> pendingByFinalGroup[groupIndex] == true },
+        )
 
         val replay = ResponsesWindow(
             settings = target,
@@ -343,10 +349,9 @@ internal class ResponsesSwitchCodec(
         } else {
             val chosen = replay.select(
                 evidence, pointer, limit = null, cause = HandoffCause.Soft, capacity = capacity,
-                allowImages = allowImages, blocksCompaction = sampling.blocksCompaction,
-            ) ?: throw SwitchTargetUnsupportedException(
-                if (sampling.blocksCompaction) "Cannot replace a window with an unresolved dispatch or retry."
-                else "The target cannot fit its fixed request and history pointer.",
+                allowImages = allowImages,
+            ) ?: throw SwitchMinimumCapacityExceeded(
+                "The target cannot fit its fixed request and history pointer.",
             )
             SwitchWindowPlan(SwitchWindowKind.FreshWindow(chosen), boundary) to chosen.containsImageInput()
         }

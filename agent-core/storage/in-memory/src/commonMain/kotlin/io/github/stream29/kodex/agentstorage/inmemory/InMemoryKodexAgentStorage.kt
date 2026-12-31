@@ -35,6 +35,7 @@ private class CommitGroup(
     val sourceEventIdsByPart: Map<Int, String> = emptyMap(),
 ) {
     val types = records.map { it.commit.commitType }
+    val groupParts: List<CommitGroupPart> = records.map { CommitGroupPart(it.partIndex, it.commit.commitType) }
     val isMainTrack = types.any { it !in CommitType.NonMainTrackCommitTypes }
 
     // Imported groups can be sparse. Never increment a part number to form an exclusive bound.
@@ -81,6 +82,167 @@ private class InMemoryTimeline(
     var execution = latestSettings()?.let { it.cwd to it.runner.providerConfig } ?: initialExecution
     // Narrow manual compaction receipts: survive revertTo, never copied on fork, deleted with timeline.
     val manualCompactionReceipts = mutableMapOf<Pair<AgentId, String>, ManualCompactionReceipt>()
+    // Per-kind sorted narrow dispatch-fact index maintained incrementally on init/append/revertTo for O(log N + L) paging.
+    private val dispatchFactIndex: Array<MutableList<DispatchFactRow>> =
+        Array(DispatchFactKind.entries.size) { ArrayList() }
+
+    init {
+        for (group in groups) {
+            indexGroupDispatchFacts(group)
+        }
+    }
+
+    private fun indexGroupDispatchFacts(group: CommitGroup) {
+        val groupParts = group.groupParts
+        for (record in group.records) {
+            val sourceEventId = group.sourceEventIdsByPart[record.partIndex]
+            val fact = record.commit.toDispatchFactOrNull(sourceEventId) ?: continue
+            dispatchFactIndex[fact.kind.ordinal].add(
+                DispatchFactRow(
+                    position = record.position,
+                    fact = fact,
+                    groupParts = groupParts,
+                ),
+            )
+        }
+    }
+
+    private fun truncateDispatchFactIndexAfter(commitIndex: Long) {
+        for (list in dispatchFactIndex) {
+            if (list.isEmpty() || list.last().commitIndex <= commitIndex) continue
+            var left = 0
+            var right = list.size
+            while (left < right) {
+                val mid = (left + right) ushr 1
+                if (list[mid].commitIndex <= commitIndex) left = mid + 1 else right = mid
+            }
+            if (left < list.size) {
+                list.subList(left, list.size).clear()
+            }
+        }
+    }
+
+    private fun lowerBoundAfter(list: List<DispatchFactRow>, afterExclusive: HistoryPosition): Int {
+        var left = 0
+        var right = list.size
+        while (left < right) {
+            val mid = (left + right) ushr 1
+            if (list[mid].position <= afterExclusive) left = mid + 1 else right = mid
+        }
+        return left
+    }
+
+    private fun upperBoundInclusive(
+        list: List<DispatchFactRow>,
+        fromIndex: Int,
+        upperInclusive: HistoryPosition,
+    ): Int {
+        var left = fromIndex
+        var right = list.size
+        while (left < right) {
+            val mid = (left + right) ushr 1
+            if (list[mid].position <= upperInclusive) left = mid + 1 else right = mid
+        }
+        return left
+    }
+
+    fun dispatchFactPage(
+        through: TimelineHead,
+        kinds: Set<DispatchFactKind>,
+        afterExclusive: HistoryPosition?,
+        throughPartIndex: Int,
+        limit: Int,
+        direction: CommitGroupPageDirection,
+    ): DispatchFactPage {
+        require(throughPartIndex >= 0) { "throughPartIndex must be non-negative: $throughPartIndex." }
+        require(limit >= 0) { "Limit $limit must be non-negative." }
+        if (kinds.isEmpty()) return DispatchFactPage(emptyList(), hasMore = false)
+        val upper = clampDispatchReadUpperBound(through, headIndex, afterExclusive, throughPartIndex)
+            ?: return DispatchFactPage(emptyList(), hasMore = false)
+
+        val maxStreams = kinds.size
+        val activeLists = ArrayList<List<DispatchFactRow>>(maxStreams)
+        val los = IntArray(maxStreams)
+        val his = IntArray(maxStreams)
+        var totalAvailable = 0L
+        for (kind in kinds) {
+            val list = dispatchFactIndex[kind.ordinal]
+            if (list.isEmpty()) continue
+            val lo = if (afterExclusive == null) 0 else lowerBoundAfter(list, afterExclusive)
+            if (lo >= list.size) continue
+            val hi = upperBoundInclusive(list, lo, upper)
+            if (lo >= hi) continue
+            val streamIndex = activeLists.size
+            activeLists.add(list)
+            los[streamIndex] = lo
+            his[streamIndex] = hi
+            totalAvailable += (hi - lo).toLong()
+        }
+
+        val activeCount = activeLists.size
+        if (activeCount == 0) return DispatchFactPage(emptyList(), hasMore = false)
+        if (limit == 0) return DispatchFactPage(emptyList(), hasMore = true)
+
+        if (activeCount == 1) {
+            val list = activeLists[0]
+            val lo = los[0]
+            val hi = his[0]
+            val available = hi - lo
+            val takeCount = minOf(available, limit)
+            val hasMore = limit != Int.MAX_VALUE && available > limit
+            val items = when (direction) {
+                CommitGroupPageDirection.First -> list.subList(lo, lo + takeCount).toList()
+                CommitGroupPageDirection.Last -> list.subList(hi - takeCount, hi).toList()
+            }
+            return DispatchFactPage(items, hasMore)
+        }
+
+        val targetCount = minOf(totalAvailable, limit.toLong()).toInt()
+        val hasMore = limit != Int.MAX_VALUE && totalAvailable > limit.toLong()
+        val result = ArrayList<DispatchFactRow>(targetCount)
+        when (direction) {
+            CommitGroupPageDirection.First -> {
+                val cursors = IntArray(activeCount) { los[it] }
+                while (result.size < targetCount) {
+                    var bestStream = -1
+                    var bestRow: DispatchFactRow? = null
+                    for (s in 0 until activeCount) {
+                        val cursor = cursors[s]
+                        if (cursor >= his[s]) continue
+                        val candidate = activeLists[s][cursor]
+                        if (bestRow == null || candidate.position < bestRow.position) {
+                            bestRow = candidate
+                            bestStream = s
+                        }
+                    }
+                    if (bestStream < 0) break
+                    result.add(checkNotNull(bestRow))
+                    cursors[bestStream]++
+                }
+            }
+            CommitGroupPageDirection.Last -> {
+                val cursors = IntArray(activeCount) { his[it] - 1 }
+                while (result.size < targetCount) {
+                    var bestStream = -1
+                    var bestRow: DispatchFactRow? = null
+                    for (s in 0 until activeCount) {
+                        val cursor = cursors[s]
+                        if (cursor < los[s]) continue
+                        val candidate = activeLists[s][cursor]
+                        if (bestRow == null || candidate.position > bestRow.position) {
+                            bestRow = candidate
+                            bestStream = s
+                        }
+                    }
+                    if (bestStream < 0) break
+                    result.add(checkNotNull(bestRow))
+                    cursors[bestStream]--
+                }
+                result.reverse()
+            }
+        }
+        return DispatchFactPage(result, hasMore)
+    }
 
     val headIndex: Long get() = groups.lastOrNull()?.index ?: 0L
     fun head(): TimelineHead = TimelineHead(RevertClock(revertClock.value), headIndex)
@@ -343,6 +505,7 @@ private class InMemoryTimeline(
         val resolvedSourceIds = resolveSourceEventIds(commits = persisted, explicitSourceEventIds = explicitSourceEventIds)
         val group = commitGroup(headIndex + 1, persisted, timestamp, resolvedSourceIds)
         groups.add(group)
+        indexGroupDispatchFacts(group)
         if (group.isMainTrack) mainIndex = group.index
         syncExecution(commits.filterIsInstance<KodexAgentSettings>().singleOrNull())
         commits.filterIsInstance<AskUserSnapshot>().singleOrNull()?.let { snapshot ->
@@ -457,6 +620,7 @@ private class InMemoryTimeline(
             }
         }
         groups.subList(end, groups.size).clear()
+        truncateDispatchFactIndexAfter(commitIndex)
         mainIndex = lastMainIndex()
         syncExecution(latestSettings())
         if (commits.isNotEmpty()) {
@@ -633,6 +797,18 @@ public actual class InMemoryKodexAgentStorage private constructor(
     ): List<IndexedAgentCommit> = access {
         requireRevertClock(through.revertClock)
         parts(through.headIndex, types, afterExclusive, throughPartIndex, limit, direction == CommitGroupPageDirection.Last)
+    }
+
+    public actual override suspend fun readDispatchFactPage(
+        through: TimelineHead,
+        kinds: Set<DispatchFactKind>,
+        afterExclusive: HistoryPosition?,
+        throughPartIndex: Int,
+        limit: Int,
+        direction: CommitGroupPageDirection,
+    ): DispatchFactPage = access {
+        requireRevertClock(through.revertClock)
+        dispatchFactPage(through, kinds, afterExclusive, throughPartIndex, limit, direction)
     }
 
     public actual override suspend fun readCommitGroupPage(

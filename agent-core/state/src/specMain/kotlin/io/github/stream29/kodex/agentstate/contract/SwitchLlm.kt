@@ -22,4 +22,5 @@ public enum class SwitchLlmRejection {
     Unsupported,
     AcpEnvironmentMismatch,
     InvalidWorkspace,
+    MinimumCapacityExceeded,
 }

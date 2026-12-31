@@ -16,8 +16,6 @@ internal const val CancelTotalBudgetMs: Long = 8_000L
 internal const val NonAgyStageTimeoutMs: Long = 30_000L
 internal const val LiveConfigWriteTimeoutMs: Long = 30_000L
 
-internal enum class AcpConfigCommit { Committed, NotCommitted, Unknown }
-
 /** Outcome of awaiting environment availability before ACP dispatch. */
 internal enum class AcpEnvironmentWaitResult {
     AlreadyOnline,

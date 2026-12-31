@@ -1,7 +1,10 @@
 package io.github.stream29.kodex.agentruntime.impl
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AwaitTimeoutAnchor
+import io.github.stream29.kodex.provider.llm.AcpContinuationInactiveReason
+import io.github.stream29.kodex.provider.llm.AcpContinuationRevocationResult
 import io.github.stream29.kodex.provider.llm.AcpOutputSealMode
+import io.github.stream29.kodex.provider.llm.AcpPreMutationSourceCheck
 import io.github.stream29.kodex.provider.llm.ExecutionAdmission
 import io.github.stream29.kodex.provider.llm.ProviderStreamSink
 import io.github.stream29.kodex.provider.llm.RemoteToolWrites
@@ -17,19 +20,25 @@ import io.github.stream29.kodex.agentruntime.contract.TurnStreamSink
 import io.github.stream29.kodex.agentruntime.contract.TurnStreamWriter
 import io.github.stream29.kodex.agentstate.contract.AgentState
 import io.github.stream29.kodex.agentstate.contract.AgentStreamEvent
+import io.github.stream29.kodex.agentstate.contract.isProviderWriteOwnershipLost
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.EventOutcome
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AssistantMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionDetachInvalidationReason
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Completed
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Resume
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSource
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.HistoryPosition
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Continuation
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexEvent
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Snapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableReasoning
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableResponsesObservation
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentAskEvent
@@ -47,6 +56,7 @@ import io.github.stream29.kodex.agentstorage.contract.AcpNativeAskCleanupOutcome
 import io.github.stream29.kodex.agentstorage.contract.AcpNativeAskDispatchFence
 import io.github.stream29.kodex.agentstorage.contract.BoundPendingSpawnTerminal
 import io.github.stream29.kodex.agentstorage.contract.BuiltinAwaitBatchSettlementResult
+import io.github.stream29.kodex.agentstorage.contract.DuplicateSourceEventException
 import io.github.stream29.kodex.agentstorage.contract.DynamicEventAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.FailureBatchInput
 import io.github.stream29.kodex.agentstorage.contract.FailureBatchReceipt
@@ -57,22 +67,41 @@ import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontierMismatchE
 import io.github.stream29.kodex.agentstorage.contract.ManualCompactionCommitResult
 import io.github.stream29.kodex.agentstorage.contract.ManualCompactionFollowup
 import io.github.stream29.kodex.agentstorage.contract.ManualCompactionPendingFence
+import io.github.stream29.kodex.agentstorage.contract.ManualCompactionPreReclaimLookup
+import io.github.stream29.kodex.agentstorage.contract.ManualCompactionPreReclaimSource
+import io.github.stream29.kodex.agentstorage.contract.ManualCompactionReceiptConflictException
 import io.github.stream29.kodex.agentstorage.contract.ManualCompactionWriteOutcome
 import io.github.stream29.kodex.agentstorage.contract.MutableKodexAgentStorage
+import io.github.stream29.kodex.agentstorage.contract.PendingRecordMismatchException
 import io.github.stream29.kodex.agentstorage.contract.ResumeIntent
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
 import io.github.stream29.kodex.agentstorage.contract.TerminalAwaitTransition
+import io.github.stream29.kodex.agentstorage.contract.ManualCompactionSettlementLookup
+import io.github.stream29.kodex.agentstorage.contract.TimelineHead
 import io.github.stream29.kodex.agentstorage.contract.compactionReceipt
+import io.github.stream29.kodex.agentstorage.contract.ext.latestActiveContinuationWithIndex
+import io.github.stream29.kodex.agentstorage.contract.lookupManualCompactionSettlement
+import io.github.stream29.kodex.agentstorage.contract.findManualCompactionPreReclaim
+import io.github.stream29.kodex.agentstorage.contract.getCommitExact
 import io.github.stream29.kodex.agentstorage.contract.getCommitsIn
+import io.github.stream29.kodex.agentstorage.contract.getEffectivePendingCommitAt
 import io.github.stream29.kodex.agentstorage.contract.getPendingToolsAtOrNull
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAtOrNull
+import io.github.stream29.kodex.agentstorage.contract.isManualCompactionPreReclaimCommit
+import io.github.stream29.kodex.agentstorage.contract.manualCompactionPreReclaimSourceIds
+import io.github.stream29.kodex.agentstorage.contract.manualCompactionPreReclaimSourceMap
+import io.github.stream29.kodex.agentstorage.contract.parseManualCompactionPreReclaimSourceId
 import io.github.stream29.kodex.eventbus.contract.DynamicEventId
+import io.github.stream29.kodex.eventbus.contract.dynamicEventDeliveryCommandId
 import io.github.stream29.kodex.eventbus.contract.encode
 import io.github.stream29.kodex.agentturn.contract.QueuedControlEntry
 import io.github.stream29.kodex.agentturn.contract.RawControlsSnapshot
+import io.github.stream29.kodex.agentturn.contract.TurnCancellingException
 import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.agentturn.contract.TurnError
+import io.github.stream29.kodex.agentturn.contract.TurnInvalidException
+import io.github.stream29.kodex.agentturn.contract.resumeIntent
 import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
 import io.github.stream29.kodex.agentturn.contract.TurnPhase
 import io.github.stream29.kodex.agentturn.contract.TurnStreamRenewalResult
@@ -225,13 +254,22 @@ internal suspend fun KodexAgentStorage.isValidPendingManualCompact(
     command: TurnControl.Compact,
     frontier: MainTrackFrontier,
 ): Boolean {
+    if (command.commandId.isBlank() || '\u0000' in command.commandId) return false
     if (command.targetRevertClock != null && command.targetRevertClock != frontier.revertClock) return false
-    val self = agentId
-    if (self != null && getManualCompactionReceipt(self, command.commandId) != null) return false
     val head = currentHead()
     if (head.revertClock != frontier.revertClock) return false
-    val legacy = compactionReceipt(command.commandId, head)
-    return legacy.terminal == null && !legacy.sourceOccupied
+    return when (lookupManualCompactionSettlement(command.commandId, command.resumeIntent(), head)) {
+        ManualCompactionSettlementLookup.None,
+        is ManualCompactionSettlementLookup.PreReclaimed,
+        -> true
+        is ManualCompactionSettlementLookup.NarrowTerminal,
+        is ManualCompactionSettlementLookup.NarrowIntentConflict,
+        is ManualCompactionSettlementLookup.LegacyTerminal,
+        is ManualCompactionSettlementLookup.LegacySourceConflict,
+        is ManualCompactionSettlementLookup.PreReclaimIntentConflict,
+        is ManualCompactionSettlementLookup.PreReclaimSourceConflict,
+        -> false
+    }
 }
 
 internal suspend fun KodexAgentStorage.hasValidPreemptingHead(
@@ -2026,6 +2064,514 @@ internal class TurnOwner(
             notifyLocalWrite()
             true
         }
+    }
+
+    /**
+     * Actively surrenders an existing reusable ACP continuation `K` before the first mutable
+     * remote action (remote config option write or native `/compact`) on [externalSessionId].
+     *
+     * Runs strictly under active non-cancelling turn ownership (`cleanup = false`), verifies dual
+     * clocks, `F`, `h`, `P`, optional caller-encoded explicit source keys, active `K`, and all
+     * native asks bound to [externalSessionId], writes `Continuation.Invalid("compaction_detach")`
+     * at `K`'s original watermark via [MutableKodexAgentStorage.commitIfAt], and verifies the
+     * persisted row and post-revocation `(frontier, head)` before returning.
+     */
+    override suspend fun revokeAcpContinuationBeforeRemoteMutation(
+        expectedFrontier: MainTrackFrontier,
+        expectedHeadIndex: Long,
+        expectedPending: List<PendingRecord>,
+        externalSessionId: String,
+        expectedCursor: Continuation.Acp?,
+        expectedCursorPosition: HistoryPosition?,
+        sourceCheck: AcpPreMutationSourceCheck?,
+    ): AcpContinuationRevocationResult {
+        require(externalSessionId.isNotBlank()) { "externalSessionId must not be blank." }
+        require(expectedHeadIndex >= expectedFrontier.mainTrackIndex) {
+            "expectedHeadIndex ($expectedHeadIndex) must be >= expectedFrontier.mainTrackIndex (${expectedFrontier.mainTrackIndex})."
+        }
+        if (expectedCursor != null) {
+            require(expectedCursor.externalSessionId == externalSessionId) {
+                "expectedCursor.externalSessionId ('${expectedCursor.externalSessionId}') must match '$externalSessionId'."
+            }
+        }
+        val preReclaimSource = sourceCheck?.let { parseManualCompactionPreReclaimSourceId(it.sourceEventId) }
+        return writes.withLock {
+            val actualFrontier = ownedFrontier(cleanup = false)
+            if (expectedFrontier.revertClock != actualFrontier.revertClock) {
+                throw RevertClockMismatchException(expectedFrontier.revertClock, actualFrontier.revertClock)
+            }
+            if (expectedFrontier != actualFrontier) {
+                throw MainTrackFrontierMismatchException(
+                    expectedFrontier.turnClock,
+                    expectedFrontier.mainTrackIndex,
+                    actualFrontier,
+                )
+            }
+            val actualHead = mutableStorage.currentHead()
+            if (actualHead.revertClock != actualFrontier.revertClock) {
+                throw RevertClockMismatchException(actualFrontier.revertClock, actualHead.revertClock)
+            }
+            if (actualHead.headIndex != expectedHeadIndex) {
+                throw MainTrackFrontierMismatchException(
+                    expectedFrontier.turnClock,
+                    expectedFrontier.mainTrackIndex,
+                    actualFrontier,
+                    expectedReplayThrough = expectedHeadIndex,
+                    actualHeadIndex = actualHead.headIndex,
+                )
+            }
+
+            val actualPending = readPendingToolsLocked(actualHead.headIndex, actualFrontier.revertClock)
+            if (actualPending != expectedPending) {
+                throw MainTrackFrontierMismatchException(
+                    expectedFrontier.turnClock,
+                    expectedFrontier.mainTrackIndex,
+                    actualFrontier,
+                )
+            }
+
+            if (sourceCheck != null) {
+                checkPreMutationSourcesLocked(
+                    sourceCheck = sourceCheck,
+                    preReclaimSource = preReclaimSource,
+                    frontier = actualFrontier,
+                    head = actualHead,
+                )?.let { return@withLock it }
+            }
+
+            if (actualFrontier.mainTrackIndex == 0L) {
+                return@withLock AcpContinuationRevocationResult.NotActive(
+                    reason = AcpContinuationInactiveReason.EmptyHistory,
+                    frontier = actualFrontier,
+                    head = actualHead,
+                )
+            }
+            val settings = mutableStorage.getLastCommitsIn(
+                1L..actualFrontier.mainTrackIndex,
+                setOf(CommitType.SnapshotLlmSettings),
+                limit = 1,
+                expectedRevertClock = actualFrontier.revertClock,
+            ).lastOrNull()?.commit as? KodexAgentSettings
+            val acpRunner = settings?.runner as? AgentRunnerSettings.Acp
+                ?: return@withLock AcpContinuationRevocationResult.NotActive(
+                    reason = AcpContinuationInactiveReason.NotAcpRunner,
+                    frontier = actualFrontier,
+                    head = actualHead,
+                )
+            val active = mutableStorage.latestActiveContinuationWithIndex(
+                revertClock = actualFrontier.revertClock.value,
+                throughIndex = actualFrontier.mainTrackIndex,
+            )
+            val cursor = active?.cursor as? Continuation.Acp
+                ?: return@withLock AcpContinuationRevocationResult.NotActive(
+                    reason = AcpContinuationInactiveReason.NoActiveContinuation,
+                    frontier = actualFrontier,
+                    head = actualHead,
+                )
+            if (cursor.clientConfigId != acpRunner.providerConfig.value.clientConfigId ||
+                cursor.cwd != settings.cwd
+            ) {
+                return@withLock AcpContinuationRevocationResult.NotActive(
+                    reason = AcpContinuationInactiveReason.BindingMismatch,
+                    frontier = actualFrontier,
+                    head = actualHead,
+                )
+            }
+            if (cursor.externalSessionId != externalSessionId) {
+                return@withLock AcpContinuationRevocationResult.NotActive(
+                    reason = AcpContinuationInactiveReason.SessionMismatch,
+                    frontier = actualFrontier,
+                    head = actualHead,
+                )
+            }
+            val cursorPosition = HistoryPosition(active.commitIndex, active.partIndex)
+            if ((expectedCursor != null && cursor != expectedCursor) ||
+                (expectedCursorPosition != null && cursorPosition != expectedCursorPosition)
+            ) {
+                return@withLock AcpContinuationRevocationResult.NotActive(
+                    reason = AcpContinuationInactiveReason.CursorMismatch,
+                    frontier = actualFrontier,
+                    head = actualHead,
+                )
+            }
+            val watermark = cursor.lastDispatchedCommitIndex
+            if (watermark != null && watermark !in 0L..actualFrontier.mainTrackIndex) {
+                throw IllegalStateException(
+                    "Corrupt ACP continuation watermark $watermark exceeds frontier mainTrackIndex=${actualFrontier.mainTrackIndex} for session '$externalSessionId'.",
+                )
+            }
+
+            val askCheck = checkAcpSessionNativeAsksLocked(
+                frontier = actualFrontier,
+                head = actualHead,
+                externalSessionId = externalSessionId,
+                cursorWaitingAskIds = cursor.waitingForAskIds,
+            )
+            if (askCheck.hasBlockingAsk) {
+                return@withLock AcpContinuationRevocationResult.BlockedByNativeAsk(
+                    externalSessionId = externalSessionId,
+                    unansweredAskIds = askCheck.unansweredAskIds,
+                    undeliveredAskIds = askCheck.undeliveredAskIds,
+                    frontier = actualFrontier,
+                    head = actualHead,
+                )
+            }
+
+            ownState()
+            val invalidation = Continuation.Invalid(
+                reason = CompactionDetachInvalidationReason,
+                historyUpperBound = watermark,
+            )
+            val commits = listOf(invalidation)
+            val explicitSourceIds = when {
+                sourceCheck == null -> emptyMap()
+                preReclaimSource != null -> manualCompactionPreReclaimSourceMap(commits, preReclaimSource)
+                else -> mapOf(0 to sourceCheck.sourceEventId)
+            }
+            val commitIndex = try {
+                runWrite {
+                    mutableStorage.commitIfAt(
+                        revertClock = actualFrontier.revertClock,
+                        turnClock = turnClock,
+                        mainTrackIndex = actualFrontier.mainTrackIndex,
+                        commits = commits,
+                        timestamp = clock.now(),
+                        replayThrough = actualHead.headIndex,
+                        expectedLeaseId = leaseId.value,
+                        sourceEventIds = explicitSourceIds,
+                        expectedPending = expectedPending,
+                    )
+                }
+            } catch (failure: Exception) {
+                if (failure is CancellationException ||
+                    failure is RecoverableTurnInterruptionException ||
+                    failure is TurnInvalidException ||
+                    failure is TurnCancellingException ||
+                    failure is MainTrackFrontierMismatchException ||
+                    failure is RevertClockMismatchException ||
+                    failure is PendingRecordMismatchException ||
+                    failure is DuplicateSourceEventException ||
+                    failure.isProviderWriteOwnershipLost()
+                ) {
+                    throw failure
+                }
+                throw RecoverableTurnInterruptionException(
+                    "ACP pre-mutation revocation for session '$externalSessionId' had an unknown commit outcome; retaining control for recovery.",
+                    failure,
+                )
+            }
+            withContext(NonCancellable) {
+                activeOutput?.abortAcpSealLocked()
+                revokeSealedStreamBestEffort()
+                reconcileAfterWrite()
+                onCommit(actualFrontier.revertClock, commitIndex, commits)
+            }
+
+            ownState()
+            val (afterFrontier, afterHead) = try {
+                val verifiedFrontier = checkedFrontier()
+                if (verifiedFrontier.mainTrackIndex != commitIndex) {
+                    throw MainTrackFrontierMismatchException(turnClock, commitIndex, verifiedFrontier)
+                }
+                val verifiedHead = mutableStorage.currentHead()
+                if (verifiedHead.revertClock != actualFrontier.revertClock) {
+                    throw RevertClockMismatchException(actualFrontier.revertClock, verifiedHead.revertClock)
+                }
+                if (verifiedHead.headIndex < commitIndex) {
+                    throw MainTrackFrontierMismatchException(
+                        turnClock,
+                        commitIndex,
+                        verifiedFrontier,
+                        expectedReplayThrough = commitIndex,
+                        actualHeadIndex = verifiedHead.headIndex,
+                    )
+                }
+                val writtenRows = mutableStorage.getCommitExact(
+                    index = commitIndex,
+                    types = setOf(CommitType.Continuation),
+                    expectedRevertClock = actualFrontier.revertClock,
+                )
+                check(writtenRows.any { it.partIndex == 0 && it.commit == invalidation }) {
+                    "ACP pre-mutation revocation at commit $commitIndex could not be verified on read-back."
+                }
+                if (preReclaimSource != null) {
+                    val verified = mutableStorage.findManualCompactionPreReclaim(
+                        commandId = preReclaimSource.commandId,
+                        requestedIntent = preReclaimSource.resumeIntent,
+                        through = verifiedHead,
+                        expectedAgentId = agentId,
+                    )
+                    check(
+                        verified is ManualCompactionPreReclaimLookup.Matched &&
+                            verified.row.commitIndex == commitIndex &&
+                            verified.row.partIndex == 0 &&
+                            verified.invalidation == invalidation,
+                    ) {
+                        "ACP pre-mutation revocation pre-reclaim row could not be verified at commit $commitIndex."
+                    }
+                } else if (sourceCheck != null) {
+                    val sourceRow = mutableStorage.findSourceRow(sourceCheck.sourceEventId, verifiedHead)
+                    check(
+                        sourceRow != null &&
+                            sourceRow.commitIndex == commitIndex &&
+                            sourceRow.partIndex == 0 &&
+                            sourceRow.commit == invalidation,
+                    ) {
+                        "ACP pre-mutation revocation source row could not be verified at commit $commitIndex."
+                    }
+                }
+                check(!mutableStorage.hasActiveAcpContinuation(settings, verifiedFrontier, externalSessionId)) {
+                    "ACP continuation '$externalSessionId' remained active after pre-mutation revocation at commit $commitIndex."
+                }
+                val afterPending = readPendingToolsLocked(verifiedHead.headIndex, actualFrontier.revertClock)
+                if (afterPending != expectedPending) {
+                    throw MainTrackFrontierMismatchException(turnClock, commitIndex, verifiedFrontier)
+                }
+                verifiedFrontier to verifiedHead
+            } catch (failure: Exception) {
+                if (failure is CancellationException ||
+                    failure is RecoverableTurnInterruptionException ||
+                    failure is TurnInvalidException ||
+                    failure is TurnCancellingException ||
+                    failure is MainTrackFrontierMismatchException ||
+                    failure is RevertClockMismatchException ||
+                    failure is PendingRecordMismatchException ||
+                    failure is IllegalStateException ||
+                    failure.isProviderWriteOwnershipLost()
+                ) {
+                    throw failure
+                }
+                throw RecoverableTurnInterruptionException(
+                    "ACP pre-mutation revocation read-back failed for session '$externalSessionId' at commit $commitIndex; retaining control for recovery.",
+                    failure,
+                )
+            }
+
+            AcpContinuationRevocationResult.Revoked(
+                commitIndex = commitIndex,
+                externalSessionId = externalSessionId,
+                revokedCursor = cursor,
+                revokedCursorPosition = cursorPosition,
+                historyUpperBound = watermark,
+                sourceEventId = sourceCheck?.sourceEventId,
+                frontier = afterFrontier,
+                head = afterHead,
+            )
+        }
+    }
+
+    private suspend fun readPendingToolsLocked(
+        throughIndex: Long,
+        revertClock: RevertClock,
+    ): List<PendingRecord> {
+        if (throughIndex <= 0L) return emptyList()
+        return (mutableStorage.getEffectivePendingCommitAt(throughIndex, revertClock)
+            ?.commit as? Snapshot.PendingTools)?.items.orEmpty()
+    }
+
+    private suspend fun checkPreMutationSourcesLocked(
+        sourceCheck: AcpPreMutationSourceCheck,
+        preReclaimSource: ManualCompactionPreReclaimSource?,
+        frontier: MainTrackFrontier,
+        head: TimelineHead,
+    ): AcpContinuationRevocationResult? {
+        suspend fun throwDriftAtHead(): Nothing {
+            val latestHead = mutableStorage.currentHead()
+            if (latestHead.revertClock != frontier.revertClock) {
+                throw RevertClockMismatchException(frontier.revertClock, latestHead.revertClock)
+            }
+            throw MainTrackFrontierMismatchException(
+                frontier.turnClock,
+                frontier.mainTrackIndex,
+                checkedFrontier(),
+                expectedReplayThrough = head.headIndex,
+                actualHeadIndex = latestHead.headIndex,
+            )
+        }
+
+        suspend fun requireRowAtHead(key: String) =
+            mutableStorage.findSourceRow(key, head) ?: throwDriftAtHead()
+
+        if (preReclaimSource != null) {
+            val narrow = mutableStorage.getManualCompactionReceipt(agentId, preReclaimSource.commandId)
+            if (narrow != null) {
+                if (narrow.resumeIntent != preReclaimSource.resumeIntent) {
+                    throw ManualCompactionReceiptConflictException(
+                        agentId = agentId,
+                        commandId = preReclaimSource.commandId,
+                        existingIntent = narrow.resumeIntent,
+                        requestedIntent = preReclaimSource.resumeIntent,
+                    )
+                }
+                throw RecoverableTurnInterruptionException(
+                    "Manual compaction '${preReclaimSource.commandId}' already has a terminal receipt; refusing ACP pre-mutation revocation.",
+                )
+            }
+            val legacy = mutableStorage.compactionReceipt(preReclaimSource.commandId, head)
+            if (legacy.terminal != null) {
+                throw RecoverableTurnInterruptionException(
+                    "Manual compaction '${preReclaimSource.commandId}' already has a legacy terminal receipt; refusing ACP pre-mutation revocation.",
+                )
+            }
+            if (legacy.sourceOccupied) {
+                val legacyKey = "control:${preReclaimSource.commandId}"
+                return AcpContinuationRevocationResult.SourceConflict(
+                    conflictingSourceEventId = legacyKey,
+                    existingRow = requireRowAtHead(legacyKey),
+                    frontier = frontier,
+                    head = head,
+                )
+            }
+            val allPreReclaimKeys = manualCompactionPreReclaimSourceIds(preReclaimSource.commandId).values.toSet()
+            val extraConflictKeys = sourceCheck.conflictSourceEventIds - allPreReclaimKeys
+            if (extraConflictKeys.isNotEmpty()) {
+                val committedExtra = mutableStorage.findCommittedSourceEventIds(extraConflictKeys, frontier.revertClock)
+                for (conflictKey in extraConflictKeys.sorted()) {
+                    if (conflictKey !in committedExtra) continue
+                    return AcpContinuationRevocationResult.SourceConflict(
+                        conflictingSourceEventId = conflictKey,
+                        existingRow = requireRowAtHead(conflictKey),
+                        frontier = frontier,
+                        head = head,
+                    )
+                }
+            }
+            return when (
+                val lookup = mutableStorage.findManualCompactionPreReclaim(
+                    commandId = preReclaimSource.commandId,
+                    requestedIntent = preReclaimSource.resumeIntent,
+                    through = head,
+                    expectedAgentId = agentId,
+                )
+            ) {
+                ManualCompactionPreReclaimLookup.NotFound -> {
+                    val committedAfterHead = mutableStorage.findCommittedSourceEventIds(
+                        allPreReclaimKeys,
+                        frontier.revertClock,
+                    )
+                    if (committedAfterHead.isNotEmpty()) throwDriftAtHead()
+                    null
+                }
+                is ManualCompactionPreReclaimLookup.Matched -> AcpContinuationRevocationResult.AlreadyRevokedBySource(
+                    sourceEventId = lookup.sourceEventId,
+                    existingRow = lookup.row,
+                    frontier = frontier,
+                    head = head,
+                )
+                is ManualCompactionPreReclaimLookup.IntentConflict -> AcpContinuationRevocationResult.SourceConflict(
+                    conflictingSourceEventId = lookup.sourceEventId,
+                    existingRow = lookup.row,
+                    frontier = frontier,
+                    head = head,
+                )
+                is ManualCompactionPreReclaimLookup.SourceConflict -> {
+                    val chosen = lookup.matches.firstOrNull { !it.isValidPreReclaimRow }
+                        ?: lookup.matches.minBy { it.sourceEventId }
+                    AcpContinuationRevocationResult.SourceConflict(
+                        conflictingSourceEventId = chosen.sourceEventId,
+                        existingRow = chosen.row,
+                        frontier = frontier,
+                        head = head,
+                    )
+                }
+            }
+        }
+
+        val candidates = buildSet(sourceCheck.conflictSourceEventIds.size + 1) {
+            addAll(sourceCheck.conflictSourceEventIds)
+            add(sourceCheck.sourceEventId)
+        }
+        val committed = mutableStorage.findCommittedSourceEventIds(candidates, frontier.revertClock)
+        if (committed.isEmpty()) return null
+
+        for (conflictKey in sourceCheck.conflictSourceEventIds.sorted()) {
+            if (conflictKey !in committed) continue
+            return AcpContinuationRevocationResult.SourceConflict(
+                conflictingSourceEventId = conflictKey,
+                existingRow = requireRowAtHead(conflictKey),
+                frontier = frontier,
+                head = head,
+            )
+        }
+        if (sourceCheck.sourceEventId in committed) {
+            val row = requireRowAtHead(sourceCheck.sourceEventId)
+            return if (isManualCompactionPreReclaimCommit(row.commit)) {
+                AcpContinuationRevocationResult.AlreadyRevokedBySource(
+                    sourceEventId = sourceCheck.sourceEventId,
+                    existingRow = row,
+                    frontier = frontier,
+                    head = head,
+                )
+            } else {
+                AcpContinuationRevocationResult.SourceConflict(
+                    conflictingSourceEventId = sourceCheck.sourceEventId,
+                    existingRow = row,
+                    frontier = frontier,
+                    head = head,
+                )
+            }
+        }
+        return null
+    }
+
+    private data class SessionNativeAskCheck(
+        val unansweredAskIds: Set<AskId>,
+        val undeliveredAskIds: Set<AskId>,
+    ) {
+        val hasBlockingAsk: Boolean
+            get() = unansweredAskIds.isNotEmpty() || undeliveredAskIds.isNotEmpty()
+    }
+
+    private suspend fun checkAcpSessionNativeAsksLocked(
+        frontier: MainTrackFrontier,
+        head: TimelineHead,
+        externalSessionId: String,
+        cursorWaitingAskIds: Set<AskId>?,
+    ): SessionNativeAskCheck {
+        if (head.headIndex <= 0L) return SessionNativeAskCheck(emptySet(), emptySet())
+        val askEntries = (mutableStorage.getLastCommitsIn(
+            1L..head.headIndex,
+            setOf(CommitType.SnapshotAskUser),
+            limit = 1,
+            expectedRevertClock = frontier.revertClock,
+        ).lastOrNull()?.commit as? AskUserSnapshot)?.entries.orEmpty()
+        if (askEntries.isEmpty()) return SessionNativeAskCheck(emptySet(), emptySet())
+
+        val unanswered = LinkedHashSet<AskId>()
+        val deliveryKeys = LinkedHashMap<AskId, Pair<String, String>>()
+        for (ask in askEntries) {
+            val isSessionNativeAsk = (ask.source as? AskUserSource.AcpNative)?.externalSessionId == externalSessionId
+            val isCursorWaitingAsk = cursorWaitingAskIds?.contains(ask.askId) == true
+            if (!isSessionNativeAsk && !isCursorWaitingAsk) continue
+            val answer = ask.answer
+            if (answer == null) {
+                unanswered += ask.askId
+            } else if (ask.deliveryMode == AskUserDeliveryMode.SteerTurn &&
+                answer.resolvedRevertClock == frontier.revertClock
+            ) {
+                val bare = DynamicEventId.Resolved(agentId, frontier.revertClock, ask.askId).encode()
+                deliveryKeys[ask.askId] = bare to dynamicEventDeliveryCommandId(bare, agentId)
+            }
+        }
+        if (deliveryKeys.isEmpty()) {
+            return SessionNativeAskCheck(unanswered, emptySet())
+        }
+        val candidates = buildSet(deliveryKeys.size * 2) {
+            for ((bare, delivery) in deliveryKeys.values) {
+                add(bare)
+                add(delivery)
+            }
+        }
+        val committed = mutableStorage.findCommittedSourceEventIds(candidates, frontier.revertClock)
+        val throughMain = TimelineHead(frontier.revertClock, frontier.mainTrackIndex)
+        val undelivered = LinkedHashSet<AskId>()
+        for ((askId, keys) in deliveryKeys) {
+            val (bare, delivery) = keys
+            val delivered = (delivery in committed && mutableStorage.findSourceRow(delivery, throughMain) != null) ||
+                (bare in committed && mutableStorage.findSourceRow(bare, throughMain) != null)
+            if (!delivered) undelivered += askId
+        }
+        return SessionNativeAskCheck(unanswered, undelivered)
     }
 
     private suspend fun notifyLocalWrite() {

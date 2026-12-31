@@ -1,7 +1,14 @@
 package io.github.stream29.kodex.agentstorage.contract
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionDetachInvalidationReason
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionPoint
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Completed
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Continuation
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexEvent
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Resume
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ResumeReason
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableScriptRunExitedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSpawnTerminal
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSpawnTerminalResult
@@ -291,4 +298,262 @@ public sealed interface FailureBatchReceipt {
             require(commits.isNotEmpty()) { "Written failure batch must not be empty." }
         }
     }
+}
+
+/** Role-tagged `source_event_id` prefix for standalone explicit user `Resume` keyed by delivery ID. */
+public const val ExplicitResumeDeliverySourcePrefix: String = "resume:"
+
+/** Role-tagged `source_event_id` prefix for standalone explicit user `Resume` when delivery ID is absent. */
+public const val ExplicitResumeCommandSourcePrefix: String = "resume-command:"
+
+/** Legacy delivery-based `source_event_id` prefix recognized on read for pre-WD34 `Resume` receipts. */
+public const val LegacyControlDeliverySourcePrefix: String = "control-delivery:"
+
+/**
+ * Dedicated `source_event_id` prefix for manual-compaction ACP cursor pre-reclaim rows.
+ * Strictly disjoint from `control:` terminal compaction receipts and `resume:`/`resume-command:`.
+ */
+public const val ManualCompactionPreReclaimSourcePrefix: String = "compact-pre-reclaim:"
+
+private fun requireValidSourceToken(value: String, name: String): String {
+    require(value.isNotBlank() && '\u0000' !in value) {
+        "$name must be non-blank without NUL."
+    }
+    return value
+}
+
+private fun explicitResumeDeliveryIdOrNull(sourceEventId: String): String? {
+    if ('\u0000' in sourceEventId || !sourceEventId.startsWith(ExplicitResumeDeliverySourcePrefix)) return null
+    val suffix = sourceEventId.substring(ExplicitResumeDeliverySourcePrefix.length)
+    return suffix.takeIf { it.isNotBlank() }
+}
+
+/**
+ * Returns `true` iff a queued `Resume` control with [reason] and [interruptedAtIndex] represents
+ * an independent explicit user resume rather than recovery or an interrupted-turn retry.
+ */
+public fun isStandaloneExplicitResume(
+    reason: ResumeReason,
+    interruptedAtIndex: Long? = null,
+): Boolean = interruptedAtIndex == null && reason != ResumeReason.Recovery
+
+/** Encodes `resume:<deliveryId>` for an independent explicit user `Resume`. */
+public fun explicitResumeDeliverySourceId(deliveryId: String): String =
+    "$ExplicitResumeDeliverySourcePrefix${requireValidSourceToken(deliveryId, "deliveryId")}"
+
+/** Encodes `resume-command:<commandId>` for an independent explicit user `Resume` lacking a delivery ID. */
+public fun explicitResumeCommandSourceId(commandId: String): String =
+    "$ExplicitResumeCommandSourcePrefix${requireValidSourceToken(commandId, "commandId")}"
+
+/** Encodes the legacy `control-delivery:<deliveryId>` receipt key written before WD34. */
+public fun legacyControlDeliverySourceId(deliveryId: String): String =
+    "$LegacyControlDeliverySourcePrefix${requireValidSourceToken(deliveryId, "deliveryId")}"
+
+/**
+ * Returns `true` iff [sourceEventId] carries an unambiguous WD34 standalone explicit `Resume`
+ * role prefix (`resume:<deliveryId>` or `resume-command:<commandId>`).
+ *
+ * Legacy `control-delivery:`, `control:`, `compact-pre-reclaim:`, and `null` all return `false`
+ * so ambiguous historical rows never refresh a sampling recovery segment.
+ */
+public fun isExplicitResumeSourceEventId(sourceEventId: String?): Boolean {
+    if (sourceEventId == null || '\u0000' in sourceEventId) return false
+    return when {
+        sourceEventId.startsWith(ExplicitResumeDeliverySourcePrefix) ->
+            sourceEventId.substring(ExplicitResumeDeliverySourcePrefix.length).isNotBlank()
+        sourceEventId.startsWith(ExplicitResumeCommandSourcePrefix) ->
+            sourceEventId.substring(ExplicitResumeCommandSourcePrefix.length).isNotBlank()
+        else -> false
+    }
+}
+
+/** Returns `true` iff [sourceEventId] is a well-formed legacy `control-delivery:<deliveryId>` key. */
+public fun isLegacyControlDeliverySourceEventId(sourceEventId: String?): Boolean {
+    if (sourceEventId == null || '\u0000' in sourceEventId) return false
+    if (!sourceEventId.startsWith(LegacyControlDeliverySourcePrefix)) return false
+    return sourceEventId.substring(LegacyControlDeliverySourcePrefix.length).isNotBlank()
+}
+
+/**
+ * Returns `true` iff [commit] with persisted [sourceEventId] is a committed standalone explicit
+ * user `Resume` boundary (excluding `Recovery`, `Revert`, control-attached resumes, and legacy
+ * ambiguous rows).
+ */
+public fun isExplicitUserResumeCommit(
+    commit: AgentCommit,
+    sourceEventId: String?,
+): Boolean =
+    commit is Resume &&
+        commit.reason != ResumeReason.Recovery &&
+        isExplicitResumeSourceEventId(sourceEventId)
+
+/**
+ * Role-tagged write source and optional legacy delivery receipt key for one standalone explicit
+ * user `Resume` control.
+ */
+public data class ExplicitResumeSource(
+    public val writeSourceEventId: String,
+    public val legacyDeliverySourceEventId: String?,
+) {
+    init {
+        require(isExplicitResumeSourceEventId(writeSourceEventId)) {
+            "writeSourceEventId must carry a valid explicit Resume role prefix."
+        }
+        val deliveryId = explicitResumeDeliveryIdOrNull(writeSourceEventId)
+        if (deliveryId != null) {
+            require(legacyDeliverySourceEventId == legacyControlDeliverySourceId(deliveryId)) {
+                "Delivery-backed explicit Resume source must pair with its exact legacy control-delivery receipt ID."
+            }
+        } else {
+            require(legacyDeliverySourceEventId == null) {
+                "Command-backed explicit Resume source must not carry a legacy delivery receipt ID."
+            }
+        }
+    }
+}
+
+/**
+ * Resolves the role-tagged [ExplicitResumeSource] for a queued `Resume` control, or returns `null`
+ * for `Recovery` / interrupted resumes that must not receive the standalone user-resume role.
+ */
+public fun explicitResumeSourceOrNull(
+    commandId: String,
+    deliveryId: String?,
+    reason: ResumeReason,
+    interruptedAtIndex: Long? = null,
+): ExplicitResumeSource? {
+    if (!isStandaloneExplicitResume(reason, interruptedAtIndex)) return null
+    requireValidSourceToken(commandId, "commandId")
+    if (deliveryId != null) {
+        require('\u0000' !in deliveryId) { "deliveryId must not contain NUL." }
+        if (deliveryId.isNotBlank()) {
+            return ExplicitResumeSource(
+                writeSourceEventId = explicitResumeDeliverySourceId(deliveryId),
+                legacyDeliverySourceEventId = legacyControlDeliverySourceId(deliveryId),
+            )
+        }
+    }
+    return ExplicitResumeSource(
+        writeSourceEventId = explicitResumeCommandSourceId(commandId),
+        legacyDeliverySourceEventId = null,
+    )
+}
+
+/**
+ * Builds the single-part explicit `source_event_id` map for a standalone explicit user `Resume`
+ * commit group (`[Resume]` or `[Snapshot.LlmSettings, Resume]` when clearing `pausedThrough`).
+ *
+ * Rejects `Recovery` resumes and control-attached groups containing checkpoints, completions, or
+ * other unrelated commit parts.
+ */
+public fun explicitResumeSourceMap(
+    commits: List<AgentCommit>,
+    source: ExplicitResumeSource,
+): Map<Int, String> {
+    require(commits.isNotEmpty()) { "Explicit Resume commit batch must not be empty." }
+    require(commits.all { it is Resume || it is KodexAgentSettings }) {
+        "Standalone explicit Resume batch may contain only Resume and an optional pause-clearing Snapshot.LlmSettings."
+    }
+    require(commits.count { it is KodexAgentSettings } <= 1) {
+        "Standalone explicit Resume batch may contain at most one Snapshot.LlmSettings part."
+    }
+    val resumeIndices = commits.indices.filter { commits[it] is Resume }
+    require(resumeIndices.size == 1) {
+        "Standalone explicit Resume batch must contain exactly one Resume part, found ${resumeIndices.size}."
+    }
+    val partIndex = resumeIndices.single()
+    val resume = commits[partIndex] as Resume
+    require(resume.reason != ResumeReason.Recovery) {
+        "Explicit Resume source cannot be attached to a Recovery Resume."
+    }
+    return mapOf(partIndex to source.writeSourceEventId)
+}
+
+/**
+ * Identity of an independent three-valued manual-compaction ACP cursor pre-reclaim row.
+ * Never produces a `control:` source ID and never acts as a terminal compaction receipt.
+ */
+public data class ManualCompactionPreReclaimSource(
+    public val commandId: String,
+    public val resumeIntent: ResumeIntent,
+) {
+    init {
+        requireValidSourceToken(commandId, "commandId")
+    }
+
+    public val sourceEventId: String
+        get() = manualCompactionPreReclaimSourceId(commandId, resumeIntent)
+}
+
+/**
+ * Encodes `compact-pre-reclaim:<resumeIntent.wireName>:<commandId>` for a manual-compaction ACP
+ * cursor pre-reclaim row. Placing the fixed enum wire name before `commandId` keeps the encoding
+ * injective even when `commandId` contains colons, and strictly disjoint from `control:`.
+ */
+public fun manualCompactionPreReclaimSourceId(
+    commandId: String,
+    resumeIntent: ResumeIntent,
+): String = "$ManualCompactionPreReclaimSourcePrefix${resumeIntent.wireName}:${requireValidSourceToken(commandId, "commandId")}"
+
+/** Returns all three [ResumeIntent]-keyed pre-reclaim source IDs for [commandId] in canonical order. */
+public fun manualCompactionPreReclaimSourceIds(commandId: String): Map<ResumeIntent, String> {
+    val validCommandId = requireValidSourceToken(commandId, "commandId")
+    val result = LinkedHashMap<ResumeIntent, String>(ResumeIntent.entries.size)
+    for (intent in ResumeIntent.entries) {
+        result[intent] = "$ManualCompactionPreReclaimSourcePrefix${intent.wireName}:$validCommandId"
+    }
+    return result
+}
+
+/** Parses a `compact-pre-reclaim:<intent>:<commandId>` source key, or returns `null` if unmatched. */
+public fun parseManualCompactionPreReclaimSourceId(sourceEventId: String?): ManualCompactionPreReclaimSource? {
+    if (sourceEventId == null || '\u0000' in sourceEventId) return null
+    if (!sourceEventId.startsWith(ManualCompactionPreReclaimSourcePrefix)) return null
+    val remainder = sourceEventId.substring(ManualCompactionPreReclaimSourcePrefix.length)
+    val separator = remainder.indexOf(':')
+    if (separator <= 0 || separator >= remainder.lastIndex) return null
+    val intentWireName = remainder.substring(0, separator)
+    val commandId = remainder.substring(separator + 1)
+    if (commandId.isBlank()) return null
+    val intent = ResumeIntent.entries.firstOrNull { it.wireName == intentWireName } ?: return null
+    return ManualCompactionPreReclaimSource(commandId = commandId, resumeIntent = intent)
+}
+
+/** Returns `true` iff [sourceEventId] belongs to the manual-compaction pre-reclaim namespace. */
+public fun isManualCompactionPreReclaimSourceEventId(sourceEventId: String?): Boolean =
+    parseManualCompactionPreReclaimSourceId(sourceEventId) != null
+
+/** Returns `true` iff [commit] is the valid `Continuation.Invalid(compaction_detach)` pre-reclaim part. */
+public fun isManualCompactionPreReclaimCommit(commit: AgentCommit): Boolean =
+    commit is Continuation.Invalid && commit.reason == CompactionDetachInvalidationReason
+
+/**
+ * Builds the single-part explicit `source_event_id` map for a manual-compaction ACP cursor
+ * pre-reclaim commit group.
+ *
+ * Requires exactly one `Continuation.Invalid(compaction_detach)` part, forbids terminal compaction
+ * parts (`CompactionPoint`, `CompactionRejected`) or live `Continuation.Acp` cursors in the same
+ * group, and binds only that exact part index (preserving multi-part groups such as a trailing
+ * `Snapshot.AskUser`). Never emits a `control:` source ID.
+ */
+public fun manualCompactionPreReclaimSourceMap(
+    commits: List<AgentCommit>,
+    source: ManualCompactionPreReclaimSource,
+): Map<Int, String> {
+    require(commits.isNotEmpty()) { "Manual compaction pre-reclaim batch must not be empty." }
+    require(commits.none { it is CompactionPoint || it is IndexEvent.NoSteer.CompactionRejected }) {
+        "Manual compaction pre-reclaim batch must not contain terminal compaction commits."
+    }
+    require(commits.none { it is Continuation.Acp }) {
+        "Manual compaction pre-reclaim batch must not retain or write an active ACP continuation."
+    }
+    val invalidIndices = commits.indices.filter { commits[it] is Continuation.Invalid }
+    require(invalidIndices.size == 1) {
+        "Manual compaction pre-reclaim batch must contain exactly one Continuation.Invalid part, found ${invalidIndices.size}."
+    }
+    val partIndex = invalidIndices.single()
+    require(isManualCompactionPreReclaimCommit(commits[partIndex])) {
+        "Manual compaction pre-reclaim part must use reason '$CompactionDetachInvalidationReason'."
+    }
+    return mapOf(partIndex to source.sourceEventId)
 }

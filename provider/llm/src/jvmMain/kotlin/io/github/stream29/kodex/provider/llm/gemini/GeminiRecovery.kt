@@ -13,7 +13,8 @@ import io.github.stream29.kodex.app.settings.contract.GeminiRowResult
 import io.github.stream29.kodex.app.settings.contract.admitGeminiRow
 import io.github.stream29.kodex.openai.*
 import io.github.stream29.kodex.provider.llm.*
-import io.github.stream29.kodex.provider.llm.acp.hasOpenAcpDispatch
+import io.github.stream29.kodex.provider.llm.acp.AcpBranchIdentity
+import io.github.stream29.kodex.provider.llm.acp.resolvePendingEmptyByGroup
 import io.github.stream29.kodex.provider.llm.responses.ReplaySlot
 import io.github.stream29.kodex.provider.llm.responses.ResponsesEvidence
 import io.github.stream29.kodex.provider.llm.responses.ResponsesWindowTypes
@@ -22,9 +23,9 @@ import kotlinx.serialization.json.*
 import java.nio.ByteBuffer
 import java.security.MessageDigest
 
-/** Commit types required for one checkpoint-bounded Gemini window read (projection, cursor, and sampling fence). */
+/** Commit types required for one checkpoint-bounded Gemini window read (projection, cursor, and scope fence). */
 internal val GeminiWindowTypes: Set<CommitType> =
-    ResponsesWindowTypes + samplingEvidenceTypes + CommitType.SnapshotAskUser
+    ResponsesWindowTypes + CommitType.SnapshotLlmSettings + CommitType.SnapshotAskUser
 
 private val GeminiProjectionCommitTypes: Set<CommitType> =
     CommitType.IndexCommitTypes + CommitType.WorkCommitTypes
@@ -95,9 +96,6 @@ internal class GeminiRecovery(
         val context = requestContext(settings, prefix, binding)
         val head = host.storage.contentHeadAt(frontier)
         val window = host.storage.modelWindowAt(TimelineHead(frontier.revertClock, head), GeminiWindowTypes)
-        check(!window.samplingEvidence().blocksCompaction) {
-            "Cannot compact Gemini window while unconfirmed dispatches or active retries remain."
-        }
         return GeminiRecoveryWindow(this, host).run {
             prepare(frontier, settings, binding, context, head, window)
             primary(trigger)
@@ -112,9 +110,6 @@ internal class GeminiRecovery(
         if (head <= 0L) return ManualCompactionStepResult.Unchanged("empty_history")
         val settings = host.storage.geminiSettings(frontier)
         val window = host.storage.modelWindowAt(TimelineHead(frontier.revertClock, head), GeminiWindowTypes)
-        if (window.samplingEvidence().blocksCompaction) {
-            return ManualCompactionStepResult.Unchanged("blocked_by_sampling")
-        }
         val binding = try {
             binding(settings)
         } catch (_: ProviderUnavailableException) {
@@ -157,11 +152,6 @@ internal class GeminiRecovery(
         val head = host.storage.contentHeadAt(frontier)
         if (head <= 0L || budget.handoffWrites >= 2) return AutoMaintenanceOutcome.NoOp
         val window = host.storage.modelWindowAt(TimelineHead(frontier.revertClock, head), GeminiWindowTypes)
-        val sampling = window.samplingEvidence()
-        if (sampling.blocksCompaction) {
-            budget.lastUnconfirmedEvidenceKey = sampling.unconfirmed.sorted().joinToString(",")
-            return AutoMaintenanceOutcome.NoOp
-        }
         val settings = host.storage.geminiSettings(frontier)
         val providerId = (settings.runner as AgentRunnerSettings.Gemini).providerConfig.value.providerId
         // Never wait for catalog initialization or remote environment online during automatic maintenance.
@@ -238,11 +228,15 @@ internal class GeminiRecovery(
             val kind = when {
                 reusable -> SwitchWindowKind.ReuseContinuation
                 fullFits -> SwitchWindowKind.ReplayWindow
-                modelWindow.samplingEvidence().blocksCompaction || modelWindow.hasOpenAcpDispatch(source) ->
-                    throw SwitchContextUnavailable("Cannot replace a Gemini window with an unresolved dispatch or retry.")
                 else -> {
+                    val pendingByFinalGroup = storage.resolvePendingEmptyByGroup(modelWindow, revertClock)
+                    val branch = storage.agentId?.let { AcpBranchIdentity(it, revertClock) }
                     val candidate = selectGeminiCheckpoint(
-                        evidence = modelWindow.responsesSlots(frozen.settled),
+                        evidence = modelWindow.responsesSlots(
+                            settled = frozen.settled,
+                            branch = branch,
+                            pendingEmptyAtGroup = { groupIndex -> pendingByFinalGroup[groupIndex] == true },
+                        ),
                         pointer = pureHandoffCheckpoint(boundary),
                         context = costContext,
                         agentId = storage.agentId,
@@ -252,7 +246,7 @@ internal class GeminiRecovery(
                         softLimit = null,
                         rejectedCost = null,
                         mode = GeminiSelectionMode.Forced,
-                    ) ?: throw SwitchContextUnavailable(GeminiRecoveryBudgetMessage)
+                    ) ?: throw SwitchMinimumCapacityExceeded(GeminiRecoveryBudgetMessage)
                     SwitchWindowKind.FreshWindow(candidate)
                 }
             }
@@ -689,7 +683,6 @@ internal class GeminiRecoveryWindow(
     private lateinit var settings: KodexAgentSettings
     private lateinit var context: RequestContext
     private lateinit var frontier: MainTrackFrontier
-    private lateinit var window: ModelWindow
     private var through = 0L
     private var localRejectedCost: Long? = null
     private val rejectedCost: Long? get() = budget?.rejectedCosts?.get(prepared.costDomain) ?: localRejectedCost
@@ -713,7 +706,6 @@ internal class GeminiRecoveryWindow(
         this.context = context
         this.frontier = frontier
         this.through = historyThrough
-        this.window = window
     }
 
     fun rejected(full: List<JsonObject>) {
@@ -743,14 +735,13 @@ internal class GeminiRecoveryWindow(
             through = frontier.mainTrackIndex
         }
         if (window != null) {
-            this.window = window
             through = maxOf(through, window.suffix.lastOrNull()?.commitIndex ?: through)
         }
         return maintain(GeminiSelectionMode.Forced)
     }
 
     private suspend fun maintain(mode: GeminiSelectionMode, incomingCost: Long = 0L): Boolean {
-        if (writes >= 2 || window.samplingEvidence().blocksCompaction) return false
+        if (writes >= 2) return false
         var index: Long? = null
         suspend fun attempt(): Long? = write(mode, incomingCost).also { index = it }
         val changed = fallback.tryPreCompaction(
@@ -788,11 +779,16 @@ internal class GeminiRecoveryWindow(
         suspend fun batch(head: Long): List<AgentCommit>? {
             if (head <= 0L) return null
             val modelWindow = storage.modelWindowAt(TimelineHead(revertClock, head), GeminiWindowTypes)
-            if (modelWindow.samplingEvidence().blocksCompaction) return null
             val position = if (host.settledPendingCommits.isNotEmpty()) {
                 HistoryPosition(head + 1L, host.settledPendingCommits.size)
             } else storage.getCommitsIn(head..head, expectedRevertClock = revertClock).last().position
-            val evidence = modelWindow.responsesSlots(host.settledPendingCommits)
+            val pendingByFinalGroup = storage.resolvePendingEmptyByGroup(modelWindow, revertClock)
+            val branch = storage.agentId?.let { AcpBranchIdentity(it, revertClock) }
+            val evidence = modelWindow.responsesSlots(
+                settled = host.settledPendingCommits,
+                branch = branch,
+                pendingEmptyAtGroup = { groupIndex -> pendingByFinalGroup[groupIndex] == true },
+            )
             val currentInput = safeProjection(
                 modelWindow.geminiWindowRows(storage.agentId, revertClock, host.settledPendingCommits),
                 context.scope(storage, frontier, settings, prepared, modelWindow),

@@ -19,17 +19,11 @@ internal suspend fun ModelRequest.commitRemoteResponsesWindow(
     compact: suspend () -> CompactionPoint.Native,
     recoverCipher: suspend (HistoryPosition, Exception) -> Long?,
     beforeCommit: suspend (Boolean) -> Unit = {},
-    blocksCompaction: Boolean = false,
     through: HistoryPosition? = null,
-    onRefused: ((HandoffRefusal) -> Unit)? = null,
     wrapCheckpoint: ((CompactionPoint.Native) -> CompactionPoint)? = null,
     rebuild: (suspend (Long, CompactionPoint.Native) -> List<AgentCommit>?)? = null,
 ): Long? {
     requireActiveTurn()
-    if (blocksCompaction) {
-        onRefused?.invoke(HandoffRefusal.BlockedBySampling)
-        return null
-    }
     val frozenThrough = through ?: if (headIndex > 0L) {
         storage.getLastCommitsIn(headIndex..headIndex, limit = 1, expectedRevertClock = frontier.revertClock)
             .lastOrNull()?.position
@@ -398,15 +392,10 @@ internal class ResponsesWindow(
         cause: HandoffCause,
         capacity: Long?,
         allowImages: Boolean = true,
-        blocksCompaction: Boolean = false,
         onRefused: ((HandoffRefusal) -> Unit)? = null,
     ): CompactionPoint? {
         if (!protocol.policy.supports(runner, tools)) {
             throw ReplayProjectionFailure(-1, "Unsupported options or tools.")
-        }
-        if (blocksCompaction) {
-            onRefused?.invoke(HandoffRefusal.BlockedBySampling)
-            return null
         }
         val pointerPosition = HistoryPosition(pointer.throughCommitIndex, pointer.throughPartIndex)
         if (cause == HandoffCause.Cipher && !hasMaskedPrivateContent(evidence, privateInvalidThrough)) {

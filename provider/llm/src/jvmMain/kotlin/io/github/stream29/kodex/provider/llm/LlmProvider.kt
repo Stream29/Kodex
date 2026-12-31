@@ -14,6 +14,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettin
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
+import io.github.stream29.kodex.agentstorage.contract.ResumeIntent
 import io.github.stream29.kodex.identity.UserContext
 import io.github.stream29.kodex.openai.CompactionPhase
 import io.github.stream29.kodex.openai.CompactionReason
@@ -178,6 +179,7 @@ private class BackendLlmProvider(
             checkpoint: CheckpointCommit,
             interruptedPending: Boolean,
             settledPendingCommits: List<AgentCommit.CompletedTool>,
+            compactionResumeIntent: ResumeIntent?,
         ): ManualCompactionStepResult = protocol(settings).compactManual(
             ModelRequest(
                 writes = writes,
@@ -187,6 +189,7 @@ private class BackendLlmProvider(
                 checkpoint = checkpoint,
                 interruptedPending = interruptedPending,
                 settledPendingCommits = settledPendingCommits,
+                compactionResumeIntent = compactionResumeIntent,
             ),
             prefix,
         )

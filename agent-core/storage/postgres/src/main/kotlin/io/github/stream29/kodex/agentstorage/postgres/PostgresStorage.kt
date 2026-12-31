@@ -3063,6 +3063,41 @@ private abstract class AgentReads(
         return if (newest) decoded.asReversed() else decoded
     }
 
+    override suspend fun readDispatchFactPage(
+        through: TimelineHead,
+        kinds: Set<DispatchFactKind>,
+        afterExclusive: HistoryPosition?,
+        throughPartIndex: Int,
+        limit: Int,
+        direction: CommitGroupPageDirection,
+    ): DispatchFactPage {
+        require(throughPartIndex >= 0) { "throughPartIndex must be non-negative: $throughPartIndex." }
+        require(limit >= 0) { "Limit $limit must be non-negative." }
+        val callerContext = currentCoroutineContext()
+        val raw = read(through.revertClock) {
+            callerContext.ensureActive()
+            val last = clampDispatchReadUpperBound(
+                through = through,
+                actualHeadIndex = upperBound(through.headIndex),
+                afterExclusive = afterExclusive,
+                throughPartIndex = throughPartIndex,
+            )
+            if (kinds.isEmpty() || last == null) {
+                return@read RawDispatchFactPage(ArrayDeque(), hasMore = false)
+            }
+            queryDispatchFactPage(
+                jdbc = connection.connection as Connection,
+                sqlAgentId = sqlAgentId,
+                kinds = kinds,
+                afterExclusive = afterExclusive,
+                last = last,
+                limit = limit,
+                direction = direction,
+            )
+        }
+        return decodeDispatchFactPage(raw, inSnapshot = snapshot != null)
+    }
+
     private fun latestAskEntrySql(whereClause: String, orderByClause: String): String = """
         SELECT ask.entry::text
         FROM (

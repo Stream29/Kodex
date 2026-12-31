@@ -5,6 +5,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AssistantMessage
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionAcpState
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionPoint
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionRetainedItem
@@ -13,15 +14,14 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Continuation
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.HistoryPosition
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAcpToolCall
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableReasoning
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAgentMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAskUserEvent
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableReasoning
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableScheduleEvent
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableScriptRunExitedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentAskEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCompletedEvent
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableScriptRunExitedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ToolIntentTitle
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnknownWork
@@ -40,9 +40,10 @@ import io.github.stream29.kodex.openai.AgentMessageInputContent
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.MessagePhase
 import io.github.stream29.kodex.openai.jsoncodec.OpenAiJsonCodec
+import io.github.stream29.kodex.provider.llm.CompactionPrefix
 import io.github.stream29.kodex.provider.llm.FrozenSwitchWindow
 import io.github.stream29.kodex.provider.llm.SwitchCodec
-import io.github.stream29.kodex.provider.llm.SwitchContextUnavailable
+import io.github.stream29.kodex.provider.llm.SwitchMinimumCapacityExceeded
 import io.github.stream29.kodex.provider.llm.SwitchWindowKind
 import io.github.stream29.kodex.provider.llm.SwitchWindowPlan
 import io.github.stream29.kodex.provider.llm.checkpointItem
@@ -50,9 +51,6 @@ import io.github.stream29.kodex.provider.llm.collectRetainedItems
 import io.github.stream29.kodex.provider.llm.commitRetainedView
 import io.github.stream29.kodex.provider.llm.pureHandoffCheckpoint
 import io.github.stream29.kodex.provider.llm.responses.responsesSlots
-import io.github.stream29.kodex.provider.llm.samplingEvidence
-import io.github.stream29.kodex.provider.llm.selectCompactionPrefix
-import io.github.stream29.kodex.provider.llm.splitCompaction
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import java.security.MessageDigest
@@ -344,6 +342,79 @@ internal fun renderAcpActiveWorkParts(commits: List<AgentCommit>): List<AcpPromp
     }
 }
 
+/**
+ * Renders unconfirmed/unproven prior inbound items (`u`) strictly as read-only pending-verification
+ * history rather than fresh direct requests. Callers pair this with
+ * `ContinuationObligation.InterruptedWork` and send only `v` ([AcpSendInboundPlan.directSend]) directly.
+ */
+internal fun renderAcpPendingVerificationHistoryParts(
+    pending: List<AcpClassifiedInbound.PendingVerification>,
+): List<AcpPromptPart> = buildList {
+    if (pending.isEmpty()) return@buildList
+    add(
+        AcpPromptPart.Text(
+            "[Pending-Verification Prior Input History]\n" +
+                "The following earlier input(s) may already have been dispatched before interruption or lack confirmed branch provenance. " +
+                "Treat them strictly as historical context to verify before taking action; do not automatically redo them.",
+        ),
+    )
+    for (entry in pending) {
+        val originTag = entry.originalPosition?.let { " [${it.commitIndex}:${it.partIndex}]" } ?: ""
+        val lines = AcpSwitchCodec.renderPlaintextLines(entry.commit).filter { it.isNotBlank() }.toList()
+        if (lines.isNotEmpty()) {
+            add(AcpPromptPart.Text("Prior unconfirmed input$originTag:\n${lines.joinToString("\n")}"))
+        } else {
+            add(AcpPromptPart.Text("Prior unconfirmed input$originTag (verify via history)."))
+        }
+    }
+}
+
+/**
+ * Cold-start prompt projection built from [AcpSendInboundPlan]: separates read-only cold prefix
+ * and pending-verification history (`u`) from fresh direct send parts (`v`), while surfacing
+ * [interruptedWorkRequired] so `AcpLlmProvider` attaches `InterruptedWork` without re-sending `u`.
+ */
+internal data class AcpColdPromptPlan(
+    val prefix: AcpColdPrefix,
+    val pendingVerificationHistoryParts: List<AcpPromptPart>,
+    val nonInboundActiveParts: List<AcpPromptPart>,
+    val directSendParts: List<AcpPromptPart>,
+    val interruptedWorkRequired: Boolean,
+    val rollbackTarget: HistoryPosition?,
+) {
+    val coldContextParts: List<AcpPromptPart>
+        get() = prefix.parts() + pendingVerificationHistoryParts + nonInboundActiveParts
+
+    val allParts: List<AcpPromptPart>
+        get() = coldContextParts + directSendParts
+}
+
+internal fun buildAcpColdPromptPlan(
+    reduction: AcpWindowReduction,
+    sendPlan: AcpSendInboundPlan,
+): AcpColdPromptPlan {
+    val prefix = buildAcpColdPrefix(reduction, sendPlan.branch.agentId, sendPlan.branch.revertClock)
+    val pendingHistory = renderAcpPendingVerificationHistoryParts(sendPlan.pendingVerification)
+    val nonInbound = renderAcpActiveWorkParts(sendPlan.nonInboundActiveWork)
+    val direct = buildAcpHotDirectParts(sendPlan)
+    return AcpColdPromptPlan(
+        prefix = prefix,
+        pendingVerificationHistoryParts = pendingHistory,
+        nonInboundActiveParts = nonInbound,
+        directSendParts = direct,
+        interruptedWorkRequired = sendPlan.interruptedWorkRequired,
+        rollbackTarget = reduction.watermark,
+    )
+}
+
+/**
+ * Projects only the verified-uncovered direct send items (`v`) for both cold and hot ACP prompts.
+ * Prior unconfirmed items (`u`) stay in [AcpSendInboundPlan.pendingVerification] and are never
+ * included here.
+ */
+internal fun buildAcpHotDirectParts(sendPlan: AcpSendInboundPlan): List<AcpPromptPart> =
+    formatSteerAsPromptParts(sendPlan.directSend.mapNotNull { it.commit as? AgentCommit.Steerable })
+
 internal fun AcpColdPrefix.parts(): List<AcpPromptPart> = buildList {
     staticInstruction?.let { add(AcpPromptPart.Text(it)) }
     addAll(prefixParts)
@@ -352,10 +423,13 @@ internal fun AcpColdPrefix.parts(): List<AcpPromptPart> = buildList {
 
 /** The ACP model has no declared token window. Measure the actual cold prompt, not a token proxy. */
 internal class AcpWindowBudget(
-    private val agentId: AgentId,
-    private val revertClock: RevertClock,
+    internal val agentId: AgentId,
+    internal val revertClock: RevertClock,
     private val fits: (List<AcpPromptPart>) -> Boolean,
 ) {
+    internal val branch: AcpBranchIdentity
+        get() = AcpBranchIdentity(agentId, revertClock)
+
     fun accepts(checkpoint: CompactionPoint, through: HistoryPosition): Boolean {
         val expanded = checkpoint.expandWindow()
         if (expanded.ambiguous || expanded.active.any { it is UnknownWork }) return false
@@ -367,41 +441,50 @@ internal class AcpWindowBudget(
         fits(buildAcpColdPrefix(window, agentId, revertClock).parts() +
             renderAcpActiveWorkParts(window.activeWorkOwed) +
             formatSteerAsPromptParts(window.directInbound.mapNotNull { it.commit as? AgentCommit.Steerable }))
-}
 
-/** A prompt cursor is recorded before dispatch. It is not, by itself, a delivery receipt. */
-internal fun ModelWindow.hasOpenAcpDispatch(settings: KodexAgentSettings): Boolean {
-    val state = reduceAcpContinuationState(this, settings) ?: return false
-    if (state.terminated || state.origin == CompactionAcpState.Origin.Handover ||
-        state.waitingForAskIds?.isEmpty() != true
-    ) return false
-    val origin = state.originPosition ?: checkpoint?.position ?: return true
-    return suffix.none { row ->
-        row.position > origin &&
-            (row.commit as? LlmRequestMeta.Response)?.timingScope == LlmRequestMeta.ResponseTimingScope.PromptTurn
-    }
+    fun canReplay(plan: AcpColdPromptPlan): Boolean = fits(plan.allParts)
 }
 
 private fun AgentCommit.portableForAcp(): AgentCommit =
     if (this is StableReasoning) copy(item = item.copy(encryptedContent = null)) else this
 
+/**
+ * Single ACP local-window selector (`acpHandoff`): projects `V = expand(c) ++ (c, h] ++ Δ(P)`
+ * strictly via original closure (never asking pending/retry request state), records original
+ * positions on active inbound `Steer`/`Work.Event` in [CompactionGroup.businessId] when [branch]
+ * is provided, preserves them across re-cuts, and retreats to a bare retrievable `Handoff(through)`
+ * when active work is non-projectable or exceeds transport budget. Throws [SwitchMinimumCapacityExceeded]
+ * only when the minimum pointer prompt itself cannot fit.
+ */
 internal fun ModelWindow.acpHandoff(
     through: HistoryPosition,
     settled: List<AgentCommit.CompletedTool>,
     budget: AcpWindowBudget?,
+    branch: AcpBranchIdentity? = budget?.branch,
+    pendingEmptyAtGroup: (Long) -> Boolean = { true },
 ): CompactionPoint {
     val pointer = pureHandoffCheckpoint(through)
     if (budget?.accepts(pointer, through) == false) {
-        throw SwitchContextUnavailable("The minimum ACP history prompt exceeds the transport limit.")
+        throw SwitchMinimumCapacityExceeded("The minimum ACP history prompt exceeds the transport limit.")
     }
-    val evidence = responsesSlots(settled)
+    val evidence = responsesSlots(
+        settled = settled,
+        branch = branch,
+        pendingEmptyAtGroup = pendingEmptyAtGroup,
+    )
     if (evidence.ambiguous) return pointer
     val split = evidence.split()
     // Keep group offsets stable, but never carry private Responses payloads into a cold session.
     val active = split.active.map { it.portableForAcp() }
     if (active.any { it is CompactionPoint || it is UnknownWork }) return pointer
     if (budget != null && active.isNotEmpty() &&
-        !budget.accepts(CompactionPoint.Pruned(listOf(pointer) + active), through)
+        !budget.accepts(
+            CompactionPoint.Pruned(
+                items = listOf(pointer) + active,
+                windowState = CompactionWindowState(v = 1, groups = split.groups),
+            ),
+            through,
+        )
     ) return pointer
     var prefix = evidence.prefix(split)
     while (true) {
@@ -460,9 +543,13 @@ internal data class AcpCompactionPlan(
 )
 
 /**
- * Pure planner for manual/auto ACP compaction on a single [AcpWindowReduction].
- * Blocks lossy cuts when sampling evidence blocks compaction, no positive coordinate/prefix exists,
- * or active work is uncertain/pending.
+ * Pure planner for manual ACP compaction sharing [acpHandoff]'s active-group split on
+ * `V = expand(c) ++ (c, h] ++ Δ(P)`.
+ *
+ * Window selection never consults in-flight dispatches, retry counts, or watermark uncertainty:
+ * unclosed segments and `Δ` stay conservatively protected in `active` with `CompactionGroup.businessId`
+ * preserved/encoded, non-projectable or over-budget active work retreats to a bare `Handoff(through)`,
+ * and empty/all-active windows with no improvement raise [IllegalStateException] (`Unchanged`).
  */
 internal fun planAcpCompaction(
     reduction: AcpWindowReduction,
@@ -472,101 +559,131 @@ internal fun planAcpCompaction(
     allowUnclosedInbound: Boolean = false,
     settled: List<AgentCommit.CompletedTool> = emptyList(),
     budget: AcpWindowBudget? = null,
+    branch: AcpBranchIdentity? = budget?.branch,
+    pendingEmptyAtGroup: (Long) -> Boolean = { true },
 ): AcpCompactionPlan {
     check(headIndex > 0L) { "ACP compaction requires a positive commit coordinate (got $headIndex)." }
-    check(!reduction.window.samplingEvidence().blocksCompaction) {
-        "Cannot compact ACP window while unconfirmed dispatches or active retries remain."
-    }
     val expanded = reduction.expanded
-    check(!reduction.watermarkUncertain && !reduction.activeWorkDispatchPending &&
-        (!reduction.activeWorkUncertain || expanded?.ambiguous == true)
-    ) {
-        "Cannot compact ACP window while checkpoint active work delivery is unconfirmed."
-    }
     val through = if (settled.isNotEmpty()) HistoryPosition(headIndex + 1L, settled.size) else
         reduction.window.suffix.lastOrNull()?.position ?: reduction.checkpoint?.position
             ?: error("Empty ACP history.")
     fun handoff(): AcpCompactionPlan {
-        val point = reduction.window.acpHandoff(through, settled, budget)
+        val point = reduction.window.acpHandoff(
+            through = through,
+            settled = settled,
+            budget = budget,
+            branch = branch,
+            pendingEmptyAtGroup = pendingEmptyAtGroup,
+        )
         return AcpCompactionPlan(point, headIndex, point is CompactionPoint.Pruned, null)
     }
     if (expanded?.ambiguous == true) return handoff()
-    if (budget != null && (!budget.canReplay(reduction) || reduction.activeWorkOwed.any { it is UnknownWork })) {
-        return handoff()
+    val evidence = reduction.window.responsesSlots(
+        settled = settled,
+        branch = branch,
+        pendingEmptyAtGroup = pendingEmptyAtGroup,
+    )
+    if (evidence.ambiguous) return handoff()
+    val checkpointActiveCount = expanded?.active.orEmpty().size
+    val split = if (allowUnclosedInbound) {
+        evidence.splitAllowingUnclosedSuffixInbound(
+            checkpointActiveCount = checkpointActiveCount,
+            settledCount = settled.size,
+        )
+    } else {
+        evidence.split()
     }
-    val activeFromCheckpoint = expanded?.active.orEmpty().map { it.portableForAcp() }
-    val activeCount = activeFromCheckpoint.size
-    val suffixWorkRows = reduction.window.suffix.filter { it.commit.isAcpCompactionWorkCommit() }
-    val work = activeFromCheckpoint + suffixWorkRows.map { it.commit } + settled
-    val groups = expanded?.windowState?.groups.orEmpty()
-    var firstProtected = work.size - settled.size
-    if (!reduction.activeWorkClosed && activeCount > 0) firstProtected = 0
-    if (!allowUnclosedInbound) {
-        for ((offset, row) in suffixWorkRows.withIndex()) {
-            val workIndex = activeCount + offset
-            if (row.commit.isAcpInboundType() && comparePositions(row.position, reduction.watermark) > 0) {
-                firstProtected = minOf(firstProtected, workIndex)
-            }
-        }
-    }
-    val split = splitCompaction(work, firstProtected, groups)
-    val oldP = expanded?.history.orEmpty()
-    if (budget != null && split.closed.isEmpty() && settled.isNotEmpty()) {
-        val activeOnly = CompactionPoint.Pruned(listOf(pureHandoffCheckpoint(through)) + split.active)
+    val active = split.active.map { it.portableForAcp() }
+    if (active.any { it is CompactionPoint || it is UnknownWork }) return handoff()
+    if (budget != null && active.isNotEmpty()) {
+        val activeOnly = CompactionPoint.Pruned(
+            items = listOf(pureHandoffCheckpoint(through)) + active,
+            windowState = CompactionWindowState(v = 1, groups = split.groups),
+        )
         if (!budget.accepts(activeOnly, through)) return handoff()
     }
     check(split.closed.isNotEmpty()) { "No compressible prefix available for ACP compaction." }
-    val lastInboundInClosed = split.closed.indexOfLast { it is StableUserMessage }.takeIf { it >= 0 }
-    val hasInboundInActive = split.active.any { it is StableUserMessage }
-    val latestInbound = when {
-        hasInboundInActive -> split.closed.size
-        lastInboundInClosed != null -> lastInboundInClosed
-        else -> null
-    }
-    val oldAnchor = expanded?.windowState?.anchor?.takeIf { it < oldP.size }
-    val selected = selectCompactionPrefix(
-        oldP = oldP,
-        oldAnchor = oldAnchor,
-        closed = split.closed,
-        latestInbound = latestInbound,
-    )
-    val retainedForWrite = selected.retainedItems
+
+    val closedForSummary = split.closed.map { it.portableForAcp() }
     val windowForSummary = buildList<AgentCommit> {
         reduction.checkpoint?.commit?.let { add(it) }
-        addAll(split.closed)
+        addAll(closedForSummary)
     }
-    val summary = AcpSwitchCodec.summaryCheckpoint(windowForSummary, retainedForWrite)
-    val windowState = CompactionWindowState(
-        v = 1,
-        anchor = selected.anchor,
-        groups = split.groups,
-        acp = acpState,
-    )
-    val checkpoint: CompactionPoint = if (split.active.isEmpty()) {
-        CompactionPoint.Summary(
-            summary = summary.summary,
-            retainedItems = retainedForWrite,
-            commandId = commandId,
-            windowState = windowState,
+    var prefix: CompactionPrefix? = evidence.prefix(split)
+    while (true) {
+        val retainedForWrite = prefix?.retainedItems.orEmpty()
+        val anchorForWrite = prefix?.anchor
+        val summary = AcpSwitchCodec.summaryCheckpoint(windowForSummary, retainedForWrite)
+        val windowState = CompactionWindowState(
+            v = 1,
+            anchor = anchorForWrite,
+            groups = split.groups,
+            acp = acpState,
         )
-    } else {
-        val inner = CompactionPoint.Summary(
-            summary = summary.summary,
-            retainedItems = retainedForWrite,
-            commandId = commandId,
-            windowState = null,
-        )
-        CompactionPoint.Pruned(
-            items = listOf(inner) + split.active,
-            windowState = windowState,
-        )
+        val checkpoint: CompactionPoint = if (active.isEmpty()) {
+            CompactionPoint.Summary(
+                summary = summary.summary,
+                retainedItems = retainedForWrite,
+                commandId = commandId,
+                windowState = windowState,
+            )
+        } else {
+            val inner = CompactionPoint.Summary(
+                summary = summary.summary,
+                retainedItems = retainedForWrite,
+                commandId = commandId,
+                windowState = null,
+            )
+            CompactionPoint.Pruned(
+                items = listOf(inner) + active,
+                windowState = windowState,
+            )
+        }
+        if (budget == null || budget.accepts(checkpoint, through)) {
+            return AcpCompactionPlan(
+                checkpoint = checkpoint,
+                headIndex = headIndex,
+                hasActiveSuffix = active.isNotEmpty(),
+                acpState = acpState,
+            )
+        }
+        prefix = prefix?.retreat() ?: return handoff()
     }
-    if (budget != null && !budget.accepts(checkpoint, through)) return handoff()
-    return AcpCompactionPlan(
-        checkpoint = checkpoint,
-        headIndex = headIndex,
-        hasActiveSuffix = split.active.isNotEmpty(),
+}
+
+/**
+ * Storage-backed convenience selector for `AcpLlmProvider` manual compaction at [atHead], wiring
+ * shared `pendingEmptyByGroup`, `reduceAcpContinuationState`, `AcpBranchIdentity`, and [planAcpCompaction]
+ * without any dispatch-blocking or watermark-uncertainty veto gates.
+ */
+internal suspend fun KodexAgentStorage.planAcpCompactionAt(
+    frontier: MainTrackFrontier,
+    atHead: Long,
+    settings: KodexAgentSettings,
+    commandId: String? = null,
+    settled: List<AgentCommit.CompletedTool> = emptyList(),
+    budget: AcpWindowBudget? = null,
+    branch: AcpBranchIdentity? = budget?.branch ?: agentId?.let { AcpBranchIdentity(it, frontier.revertClock) },
+): AcpCompactionPlan {
+    val window = modelWindowAt(TimelineHead(frontier.revertClock, atHead), AcpWindowTypes)
+    val pendingByFinalGroup = resolvePendingEmptyByGroup(window, frontier.revertClock)
+    val pendingEmptyAtGroup: (Long) -> Boolean = { groupIndex -> pendingByFinalGroup[groupIndex] == true }
+    val reduction = resolveAcpWindow(window, frontier.copy(mainTrackIndex = atHead), settings)
+    val acpState = reduceAcpContinuationState(
+        window = window,
+        settings = settings,
+        pendingEmptyAtGroup = pendingEmptyAtGroup,
+        branch = branch,
+    )?.toCompactionAcpState()
+    return planAcpCompaction(
+        reduction = reduction,
+        headIndex = atHead,
         acpState = acpState,
+        commandId = commandId,
+        settled = settled,
+        budget = budget,
+        branch = branch,
+        pendingEmptyAtGroup = pendingEmptyAtGroup,
     )
 }
 
@@ -578,11 +695,21 @@ internal suspend fun KodexAgentStorage.acpSummaryAt(
 ): CompactionPoint.Summary {
     require(required.isEmpty()) { "Pending inputs require an active suffix, not retained values" }
     val window = modelWindowAt(TimelineHead(revertClock, head), AcpWindowTypes)
-    val reduction = reduceAcpWindow(window, head)
+    val pendingByFinalGroup = resolvePendingEmptyByGroup(window, revertClock)
+    val pendingEmptyAtGroup: (Long) -> Boolean = { groupIndex -> pendingByFinalGroup[groupIndex] == true }
+    val branch = agentId?.let { AcpBranchIdentity(it, revertClock) }
+    val reduction = reduceAcpWindow(
+        window = window,
+        throughIndex = head,
+        pendingEmptyAtGroup = pendingEmptyAtGroup,
+        branch = branch,
+    )
     return planAcpCompaction(
         reduction = reduction,
         headIndex = head,
         allowUnclosedInbound = allowUnclosedInbound,
+        branch = branch,
+        pendingEmptyAtGroup = pendingEmptyAtGroup,
     ).checkpoint as CompactionPoint.Summary
 }
 
@@ -626,21 +753,51 @@ internal object AcpSwitchCodec : SwitchCodec {
             SwitchWindowKind.ReuseContinuation
         } else {
             val window = frozen.window
+            val branch = budget?.branch ?: frozen.storage.agentId?.let {
+                AcpBranchIdentity(it, frozen.frontier.revertClock)
+            }
+            val pendingByFinalGroup = frozen.storage.resolvePendingEmptyByGroup(window, frozen.frontier.revertClock)
+            val pendingEmptyAtGroup: (Long) -> Boolean = { groupIndex -> pendingByFinalGroup[groupIndex] == true }
+            val evidence = window.responsesSlots(
+                settled = frozen.settled,
+                branch = branch,
+                pendingEmptyAtGroup = pendingEmptyAtGroup,
+            )
             val reduction = if (source.runner is AgentRunnerSettings.Acp && window.checkpoint != null) {
                 frozen.storage.resolveAcpWindow(window, frozen.frontier, source)
-            } else reduceAcpWindow(window, frozen.replayThrough, source)
-            if (window.hasOpenAcpDispatch(source) || reduction.watermarkUncertain ||
-                reduction.activeWorkUncertain && reduction.expanded?.ambiguous != true
-            ) throw SwitchContextUnavailable("Cannot replace ACP work with unconfirmed delivery.")
-            val blocked = window.samplingEvidence().blocksCompaction
-            when {
-                (frozen.rows.isEmpty() || blocked) && frozen.settled.isEmpty() &&
-                    reduction.expanded?.ambiguous != true &&
-                    reduction.activeWorkOwed.none { it is UnknownWork } && budget?.canReplay(reduction) != false ->
-                    SwitchWindowKind.ReplayWindow
-                blocked ->
-                    throw SwitchContextUnavailable("Cannot replace an ACP window with an unresolved dispatch or retry.")
-                else -> SwitchWindowKind.FreshWindow(window.acpHandoff(frozen.handoffThrough, frozen.settled, budget))
+            } else {
+                reduceAcpWindow(
+                    window = window,
+                    throughIndex = frozen.replayThrough,
+                    settingsBeforeWindow = source,
+                    pendingEmptyAtGroup = pendingEmptyAtGroup,
+                    branch = branch,
+                )
+            }
+            val emptyReplayableWindow =
+                frozen.settled.isEmpty() &&
+                    window.checkpoint == null &&
+                    evidence.work.isEmpty() &&
+                    frozen.rows.none {
+                        it.commit.commitType in CommitType.IndexCommitTypes ||
+                            it.commit.commitType in CommitType.WorkCommitTypes
+                    }
+            if (emptyReplayableWindow &&
+                reduction.expanded?.ambiguous != true &&
+                reduction.activeWorkOwed.none { it is UnknownWork } &&
+                budget?.canReplay(reduction) != false
+            ) {
+                SwitchWindowKind.ReplayWindow
+            } else {
+                SwitchWindowKind.FreshWindow(
+                    window.acpHandoff(
+                        through = frozen.handoffThrough,
+                        settled = frozen.settled,
+                        budget = budget,
+                        branch = branch,
+                        pendingEmptyAtGroup = pendingEmptyAtGroup,
+                    ),
+                )
             }
         }
         val plan = SwitchWindowPlan(kind, frozen.handoffThrough)

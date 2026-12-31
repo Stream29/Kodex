@@ -199,13 +199,6 @@ internal class GeminiLlmProvider(
                     TimelineHead(frontier.revertClock, historyThrough),
                     GeminiWindowTypes,
                 )
-                val sampling = modelWindow.samplingEvidence()
-                state.evidence = sampling
-                // A checkpoint may advance the recovery boundary, but it does not start a new request.
-                if (!state.assessedRecovery) {
-                    state.retries = sampling.geminiRetries()
-                    state.assessedRecovery = true
-                }
                 val binding = state.prepared?.also { recovery.revalidate(settings, it) }
                     ?: preemptable { binding(settings) }.also { state.prepared = it }
                 val context = preemptable {
@@ -235,16 +228,24 @@ internal class GeminiLlmProvider(
                 val scope = context.scope(storage, frontier, settings, binding, modelWindow)
                 val full = safeProjection(rows, scope)
                 if (full == null || !state.recoveryWindow.sendable(full)) {
-                    check(!sampling.blocksCompaction) { GeminiCompactionBlockedMessage }
                     check(state.recoveryWindow.forced(frontier, settings)) { GeminiRecoveryBudgetMessage }
                     state.resumeAttempt = null
                     state.frontier = host.currentFrontier()
+                    expected = state.frontier
                     return yieldOutcome(SamplingYieldReason.WindowMaintenance)
                 }
                 if (full.isEmpty()) {
                     return SamplingOutcome.Finished(
                         ModelResponse(if (state.attempted) RequestFinish.Finish else RequestFinish.Skipped, null),
                     )
+                }
+                // Complete window maintenance before deciding whether sampling or retry is allowed.
+                // A checkpoint advances the window boundary without resetting prior sampling attempts.
+                if (!state.assessedRecovery) {
+                    val sampling = storage.samplingRecoveryForSend(frontier, settings)
+                    state.evidence = sampling
+                    state.retries = sampling.geminiRetries()
+                    state.assessedRecovery = true
                 }
                 val candidate = if (binding.target.store) modelWindow.geminiCursor(scope, rows)
                     ?.takeIf { it.input.isNotEmpty() && state.recoveryWindow.sendable(it.input) } else null
@@ -301,7 +302,8 @@ internal class GeminiLlmProvider(
             if (previous != null) state.recoveryWindow.checkRetry(input)
             requireSendable()
             // Exactly one pending dispatch per logical ID, including after transport failures.
-            if (state.needsDispatch) {
+            val dispatchedThisStep = state.needsDispatch
+            if (dispatchedThisStep) {
                 host.commit(
                     frontier,
                     listOfNotNull(state.fallback, StableResponsesObservation(receipt("DispatchPending"))),
@@ -441,7 +443,7 @@ internal class GeminiLlmProvider(
                 }
                 return SamplingOutcome.Finished(ModelResponse(finish, null))
             } catch (failure: ProviderUnavailableException) {
-                if (!sentThisAttempt) {
+                if (!sentThisAttempt && dispatchedThisStep) {
                     currentCoroutineContext().ensureActive()
                     host.commit(
                         frontier,
@@ -451,7 +453,7 @@ internal class GeminiLlmProvider(
                 }
                 throw failure
             } catch (cancelled: SamplingPreemptedCancellation) {
-                if (!sentThisAttempt) {
+                if (!sentThisAttempt && dispatchedThisStep) {
                     currentCoroutineContext().ensureActive()
                     host.requireActiveTurn()
                     host.commit(
@@ -476,9 +478,14 @@ internal class GeminiLlmProvider(
                     val observation = StableResponsesObservation(
                         receipt(if (transient) "TransientFailure" else "OutcomeUnconfirmed"),
                     )
-                    val retry = failure.nextGeminiRetry(state.retries, exposedText)
-                    if (retry != null) requireSendable()
+                    val preempted = isPreempted() || host.hasValidPreemptingControl()
+                    val retry = if (preempted) null else failure.nextGeminiRetry(state.retries, exposedText)
                     host.commit(frontier, listOfNotNull(observation, retry), replayThrough = replayThrough)
+                    if (preempted) {
+                        currentCoroutineContext().ensureActive()
+                        host.requireActiveTurn()
+                        return preemptedOutcome()
+                    }
                     if (retry == null) throw failure
                     state.retries = retry.attempt
                     state.resumeAttempt = activeAttempt
@@ -523,7 +530,6 @@ internal class GeminiLlmProvider(
                 )
                 if (failure.kind != GeminiInteractionsErrorKind.CONTEXT_WINDOW_EXCEEDED) throw failure
                 state.recoveryWindow.rejected(full)
-                if (state.retries >= SAMPLING_MAX_RECOVERY_RETRIES) throw failure
                 if (isPreempted() || host.hasValidPreemptingControl()) {
                     currentCoroutineContext().ensureActive()
                     host.requireActiveTurn()
@@ -532,13 +538,12 @@ internal class GeminiLlmProvider(
                 val rejectedWindow = storage.modelWindowAt(
                     TimelineHead(frontier.revertClock, rejectedIndex), GeminiWindowTypes,
                 )
-                val afterReject = rejectedWindow.samplingEvidence()
-                state.evidence = afterReject
-                if (afterReject.blocksCompaction) throw failure
                 if (state.recoveryWindow.forced(frontier, settings, rejectedWindow)) {
-                    state.fallback = StableRetry(state.retries + 1, failure.kind.name)
                     state.resumeAttempt = null
                     state.frontier = host.currentFrontier()
+                    expected = state.frontier
+                    if (state.retries >= SAMPLING_MAX_RECOVERY_RETRIES) throw failure
+                    state.fallback = StableRetry(state.retries + 1, failure.kind.name)
                     return yieldOutcome(SamplingYieldReason.WindowMaintenance)
                 }
                 throw failure
@@ -551,7 +556,18 @@ internal class GeminiLlmProvider(
                 throw RevertClockMismatchException(frozen.revertClock, actual.revertClock)
             }
             if (actual != frozen) throw MainTrackFrontierMismatchException(frozen.turnClock, frozen.mainTrackIndex, actual)
-            val pending = state.evidence?.unconfirmed.orEmpty()
+            val evidence = if (state.evidence == null || state.sentAnyRequest) {
+                try {
+                    storage.samplingRecoveryForSend(frozen, storage.geminiSettings(frozen))
+                } catch (readFailure: Exception) {
+                    if (readFailure.isNonSwallowableCompactionControlFailure()) throw readFailure
+                    failure.addSuppressed(readFailure)
+                    state.evidence
+                }
+            } else {
+                state.evidence
+            }
+            val pending = evidence?.unconfirmed.orEmpty()
             if (pending.isEmpty()) throw failure
             val action = if (state.sentAnyRequest) "Recovery attempted; no further request sent." else "No retry sent this time."
             throw ProviderUnavailableException(
@@ -600,9 +616,6 @@ internal class GeminiLlmProvider(
         return recovery.binding(settings, target)
     }
 }
-
-private const val GeminiCompactionBlockedMessage =
-    "Unconfirmed dispatch or active retry budget blocks Gemini checkpoint replacement."
 
 internal fun GeminiInteractionsException.nextGeminiRetry(retries: Int, exposedText: Boolean): StableRetry? =
     if (kind == GeminiInteractionsErrorKind.OUTCOME_UNKNOWN && transient != null &&

@@ -25,6 +25,8 @@ import io.github.stream29.kodex.agentstorage.contract.AskUserCreation
 import io.github.stream29.kodex.agentstorage.contract.CommitGroupPage
 import io.github.stream29.kodex.agentstorage.contract.CommitGroupPageDirection
 import io.github.stream29.kodex.agentstorage.contract.DeferredProgressNote
+import io.github.stream29.kodex.agentstorage.contract.DispatchFactKind
+import io.github.stream29.kodex.agentstorage.contract.DispatchFactPage
 import io.github.stream29.kodex.agentstorage.contract.FailureBatchInput
 import io.github.stream29.kodex.agentstorage.contract.FailureBatchReceipt
 import io.github.stream29.kodex.agentstorage.contract.HistoryProjectionScope
@@ -97,6 +99,14 @@ public expect class InMemoryKodexAgentStorage(
         limit: Int,
         direction: CommitGroupPageDirection,
     ): List<IndexedAgentCommit>
+    override suspend fun readDispatchFactPage(
+        through: TimelineHead,
+        kinds: Set<DispatchFactKind>,
+        afterExclusive: HistoryPosition?,
+        throughPartIndex: Int,
+        limit: Int,
+        direction: CommitGroupPageDirection,
+    ): DispatchFactPage
     override suspend fun readCommitGroupPage(
         range: LongRange,
         types: Set<CommitType>,
