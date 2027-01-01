@@ -185,7 +185,7 @@ internal fun CloudBusinessRoutes.registerCliPersonalDomains(
             }
 
             flow {
-                withVerifiedPersonalCaller {
+                val value = withVerifiedPersonalCaller {
                     val result = try {
                         val waitResult = if (managedAgent == null) {
                             AwaitEventWaitResult.Outcome(waits.await(targets, timeout).scrubWireOwner())
@@ -212,8 +212,9 @@ internal fun CloudBusinessRoutes.registerCliPersonalDomains(
                     // Re-verify credential after waiting (role change, token revocation, or host exit)
                     // before emitting either the waited outcome or a domain error.
                     verifyPersonalCaller()
-                    emit(result.getOrThrow())
+                    result.getOrThrow()
                 }
+                emit(value)
             }
         }
     }
