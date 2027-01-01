@@ -1,5 +1,7 @@
 package io.github.stream29.kodex.app.backend.persistence.schema
 
+private val AscendingNullsLast: IndexKeyOrder = IndexKeyOrder(descending = false, nullsFirst = false)
+
 /**
  * Hand-written structural expectations for the 14 settings, notification, cloud business, and auth
  * tables covered by `54-matrix-structure/matrix.md` §5.5 (schema v32).
@@ -48,8 +50,6 @@ internal val cloudTableContracts: List<TableStructureContract> = listOf(
     cloudDeviceAuthContract(),
     cloudPasskeyChallengesContract(),
 )
-
-private val AscendingNullsLast: IndexKeyOrder = IndexKeyOrder(descending = false, nullsFirst = false)
 
 private fun exactDefault(expression: String): ColumnDefaultExpectation =
     ColumnDefaultExpectation.ExactOneOf(setOf(expression))
