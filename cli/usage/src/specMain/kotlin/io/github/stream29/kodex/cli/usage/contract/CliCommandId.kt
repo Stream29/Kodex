@@ -189,23 +189,30 @@ public enum class CliCommandId(
         if (acceptsWriteScope) " [--scope user|tenant]" else ""
 }
 
-/** Built-in top-level CLI domain ownership derived from [LocalCliCommandId] and [CliCommandId]. */
-public val cliTopLevelNamespaces: Map<String, CliNamespace> = buildCliTopLevelNamespaces(
-    localCommands = LocalCliCommandId.entries,
-    remoteCommands = CliCommandId.entries,
-)
+/**
+ * Built-in top-level CLI domain ownership derived from [LocalCliCommandId] and [CliCommandId].
+ * On Wasm, eager construction of either derived index can read [CliCommandId.entries] during enum initialization.
+ */
+public val cliTopLevelNamespaces: Map<String, CliNamespace> by lazy {
+    buildCliTopLevelNamespaces(
+        localCommands = LocalCliCommandId.entries,
+        remoteCommands = CliCommandId.entries,
+    )
+}
 
 /** Retired top-level CLI names kept reserved so MCP servers cannot claim them or intercept legacy invocations. */
 public val retiredCliTopLevelNames: Set<String> = setOf("shell", "terminal", "provider")
 
 /** Active and retired top-level CLI names reserved against dynamic MCP mounting. */
-public val cliReservedTopLevelNames: Set<String> = buildSet {
-    addAll(cliTopLevelNamespaces.keys)
-    for (retired in retiredCliTopLevelNames) {
-        check(retired !in cliTopLevelNamespaces) {
-            "Retired CLI top-level name '$retired' must not also be active."
+public val cliReservedTopLevelNames: Set<String> by lazy {
+    buildSet {
+        addAll(cliTopLevelNamespaces.keys)
+        for (retired in retiredCliTopLevelNames) {
+            check(retired !in cliTopLevelNamespaces) {
+                "Retired CLI top-level name '$retired' must not also be active."
+            }
+            add(retired)
         }
-        add(retired)
     }
 }
 
