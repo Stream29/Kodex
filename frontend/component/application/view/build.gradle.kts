@@ -31,6 +31,7 @@ kotlin {
         commonMain.dependencies {
             implementation(project(":agent-core-context-settings"))
             implementation(project(":frontend-component-settings-view"))
+            implementation(libs.kotlinx.collections.immutable)
         }
     }
 }

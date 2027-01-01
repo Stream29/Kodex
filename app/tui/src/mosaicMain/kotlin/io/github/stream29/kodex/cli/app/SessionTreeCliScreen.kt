@@ -160,10 +160,12 @@ public actual fun SessionTreeCliScreen(
     )
     val leftSidebarColumns = displayedSidebarColumns.left
     val rightSidebarColumns = displayedSidebarColumns.right
+    val rightSidebarContentColumns = (rightSidebarColumns - SessionSidebarSplitterColumns).coerceAtLeast(0)
     val contentColumns = displayedSidebarColumns.content
     val contentRows = (rows - ApplicationTopBarRows).coerceAtLeast(0)
     val leftPanelVisible = leftSidebarColumns > SessionSidebarSplitterColumns && contentRows > 0
-    val rightPanelVisible = rightSidebarColumns > SessionSidebarSplitterColumns && contentRows > 0
+    val rightPanelVisible = rightSidebarContentColumns > 0 && contentRows > 0
+    val contextInspectionCanShowContent = contentRows > 1 && rightSidebarContentColumns > 0
     val currentSelectedAgent by rememberUpdatedState(selectedAgent)
     val currentApplicationPopup by rememberUpdatedState(popup)
     val composerFocusRequester = remember(selectedAgent) { FocusRequester() }
@@ -295,18 +297,26 @@ public actual fun SessionTreeCliScreen(
     val indexNavigation = rememberApplicationIndexNavigation(viewModel, frame, onOperationFailure)
     val historySubagentNavigation = rememberApplicationHistorySubagentNavigation(viewModel, frame, onOperationFailure)
     val pointerMotionCapability = rememberTuiPointerMotionCapability()
+    val contextInspectionHostEnvironment = ContextInspectionHostEnvironment(
+        canShowContent = contextInspectionCanShowContent,
+        isOccluded = popup != ApplicationPopupState.Closed ||
+            overlays.menu != null ||
+            runtimeDropdowns.model.expanded,
+        isWindowFocused = terminal.focused,
+    )
     CompositionLocalProvider(
         LocalHistoryIndexNavigation provides indexNavigation,
         LocalHistorySubagentNavigation provides historySubagentNavigation,
         LocalTuiPointerMotionCapability provides pointerMotionCapability,
+        LocalContextInspectionHostEnvironment provides contextInspectionHostEnvironment,
     ) {
     TuiTheme(colorScheme = tuiColorSchemeFor(terminal.theme)) {
         TuiPopupHost {
             val menuRenderer = remember(this) { MosaicApplicationMenuRenderer(this) }
             val contextAxisAnchor = rememberTuiPopupAnchor()
-            val contextInspectionPanelRenderer = if (rightPanelVisible && rightBody == ToolWindowId.ContextInspection) {
+            val contextInspectionPanelRenderer = if (contextInspectionCanShowContent && rightBody == ToolWindowId.ContextInspection) {
                 rememberMosaicContextInspectionRenderer(
-                    columns = (rightSidebarColumns - SessionSidebarSplitterColumns).coerceAtLeast(0),
+                    columns = rightSidebarContentColumns,
                     rows = (contentRows - 1).coerceAtLeast(0),
                     side = SessionSidebarSide.Right,
                     pointerCapability = pointerMotionCapability,

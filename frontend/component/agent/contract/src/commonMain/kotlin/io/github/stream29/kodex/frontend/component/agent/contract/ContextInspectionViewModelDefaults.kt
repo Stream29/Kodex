@@ -13,10 +13,9 @@ private object UnavailableContextInspectionViewModel : ContextInspectionViewMode
 
     override fun openPanel() = Unit
     override fun closePanel() = Unit
-    override fun inspectLatest() = Unit
+    override fun setReadingPaused(paused: Boolean, activeOverviewResume: Boolean) = Unit
     override fun retryAxis() = Unit
-    override fun readCurrentSources() = Unit
-    override fun releaseCurrentSources() = Unit
+    override fun retryCurrentSources() = Unit
     override fun expireCurrentSourcesIfNeeded(): Boolean = false
 
     override suspend fun readHistoryHover(

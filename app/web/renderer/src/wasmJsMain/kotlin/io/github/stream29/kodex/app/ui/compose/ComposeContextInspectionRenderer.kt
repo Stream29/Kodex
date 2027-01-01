@@ -21,6 +21,7 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -32,8 +33,12 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.ProvidableCompositionLocal
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -42,6 +47,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
@@ -59,7 +65,10 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.rememberTextMeasurer
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
@@ -76,19 +85,24 @@ import io.github.stream29.kodex.cli.app.ContextAxisSubclassKind
 import io.github.stream29.kodex.cli.app.ContextAxisTrackHit
 import io.github.stream29.kodex.cli.app.ContextAxisViewSnapshot
 import io.github.stream29.kodex.cli.app.ContextAxisViewportState
-import io.github.stream29.kodex.cli.app.ContextInspectionHeaderState
 import io.github.stream29.kodex.cli.app.ContextInspectionHoverInteraction
 import io.github.stream29.kodex.cli.app.ContextInspectionHoverPopupActions
 import io.github.stream29.kodex.cli.app.ContextInspectionHoverPopupState
+import io.github.stream29.kodex.cli.app.ContextInspectionLegendState
 import io.github.stream29.kodex.cli.app.ContextInspectionPanelActions
 import io.github.stream29.kodex.cli.app.ContextInspectionPanelViewState
 import io.github.stream29.kodex.cli.app.ContextInspectionRenderer
 import io.github.stream29.kodex.cli.app.ContextInspectionStatusPresentation
 import io.github.stream29.kodex.cli.app.ContextInspectionUiSpec
+import io.github.stream29.kodex.cli.app.ContextWorkspaceSourcesNotice
+import io.github.stream29.kodex.cli.app.LocalContextInspectionHostEnvironment
+import io.github.stream29.kodex.cli.app.formatContextAxisSideLabelForWidth
 import io.github.stream29.kodex.cli.app.hitTestContextAxisProjection
 import io.github.stream29.kodex.cli.app.hitTestContextAxisSideLabels
 import io.github.stream29.kodex.cli.app.layoutAxisSideLabels
 import io.github.stream29.kodex.cli.app.projectAxisBands
+import io.github.stream29.kodex.frontend.component.agent.contract.AgentLifecycleState
+import io.github.stream29.kodex.frontend.component.agent.contract.AgentViewModel
 import kotlin.math.roundToInt
 import kotlinx.browser.window
 import org.w3c.dom.events.Event
@@ -98,6 +112,13 @@ private const val FallbackScrollableAxisHeightDp: Int = 160
 private const val TrackColumnWidthDp: Int = 36
 private const val NotchGutterWidthDp: Int = 10
 private const val LeaderColumnWidthDp: Int = 16
+
+/**
+ * Provides the currently selected Open [AgentViewModel] to the Web Context Inspection panel so its
+ * top [ComposeContextUsageBar] reflects live five-input session usage independently of graph pause (§4).
+ */
+internal val LocalContextInspectionUsageAgent: ProvidableCompositionLocal<AgentViewModel?> =
+    compositionLocalOf { null }
 
 /**
  * Creates a Web/Wasm [ContextInspectionRenderer] bound to [host] so the right-sidebar panel and
@@ -160,14 +181,17 @@ private fun ComposeContextInspectionPanel(
     state: ContextInspectionPanelViewState,
     actions: ContextInspectionPanelActions,
 ) {
+    val colors = MaterialTheme.colorScheme
     val density = LocalDensity.current
     val windowSize = LocalWindowInfo.current.containerSize
+    val hostEnv = LocalContextInspectionHostEnvironment.current
     val silenceGate = remember(host) { ContextAxisScrollSilenceGate() }
     val currentActions by rememberUpdatedState(actions)
     var lastPanelBounds by remember(host) { mutableStateOf<Rect?>(null) }
     var insufficientSpaceHoverActive by remember(host) { mutableStateOf(false) }
 
-    val effectiveHoverEnabled = state.supportsHover && rendererSupportsHover
+    val interactionBlocked = state.isInteractionBlocked || !hostEnv.isWindowFocused
+    val effectiveHoverEnabled = state.supportsHover && rendererSupportsHover && !interactionBlocked
     SideEffect {
         host.windowSize = windowSize
         host.density = density.density
@@ -179,11 +203,15 @@ private fun ComposeContextInspectionPanel(
         actions.onAxisPlacementChanged(axisPlacement)
     }
 
-    LaunchedEffect(hasLeftHoverSpace, effectiveHoverEnabled) {
-        if (hasLeftHoverSpace || !effectiveHoverEnabled) {
+    LaunchedEffect(hasLeftHoverSpace, effectiveHoverEnabled, interactionBlocked) {
+        if (hasLeftHoverSpace || !effectiveHoverEnabled || interactionBlocked) {
             insufficientSpaceHoverActive = false
         }
-        if (!hasLeftHoverSpace && effectiveHoverEnabled) {
+        if (interactionBlocked) {
+            silenceGate.markGesture()
+            currentActions.onGestureActiveChanged(false, false)
+            currentActions.onDismissHover()
+        } else if (!hasLeftHoverSpace && effectiveHoverEnabled) {
             currentActions.onDismissHover()
         }
     }
@@ -192,6 +220,7 @@ private fun ComposeContextInspectionPanel(
         val dismissOnWindowEvent: (Event) -> Unit = {
             insufficientSpaceHoverActive = false
             silenceGate.markGesture()
+            currentActions.onGestureActiveChanged(false, false)
             currentActions.onDismissHover()
         }
         window.addEventListener("blur", dismissOnWindowEvent)
@@ -202,13 +231,22 @@ private fun ComposeContextInspectionPanel(
             insufficientSpaceHoverActive = false
             host.clearBounds()
             silenceGate.clear()
+            currentActions.onGestureActiveChanged(false, false)
             currentActions.onAxisPlacementChanged(null)
             currentActions.onDismissHover()
         }
     }
 
-    val structureNotice = state.structureOnlyNotice
-        ?: ContextInspectionUiSpec.StructureOnlyNoticeLabel.takeIf { !effectiveHoverEnabled }
+    val usageAgent = LocalContextInspectionUsageAgent.current
+    val usageLifecycle = usageAgent?.let { agent ->
+        key(GraphicalRootOwnerKey(agent)) { agent.lifecycle.collectAsState().value }
+    }
+    val openUsageAgent = usageAgent?.takeIf { usageLifecycle == AgentLifecycleState.Open }
+    val usageMetrics = if (openUsageAgent != null) {
+        key(GraphicalRootOwnerKey(openUsageAgent)) { rememberAgentStatusMetrics(openUsageAgent) }
+    } else {
+        null
+    }
 
     Column(
         modifier = Modifier
@@ -224,25 +262,44 @@ private fun ComposeContextInspectionPanel(
                 host.panelBounds = bounds
             },
     ) {
-        ContextInspectionHeaderBar(
-            header = state.header,
-            actions = actions,
-            silenceGate = silenceGate,
-        )
-        if (structureNotice != null) {
-            ContextInspectionNoticeBanner(text = structureNotice)
-        }
-        if (insufficientSpaceHoverActive && effectiveHoverEnabled && !hasLeftHoverSpace) {
-            ContextInspectionNoticeBanner(text = ContextInspectionUiSpec.InsufficientHoverSpaceLabel)
+        // Shared top context-usage bar reused from Session Config (live, never paused with graph;
+        // renders nothing and reserves zero empty row when only output speed has a value; §4).
+        if (openUsageAgent != null && usageMetrics.showsContextUsageBar()) {
+            ComposeContextUsageBar(
+                metrics = usageMetrics,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 8.dp, vertical = 6.dp),
+            )
+            HorizontalDivider(color = colors.outlineVariant.copy(alpha = 0.65f))
         }
 
         val status = state.status
         val snapshot = state.snapshot
+        val showAxisContent = snapshot != null && status?.clearsAxisState != true
+
+        if (showAxisContent) {
+            ContextInspectionLegendBar(
+                legend = state.legend,
+                rendererSupportsHover = state.supportsHover && rendererSupportsHover,
+                isInteractionBlocked = interactionBlocked,
+                onRetryCurrentSources = actions.onRetryCurrentSources,
+                silenceGate = silenceGate,
+                onDismissHover = actions.onDismissHover,
+            )
+            HorizontalDivider(color = colors.outlineVariant.copy(alpha = 0.55f))
+        }
+
+        if (insufficientSpaceHoverActive && effectiveHoverEnabled && !hasLeftHoverSpace) {
+            ContextInspectionNoticeBanner(text = ContextInspectionUiSpec.InsufficientHoverSpaceLabel)
+        }
+
+        val retryAxisAction = actions.onRetryAxis.takeIf { !interactionBlocked }
         when {
             status != null && (snapshot == null || status.clearsAxisState) -> {
                 ContextInspectionStatusView(
                     status = status,
-                    onRetry = actions.onRetry,
+                    onRetry = retryAxisAction,
                     modifier = Modifier.weight(1f).fillMaxWidth(),
                 )
             }
@@ -250,7 +307,7 @@ private fun ComposeContextInspectionPanel(
                 if (status != null) {
                     ContextInspectionInlineStatusBanner(
                         status = status,
-                        onRetry = actions.onRetry,
+                        onRetry = retryAxisAction,
                     )
                 }
                 Box(Modifier.weight(1f).fillMaxWidth())
@@ -259,7 +316,7 @@ private fun ComposeContextInspectionPanel(
                 if (status != null) {
                     ContextInspectionInlineStatusBanner(
                         status = status,
-                        onRetry = actions.onRetry,
+                        onRetry = retryAxisAction,
                     )
                 }
                 BoxWithConstraints(
@@ -282,6 +339,7 @@ private fun ComposeContextInspectionPanel(
                                 activeHoveredEntryIndex = state.activeHoveredEntryIndex,
                                 hoverEnabled = effectiveHoverEnabled,
                                 hasLeftHoverSpace = hasLeftHoverSpace,
+                                isInteractionBlocked = interactionBlocked,
                                 silenceGate = silenceGate,
                                 actions = actions,
                                 onInsufficientSpaceHoverChanged = { insufficientSpaceHoverActive = it },
@@ -298,6 +356,7 @@ private fun ComposeContextInspectionPanel(
                             activeHoveredEntryIndex = state.activeHoveredEntryIndex,
                             hoverEnabled = effectiveHoverEnabled,
                             hasLeftHoverSpace = hasLeftHoverSpace,
+                            isInteractionBlocked = interactionBlocked,
                             silenceGate = silenceGate,
                             actions = actions,
                             onInsufficientSpaceHoverChanged = { insufficientSpaceHoverActive = it },
@@ -311,184 +370,133 @@ private fun ComposeContextInspectionPanel(
 }
 
 @Composable
-private fun ContextInspectionHeaderBar(
-    header: ContextInspectionHeaderState,
-    actions: ContextInspectionPanelActions,
+private fun ContextInspectionLegendBar(
+    legend: ContextInspectionLegendState,
+    rendererSupportsHover: Boolean,
+    isInteractionBlocked: Boolean,
+    onRetryCurrentSources: (() -> Unit)?,
     silenceGate: ContextAxisScrollSilenceGate,
+    onDismissHover: () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
+    val structureOnlyLabel = legend.structureOnlyLabel
+        ?: ContextInspectionUiSpec.StructureOnlyNoticeLabel.takeIf { !rendererSupportsHover }
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 8.dp, vertical = 6.dp),
-        verticalArrangement = Arrangement.spacedBy(4.dp),
+            .padding(horizontal = 8.dp, vertical = 4.dp),
+        verticalArrangement = Arrangement.spacedBy(3.dp),
     ) {
-        // Meter summary and zoom controls share one compact wrappable row (zero Through input).
         FlowRow(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalArrangement = Arrangement.spacedBy(4.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
         ) {
-            Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
+            Text(
+                text = legend.meterUnitLabel,
+                style = MaterialTheme.typography.labelSmall,
+                color = colors.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (!structureOnlyLabel.isNullOrBlank()) {
                 Text(
-                    text = header.totalSummaryLabel.ifEmpty { header.meterLabel },
-                    style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
-                    color = colors.onSurface,
-                    maxLines = 2,
+                    text = structureOnlyLabel,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = colors.onSurfaceVariant.copy(alpha = 0.85f),
+                    maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
-                if (header.totalSummaryLabel.isNotEmpty() &&
-                    !header.totalSummaryLabel.contains(header.meterLabel, ignoreCase = true)
-                ) {
-                    Text(
-                        text = header.meterLabel,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = colors.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
             }
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(2.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                CompactTextButton(
-                    onClick = {
-                        silenceGate.markGesture()
-                        actions.onDismissHover()
-                        actions.onZoomOut()
-                    },
-                    enabled = header.canZoomOut,
-                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
-                    modifier = Modifier.semantics {
-                        contentDescription = ContextInspectionUiSpec.ZoomOutAriaLabel
-                    },
-                ) {
-                    Text(ContextInspectionUiSpec.ZoomOutLabel)
-                }
-                Text(
-                    text = header.zoomLabel,
-                    style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
-                    color = colors.onSurfaceVariant,
-                    modifier = Modifier.padding(horizontal = 4.dp),
-                    maxLines = 1,
-                )
-                CompactTextButton(
-                    onClick = {
-                        silenceGate.markGesture()
-                        actions.onDismissHover()
-                        actions.onZoomIn()
-                    },
-                    enabled = header.canZoomIn,
-                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
-                    modifier = Modifier.semantics {
-                        contentDescription = ContextInspectionUiSpec.ZoomInAriaLabel
-                    },
-                ) {
-                    Text(ContextInspectionUiSpec.ZoomInLabel)
-                }
-                CompactTextButton(
-                    onClick = {
-                        silenceGate.markGesture()
-                        actions.onDismissHover()
-                        actions.onResetFit()
-                    },
-                    enabled = header.canResetFit,
-                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
-                    modifier = Modifier.semantics {
-                        contentDescription = ContextInspectionUiSpec.FitAriaLabel
-                    },
-                ) {
-                    Text(ContextInspectionUiSpec.FitButtonLabel)
-                }
+            legend.partialHistoryLabel?.takeIf { it.isNotBlank() }?.let { partial ->
+                ContextInspectionQuietTag(text = partial)
+            }
+            legend.runnerNoticeLabel?.takeIf { it.isNotBlank() }?.let { runnerNotice ->
+                ContextInspectionQuietTag(text = runnerNotice)
             }
         }
 
-        // Metadata badges, Inspect latest, and explicit A73 Read current sources trigger.
-        val onInspectLatest = actions.onInspectLatest
-        val onReadCurrentSources = actions.onReadCurrentSources
-        FlowRow(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-            verticalArrangement = Arrangement.spacedBy(4.dp),
-        ) {
-            header.checkpointLabel?.let { checkpoint ->
-                ContextInspectionBadge(text = checkpoint)
-            }
-            header.runnerBadgeLabel?.let { runner ->
-                ContextInspectionBadge(text = runner)
-            }
-            if (header.hasNewerHead && onInspectLatest != null) {
-                CompactTextButton(
-                    onClick = {
-                        silenceGate.markGesture()
-                        actions.onDismissHover()
-                        onInspectLatest()
-                    },
-                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
-                ) {
-                    Text(ContextInspectionUiSpec.InspectLatestLabel)
-                }
-            }
-            if (onReadCurrentSources != null) {
-                CompactTextButton(
-                    onClick = {
-                        silenceGate.markGesture()
-                        actions.onDismissHover()
-                        onReadCurrentSources()
-                    },
-                    enabled = header.currentSources.canTriggerRead && !header.currentSources.isLoading,
-                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
-                ) {
-                    Text(header.currentSources.actionLabel)
-                }
-            }
-        }
-
-        val sources = header.currentSources
-        if (sources.badgeLabel != null || sources.detailMessages.isNotEmpty()) {
-            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                sources.badgeLabel?.let { badge ->
-                    Text(
-                        text = badge,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = if (sources.isError) colors.error else colors.onSurfaceVariant,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-                for (detail in sources.detailMessages) {
-                    Text(
-                        text = detail,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = if (sources.isError) colors.error else colors.onSurfaceVariant,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-            }
+        legend.sourcesNotice?.let { notice ->
+            ContextInspectionSourcesNoticeRow(
+                notice = notice,
+                onRetry = if (!isInteractionBlocked && notice.canRetry) {
+                    onRetryCurrentSources?.let { retry ->
+                        {
+                            silenceGate.markGesture()
+                            onDismissHover()
+                            retry()
+                        }
+                    }
+                } else {
+                    null
+                },
+            )
         }
     }
-    HorizontalDivider(color = colors.outlineVariant.copy(alpha = 0.65f))
 }
 
 @Composable
-private fun ContextInspectionBadge(text: String) {
+private fun ContextInspectionQuietTag(text: String) {
     val colors = MaterialTheme.colorScheme
     Surface(
         shape = RoundedCornerShape(4.dp),
         color = colors.surfaceContainerHigh,
-        border = BorderStroke(1.dp, colors.outlineVariant.copy(alpha = 0.6f)),
+        border = BorderStroke(1.dp, colors.outlineVariant.copy(alpha = 0.55f)),
     ) {
         Text(
             text = text,
-            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+            modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
             style = MaterialTheme.typography.labelSmall,
             color = colors.onSurfaceVariant,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
         )
+    }
+}
+
+@Composable
+private fun ContextInspectionSourcesNoticeRow(
+    notice: ContextWorkspaceSourcesNotice,
+    onRetry: (() -> Unit)?,
+) {
+    val colors = MaterialTheme.colorScheme
+    val textColor = if (notice.isError) colors.error else colors.onSurfaceVariant
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(1.dp),
+        ) {
+            Text(
+                text = notice.label,
+                style = MaterialTheme.typography.labelSmall,
+                color = textColor,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+            for (detail in notice.detailMessages) {
+                if (detail.isNotBlank()) {
+                    Text(
+                        text = detail,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = textColor,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+        }
+        if (onRetry != null) {
+            CompactTextButton(
+                onClick = onRetry,
+                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
+            ) {
+                Text(ContextInspectionUiSpec.RetryLabel)
+            }
+        }
     }
 }
 
@@ -573,6 +581,7 @@ private fun ContextInspectionUnifiedAxis(
     activeHoveredEntryIndex: Int?,
     hoverEnabled: Boolean,
     hasLeftHoverSpace: Boolean,
+    isInteractionBlocked: Boolean,
     silenceGate: ContextAxisScrollSilenceGate,
     actions: ContextInspectionPanelActions,
     onInsufficientSpaceHoverChanged: (Boolean) -> Unit,
@@ -581,15 +590,27 @@ private fun ContextInspectionUnifiedAxis(
     val density = LocalDensity.current.density
     val colors = MaterialTheme.colorScheme
     val darkTheme = colors.surface.luminance() < 0.5f
+    val axisFocusRequester = remember(host) { FocusRequester() }
     var axisIntSize by remember { mutableStateOf(IntSize.Zero) }
     var lastAxisBounds by remember(host) { mutableStateOf<Rect?>(null) }
-    var isDragging by remember { mutableStateOf(false) }
+    var isGestureActive by remember { mutableStateOf(false) }
     val currentActions by rememberUpdatedState(actions)
+
+    LaunchedEffect(isInteractionBlocked) {
+        if (isInteractionBlocked && isGestureActive) {
+            isGestureActive = false
+            currentActions.onGestureActiveChanged(false, false)
+        }
+    }
 
     DisposableEffect(host) {
         onDispose {
             lastAxisBounds = null
             host.clearAxisBounds()
+            if (isGestureActive) {
+                isGestureActive = false
+                currentActions.onGestureActiveChanged(false, false)
+            }
             currentActions.onAxisPlacementChanged(null)
         }
     }
@@ -640,26 +661,36 @@ private fun ContextInspectionUnifiedAxis(
                 lastAxisBounds = bounds
                 host.axisBounds = bounds
             }
-            .contextAxisKeyboardPan(
+            .contextAxisKeyboardControl(
                 viewport = viewport,
+                focusRequester = axisFocusRequester,
+                isInteractionBlocked = isInteractionBlocked,
                 silenceGate = silenceGate,
                 onViewportChanged = actions.onViewportChanged,
+                onZoomStep = actions.onZoomStep,
+                onResetFit = actions.onResetFit,
                 onDismissHover = actions.onDismissHover,
             )
             .contextAxisWebWheel(
                 viewport = viewport,
                 axisHeightPx = axisIntSize.height,
                 density = density,
-                isDragging = isDragging,
+                isDragging = isGestureActive,
+                isInteractionBlocked = isInteractionBlocked,
                 silenceGate = silenceGate,
                 onViewportChanged = actions.onViewportChanged,
                 onDismissHover = actions.onDismissHover,
             )
-            .contextAxisDragPan(
+            .contextAxisPointerGestures(
                 viewport = viewport,
                 axisHeightPx = axisIntSize.height,
+                isInteractionBlocked = isInteractionBlocked,
+                focusRequester = axisFocusRequester,
                 silenceGate = silenceGate,
-                onDraggingChanged = { isDragging = it },
+                onGestureActiveChanged = { active, userInitiated ->
+                    isGestureActive = active
+                    currentActions.onGestureActiveChanged(active, userInitiated)
+                },
                 onViewportChanged = actions.onViewportChanged,
                 onDismissHover = actions.onDismissHover,
             ),
@@ -672,7 +703,7 @@ private fun ContextInspectionUnifiedAxis(
             densityValue = density,
             hoverEnabled = hoverEnabled,
             hasLeftHoverSpace = hasLeftHoverSpace,
-            isDragging = isDragging,
+            isDragging = isGestureActive,
             silenceGate = silenceGate,
             onTrackHoverChanged = actions.onTrackHoverChanged,
             onDismissHover = actions.onDismissHover,
@@ -690,7 +721,7 @@ private fun ContextInspectionUnifiedAxis(
             densityValue = density,
             hoverEnabled = hoverEnabled,
             hasLeftHoverSpace = hasLeftHoverSpace,
-            isDragging = isDragging,
+            isDragging = isGestureActive,
             silenceGate = silenceGate,
             onSideLabelHoverChanged = actions.onSideLabelHoverChanged,
             onDismissHover = actions.onDismissHover,
@@ -948,6 +979,15 @@ private fun ContextAxisSideLabelColumn(
     modifier: Modifier = Modifier,
 ) {
     val colors = MaterialTheme.colorScheme
+    val density = LocalDensity.current
+    val measurer = rememberTextMeasurer()
+    val labelStyle = MaterialTheme.typography.labelSmall
+    val metricStyle = remember(labelStyle) { labelStyle.copy(fontFeatureSettings = "tnum") }
+    val charWidthPx = remember(measurer, metricStyle) {
+        val sample = measurer.measure(AnnotatedString("0"), style = metricStyle)
+        (sample.getLineRight(0) - sample.getLineLeft(0)).coerceAtLeast(1f)
+    }
+
     val currentProjection by rememberUpdatedState(sideLabelProjection)
     val currentDensity by rememberUpdatedState(densityValue)
     val currentHoverEnabled by rememberUpdatedState(hoverEnabled)
@@ -957,7 +997,7 @@ private fun ContextAxisSideLabelColumn(
     val currentOnDismiss by rememberUpdatedState(onDismissHover)
     val currentOnInsufficient by rememberUpdatedState(onInsufficientSpaceHoverChanged)
 
-    Box(
+    BoxWithConstraints(
         modifier = modifier
             .pointerInput(silenceGate) {
                 var lastObservedPos: Offset? = null
@@ -1005,14 +1045,33 @@ private fun ContextAxisSideLabelColumn(
         if (!snapshot.hasMeasuredTokens && sideLabelProjection.labels.isEmpty()) {
             Text(
                 text = ContextInspectionUiSpec.NoMeasuredTokensLabel,
-                style = MaterialTheme.typography.labelSmall,
+                style = labelStyle,
                 color = colors.onSurfaceVariant,
                 modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp),
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
             )
         }
-        for (label in sideLabelProjection.labels) {
+
+        val chromePx = with(density) { (12.dp + 6.dp + 10.dp).toPx() }
+        val textBudgetPx = (with(density) { maxWidth.toPx() } - chromePx).coerceAtLeast(charWidthPx * 6f)
+        val availableColumns = (textBudgetPx / charWidthPx).toInt().coerceAtLeast(6)
+
+        val formattedRows = remember(sideLabelProjection.labels, availableColumns) {
+            sideLabelProjection.labels.map { label ->
+                label to formatContextAxisSideLabelForWidth(label, availableColumns)
+            }
+        }
+        val maxTokenChars = remember(formattedRows) {
+            formattedRows.maxOfOrNull { (_, cols) -> cols.tokenText?.length ?: 0 } ?: 0
+        }
+        val maxShareChars = remember(formattedRows) {
+            formattedRows.maxOfOrNull { (_, cols) -> cols.shareText?.length ?: 0 } ?: 0
+        }
+        val tokenColumnMinWidthDp = with(density) { (maxTokenChars * charWidthPx).toDp() }
+        val shareColumnMinWidthDp = with(density) { (maxShareChars * charWidthPx).toDp() }
+
+        for ((label, formatted) in formattedRows) {
             val topPx = (label.labelTop * densityValue).roundToInt()
             val rowHeightDp = (label.labelBottom - label.labelTop)
                 .coerceAtLeast(1.0)
@@ -1020,6 +1079,8 @@ private fun ContextAxisSideLabelColumn(
             val isActive = activeHoveredEntryIndex != null && activeHoveredEntryIndex in label.range
             val swatchColor = sideLabelSwatchColor(snapshot, label.kind, darkTheme)
             val rowShape = RoundedCornerShape(4.dp)
+            val startPad = if (label.isIndented) 14.dp else 6.dp
+            val primaryDisplayText = if (label.isIndented) formatted.primaryText.trimStart() else formatted.primaryText
 
             Row(
                 modifier = Modifier
@@ -1036,31 +1097,61 @@ private fun ContextAxisSideLabelColumn(
                         },
                     )
                     .semantics { contentDescription = label.accessibilityLabel }
-                    .padding(horizontal = 6.dp),
+                    .padding(start = startPad, end = 6.dp),
                 horizontalArrangement = Arrangement.spacedBy(5.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Box(
                     modifier = Modifier
-                        .size(6.dp)
+                        .size(if (label.isEmphasized) 7.dp else 6.dp)
                         .background(swatchColor, CircleShape),
                 )
                 Text(
-                    text = label.title,
-                    style = MaterialTheme.typography.labelSmall,
-                    fontWeight = if (label.isPinned || isActive) FontWeight.SemiBold else FontWeight.Normal,
-                    color = if (isActive) colors.onSecondaryContainer else colors.onSurface,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                Text(
-                    text = label.metricsLabel,
+                    text = primaryDisplayText,
                     modifier = Modifier.weight(1f),
-                    style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
-                    color = if (isActive) colors.onSecondaryContainer.copy(alpha = 0.85f) else colors.onSurfaceVariant,
+                    style = labelStyle,
+                    fontWeight = when {
+                        label.isEmphasized || isActive -> FontWeight.SemiBold
+                        label.isPinned -> FontWeight.Medium
+                        else -> FontWeight.Normal
+                    },
+                    color = when {
+                        isActive -> colors.onSecondaryContainer
+                        label.isIndented -> colors.onSurface.copy(alpha = 0.9f)
+                        else -> colors.onSurface
+                    },
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
+                val tokenText = formatted.tokenText
+                if (tokenText != null) {
+                    Text(
+                        text = tokenText,
+                        modifier = Modifier.widthIn(min = tokenColumnMinWidthDp),
+                        style = metricStyle,
+                        fontWeight = if (label.isEmphasized) FontWeight.Medium else FontWeight.Normal,
+                        color = if (isActive) colors.onSecondaryContainer.copy(alpha = 0.9f) else colors.onSurfaceVariant,
+                        textAlign = TextAlign.End,
+                        maxLines = 1,
+                        softWrap = false,
+                    )
+                }
+                val shareText = formatted.shareText
+                if (shareText != null) {
+                    Text(
+                        text = shareText,
+                        modifier = Modifier.widthIn(min = shareColumnMinWidthDp),
+                        style = metricStyle,
+                        color = if (isActive) {
+                            colors.onSecondaryContainer.copy(alpha = 0.8f)
+                        } else {
+                            colors.onSurfaceVariant.copy(alpha = 0.82f)
+                        },
+                        textAlign = TextAlign.End,
+                        maxLines = 1,
+                        softWrap = false,
+                    )
+                }
             }
         }
     }
@@ -1085,14 +1176,14 @@ private fun sideLabelSwatchColor(
             ContextAxisSubclassKind.Skills,
             ContextAxisSubclassKind.AgentsMd -> ContextAxisPaletteKey.PrefixCurrentSource
             ContextAxisSubclassKind.RetainedHistory ->
-                snapshot.entries.getOrNull(kind.summary.range.startInclusive)?.paletteKey
+                snapshot.entryOrNull(kind.summary.range.startInclusive)?.paletteKey
                     ?: ContextAxisPaletteKey.Model
             ContextAxisSubclassKind.Handoff,
             ContextAxisSubclassKind.Summary,
             ContextAxisSubclassKind.NativeArtifact -> ContextAxisPaletteKey.CheckpointArtifact
         }
         is ContextAxisSideLabelKind.SingleItem ->
-            snapshot.entries.getOrNull(kind.entryIndex)?.paletteKey ?: ContextAxisPaletteKey.Model
+            snapshot.entryOrNull(kind.entryIndex)?.paletteKey ?: ContextAxisPaletteKey.Model
     }
     return paletteColor(paletteKey, darkTheme)
 }

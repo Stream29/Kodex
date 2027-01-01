@@ -150,6 +150,7 @@ private fun ContextPublicLeafPayload.payloadKindLabel(): String = when (this) {
 internal data class ContextPublicLeafPart(
     val kind: ContextItemKind,
     val payload: ContextPublicLeafPayload,
+    val toolCallFormat: ContextToolCallFormat? = null,
 ) {
     init {
         if (kind == ContextItemKind.CompactionNative ||
@@ -164,6 +165,9 @@ internal data class ContextPublicLeafPart(
             require(payload == ContextPublicLeafPayload.Unknown) {
                 "Kind Unknown must always carry ContextPublicLeafPayload.Unknown."
             }
+        }
+        require(toolCallFormat == null || (kind == ContextItemKind.ToolCall && payload is ContextPublicLeafPayload.Text)) {
+            "ContextPublicLeafPart toolCallFormat=$toolCallFormat is only valid for ToolCall with Text payload."
         }
     }
 
@@ -193,7 +197,12 @@ internal data class ContextPublicLeafPart(
         block: Int?,
     ): ContextHoverFound.History? {
         val body = toHoverBodyOrNull(block) ?: return null
-        return ContextHoverFound.History(key = key, kind = kind, body = body)
+        return ContextHoverFound.History(
+            key = key,
+            kind = kind,
+            body = body,
+            toolCallFormat = toolCallFormat,
+        )
     }
 
     fun toHoverFound(
@@ -203,6 +212,7 @@ internal data class ContextPublicLeafPart(
         key = key,
         kind = kind,
         body = toHoverBody(block),
+        toolCallFormat = toolCallFormat,
     )
 }
 
@@ -424,10 +434,15 @@ internal fun KodexAgentSettings.projectContextSavedPrefix(
     cwd = projectContextSettingField(ContextSettingField.Cwd).toFieldStatus(),
 )
 
-private fun textPart(kind: ContextItemKind, rawText: String): ContextPublicLeafPart =
+private fun textPart(
+    kind: ContextItemKind,
+    rawText: String,
+    toolCallFormat: ContextToolCallFormat? = null,
+): ContextPublicLeafPart =
     ContextPublicLeafPart(
         kind = kind,
         payload = ContextPublicLeafPayload.Text(sanitizeContextInspectionText(rawText)),
+        toolCallFormat = toolCallFormat,
     )
 
 private fun sanitizeSafeDetail(rawDetail: String): String? =
@@ -598,7 +613,7 @@ private fun StableSpawnTerminal.projectSpawnTerminalCall(): ContextPublicLeafPar
         append('\n').append(header)
         append('\n').append(arguments.cmd)
     }
-    return textPart(ContextItemKind.ToolCall, text)
+    return textPart(ContextItemKind.ToolCall, text, toolCallFormat = ContextToolCallFormat.Script)
 }
 
 private fun StableSpawnTerminal.projectSpawnTerminalResult(): ContextPublicLeafPart {
@@ -626,7 +641,7 @@ private fun StableSpawnTerminal.projectSpawnTerminalResult(): ContextPublicLeafP
 
 private fun StablePatch.projectPatch(): List<ContextPublicLeafPart> =
     listOf(
-        textPart(ContextItemKind.ToolCall, diff.patch),
+        textPart(ContextItemKind.ToolCall, diff.patch, toolCallFormat = ContextToolCallFormat.Patch),
         projectPatchResult(),
     )
 

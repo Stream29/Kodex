@@ -1,6 +1,8 @@
 package io.github.stream29.kodex.cli.rpc
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.HistoryPosition
 import io.github.stream29.kodex.agentstorage.contract.ContextHoverTarget
+import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.TimelineHead
 import io.github.stream29.kodex.frontend.component.agent.contract.ContextInspectionAxisState
 import io.github.stream29.kodex.frontend.component.agent.contract.ContextInspectionAxisStatusCode
@@ -19,52 +21,62 @@ import io.github.stream29.kodex.rpc.contract.http.ContextSourceKind
 import io.github.stream29.kodex.rpc.contract.http.ContextSourceMetric
 import io.github.stream29.kodex.rpc.contract.http.ContextSourcesCoverage
 import io.github.stream29.kodex.rpc.contract.http.ContextSourcesIssue
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalForInheritanceCoroutinesApi
 import kotlinx.coroutines.InternalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.FlowCollector
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.getAndUpdate
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.flow.updateAndGet
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import kotlin.time.Clock
-import kotlin.time.Instant
+import kotlinx.coroutines.supervisorScope
 
 /**
  * Creates the binding-scoped [ContextInspectionViewModel] owned by [RpcAgentViewModel].
  *
  * Bridges [RpcSessionBinding.contextAxis] (A68 axis/hover + shared SQLite cache) and
  * [RpcSessionBinding.contextCurrentSources] (A73 ephemeral personal sources) into the pure
- * `:frontend-component-agent-contract` ViewModel contract without leaking RPC/storage internals,
- * adding background listeners, or enabling offline direct display.
+ * `:frontend-component-agent-contract` ViewModel contract. Observes [RpcSessionBinding.head]
+ * strictly while validly open, follows in overview, pauses normal settlement during detail
+ * reading, and runs at most one in-flight read per domain.
  */
 internal fun createRpcContextInspectionViewModel(
     binding: RpcSessionBinding,
     ownerScope: CoroutineScope,
-    now: () -> Instant = { Clock.System.now() },
 ): ContextInspectionViewModel = RpcContextInspectionViewModel(
     binding = binding,
     ownerScope = ownerScope,
-    now = now,
 )
 
 private class RpcContextInspectionViewModel(
     private val binding: RpcSessionBinding,
     ownerScope: CoroutineScope,
-    private val now: () -> Instant,
 ) : ContextInspectionViewModel {
     private val vmJob = SupervisorJob(ownerScope.coroutineContext[Job])
     private val vmScope = CoroutineScope(ownerScope.coroutineContext + vmJob)
     private val closed = MutableStateFlow(false)
-    private val activeAxisLaunch = MutableStateFlow<Job?>(null)
+    private val panelOpen = MutableStateFlow(false)
+    private val openSessionJob = MutableStateFlow<Job?>(null)
+    private val axisManualRetrySignal = MutableStateFlow(0L)
+    private val sourcesManualRetrySignal = MutableStateFlow(0L)
+    private val overviewResumeSignal = MutableStateFlow(0L)
     private val activeDirectoryCache =
         MutableStateFlow<Pair<AcceptedContextAxisDirectory, ContextInspectionDirectory>?>(null)
+
+    private val settlementGate: ContextInspectionSettlementGate
+        get() = binding.contextAxis.settlementGate
 
     @OptIn(InternalCoroutinesApi::class, ExperimentalForInheritanceCoroutinesApi::class)
     override val state: StateFlow<ContextInspectionState> = object : StateFlow<ContextInspectionState> {
@@ -73,18 +85,28 @@ private class RpcContextInspectionViewModel(
                 observedHead = binding.head.value,
                 axisState = binding.contextAxis.state.value,
                 sourcesState = binding.contextCurrentSources.state.value,
-                isClosed = closed.value,
+                gateFlags = GateFlags(
+                    isPaused = settlementGate.isPaused.value,
+                    hasWaitingSettlement = settlementGate.hasWaitingSettlement.value,
+                    isClosed = closed.value,
+                ),
             )
 
         override val replayCache: List<ContextInspectionState>
             get() = listOf(value)
 
         override suspend fun collect(collector: FlowCollector<ContextInspectionState>): Nothing {
+            val gateFlags = combine(
+                settlementGate.isPaused,
+                settlementGate.hasWaitingSettlement,
+                closed,
+                ::GateFlags,
+            )
             combine(
                 binding.head,
                 binding.contextAxis.state,
                 binding.contextCurrentSources.state,
-                closed,
+                gateFlags,
                 ::projectCompositeState,
             ).distinctUntilChanged().collect(collector)
             awaitCancellation()
@@ -94,37 +116,71 @@ private class RpcContextInspectionViewModel(
     init {
         vmJob.invokeOnCompletion {
             closed.value = true
-            activeAxisLaunch.getAndUpdate { null }?.cancel()
+            panelOpen.value = false
+            openSessionJob.getAndUpdate { null }?.cancel()
             activeDirectoryCache.value = null
+            settlementGate.onPanelClosed()
         }
     }
 
     override fun openPanel() {
-        launchAxisAction(forceOnlineRevalidate = false)
+        if (closed.value || !binding.isActive) return
+        if (!panelOpen.compareAndSet(expect = false, update = true)) return
+
+        settlementGate.onPanelOpened()
+        val sessionJob = vmScope.launch {
+            supervisorScope {
+                launch { runAxisFollowLoop() }
+                launch { runSourcesFollowLoop() }
+            }
+        }
+        val previous = openSessionJob.getAndUpdate { sessionJob }
+        previous?.cancel()
+        sessionJob.invokeOnCompletion {
+            openSessionJob.compareAndSet(expect = sessionJob, update = null)
+        }
     }
 
     override fun closePanel() {
-        activeAxisLaunch.getAndUpdate { null }?.cancel()
+        panelOpen.value = false
+        openSessionJob.getAndUpdate { null }?.cancel()
         activeDirectoryCache.value = null
+        settlementGate.onPanelClosed()
         binding.contextAxis.closePanel()
         binding.contextCurrentSources.onPanelClosed()
     }
 
-    override fun inspectLatest() {
-        launchAxisAction(forceOnlineRevalidate = false)
+    override fun setReadingPaused(paused: Boolean, activeOverviewResume: Boolean) {
+        if (closed.value || !panelOpen.value || !binding.isActive) return
+        settlementGate.setPaused(paused)
+        if (!paused && activeOverviewResume) {
+            overviewResumeSignal.update { it + 1L }
+        }
     }
 
     override fun retryAxis() {
-        launchAxisAction(forceOnlineRevalidate = true)
+        if (closed.value || !panelOpen.value || !binding.isActive) return
+        val axisState = binding.contextAxis.state.value
+        if (axisState !is ContextAxisPanelState.Failed || !axisState.reason.isRetryableLocally()) return
+        if (binding.contextAxis.isOperationInFlight()) return
+        axisManualRetrySignal.update { it + 1L }
     }
 
-    override fun readCurrentSources() {
-        if (closed.value || !binding.isActive) return
-        binding.contextCurrentSources.requestScanCurrent()
-    }
-
-    override fun releaseCurrentSources() {
-        binding.contextCurrentSources.releaseSources()
+    override fun retryCurrentSources() {
+        if (closed.value || !panelOpen.value || !binding.isActive) return
+        if (binding.contextCurrentSources.isAccessDenied) return
+        if (binding.contextCurrentSources.isScanInFlight()) return
+        val canRetry = when (val scan = binding.contextCurrentSources.state.value.scan) {
+            is ContextCurrentSourcesScanState.Unavailable -> true
+            is ContextCurrentSourcesScanState.Failed -> scan.failure.isRetryableLocally()
+            ContextCurrentSourcesScanState.Idle,
+            ContextCurrentSourcesScanState.Scanning,
+            is ContextCurrentSourcesScanState.Ready,
+            ContextCurrentSourcesScanState.Expired,
+            -> false
+        }
+        if (!canRetry) return
+        sourcesManualRetrySignal.update { it + 1L }
     }
 
     override fun expireCurrentSourcesIfNeeded(): Boolean =
@@ -161,7 +217,10 @@ private class RpcContextInspectionViewModel(
             ContextAxisHoverOutcome.Superseded,
             -> ContextInspectionHoverResult.StaleOrSuperseded
             is ContextAxisHoverOutcome.Failed ->
-                ContextInspectionHoverResult.Failed(outcome.reason.toStatusCode())
+                ContextInspectionHoverResult.Failed(
+                    code = outcome.reason.toStatusCode(),
+                    retryable = outcome.reason.isRetryableLocally(),
+                )
         }
     }
 
@@ -205,7 +264,10 @@ private class RpcContextInspectionViewModel(
             ContextCurrentSourcesReadOutcome.Superseded ->
                 ContextInspectionHoverResult.StaleOrSuperseded
             is ContextCurrentSourcesReadOutcome.Failed ->
-                ContextInspectionHoverResult.Failed(outcome.failure.toStatusCode())
+                ContextInspectionHoverResult.Failed(
+                    code = outcome.failure.toStatusCode(),
+                    retryable = outcome.failure.isRetryableLocally(),
+                )
         }
     }
 
@@ -216,33 +278,495 @@ private class RpcContextInspectionViewModel(
 
     override fun close() {
         if (!closed.compareAndSet(expect = false, update = true)) return
-        activeAxisLaunch.getAndUpdate { null }?.cancel()
+        panelOpen.value = false
+        openSessionJob.getAndUpdate { null }?.cancel()
         activeDirectoryCache.value = null
+        settlementGate.onPanelClosed()
         binding.contextAxis.cancelInFlightAxis()
         binding.contextAxis.cancelInFlightHover()
         binding.contextCurrentSources.close()
         vmJob.cancel()
     }
 
-    private fun launchAxisAction(forceOnlineRevalidate: Boolean) {
-        if (closed.value || !binding.isActive) return
-        val job = vmScope.launch {
-            binding.contextAxis.openOrInspectLatest(forceOnlineRevalidate = forceOnlineRevalidate)
+    /**
+     * Observes `binding.head` strictly while the panel is validly open, running at most one
+     * in-flight A68 read and conflating newer targets without cancelling in-flight same-generation
+     * reads (§2).
+     */
+    private suspend fun runAxisFollowLoop() {
+        var handledRetryToken = axisManualRetrySignal.value
+        var observedClock: RevertClock? = null
+        var stoppedOnFailure = false
+        var lastTooManyItemsHead: TimelineHead? = null
+
+        while (currentCoroutineContext().isActive && panelOpen.value && !closed.value && binding.isActive) {
+            currentCoroutineContext().ensureActive()
+
+            if (binding.contextAxis.terminalResetReason.value != null) {
+                handledRetryToken = axisManualRetrySignal.value
+                awaitAxisSignalChange(
+                    lastHead = binding.head.value,
+                    lastRetryToken = handledRetryToken,
+                    lastPaused = settlementGate.isPaused.value,
+                    lastRejected = binding.contextAxis.rejectedRevertClock.value,
+                )
+                continue
+            }
+
+            val head = binding.head.value
+            val rejected = binding.contextAxis.rejectedRevertClock.value
+            if (rejected != null && head.revertClock.value <= rejected.value) {
+                binding.contextAxis.enforceGenerationRejectedIfCurrent(rejected)
+                stoppedOnFailure = false
+                lastTooManyItemsHead = null
+                handledRetryToken = axisManualRetrySignal.value
+                awaitAxisSignalChange(
+                    lastHead = head,
+                    lastRetryToken = handledRetryToken,
+                    lastPaused = settlementGate.isPaused.value,
+                    lastRejected = rejected,
+                )
+                continue
+            }
+
+            if (observedClock != null && head.revertClock != observedClock) {
+                stoppedOnFailure = false
+                lastTooManyItemsHead = null
+            }
+            observedClock = head.revertClock
+
+            if (head.headIndex <= 0L) {
+                binding.contextAxis.publishNoHistoryIfCurrent(head.revertClock)
+                handledRetryToken = axisManualRetrySignal.value
+                awaitAxisSignalChange(
+                    lastHead = head,
+                    lastRetryToken = handledRetryToken,
+                    lastPaused = settlementGate.isPaused.value,
+                    lastRejected = rejected,
+                )
+                continue
+            }
+
+            val retryPending = axisManualRetrySignal.value != handledRetryToken
+            if (retryPending) {
+                handledRetryToken = axisManualRetrySignal.value
+                stoppedOnFailure = false
+                lastTooManyItemsHead = null
+                // Explicit Retry may launch the read, but normal results must still respect the pause
+                // settlement gate if detail reading or occlusion is active when they return (§1–§2).
+                val outcome = inspectAxisHandlingSuperseded(
+                    targetHead = head,
+                    forceOnlineRevalidate = true,
+                )
+                when (outcome) {
+                    is ContextAxisLoadOutcome.Loaded -> {
+                        stoppedOnFailure = false
+                        lastTooManyItemsHead = null
+                    }
+                    is ContextAxisLoadOutcome.NoHistory -> {
+                        stoppedOnFailure = false
+                        lastTooManyItemsHead = null
+                    }
+                    is ContextAxisLoadOutcome.TooManyItems -> {
+                        stoppedOnFailure = false
+                        lastTooManyItemsHead = outcome.head
+                    }
+                    ContextAxisLoadOutcome.SkippedStaleTooManyItems,
+                    ContextAxisLoadOutcome.Superseded,
+                    -> Unit
+                    is ContextAxisLoadOutcome.Failed -> {
+                        if (!outcome.reason.isHardAxisFailure()) {
+                            stoppedOnFailure = true
+                        }
+                    }
+                }
+                continue
+            }
+
+            if (stoppedOnFailure) {
+                awaitAxisSignalChange(
+                    lastHead = head,
+                    lastRetryToken = handledRetryToken,
+                    lastPaused = settlementGate.isPaused.value,
+                    lastRejected = rejected,
+                )
+                continue
+            }
+
+            if (lastTooManyItemsHead == head) {
+                awaitAxisSignalChange(
+                    lastHead = head,
+                    lastRetryToken = handledRetryToken,
+                    lastPaused = settlementGate.isPaused.value,
+                    lastRejected = rejected,
+                )
+                continue
+            }
+
+            val axisState = binding.contextAxis.state.value
+            val currentReady = (axisState as? ContextAxisPanelState.Ready)?.directory
+            if (currentReady != null && currentReady.head == head) {
+                awaitAxisSignalChange(
+                    lastHead = head,
+                    lastRetryToken = handledRetryToken,
+                    lastPaused = settlementGate.isPaused.value,
+                    lastRejected = rejected,
+                )
+                continue
+            }
+
+            val paused = settlementGate.isPaused.value
+            // While paused (detail reading, hover, or occlusion), defer all regular initial and follow
+            // A68 reads until unpaused so occluded empty sessions do not issue reads (§1–§2).
+            if (paused) {
+                awaitAxisSignalChange(
+                    lastHead = head,
+                    lastRetryToken = handledRetryToken,
+                    lastPaused = paused,
+                    lastRejected = rejected,
+                )
+                continue
+            }
+
+            val outcome = inspectAxisHandlingSuperseded(
+                targetHead = head,
+                forceOnlineRevalidate = false,
+            )
+            when (outcome) {
+                is ContextAxisLoadOutcome.Loaded -> {
+                    stoppedOnFailure = false
+                    lastTooManyItemsHead = null
+                }
+                is ContextAxisLoadOutcome.NoHistory -> {
+                    stoppedOnFailure = false
+                    lastTooManyItemsHead = null
+                }
+                is ContextAxisLoadOutcome.TooManyItems -> {
+                    stoppedOnFailure = false
+                    lastTooManyItemsHead = outcome.head
+                }
+                ContextAxisLoadOutcome.SkippedStaleTooManyItems,
+                ContextAxisLoadOutcome.Superseded,
+                -> Unit
+                is ContextAxisLoadOutcome.Failed -> {
+                    if (!outcome.reason.isHardAxisFailure()) {
+                        stoppedOnFailure = true
+                    }
+                }
+            }
         }
-        val previous = activeAxisLaunch.getAndUpdate { job }
-        previous?.cancel()
-        job.invokeOnCompletion {
-            activeAxisLaunch.compareAndSet(expect = job, update = null)
+    }
+
+    /**
+     * Coordinates concurrent first-positive-head A73 `scan_current`, ordered `settingsPosition`
+     * reconciliation, failure-lock unlocking, and post-expiry on-demand rescans (§3).
+     */
+    private suspend fun runSourcesFollowLoop() {
+        var handledRetryToken = sourcesManualRetrySignal.value
+        var handledResumeToken = overviewResumeSignal.value
+        var pendingExpiredOverviewResume = false
+        var observedClock: RevertClock? = null
+        var initialScanTriggeredClock: RevertClock? = null
+        var lastAutoRescanTarget: Pair<RevertClock, HistoryPosition>? = null
+        var expiredAtHead: TimelineHead? = null
+
+        while (currentCoroutineContext().isActive && panelOpen.value && !closed.value && binding.isActive) {
+            currentCoroutineContext().ensureActive()
+
+            val currentRetryToken = sourcesManualRetrySignal.value
+            val currentResumeToken = overviewResumeSignal.value
+
+            if (binding.contextAxis.terminalResetReason.value != null ||
+                binding.contextCurrentSources.isAccessDenied
+            ) {
+                handledRetryToken = currentRetryToken
+                handledResumeToken = currentResumeToken
+                pendingExpiredOverviewResume = false
+                expiredAtHead = null
+                awaitSourcesSignalChange(
+                    lastHead = binding.head.value,
+                    lastAxisState = binding.contextAxis.state.value,
+                    lastSourcesState = binding.contextCurrentSources.state.value,
+                    lastRetryToken = handledRetryToken,
+                    lastResumeToken = handledResumeToken,
+                    lastPaused = settlementGate.isPaused.value,
+                )
+                continue
+            }
+
+            val head = binding.head.value
+            val rejected = binding.contextAxis.rejectedRevertClock.value
+            if (rejected != null && head.revertClock.value <= rejected.value) {
+                initialScanTriggeredClock = null
+                lastAutoRescanTarget = null
+                expiredAtHead = null
+                pendingExpiredOverviewResume = false
+                handledRetryToken = currentRetryToken
+                handledResumeToken = currentResumeToken
+                awaitSourcesSignalChange(
+                    lastHead = head,
+                    lastAxisState = binding.contextAxis.state.value,
+                    lastSourcesState = binding.contextCurrentSources.state.value,
+                    lastRetryToken = handledRetryToken,
+                    lastResumeToken = handledResumeToken,
+                    lastPaused = settlementGate.isPaused.value,
+                )
+                continue
+            }
+
+            if (head.headIndex <= 0L) {
+                expiredAtHead = null
+                pendingExpiredOverviewResume = false
+                handledRetryToken = currentRetryToken
+                handledResumeToken = currentResumeToken
+                awaitSourcesSignalChange(
+                    lastHead = head,
+                    lastAxisState = binding.contextAxis.state.value,
+                    lastSourcesState = binding.contextCurrentSources.state.value,
+                    lastRetryToken = handledRetryToken,
+                    lastResumeToken = handledResumeToken,
+                    lastPaused = settlementGate.isPaused.value,
+                )
+                continue
+            }
+
+            if (observedClock != head.revertClock) {
+                observedClock = head.revertClock
+                initialScanTriggeredClock = null
+                lastAutoRescanTarget = null
+                expiredAtHead = null
+                pendingExpiredOverviewResume = false
+            }
+
+            binding.contextCurrentSources.expireIfNeeded()
+
+            var axisState = binding.contextAxis.state.value
+            var sourcesState = binding.contextCurrentSources.state.value
+            val paused = settlementGate.isPaused.value
+            val activeDir = rawActiveDirectoryOf(axisState)?.takeIf { it.head.revertClock == head.revertClock }
+
+            // Track head when snapshot entered Expired so only a subsequent advance or genuine active
+            // overview resume rescans. Consume overviewResumeSignal into pendingExpiredOverviewResume
+            // so awaitSourcesSignalChange never busy-loops if activeDir is absent or paused.
+            if (sourcesState.scan is ContextCurrentSourcesScanState.Expired) {
+                if (expiredAtHead == null) {
+                    expiredAtHead = head
+                }
+                if (currentResumeToken != handledResumeToken) {
+                    handledResumeToken = currentResumeToken
+                    pendingExpiredOverviewResume = true
+                }
+            } else {
+                expiredAtHead = null
+                pendingExpiredOverviewResume = false
+                handledResumeToken = currentResumeToken
+            }
+
+            // Ordered settingsPosition comparison (§3): revoke stale sources when directory settings advanced;
+            // keep sources when ahead of directory; do not loop on same-position contradiction.
+            val activeSnapshot = sourcesState.activeSnapshot
+            if (activeDir != null && activeSnapshot != null &&
+                activeSnapshot.observedHead.revertClock == activeDir.head.revertClock &&
+                activeDir.savedPrefix.settingsPosition > activeSnapshot.settingsPosition
+            ) {
+                binding.contextCurrentSources.revokeStaleSnapshotForNewerSettings(activeSnapshot.snapshotId)
+                sourcesState = binding.contextCurrentSources.state.value
+            }
+
+            val retryPending = currentRetryToken != handledRetryToken
+            if (retryPending) {
+                handledRetryToken = currentRetryToken
+                handledResumeToken = overviewResumeSignal.value
+                pendingExpiredOverviewResume = false
+                expiredAtHead = null
+                lastAutoRescanTarget = activeDir?.let { it.head.revertClock to it.savedPrefix.settingsPosition }
+                initialScanTriggeredClock = head.revertClock
+                // Explicit Retry may initiate the scan, but normal results must still respect the pause
+                // settlement gate if detail reading or occlusion is active when they return (§1–§3).
+                binding.contextCurrentSources.scanCurrent(
+                    initiatingHead = head,
+                    knownSettingsPosition = activeDir?.savedPrefix?.settingsPosition,
+                    bypassPauseGate = false,
+                    clearFailureLock = true,
+                )
+                continue
+            }
+
+            val currentFailureLock = binding.contextCurrentSources.failureLock
+            val canTriggerInitialScan = initialScanTriggeredClock != head.revertClock &&
+                sourcesState.scan is ContextCurrentSourcesScanState.Idle &&
+                !paused &&
+                currentFailureLock == null &&
+                axisState !is ContextAxisPanelState.TooManyItems &&
+                axisState !is ContextAxisPanelState.Cleared &&
+                !(axisState is ContextAxisPanelState.Failed && activeDir == null)
+
+            if (canTriggerInitialScan) {
+                initialScanTriggeredClock = head.revertClock
+                handledResumeToken = overviewResumeSignal.value
+                pendingExpiredOverviewResume = false
+                binding.contextCurrentSources.scanCurrent(
+                    initiatingHead = head,
+                    knownSettingsPosition = activeDir?.savedPrefix?.settingsPosition,
+                    bypassPauseGate = false,
+                    clearFailureLock = false,
+                )
+                continue
+            }
+
+            val unlockedFailureLock = activeDir != null &&
+                currentFailureLock != null &&
+                currentFailureLock.isUnlockedBy(activeDir)
+            val needsSingleSettingsRescan = activeDir != null &&
+                !paused &&
+                sourcesState.activeSnapshot == null &&
+                (
+                    unlockedFailureLock ||
+                        (
+                            currentFailureLock == null &&
+                                sourcesState.scan is ContextCurrentSourcesScanState.Idle &&
+                                lastAutoRescanTarget != (activeDir.head.revertClock to activeDir.savedPrefix.settingsPosition)
+                            )
+                    )
+
+            if (needsSingleSettingsRescan) {
+                val targetDir = checkNotNull(activeDir)
+                lastAutoRescanTarget = targetDir.head.revertClock to targetDir.savedPrefix.settingsPosition
+                handledResumeToken = overviewResumeSignal.value
+                pendingExpiredOverviewResume = false
+                binding.contextCurrentSources.scanCurrent(
+                    initiatingHead = head,
+                    knownSettingsPosition = targetDir.savedPrefix.settingsPosition,
+                    bypassPauseGate = false,
+                    clearFailureLock = unlockedFailureLock,
+                )
+                continue
+            }
+
+            val headAdvancedSinceExpiry = expiredAtHead?.let { recorded ->
+                head.revertClock != recorded.revertClock || head.headIndex > recorded.headIndex
+            } == true
+            val needsExpiredOnDemandRescan = sourcesState.scan is ContextCurrentSourcesScanState.Expired &&
+                activeDir != null &&
+                !paused &&
+                (pendingExpiredOverviewResume || headAdvancedSinceExpiry)
+
+            if (needsExpiredOnDemandRescan) {
+                val targetDir = checkNotNull(activeDir)
+                handledResumeToken = overviewResumeSignal.value
+                pendingExpiredOverviewResume = false
+                expiredAtHead = null
+                binding.contextCurrentSources.scanCurrent(
+                    initiatingHead = head,
+                    knownSettingsPosition = targetDir.savedPrefix.settingsPosition,
+                    bypassPauseGate = false,
+                    clearFailureLock = true,
+                )
+                continue
+            }
+
+            axisState = binding.contextAxis.state.value
+            sourcesState = binding.contextCurrentSources.state.value
+            awaitSourcesSignalChange(
+                lastHead = head,
+                lastAxisState = axisState,
+                lastSourcesState = sourcesState,
+                lastRetryToken = handledRetryToken,
+                lastResumeToken = handledResumeToken,
+                lastPaused = paused,
+            )
         }
+    }
+
+    private suspend fun inspectAxisHandlingSuperseded(
+        targetHead: TimelineHead,
+        forceOnlineRevalidate: Boolean,
+    ): ContextAxisLoadOutcome = try {
+        binding.contextAxis.inspectAt(
+            targetHead = targetHead,
+            forceOnlineRevalidate = forceOnlineRevalidate,
+            bypassPauseGate = false,
+            hasNewerTarget = { hasNewerSameGenerationHead(targetHead) },
+        )
+    } catch (cancelled: CancellationException) {
+        currentCoroutineContext().ensureActive()
+        ContextAxisLoadOutcome.Superseded
+    }
+
+    private suspend fun awaitAxisSignalChange(
+        lastHead: TimelineHead,
+        lastRetryToken: Long,
+        lastPaused: Boolean,
+        lastRejected: RevertClock?,
+    ) {
+        val control = combine(
+            axisManualRetrySignal,
+            settlementGate.isPaused,
+            binding.contextAxis.rejectedRevertClock,
+            binding.contextAxis.terminalResetReason,
+            panelOpen,
+        ) { retry, paused, rejected, terminal, open ->
+            AxisWakeSnapshot(retry, paused, rejected, terminal, open)
+        }
+        combine(binding.head, control) { head, wake -> head to wake }.first { (head, wake) ->
+            !wake.open ||
+                closed.value ||
+                !binding.isActive ||
+                head != lastHead ||
+                wake.retryToken != lastRetryToken ||
+                wake.paused != lastPaused ||
+                wake.rejected != lastRejected
+        }
+    }
+
+    private suspend fun awaitSourcesSignalChange(
+        lastHead: TimelineHead,
+        lastAxisState: ContextAxisPanelState,
+        lastSourcesState: ContextCurrentSourcesState,
+        lastRetryToken: Long,
+        lastResumeToken: Long,
+        lastPaused: Boolean,
+    ) {
+        val signals = combine(
+            sourcesManualRetrySignal,
+            overviewResumeSignal,
+            settlementGate.isPaused,
+            panelOpen,
+        ) { retry, resume, paused, open ->
+            SourcesWakeSnapshot(retry, resume, paused, open)
+        }
+        combine(
+            binding.head,
+            binding.contextAxis.state,
+            binding.contextCurrentSources.state,
+            signals,
+        ) { head, axis, sources, wake ->
+            SourcesCombinedWake(head, axis, sources, wake)
+        }.first { current ->
+            !current.wake.open ||
+                closed.value ||
+                !binding.isActive ||
+                current.head != lastHead ||
+                current.axis != lastAxisState ||
+                current.sources != lastSourcesState ||
+                current.wake.retryToken != lastRetryToken ||
+                current.wake.resumeToken != lastResumeToken ||
+                current.wake.paused != lastPaused
+        }
+    }
+
+    private fun hasNewerSameGenerationHead(targetHead: TimelineHead): Boolean {
+        val latest = binding.head.value
+        return latest.revertClock == targetHead.revertClock && latest.headIndex > targetHead.headIndex
     }
 
     private fun projectCompositeState(
         observedHead: TimelineHead,
         axisState: ContextAxisPanelState,
         sourcesState: ContextCurrentSourcesState,
-        isClosed: Boolean,
+        gateFlags: GateFlags,
     ): ContextInspectionState {
-        if (isClosed) {
+        if (gateFlags.isClosed) {
             activeDirectoryCache.value = null
             val terminalAxis = when (axisState) {
                 is ContextAxisPanelState.Cleared ->
@@ -260,6 +784,8 @@ private class RpcContextInspectionViewModel(
                 currentSources = ContextInspectionCurrentSourcesState.NotLoaded,
                 mergeableCurrentSources = null,
                 prefixRevision = sourcesState.prefixRevision,
+                isReadingPaused = false,
+                hasPendingUpdate = false,
             )
         }
 
@@ -292,6 +818,7 @@ private class RpcContextInspectionViewModel(
                 ContextInspectionAxisState.Failed(
                     code = axisState.reason.toStatusCode(),
                     retainedDirectory = axisState.retainedDirectory?.let(::projectDirectory),
+                    retryable = axisState.reason.isRetryableLocally(),
                 )
             is ContextAxisPanelState.Cleared ->
                 if (axisState.reason == ContextAxisResetReason.PanelClosed) {
@@ -301,15 +828,13 @@ private class RpcContextInspectionViewModel(
                 }
         }
 
-        val currentTime = now()
-        val projectedSources = projectSourcesState(sourcesState, currentTime)
+        val projectedSources = projectSourcesState(sourcesState)
         val mergeableSources = if (rawActiveDirectory != null && sourcesState.activeSnapshot != null) {
             when (
                 val merge = evaluateContextCurrentSourcesMerge(
                     snapshot = sourcesState.activeSnapshot,
                     agentId = binding.agentId,
                     directory = rawActiveDirectory,
-                    now = currentTime,
                 )
             ) {
                 is ContextCurrentSourcesMergeResult.Eligible ->
@@ -322,6 +847,12 @@ private class RpcContextInspectionViewModel(
             null
         }
 
+        val behindHead = rawActiveDirectory != null &&
+            observedHead.revertClock == rawActiveDirectory.head.revertClock &&
+            observedHead.headIndex > rawActiveDirectory.head.headIndex
+        val retainedAfterFailure = axisState is ContextAxisPanelState.Failed && axisState.retainedDirectory != null
+        val hasPendingUpdate = gateFlags.hasWaitingSettlement || behindHead || retainedAfterFailure
+
         return ContextInspectionState(
             agentId = binding.agentId,
             latestHead = observedHead,
@@ -329,6 +860,8 @@ private class RpcContextInspectionViewModel(
             currentSources = projectedSources,
             mergeableCurrentSources = mergeableSources,
             prefixRevision = sourcesState.prefixRevision,
+            isReadingPaused = gateFlags.isPaused,
+            hasPendingUpdate = hasPendingUpdate,
         )
     }
 
@@ -345,10 +878,58 @@ private class RpcContextInspectionViewModel(
                         savedPrefix = raw.savedPrefix,
                         cut = raw.cut,
                         items = raw.items,
+                        baselineToken = raw.baselineToken,
                     )
                 }
             },
         ).second
+
+    private data class GateFlags(
+        val isPaused: Boolean,
+        val hasWaitingSettlement: Boolean,
+        val isClosed: Boolean,
+    )
+
+    private data class AxisWakeSnapshot(
+        val retryToken: Long,
+        val paused: Boolean,
+        val rejected: RevertClock?,
+        val terminal: ContextAxisResetReason?,
+        val open: Boolean,
+    )
+
+    private data class SourcesWakeSnapshot(
+        val retryToken: Long,
+        val resumeToken: Long,
+        val paused: Boolean,
+        val open: Boolean,
+    )
+
+    private data class SourcesCombinedWake(
+        val head: TimelineHead,
+        val axis: ContextAxisPanelState,
+        val sources: ContextCurrentSourcesState,
+        val wake: SourcesWakeSnapshot,
+    )
+}
+
+private fun ContextAxisFailureReason.isHardAxisFailure(): Boolean = when (this) {
+    ContextAxisFailureReason.Unauthenticated,
+    ContextAxisFailureReason.AccessDenied,
+    ContextAxisFailureReason.TargetUnavailable,
+    ContextAxisFailureReason.UpgradeRequired,
+    ContextAxisFailureReason.RevertClockMismatch,
+    ContextAxisFailureReason.BindingClosed,
+    -> true
+    ContextAxisFailureReason.InvalidTargetHead,
+    ContextAxisFailureReason.InvalidRequest,
+    ContextAxisFailureReason.TimedOut,
+    ContextAxisFailureReason.Busy,
+    ContextAxisFailureReason.ResponseTooLarge,
+    ContextAxisFailureReason.Unavailable,
+    is ContextAxisFailureReason.InvalidResponse,
+    ContextAxisFailureReason.UnexpectedError,
+    -> false
 }
 
 private fun rawActiveDirectoryOf(state: ContextAxisPanelState): AcceptedContextAxisDirectory? = when (state) {
@@ -364,40 +945,42 @@ private fun rawActiveDirectoryOf(state: ContextAxisPanelState): AcceptedContextA
 
 private fun projectSourcesState(
     sourcesState: ContextCurrentSourcesState,
-    now: Instant,
 ): ContextInspectionCurrentSourcesState = when (val scan = sourcesState.scan) {
     ContextCurrentSourcesScanState.Idle -> ContextInspectionCurrentSourcesState.NotLoaded
     ContextCurrentSourcesScanState.Scanning -> ContextInspectionCurrentSourcesState.Loading
     is ContextCurrentSourcesScanState.Ready -> {
         val snapshot = scan.snapshot
-        when {
-            snapshot.isExpired(now) -> ContextInspectionCurrentSourcesState.Expired
-            snapshot.coverage == ContextSourcesCoverage.Unavailable ->
-                ContextInspectionCurrentSourcesState.Unavailable(
-                    issues = snapshot.issues.map(ContextSourcesIssue::toContractIssue),
-                )
-            else -> ContextInspectionCurrentSourcesState.Ready(
+        if (snapshot.isExpired()) {
+            ContextInspectionCurrentSourcesState.Expired
+        } else {
+            ContextInspectionCurrentSourcesState.Ready(
                 snapshot = projectCurrentSourcesSnapshot(snapshot, sourcesState.prefixRevision),
             )
         }
     }
-    ContextCurrentSourcesScanState.Unavailable -> ContextInspectionCurrentSourcesState.Unavailable()
+    is ContextCurrentSourcesScanState.Unavailable ->
+        ContextInspectionCurrentSourcesState.Unavailable(
+            issues = scan.issues.map(ContextSourcesIssue::toContractIssue),
+        )
     ContextCurrentSourcesScanState.Expired -> ContextInspectionCurrentSourcesState.Expired
     is ContextCurrentSourcesScanState.Failed -> when (scan.failure) {
         ContextCurrentSourcesFailure.Forbidden -> ContextInspectionCurrentSourcesState.AccessDenied
         ContextCurrentSourcesFailure.Busy -> ContextInspectionCurrentSourcesState.Busy
-        ContextCurrentSourcesFailure.SourceUnavailable -> ContextInspectionCurrentSourcesState.Unavailable()
         ContextCurrentSourcesFailure.Unauthenticated,
         ContextCurrentSourcesFailure.UpgradeRequired,
         ContextCurrentSourcesFailure.RevertClockMismatch,
         ContextCurrentSourcesFailure.TargetNotFound,
         ContextCurrentSourcesFailure.AgentNotInitialized,
+        ContextCurrentSourcesFailure.InvalidEnvironmentOrDirectory,
         ContextCurrentSourcesFailure.Timeout,
         ContextCurrentSourcesFailure.Unavailable,
         ContextCurrentSourcesFailure.InvalidRequest,
+        ContextCurrentSourcesFailure.ResponseTooLarge,
         ContextCurrentSourcesFailure.ProtocolMismatch,
         ContextCurrentSourcesFailure.Unexpected,
-        -> ContextInspectionCurrentSourcesState.Failed
+        -> ContextInspectionCurrentSourcesState.Failed(
+            retryable = scan.failure.isRetryableLocally(),
+        )
     }
 }
 
@@ -485,10 +1068,11 @@ private fun ContextCurrentSourcesFailure.toStatusCode(): ContextInspectionAxisSt
     ContextCurrentSourcesFailure.TargetNotFound -> ContextInspectionAxisStatusCode.AgentUnavailable
     ContextCurrentSourcesFailure.Timeout -> ContextInspectionAxisStatusCode.TimedOut
     ContextCurrentSourcesFailure.AgentNotInitialized,
-    ContextCurrentSourcesFailure.SourceUnavailable,
+    ContextCurrentSourcesFailure.InvalidEnvironmentOrDirectory,
     ContextCurrentSourcesFailure.Busy,
     ContextCurrentSourcesFailure.Unavailable,
     ContextCurrentSourcesFailure.InvalidRequest,
+    ContextCurrentSourcesFailure.ResponseTooLarge,
     ContextCurrentSourcesFailure.ProtocolMismatch,
     ContextCurrentSourcesFailure.Unexpected,
     -> ContextInspectionAxisStatusCode.LoadFailed

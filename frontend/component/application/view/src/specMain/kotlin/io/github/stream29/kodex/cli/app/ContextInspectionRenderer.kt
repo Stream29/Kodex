@@ -5,17 +5,17 @@ import io.github.stream29.kodex.agentstorage.contract.ContextCompactionCut
 import io.github.stream29.kodex.agentstorage.contract.ContextItemKind
 import io.github.stream29.kodex.agentstorage.contract.ContextMediaCategory
 import io.github.stream29.kodex.agentstorage.contract.ContextRestrictedReason
-import io.github.stream29.kodex.agentstorage.contract.ContextRunnerKind
+import io.github.stream29.kodex.agentstorage.contract.ContextToolCallFormat
 
 /** Shared host-independent timing, minimum popup geometry, and English copy constants. */
 public object ContextInspectionUiSpec {
-    /** Real pointer-motion settle delay before mounting hover and reading item body (`pre-A.md` L143). */
+    /** Real pointer-motion settle delay before mounting hover and reading item body. */
     public const val HoverOpenDelayMillis: Long = 300L
 
-    /** Bridge grace when leaving a mounted popup or crossing from side label across the color track (`pre-cost.md` L95). */
+    /** Bridge grace when leaving a mounted popup or crossing from side label across the color track. */
     public const val HoverBridgeGraceMillis: Long = 180L
 
-    /** Quiet interval separating discrete Web scroll steps across block/item edges (`R10c` L54). */
+    /** Quiet interval separating discrete Web scroll steps across block/item edges. */
     public const val WebScrollEdgeSilenceMillis: Long = 180L
 
     public const val WebPopupGapDp: Int = 4
@@ -30,23 +30,16 @@ public object ContextInspectionUiSpec {
 
     public const val PanelTitle: String = "Context Inspection"
     public const val MeterUnitLabel: String = "Estimated tokens"
-    public const val FitButtonLabel: String = "Fit"
-    public const val ZoomInLabel: String = "+"
-    public const val ZoomOutLabel: String = "-"
-    public const val ZoomInAriaLabel: String = "Zoom in context axis"
-    public const val ZoomOutAriaLabel: String = "Zoom out context axis"
-    public const val FitAriaLabel: String = "Reset context axis zoom to fit full window"
-    public const val InspectLatestLabel: String = "Inspect latest"
-    public const val ReadCurrentSourcesLabel: String = "Read current sources"
-    public const val RefreshCurrentSourcesLabel: String = "Refresh current sources"
     public const val RetryLabel: String = "Retry"
     public const val NoMeasuredTokensLabel: String = "No measured tokens"
     public const val TooManyItemsLabel: String = "Too many items to display the full window"
-    public const val StructureOnlyNoticeLabel: String = "Structure view only (hover unavailable on this device)"
+    public const val StructureOnlyNoticeLabel: String = "Hover unavailable"
     public const val InsufficientHoverSpaceLabel: String = "Expand window to inspect content"
-    public const val DynamicSourcesNotArchivedLabel: String = "Workspace sources are not archived with history"
+    public const val PartialHistoryLabel: String = "Partial history"
+    public const val CurrentWorkspaceLabel: String = "Current workspace"
+    public const val AcpCandidateNoticeLabel: String = "ACP candidate only"
 
-    /** Ordered TUI right-rail tab captions from widest to narrowest (`pre-A.md` L136). */
+    /** Ordered TUI right-rail tab captions from widest to narrowest. */
     public val TuiRailTabLabels: List<String> = listOf("[Context]", "[Ctx]", "[I]", "I")
 }
 
@@ -96,7 +89,7 @@ public sealed interface ContextWorkspaceSourcesStatus {
     public data object SnapshotExpired : ContextWorkspaceSourcesStatus
     public data object AccessDenied : ContextWorkspaceSourcesStatus
     public data object Busy : ContextWorkspaceSourcesStatus
-    public data object Failed : ContextWorkspaceSourcesStatus
+    public data class Failed(public val retryable: Boolean) : ContextWorkspaceSourcesStatus
 }
 
 /** Resolved English copy and action eligibility for [ContextInspectionPanelStatus]. */
@@ -107,33 +100,36 @@ public data class ContextInspectionStatusPresentation(
     public val clearsAxisState: Boolean,
 )
 
-/** Resolved English copy for [ContextWorkspaceSourcesStatus]. */
-public data class ContextWorkspaceSourcesPresentation(
-    public val actionLabel: String,
-    public val badgeLabel: String?,
-    public val detailMessages: List<String>,
-    public val isLoading: Boolean,
-    public val isError: Boolean,
-    public val canTriggerRead: Boolean,
+/**
+ * Quiet local status notice for A73 workspace sources (never exposes manual Read/Refresh buttons; §3, §4).
+ */
+public data class ContextWorkspaceSourcesNotice(
+    public val label: String,
+    public val detailMessages: List<String> = emptyList(),
+    public val isLoading: Boolean = false,
+    public val isError: Boolean = false,
+    public val canRetry: Boolean = false,
 )
 
 /**
- * Top bar state for Web and TUI Context Inspection panels.
- *
- * Intentionally excludes `Through #<index>` and manual commit-number jump inputs (`#11331:3218`).
+ * Compact axis legend shown once above the proportional track (replaces the old multi-row header,
+ * zoom buttons, zoom multiplier, total token count, `Built-in runner`, and default copy; §4, §6).
  */
-public data class ContextInspectionHeaderState(
-    public val title: String,
-    public val meterLabel: String,
-    public val totalSummaryLabel: String,
-    public val checkpointLabel: String?,
-    public val runnerBadgeLabel: String?,
-    public val zoomLabel: String,
-    public val canZoomIn: Boolean,
-    public val canZoomOut: Boolean,
-    public val canResetFit: Boolean,
-    public val hasNewerHead: Boolean,
-    public val currentSources: ContextWorkspaceSourcesPresentation,
+public data class ContextInspectionLegendState(
+    /** Single-occurrence meter unit label (`"Estimated tokens"`). */
+    public val meterUnitLabel: String = ContextInspectionUiSpec.MeterUnitLabel,
+    /** Compact notice folded into the legend when hover is unavailable on this host (§4). */
+    public val structureOnlyLabel: String? = null,
+    /** Local label shown only when the active compaction cut is ambiguous (`"Partial history"`, §6). */
+    public val partialHistoryLabel: String? = null,
+    /** Shown only for ACP runners (`"ACP candidate only"`); always `null` for built-in runners (§4, §6). */
+    public val runnerNoticeLabel: String? = null,
+    /** Quiet workspace-sources status/warning/error notice when actionable or notable (§3). */
+    public val sourcesNotice: ContextWorkspaceSourcesNotice? = null,
+    /** True while overview follow is paused during detail reading (§2). */
+    public val isReadingPaused: Boolean = false,
+    /** True when a newer update is pending behind reading pause or a retained-graph failure (§2). */
+    public val hasPendingUpdate: Boolean = false,
 )
 
 /** Origin surface of a hover candidate (used for 180ms cross-axis protection from side labels). */
@@ -143,7 +139,40 @@ public enum class ContextAxisHoverSurface {
     Popup,
 }
 
-/** Active or pending hover target bound strictly to a closed entry range and one active index. */
+/**
+ * Preserves the exact hit row type and full-group summary when hovering a side label or
+ * aggregated track region so the first item never replaces a group summary (§6).
+ */
+public sealed interface ContextAxisHoverHitContext {
+    public data class ParentGroup(
+        public val summary: ContextAxisParentGroupView,
+    ) : ContextAxisHoverHitContext
+
+    public data class Subclass(
+        public val summary: ContextAxisSubclassView,
+        public val parentShortLabel: String,
+    ) : ContextAxisHoverHitContext
+
+    public data class SingleItem(
+        public val entryIndex: Int,
+    ) : ContextAxisHoverHitContext
+
+    public data class DenseCluster(
+        public val range: ContextAxisEntryRange,
+        public val measuredTokens: Long,
+        public val shareOfAxis: Double?,
+        public val itemCount: Int,
+        public val unmeasuredCount: Int,
+    ) : ContextAxisHoverHitContext
+
+    public data class EdgeNotch(
+        public val range: ContextAxisEntryRange,
+        public val itemCount: Int,
+        public val unmeasuredCount: Int,
+    ) : ContextAxisHoverHitContext
+}
+
+/** Active or pending hover target bound strictly to a closed entry range, active index, and hit context. */
 public data class ContextAxisHoverTargetState(
     public val range: ContextAxisEntryRange,
     public val currentEntryIndex: Int,
@@ -152,6 +181,7 @@ public data class ContextAxisHoverTargetState(
     public val targetKey: ContextAxisTargetKey,
     public val title: String,
     public val provenanceLabel: String,
+    public val hitContext: ContextAxisHoverHitContext = ContextAxisHoverHitContext.SingleItem(currentEntryIndex),
 ) {
     init {
         require(currentEntryIndex in range) {
@@ -168,7 +198,7 @@ public data class ContextAxisHoverTargetState(
 }
 
 /**
- * Pure cross-axis hover bridge state shared by Web and TUI (`pre-cost.md` L95).
+ * Pure cross-axis hover bridge state shared by Web and TUI.
  *
  * When the pointer leaves a side label moving left across the color track toward the left-anchored
  * popup, [active] stays mounted for 180ms while [deferredCandidate] records only the most recent
@@ -183,6 +213,21 @@ public data class ContextAxisHoverBridgeState(
     public companion object {
         public val Empty: ContextAxisHoverBridgeState = ContextAxisHoverBridgeState()
     }
+}
+
+/**
+ * Structured monospace rendering style derived strictly from A68 `toolCallFormat` and `ToolResult`
+ * (never guessed from body text; §5, §6).
+ */
+public enum class ContextInspectionHoverBodyStyle {
+    /** Conventional soft-wrapped body without a specialized section header. */
+    Plain,
+    /** Accented monospace body titled `"Script"` (`ContextToolCallFormat.Script`). */
+    Script,
+    /** Accented monospace body titled `"Patch"` (`ContextToolCallFormat.Patch`). */
+    Patch,
+    /** Accented monospace body titled `"Tool output"` (`ContextItemKind.ToolResult`). */
+    ToolOutput,
 }
 
 /** Closed hover popup body states; original user/file text is never translated. */
@@ -241,16 +286,46 @@ public sealed interface ContextInspectionHoverBodyState {
     public data object LoadFailed : ContextInspectionHoverBodyState
 }
 
-/** Complete read-only state for the left-anchored non-focusing hover popup. */
+/**
+ * Complete read-only state for the left-anchored non-focusing hover popup (§6, §6.1).
+ *
+ * Uses zero middle-dot separators, keeps [title] fixed to the item's concise label + `#N` ordinal
+ * regardless of [bodyStyle], preserves full group summary via [groupSummaryLabel], and provides
+ * single-pass UTF-16 logical line boundaries ([lineIndex]) bound to [blockIdentity].
+ */
 public data class ContextInspectionHoverPopupState(
     public val target: ContextAxisHoverTargetState,
-    public val ordinalLabel: String,
-    public val metricLabel: String,
+    /** Fixed first line showing current item name and `#N` ordinal (never renamed by `toolCallFormat`). */
+    public val title: String,
+    /** Optional path hierarchy (e.g. `"Compacted context / Retained"`, `"Instructions & sources / Skills"`). */
+    public val hierarchyPath: String?,
+    /** Full group/subgroup/cluster summary when hovering a multi-item group or cluster (§6). */
+    public val groupSummaryLabel: String?,
+    /** Concise provenance (e.g. `"Current workspace"`, `"Stored history #42:0"`, `"Local template v0.24.0"`). */
     public val provenanceLabel: String,
+    /** Checkpoint metadata shown only inside compaction-section item details (§6). */
+    public val checkpointLabel: String?,
+    /** Optional read timestamp for live workspace sources (§6). */
+    public val readAtLabel: String?,
+    /** Exact quantity and full-axis share without middle dots (distinguishes zero, marker, and unmeasured). */
+    public val metricLabel: String,
+    /** Group ordinal (e.g. `"1 / 8"`) when `target.rangeCount > 1`, `null` for single items. */
+    public val ordinalLabel: String?,
+    /** Current block position (e.g. `"Block 1/2"`) when a multi-block text payload is loaded, else `null`. */
+    public val blockPositionLabel: String?,
+    /** Structured body style (`Plain`, `Script`, `Patch`, `ToolOutput`) derived from A68 metadata. */
+    public val bodyStyle: ContextInspectionHoverBodyStyle,
+    /** English section header (`"Script"`, `"Patch"`, `"Tool output"`) for accented monospace bodies, else `null`. */
+    public val bodySectionHeader: String?,
     public val body: ContextInspectionHoverBodyState,
+    /** Stable block identity excluding axis `entryIndex` for layout/selection retention across prefix shifts (§6.1). */
+    public val blockIdentity: ContextBlockContentIdentity?,
+    /** Single-pass UTF-16 logical line boundary index for arrived `TextBlock`/`LocalTemplate`, else `null` (§6.1). */
+    public val lineIndex: ContextBlockLineIndex?,
+    /** True iff a local `Retry` action is valid for the current body error (`SourceUnavailable` or retryable failure). */
+    public val canRetryBody: Boolean,
     public val footerHintLabel: String?,
     public val alignToBottomOnOpen: Boolean = false,
-    public val subtitle: String? = null,
     public val disclosureNote: String? = null,
 )
 
@@ -276,26 +351,34 @@ public interface ContextInspectionHoverInteraction {
         get() = null
 }
 
-/** Complete read-only panel view state consumed identically by Web and TUI renderers. */
+/** Complete read-only panel view state consumed identically by Web and TUI renderers (§4, §6). */
 public data class ContextInspectionPanelViewState(
-    public val header: ContextInspectionHeaderState,
+    public val legend: ContextInspectionLegendState,
     public val status: ContextInspectionStatusPresentation?,
     public val snapshot: ContextAxisViewSnapshot?,
     public val viewport: ContextAxisViewportState,
     public val activeHoveredEntryIndex: Int?,
     public val supportsHover: Boolean,
-    public val structureOnlyNotice: String?,
+    /** True while an application popup/menu occludes the panel (keeps panel mounted, disables interaction; §1). */
+    public val isInteractionBlocked: Boolean = false,
 )
 
-/** Pure UI callbacks exposed to Web and TUI panel renderers (no `Through` jump callbacks). */
+/**
+ * Pure UI callbacks exposed to Web and TUI panel renderers (§2, §3, §4).
+ *
+ * Removes obsolete manual buttons (`Inspect latest`, `Read/Refresh current sources`, toolbar zoom/Fit)
+ * while preserving focused-axis keyboard zoom/Fit, drag/pinch pause reporting, and local retries.
+ */
 public class ContextInspectionPanelActions(
-    public val onZoomIn: () -> Unit,
-    public val onZoomOut: () -> Unit,
-    public val onResetFit: () -> Unit,
     public val onViewportChanged: (ContextAxisViewportState) -> Unit,
-    public val onInspectLatest: (() -> Unit)?,
-    public val onReadCurrentSources: (() -> Unit)?,
-    public val onRetry: (() -> Unit)?,
+    public val onResetFit: () -> Unit,
+    public val onZoomStep: (zoomIn: Boolean) -> Unit,
+    /** Reports start/end/cancel/blur/occlusion/unmount of drag or pinch gestures into reading-pause state (§2, §4). */
+    public val onGestureActiveChanged: (active: Boolean, userInitiated: Boolean) -> Unit,
+    /** Non-null only when the A68 axis lane is in a locally retryable failure state (§3). */
+    public val onRetryAxis: (() -> Unit)?,
+    /** Non-null only when the A73 workspace-sources lane is in a locally retryable failure/unavailable state (§3). */
+    public val onRetryCurrentSources: (() -> Unit)?,
     public val onTrackHoverChanged: (ContextAxisTrackHit?, Boolean) -> Unit,
     public val onSideLabelHoverChanged: (ContextAxisSideLabelView?, Boolean) -> Unit,
     public val onDismissHover: () -> Unit,
@@ -340,16 +423,19 @@ public interface ContextInspectionRenderer {
     )
 }
 
-/** Closed English label for a parent group (`Context Injection Prefix` / `Compaction Prefix`). */
+/** Closed English label for a parent group (`"Instructions & sources"` / `"Compacted context"`, §6). */
 public expect fun contextAxisParentGroupLabel(kind: ContextAxisParentGroupKind): String
 
-/** Closed English label for a semantic subclass (`Saved Instructions`, `Handoff`, etc.). */
+/** Short parent prefix label for indented subgroups (`"Input"` / `"Compacted"`, §6). */
+public expect fun contextAxisParentGroupShortLabel(kind: ContextAxisParentGroupKind): String
+
+/** Closed English label for a semantic subclass (`"Saved instructions"`, `"Skills"`, `"Retained"`, etc., §6). */
 public expect fun contextAxisSubclassLabel(kind: ContextAxisSubclassKind): String
 
-/** Closed English label for a history item kind (never leaks message text or tool names). */
+/** Closed English label for a history item kind (`"Tool call"`, `"Tool output"`, `"Assistant"`, etc., §6). */
 public expect fun contextAxisHistoryKindLabel(kind: ContextItemKind): String
 
-/** Closed English provenance label for a target key (distinguishes saved, local template, current source, history). */
+/** Closed English provenance label for a target key (zero middle dots; prefixes live sources as `"Current workspace"`, §6). */
 public expect fun contextAxisProvenanceLabel(
     key: ContextAxisTargetKey,
     clientVersion: String? = null,
@@ -367,54 +453,70 @@ public expect fun contextMediaPlaceholderLabel(
 /** Closed English label for a current-workspace source issue code. */
 public expect fun contextWorkspaceSourceIssueLabel(issue: ContextWorkspaceSourceIssueCode): String
 
-/** Closed English checkpoint badge (`Checkpoint #1914:0` or `Partial history · Checkpoint #1914:0`, never `Through`). */
+/** Closed English checkpoint detail label for compaction-section details (zero middle dots, §6). */
 public expect fun contextAxisCheckpointLabel(cut: ContextCompactionCut?): String?
 
-/** Closed English runner badge (`Built-in` or `ACP · candidate append only`). */
-public expect fun contextAxisRunnerBadgeLabel(runner: ContextRunnerKind): String
-
-/** Formats an English panel status presentation from closed [status] codes. */
+/** Formats an English panel status presentation from closed [status] codes, respecting [retryableOverride]. */
 public expect fun contextInspectionStatusPresentation(
     status: ContextInspectionPanelStatus,
+    retryableOverride: Boolean? = null,
 ): ContextInspectionStatusPresentation
 
-/** Formats an English current-sources presentation from closed [status] codes. */
-public expect fun contextWorkspaceSourcesPresentation(
+/** Formats a quiet workspace-sources notice for notable/warning/failure states, or `null` when idle/complete without issues. */
+public expect fun contextWorkspaceSourcesNoticeOrNull(
     status: ContextWorkspaceSourcesStatus,
-): ContextWorkspaceSourcesPresentation
+): ContextWorkspaceSourcesNotice?
+
+/** Builds the single-line quiet axis legend state (§4, §6). */
+public expect fun buildContextInspectionLegendState(
+    snapshot: ContextAxisViewSnapshot?,
+    supportsHover: Boolean,
+    currentSourcesStatus: ContextWorkspaceSourcesStatus,
+    isReadingPaused: Boolean = false,
+    hasPendingUpdate: Boolean = false,
+): ContextInspectionLegendState
 
 /** Formats a grouped integer count (e.g. `"127,745"`). */
 public expect fun formatContextInteger(value: Long): String
 
+/** Formats a compact narrow-column integer (e.g. `"12.8k"`, `"1.2M"`, `"840"`). */
+public expect fun formatContextCompactInteger(value: Long): String
+
 /** Formats an English singular/plural item count (e.g. `"1 item"`, `"537 items"`). */
 public expect fun formatContextItemCount(count: Int): String
 
-/** Formats an English full-axis share percentage (e.g. `"18.5%"`, `"0.04%"`, `"<0.01%"`). */
+/** Formats an English full-axis share percentage (e.g. `"16%"`, `"1.6%"`, `"0.04%"`, `"<0.01%"`). */
 public expect fun formatContextSharePercent(share: Double?): String?
 
-/** Formats a compact English zoom caption (e.g. `"1x"`, `"2x"`, `"12.5x"`). */
-public expect fun formatContextZoomLabel(zoom: Double): String
+/** Derives structured body style strictly from A68 [toolCallFormat] and [itemKind] (never text heuristics; §5, §6). */
+public expect fun resolveContextHoverBodyStyle(
+    itemKind: ContextItemKind?,
+    toolCallFormat: ContextToolCallFormat?,
+    body: ContextInspectionHoverBodyState,
+): ContextInspectionHoverBodyStyle
 
-/** Formats the header state for a panel snapshot + viewport + current-sources status (zero `Through` fields). */
-public expect fun buildContextInspectionHeaderState(
-    snapshot: ContextAxisViewSnapshot?,
-    viewport: ContextAxisViewportState,
-    hasNewerHead: Boolean,
-    currentSourcesStatus: ContextWorkspaceSourcesStatus,
-): ContextInspectionHeaderState
+/** Returns the English section header (`"Script"`, `"Patch"`, `"Tool output"`) for [style], or `null` for `Plain`. */
+public expect fun contextHoverBodySectionHeaderOrNull(
+    style: ContextInspectionHoverBodyStyle,
+): String?
 
 /** Builds an immediate safe placeholder hover body for known restricted/media/unknown/identity entries, or `null` if a body read is needed. */
 public expect fun immediateContextHoverBodyOrNull(
     entry: ContextAxisEntryView,
 ): ContextInspectionHoverBodyState?
 
-/** Builds a [ContextInspectionHoverPopupState] with consistent English ordinal, metric, provenance, and footer hints. */
+/** Builds a [ContextInspectionHoverPopupState] with hierarchical path, preserved group summary, body style, and line index (§6, §6.1). */
 public expect fun buildContextInspectionHoverPopupState(
     target: ContextAxisHoverTargetState,
     entry: ContextAxisEntryView,
     body: ContextInspectionHoverBodyState,
+    cut: ContextCompactionCut? = null,
+    toolCallFormat: ContextToolCallFormat? = null,
+    readAtLabel: String? = null,
+    blockIdentity: ContextBlockContentIdentity? = null,
+    lineIndex: ContextBlockLineIndex? = null,
+    canRetryBody: Boolean = false,
     alignToBottomOnOpen: Boolean = false,
-    subtitle: String? = null,
     disclosureNote: String? = null,
 ): ContextInspectionHoverPopupState
 

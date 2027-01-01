@@ -68,6 +68,7 @@ import io.github.stream29.kodex.cli.settings.ToolWindowId
 import io.github.stream29.kodex.cli.settings.ToolWindowSide
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.env.protocol.OsPlatform
+import kotlinx.browser.document
 import kotlinx.browser.window
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.collect
@@ -192,6 +193,34 @@ private fun GraphicalApplication(
     settingsFocus.RestoreOnClose(frame.popup)
     var rightMounted by remember { mutableStateOf(false) }
     var rightContextUncovered by remember { mutableStateOf(true) }
+    var rightDrawerEditorObscured by remember { mutableStateOf(false) }
+    var isWindowFocused by remember { mutableStateOf(queryBrowserWindowFocused()) }
+    var latestContextHostEnv by remember {
+        mutableStateOf(
+            ContextInspectionHostEnvironment(
+                canShowContent = false,
+                isOccluded = false,
+                isWindowFocused = isWindowFocused,
+            ),
+        )
+    }
+    DisposableEffect(Unit) {
+        val refreshFocus: (Event) -> Unit = { event ->
+            isWindowFocused = event.type != "blur" && event.type != "pagehide" && queryBrowserWindowFocused()
+        }
+        window.addEventListener("focus", refreshFocus)
+        window.addEventListener("blur", refreshFocus)
+        window.addEventListener("pageshow", refreshFocus)
+        window.addEventListener("pagehide", refreshFocus)
+        document.addEventListener("visibilitychange", refreshFocus)
+        onDispose {
+            window.removeEventListener("focus", refreshFocus)
+            window.removeEventListener("blur", refreshFocus)
+            window.removeEventListener("pageshow", refreshFocus)
+            window.removeEventListener("pagehide", refreshFocus)
+            document.removeEventListener("visibilitychange", refreshFocus)
+        }
+    }
     val leftRailFocus = remember { FocusRequester() }
     val rightRailFocus = remember { FocusRequester() }
     val toolRailRequesters = remember { ToolWindowId.entries.associateWith { FocusRequester() } }
@@ -231,6 +260,7 @@ private fun GraphicalApplication(
     val rightSide = SessionSidebarSide.Right
     val currentAgent by rememberUpdatedState(frame.selectedAgent)
     val contextInspectionHost = rememberComposeContextInspectionHost()
+    val contextInspectionPanelHost = rememberContextInspectionPanelHost()
     val contextInspectionRenderer = rememberComposeContextInspectionRenderer(contextInspectionHost)
     val rightRenderer = rememberComposeSessionSidebarRenderer(
         onShellHoverChanged = { origin, entered -> overlays.hoverChanged(ApplicationOverlayHover.Shell(rightSide, origin), entered) },
@@ -262,6 +292,7 @@ private fun GraphicalApplication(
             LocalHistorySubagentNavigation provides historySubagentNavigation,
             LocalSettingsEntryFocus provides settingsFocus,
             LocalTouchContextMenuCoordinator provides touchContextMenu,
+            LocalContextInspectionPanelHost provides contextInspectionPanelHost,
         ) {
         Box(Modifier.fillMaxSize().touchContextMenuRoot(touchContextMenu)) {
             Column(
@@ -453,11 +484,36 @@ private fun GraphicalApplication(
                         previewFocusPending.value = true
                     }
                     val modalCovered = scene?.isTop == false
+                    val baseEditorObscured = isUiEditorObscured()
+                    // When the right sidebar lives inside UiEditorOverlay(Drawer), Base-level
+                    // isUiEditorObscured() sees the Drawer itself; only overlays above Drawer obscure it (#1).
+                    val effectiveRightEditorObscured = if (drawerSide == ToolWindowSide.Right) {
+                        rightDrawerEditorObscured
+                    } else {
+                        baseEditorObscured
+                    }
                     val contextHoverObscured = !overlaysUncovered || hasEnlargedPreview || modalCovered ||
-                        isUiEditorObscured() || rightPreview.value != null
-                    SideEffect { rightContextUncovered = !contextHoverObscured }
-                    LaunchedEffect(contextHoverObscured) {
-                        if (contextHoverObscured && overlays.hover is ApplicationOverlayHover.ContextAxis) {
+                        effectiveRightEditorObscured || rightPreview.value != null
+                    val contextHoverAllowed = !contextHoverObscured && isWindowFocused
+                    val contextHostEnvironment = ContextInspectionHostEnvironment(
+                        canShowContent = rightShown && rightTool == ToolWindowId.ContextInspection,
+                        isOccluded = contextHoverObscured,
+                        isWindowFocused = isWindowFocused,
+                    )
+                    val contextUsageAgent = frame.selectedAgent.takeIf {
+                        frame.selectedLifecycle == PersistedSessionLifecycleState.Open
+                    }
+                    SideEffect {
+                        rightContextUncovered = contextHoverAllowed
+                        latestContextHostEnv = contextHostEnvironment
+                    }
+                    LaunchedEffect(contextInspectionPanelHost, contextHostEnvironment.canShowContent) {
+                        if (!contextHostEnvironment.canShowContent) {
+                            contextInspectionPanelHost.close()
+                        }
+                    }
+                    LaunchedEffect(contextHoverAllowed) {
+                        if (!contextHoverAllowed && overlays.hover is ApplicationOverlayHover.ContextAxis) {
                             overlays.clearSide(SessionSidebarSide.Right)
                         }
                     }
@@ -770,6 +826,10 @@ private fun GraphicalApplication(
                     }
                     val visibleLeft = configuration.activeLeft.takeIf { leftShown }
                     val visibleRight = configuration.activeRight.takeIf { rightShown }
+                    CompositionLocalProvider(
+                        LocalContextInspectionHostEnvironment provides contextHostEnvironment,
+                        LocalContextInspectionUsageAgent provides contextUsageAgent,
+                    ) {
                     Column(Modifier.fillMaxSize().workspaceBackground(hasEnlargedPreview, workspaceFocused)) {
                     if (!dockSingle) {
                         ComposeToolWindowRow(
@@ -910,7 +970,29 @@ private fun GraphicalApplication(
                                 val drawerWidth = (panelSpace * 0.8f)
                                     .coerceIn(drawerMinimum.toFloat(), minOf(panelSpace, maxDrawerWidth).toFloat())
                                 UiEditorOverlay(UiEditorOverlayStratum.Drawer) {
-                                    val enabled = !isUiEditorObscured() && !hasEnlargedPreview && overlaysUncovered && !modalCovered
+                                    val drawerEditorObscured = isUiEditorObscured()
+                                    val drawerContextObscured = !overlaysUncovered || hasEnlargedPreview || modalCovered ||
+                                        drawerEditorObscured || rightPreview.value != null
+                                    val drawerRightContextHostEnv = if (!isLeft) {
+                                        ContextInspectionHostEnvironment(
+                                            canShowContent = rightShown && rightTool == ToolWindowId.ContextInspection,
+                                            isOccluded = drawerContextObscured,
+                                            isWindowFocused = isWindowFocused,
+                                        )
+                                    } else {
+                                        contextHostEnvironment
+                                    }
+                                    if (!isLeft) {
+                                        SideEffect {
+                                            rightDrawerEditorObscured = drawerEditorObscured
+                                            rightContextUncovered = !drawerContextObscured && isWindowFocused
+                                            latestContextHostEnv = drawerRightContextHostEnv
+                                        }
+                                        DisposableEffect(Unit) {
+                                            onDispose { rightDrawerEditorObscured = false }
+                                        }
+                                    }
+                                    val enabled = !drawerEditorObscured && !hasEnlargedPreview && overlaysUncovered && !modalCovered
                                     overlayBack.Handler(
                                         enabled = enabled,
                                         onClose = { collapsePanel(drawerSide) },
@@ -975,7 +1057,16 @@ private fun GraphicalApplication(
                                                     }
                                                 },
                                             )
-                                            CompositionLocalProvider(LocalHistoryIndexDrawerContext provides drawerContext) {
+                                            CompositionLocalProvider(
+                                                LocalHistoryIndexDrawerContext provides drawerContext,
+                                                LocalContextInspectionHostEnvironment provides drawerRightContextHostEnv,
+                                            ) {
+                                                panel(Modifier.fillMaxSize())
+                                            }
+                                        } else if (!isLeft) {
+                                            CompositionLocalProvider(
+                                                LocalContextInspectionHostEnvironment provides drawerRightContextHostEnv,
+                                            ) {
                                                 panel(Modifier.fillMaxSize())
                                             }
                                         } else {
@@ -1019,6 +1110,7 @@ private fun GraphicalApplication(
                     if (rightDocked) Splitter(
                         ToolWindowSide.Right, viewportWidth - railPixels - rightPixels - splitterPixels, rightPixels, rightPreview,
                     )
+                    }
                     }
                     }
                     if (activeEnlarged != null) {
@@ -1077,18 +1169,20 @@ private fun GraphicalApplication(
                     }
                 }
             }
-            ApplicationSidebarOverlaysContent(
-                overlays, frame.selectedAgent, rightRenderer, rememberComposeHistoryIndexRenderer(),
-                isSideVisible = { side ->
-                    side == rightSide && rightBody != null && rightMounted &&
-                        (rightBody != ToolWindowId.ContextInspection || rightContextUncovered)
-                },
-                onShellOutputFallback = { focusRail(ToolWindowSide.Right) },
-                application = viewModel,
-                focusEditedComposer = { owner -> if (frame.selectedAgent === owner) composerFocus.requestFocus() },
-                onOperationFailure = onOperationFailure,
-                contextInspectionRenderer = contextInspectionRenderer,
-            )
+            CompositionLocalProvider(LocalContextInspectionHostEnvironment provides latestContextHostEnv) {
+                ApplicationSidebarOverlaysContent(
+                    overlays, frame.selectedAgent, rightRenderer, rememberComposeHistoryIndexRenderer(),
+                    isSideVisible = { side ->
+                        side == rightSide && rightBody != null && rightMounted &&
+                            (rightBody != ToolWindowId.ContextInspection || rightContextUncovered)
+                    },
+                    onShellOutputFallback = { focusRail(ToolWindowSide.Right) },
+                    application = viewModel,
+                    focusEditedComposer = { owner -> if (frame.selectedAgent === owner) composerFocus.requestFocus() },
+                    onOperationFailure = onOperationFailure,
+                    contextInspectionRenderer = contextInspectionRenderer,
+                )
+            }
             ApplicationMenusContent(
                 viewModel, frame.navigation, frame.selectedAgent, overlays, applicationMenuRenderer,
                 focusEditedComposer = { owner -> if (frame.selectedAgent === owner) composerFocus.requestFocus() },

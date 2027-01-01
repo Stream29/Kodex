@@ -30,10 +30,21 @@ public enum class ContextInspectionAxisStatusCode {
 }
 
 /**
+ * Opaque, non-persisted reference identity for one accepted full A68 directory baseline.
+ *
+ * Created freshly on initial directory establishment, `Full` acceptance, or switching to a
+ * persistent SQLite candidate; inherited strictly across `Append` (including equal-head
+ * revalidation) merged from the same accepted in-memory baseline. Uses reference identity only
+ * and never links to prior directories or serializes to cache.
+ */
+public class ContextInspectionDirectoryBaseline
+
+/**
  * Online-verified full A68 structure directory accepted for the currently open right-sidebar panel.
  *
- * [head] is retained strictly for internal same-generation `Inspect latest` comparison and hover
- * binding; UI surfaces must never display `Through #<index>` or manual commit-number jump inputs.
+ * [head] is retained strictly for internal same-generation comparison and hover binding;
+ * [baselineToken] tracks whether incremental updates extended the same accepted in-memory baseline.
+ * UI surfaces must never display `Through #<index>` or manual commit-number jump inputs.
  */
 public data class ContextInspectionDirectory(
     public val agentId: AgentId,
@@ -42,6 +53,7 @@ public data class ContextInspectionDirectory(
     public val savedPrefix: ContextSavedPrefix,
     public val cut: ContextCompactionCut?,
     public val items: List<ContextAxisItem>,
+    public val baselineToken: ContextInspectionDirectoryBaseline = ContextInspectionDirectoryBaseline(),
 )
 
 /** Current A68 structure-axis lifecycle state for one materialized Agent. */
@@ -77,12 +89,14 @@ public sealed interface ContextInspectionAxisState {
     ) : ContextInspectionAxisState
 
     /**
-     * Explicit read failed or was rejected. [retainedDirectory] is always `null` on auth, access,
-     * protocol-upgrade, missing-agent, or generation-change failures.
+     * Axis read failed or was rejected. [retainedDirectory] is always `null` on auth, access,
+     * protocol-upgrade, missing-agent, or generation-change failures. [retryable] is determined
+     * before flattening the RPC error classification and governs local `Retry` eligibility.
      */
     public data class Failed(
         public val code: ContextInspectionAxisStatusCode,
         public val retainedDirectory: ContextInspectionDirectory?,
+        public val retryable: Boolean,
     ) : ContextInspectionAxisState
 
     /** Cleared immediately by auth loss, revocation, upgrade, missing target, or revert-clock change. */
@@ -169,7 +183,9 @@ public sealed interface ContextInspectionCurrentSourcesState {
     public data object Expired : ContextInspectionCurrentSourcesState
     public data object AccessDenied : ContextInspectionCurrentSourcesState
     public data object Busy : ContextInspectionCurrentSourcesState
-    public data object Failed : ContextInspectionCurrentSourcesState
+    public data class Failed(
+        public val retryable: Boolean,
+    ) : ContextInspectionCurrentSourcesState
 }
 
 /**
@@ -178,8 +194,8 @@ public sealed interface ContextInspectionCurrentSourcesState {
  * [mergeableCurrentSources] is non-null if and only if an unexpired A73 snapshot matches the
  * currently active A68 directory on `agentId`, `revertClock`, `settingsPosition`, `runner`,
  * `meterId`, and non-`Unavailable` coverage. [prefixRevision] advances strictly when A73 sources
- * are added, replaced, expired, or released (never on hover reads), allowing views to rebuild the
- * prefix and reset zoom to Fit without re-reading A68 history.
+ * are added, replaced, expired, or released (never on hover reads), allowing views to update the
+ * prefix without re-reading A68 history.
  */
 public data class ContextInspectionState(
     public val agentId: AgentId? = null,
@@ -188,8 +204,10 @@ public data class ContextInspectionState(
     public val currentSources: ContextInspectionCurrentSourcesState = ContextInspectionCurrentSourcesState.NotLoaded,
     public val mergeableCurrentSources: ContextInspectionCurrentSourcesSnapshot? = null,
     public val prefixRevision: Long = 0L,
+    public val isReadingPaused: Boolean = false,
+    public val hasPendingUpdate: Boolean = false,
 ) {
-    /** Currently displayable accepted A68 directory (ready or retained during an explicit refresh). */
+    /** Currently displayable accepted A68 directory (ready or retained during follow/failure). */
     public val activeDirectory: ContextInspectionDirectory?
         get() = when (val current = axis) {
             is ContextInspectionAxisState.Ready -> current.directory
@@ -202,16 +220,23 @@ public data class ContextInspectionState(
             -> null
         }
 
-    /**
-     * True iff the Agent's confirmed [latestHead] advanced past [activeDirectory] within the same
-     * revert generation, signaling the passive `Inspect latest` button without auto-fetching.
-     */
-    public val hasNewerHead: Boolean
-        get() {
-            val current = activeDirectory ?: return false
-            val latest = latestHead ?: return false
-            return latest.revertClock == current.head.revertClock &&
-                latest.headIndex > current.head.headIndex
+    /** True iff the axis lane is in a locally retryable failure state. */
+    public val canRetryAxis: Boolean
+        get() = (axis as? ContextInspectionAxisState.Failed)?.retryable == true
+
+    /** True iff the current-sources lane is in a locally retryable failure/unavailable state. */
+    public val canRetryCurrentSources: Boolean
+        get() = when (val sources = currentSources) {
+            is ContextInspectionCurrentSourcesState.Unavailable,
+            ContextInspectionCurrentSourcesState.Busy,
+            -> true
+            is ContextInspectionCurrentSourcesState.Failed -> sources.retryable
+            ContextInspectionCurrentSourcesState.NotLoaded,
+            ContextInspectionCurrentSourcesState.Loading,
+            is ContextInspectionCurrentSourcesState.Ready,
+            ContextInspectionCurrentSourcesState.Expired,
+            ContextInspectionCurrentSourcesState.AccessDenied,
+            -> false
         }
 }
 
@@ -238,9 +263,10 @@ public sealed interface ContextInspectionHoverResult {
     /** A73 source item could not be read; does not invalidate an authorized A68 history axis. */
     public data object SourceUnavailable : ContextInspectionHoverResult
 
-    /** Closed failure classification (never raw exception strings). */
+    /** Closed failure classification with explicit local retry eligibility (never raw exceptions). */
     public data class Failed(
         public val code: ContextInspectionAxisStatusCode,
+        public val retryable: Boolean,
     ) : ContextInspectionHoverResult
 }
 
@@ -255,33 +281,38 @@ public interface ContextInspectionViewModel : AutoCloseable {
     public val state: StateFlow<ContextInspectionState>
 
     /**
-     * Called when the Context Inspection panel opens for this Agent. Reuses an already accepted
-     * same-head in-memory directory or initiates one online A68 verification (never offline display).
+     * Called when the Context Inspection panel becomes validly open and visible for this Agent.
+     * Starts following the shared confirmed head and concurrently reads authorized current sources
+     * on the first positive commit without offline direct display.
      */
     public fun openPanel(): Unit
 
     /**
-     * Called when the Context Inspection panel closes or switches away. Cancels in-flight A68/A73
-     * reads and releases in-memory directory, A73 snapshot, and hover state without deleting
-     * qualified SQLite structure snapshots.
+     * Called when the Context Inspection panel closes, switches away, or loses content mount.
+     * Cancels in-flight A68/A73 reads and releases in-memory directory, A73 snapshot, and hover
+     * state without deleting qualified SQLite structure snapshots.
      */
     public fun closePanel(): Unit
 
-    /** Explicit user-triggered `Inspect latest` read at the Agent's currently confirmed head. */
-    public fun inspectLatest(): Unit
+    /**
+     * Updates detail-reading pause state. Passing `true` pauses normal directory/source settlement
+     * before replacing the displayed graph or cancelling hover; passing `false` resumes overview
+     * follow and settles any pending normal result after identity verification. Hard failures never
+     * wait for pause. [activeOverviewResume] is `true` only when the user actively returns to
+     * overview (not system hover withdrawal or overlay/menu occlusion lift) and authorizes
+     * rescanning expired A73 sources.
+     */
+    public fun setReadingPaused(paused: Boolean, activeOverviewResume: Boolean = false): Unit
 
-    /** Explicit user-triggered `Retry` after an axis failure or timeout (no automatic retries). */
+    /** Explicit local `Retry` for the A68 axis lane at the Agent's latest confirmed head. */
     public fun retryAxis(): Unit
 
-    /** Explicit user-triggered `Read current sources` / `Refresh current sources` (A73). */
-    public fun readCurrentSources(): Unit
-
-    /** Releases any held ephemeral A73 current-sources snapshot without re-reading A68 history. */
-    public fun releaseCurrentSources(): Unit
+    /** Explicit local `Retry` for the A73 current-sources lane when retryable. */
+    public fun retryCurrentSources(): Unit
 
     /**
-     * Synchronously checks and expires any held A73 snapshot whose non-renewing 5-minute TTL
-     * elapsed. Returns `true` iff an active snapshot expired on this call.
+     * Synchronously checks and expires any held A73 snapshot whose non-renewing 5-minute monotonic
+     * TTL elapsed. Returns `true` iff an active snapshot expired on this call.
      */
     public fun expireCurrentSourcesIfNeeded(): Boolean
 

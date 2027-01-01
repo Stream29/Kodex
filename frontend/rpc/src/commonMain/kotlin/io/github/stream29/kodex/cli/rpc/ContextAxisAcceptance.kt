@@ -13,6 +13,10 @@ import io.github.stream29.kodex.agentstorage.contract.ContextItemMeasure
 import io.github.stream29.kodex.agentstorage.contract.ContextRunnerKind
 import io.github.stream29.kodex.agentstorage.contract.ContextSavedPrefix
 import io.github.stream29.kodex.agentstorage.contract.TimelineHead
+import io.github.stream29.kodex.frontend.component.agent.contract.ContextInspectionDirectoryBaseline
+import kotlinx.collections.immutable.PersistentList
+import kotlinx.collections.immutable.mutate
+import kotlinx.collections.immutable.toPersistentList
 
 /**
  * Provenance of a validated baseline attached to an incremental A68 `context_axis` request.
@@ -42,7 +46,7 @@ internal data class ContextAxisStructure(
     val head: TimelineHead,
     val meterId: String,
     val cut: ContextCompactionCut?,
-    val items: List<ContextAxisItem>,
+    val items: PersistentList<ContextAxisItem>,
 ) {
     init {
         val failure = findStructureFailure(
@@ -62,6 +66,7 @@ internal data class ContextAxisStructure(
 internal data class ContextAxisBaseline(
     val structure: ContextAxisStructure,
     val source: ContextAxisBaselineSource,
+    val baselineToken: ContextInspectionDirectoryBaseline? = null,
 ) {
     val head: TimelineHead
         get() = structure.head
@@ -133,6 +138,7 @@ internal data class AcceptedContextAxisDirectory(
     val structure: ContextAxisStructure,
     val savedPrefix: ContextSavedPrefix,
     val origin: ContextAxisAcceptedOrigin,
+    val baselineToken: ContextInspectionDirectoryBaseline = ContextInspectionDirectoryBaseline(),
 ) {
     val head: TimelineHead
         get() = structure.head
@@ -294,7 +300,7 @@ internal fun validateContextAxisStructure(
             head = head,
             meterId = meterId,
             cut = cut,
-            items = items,
+            items = items.toPersistentList(),
         ),
     )
 }
@@ -306,6 +312,9 @@ internal fun validateContextAxisStructure(
  * - Never queries `headIndex <= 0`.
  * - Reuses [inMemoryBaseline] directly only when `inMemoryBaseline.head == targetHead`, meter
  *   matches, and [forceOnlineRevalidate] is `false`.
+ * - Always prefers an eligible [inMemoryBaseline] accepted during the currently open panel over
+ *   a [persistentCandidate] (even if another view wrote a newer SQLite row), preserving baseline
+ *   continuity for incremental graph reuse.
  * - Never reuses [persistentCandidate] offline: even on equal head, issues an online A68 query
  *   with `baseHead = persistentCandidate.head` so the server re-verifies subject, permissions,
  *   revert clock, cut continuity, and current `savedPrefix`.
@@ -320,6 +329,7 @@ internal fun planContextAxisQuery(
     persistentCandidate: ContextAxisStructure? = null,
     forceOnlineRevalidate: Boolean = false,
     expectedMeterId: String = ContextInspectionContract.MeterId,
+    inMemoryBaselineToken: ContextInspectionDirectoryBaseline? = null,
 ): ContextAxisQueryPlan {
     if (targetHead.headIndex <= 0L) return ContextAxisQueryPlan.InvalidTargetHead
 
@@ -341,17 +351,16 @@ internal fun planContextAxisQuery(
     }
 
     val selectedBaseline = when {
-        eligibleInMemory != null && eligiblePersistent != null -> {
-            if (eligiblePersistent.head.headIndex > eligibleInMemory.head.headIndex) {
-                ContextAxisBaseline(eligiblePersistent, ContextAxisBaselineSource.PersistentCandidate)
-            } else {
-                ContextAxisBaseline(eligibleInMemory, ContextAxisBaselineSource.InMemoryAccepted)
-            }
-        }
-        eligibleInMemory != null ->
-            ContextAxisBaseline(eligibleInMemory, ContextAxisBaselineSource.InMemoryAccepted)
-        eligiblePersistent != null ->
-            ContextAxisBaseline(eligiblePersistent, ContextAxisBaselineSource.PersistentCandidate)
+        eligibleInMemory != null -> ContextAxisBaseline(
+            structure = eligibleInMemory,
+            source = ContextAxisBaselineSource.InMemoryAccepted,
+            baselineToken = inMemoryBaselineToken,
+        )
+        eligiblePersistent != null -> ContextAxisBaseline(
+            structure = eligiblePersistent,
+            source = ContextAxisBaselineSource.PersistentCandidate,
+            baselineToken = null,
+        )
         else -> null
     }
 
@@ -433,13 +442,14 @@ private fun acceptFullBody(
         head = result.head,
         meterId = result.meterId,
         cut = body.cut,
-        items = body.items,
+        items = body.items.toPersistentList(),
     )
     return ContextAxisAcceptance.Accepted(
         directory = AcceptedContextAxisDirectory(
             structure = structure,
             savedPrefix = result.savedPrefix,
             origin = ContextAxisAcceptedOrigin.Full,
+            baselineToken = ContextInspectionDirectoryBaseline(),
         ),
         cacheEffect = ContextAxisCacheEffect.Persist(structure),
     )
@@ -542,12 +552,11 @@ private fun acceptAppendBody(
         )
     }
 
-    val mergedItems = if (body.items.isEmpty()) {
-        baseline.items
+    val mergedItems: PersistentList<ContextAxisItem> = if (body.items.isEmpty()) {
+        baseline.structure.items
     } else {
-        ArrayList<ContextAxisItem>(baseline.items.size + body.items.size).apply {
-            addAll(baseline.items)
-            addAll(body.items)
+        baseline.structure.items.mutate { builder ->
+            builder.addAll(body.items)
         }
     }
     val mergedStructure = ContextAxisStructure(
@@ -557,6 +566,12 @@ private fun acceptAppendBody(
         items = mergedItems,
     )
     val isEqualHead = result.head.headIndex == body.baseHead.headIndex
+    val nextBaselineToken =
+        if (baseline.source == ContextAxisBaselineSource.InMemoryAccepted && baseline.baselineToken != null) {
+            baseline.baselineToken
+        } else {
+            ContextInspectionDirectoryBaseline()
+        }
     return ContextAxisAcceptance.Accepted(
         directory = AcceptedContextAxisDirectory(
             structure = mergedStructure,
@@ -566,6 +581,7 @@ private fun acceptAppendBody(
             } else {
                 ContextAxisAcceptedOrigin.ForwardAppend
             },
+            baselineToken = nextBaselineToken,
         ),
         cacheEffect = if (isEqualHead) {
             ContextAxisCacheEffect.NoWrite

@@ -36,22 +36,23 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import kotlin.time.Clock
 import kotlin.time.Duration
 import kotlin.time.Instant
+import kotlin.time.TimeMark
+import kotlin.time.TimeSource
 
 /**
  * Ephemeral in-memory A73 current-sources manifest accepted for one verified Agent binding.
  *
  * Never persisted to SQLite, local storage, or logs. Expiry uses the server-bounded non-renewing
- * TTL anchored to client [acceptedAt] so wall-clock skew cannot prematurely expire a fresh scan,
- * while server-side `SnapshotUnavailable` still invalidates immediately on read.
+ * TTL `min(expiresAt - readAt, 5min)` minus monotonic elapsed duration since request start so late
+ * responses never renew TTL and wall-clock jumps cannot distort expiry (§3).
  */
 internal data class ContextCurrentSourcesSnapshot(
     val agentId: AgentId,
     val manifest: ContextSourcesResult.Manifest,
-    val acceptedAt: Instant,
-    val localExpiresAt: Instant,
+    val requestStartedMark: TimeMark,
+    val boundedServerTtl: Duration,
 ) {
     val snapshotId: ContextSourcesSnapshotId get() = manifest.snapshotId
     val observedHead: TimelineHead get() = manifest.observedHead
@@ -64,27 +65,28 @@ internal data class ContextCurrentSourcesSnapshot(
     val meterId: String get() = manifest.meterId
     val items: List<ContextSourceItem> get() = manifest.items
 
-    val ttl: Duration
-        get() = localExpiresAt - acceptedAt
+    fun remainingTtl(): Duration =
+        (boundedServerTtl - requestStartedMark.elapsedNow().coerceAtLeast(Duration.ZERO))
+            .coerceAtLeast(Duration.ZERO)
 
-    fun isExpired(at: Instant): Boolean = at >= localExpiresAt
-
-    fun remainingTtl(at: Instant): Duration =
-        (localExpiresAt - at).coerceAtLeast(Duration.ZERO)
+    fun isExpired(): Boolean = remainingTtl() <= Duration.ZERO
 
     init {
-        require(localExpiresAt > acceptedAt) {
-            "Snapshot localExpiresAt ($localExpiresAt) must be strictly after acceptedAt ($acceptedAt)."
+        require(manifest.coverage != ContextSourcesCoverage.Unavailable) {
+            "Unavailable coverage manifests must fail directly without creating a live snapshot."
         }
-        require(localExpiresAt - acceptedAt <= ContextSourcesLimits.SnapshotTtl) {
-            "Snapshot local TTL (${localExpiresAt - acceptedAt}) exceeds limit ${ContextSourcesLimits.SnapshotTtl}."
+        require(boundedServerTtl > Duration.ZERO) {
+            "Snapshot boundedServerTtl must be positive: $boundedServerTtl."
+        }
+        require(boundedServerTtl <= ContextSourcesLimits.SnapshotTtl) {
+            "Snapshot boundedServerTtl ($boundedServerTtl) exceeds limit ${ContextSourcesLimits.SnapshotTtl}."
         }
     }
 
     override fun toString(): String =
         "ContextCurrentSourcesSnapshot(agentId=$agentId, snapshotId=$snapshotId, " +
             "observedHead=$observedHead, settingsPosition=$settingsPosition, runner=$runner, " +
-            "coverage=$coverage, itemCount=${items.size}, acceptedAt=$acceptedAt, localExpiresAt=$localExpiresAt)"
+            "coverage=$coverage, itemCount=${items.size}, boundedServerTtl=$boundedServerTtl)"
 }
 
 /**
@@ -151,13 +153,34 @@ internal enum class ContextCurrentSourcesFailure {
     RevertClockMismatch,
     TargetNotFound,
     AgentNotInitialized,
-    SourceUnavailable,
+    InvalidEnvironmentOrDirectory,
     Busy,
     Timeout,
     Unavailable,
     InvalidRequest,
+    ResponseTooLarge,
     ProtocolMismatch,
     Unexpected,
+}
+
+/** Determines local `Retry` eligibility before flattening to UI status codes (§3). */
+internal fun ContextCurrentSourcesFailure.isRetryableLocally(): Boolean = when (this) {
+    ContextCurrentSourcesFailure.Busy,
+    ContextCurrentSourcesFailure.Timeout,
+    ContextCurrentSourcesFailure.Unavailable,
+    -> true
+    ContextCurrentSourcesFailure.Unauthenticated,
+    ContextCurrentSourcesFailure.UpgradeRequired,
+    ContextCurrentSourcesFailure.Forbidden,
+    ContextCurrentSourcesFailure.RevertClockMismatch,
+    ContextCurrentSourcesFailure.TargetNotFound,
+    ContextCurrentSourcesFailure.AgentNotInitialized,
+    ContextCurrentSourcesFailure.InvalidEnvironmentOrDirectory,
+    ContextCurrentSourcesFailure.InvalidRequest,
+    ContextCurrentSourcesFailure.ResponseTooLarge,
+    ContextCurrentSourcesFailure.ProtocolMismatch,
+    ContextCurrentSourcesFailure.Unexpected,
+    -> false
 }
 
 /** Closed unavailability reasons returned directly by A73. */
@@ -166,12 +189,44 @@ internal enum class ContextCurrentSourcesUnavailableReason {
     SourceUnavailable,
 }
 
+/**
+ * Failure lock recorded after an A73 scan failure (§3).
+ *
+ * Prevents repeated automatic retries until either an explicit manual `Retry`, a true panel
+ * reopen, a generation change, or a subsequent A68 directory confirming a strictly newer settings
+ * position (or when unknown on first scan, a settings commit strictly after `initiatingHead`).
+ */
+internal sealed interface ContextCurrentSourcesFailureLock {
+    val revertClock: RevertClock
+
+    data class KnownSettingsPosition(
+        override val revertClock: RevertClock,
+        val settingsPosition: HistoryPosition,
+    ) : ContextCurrentSourcesFailureLock
+
+    data class InitiatingHeadBound(
+        val initiatingHead: TimelineHead,
+    ) : ContextCurrentSourcesFailureLock {
+        override val revertClock: RevertClock get() = initiatingHead.revertClock
+    }
+
+    fun isUnlockedBy(directory: AcceptedContextAxisDirectory): Boolean {
+        if (directory.head.revertClock != revertClock) return true
+        return when (this) {
+            is KnownSettingsPosition -> directory.savedPrefix.settingsPosition > settingsPosition
+            is InitiatingHeadBound -> directory.savedPrefix.settingsPosition.commitIndex > initiatingHead.headIndex
+        }
+    }
+}
+
 /** Ephemeral scan lifecycle state of A73 current workspace sources. */
 internal sealed interface ContextCurrentSourcesScanState {
     data object Idle : ContextCurrentSourcesScanState
     data object Scanning : ContextCurrentSourcesScanState
     data class Ready(val snapshot: ContextCurrentSourcesSnapshot) : ContextCurrentSourcesScanState
-    data object Unavailable : ContextCurrentSourcesScanState
+    data class Unavailable(
+        val issues: List<ContextSourcesIssue> = emptyList(),
+    ) : ContextCurrentSourcesScanState
     data object Expired : ContextCurrentSourcesScanState
     data class Failed(val failure: ContextCurrentSourcesFailure) : ContextCurrentSourcesScanState
 }
@@ -193,8 +248,8 @@ internal sealed interface ContextCurrentSourcesHoverState {
  * Atomic observable snapshot of A73 current-sources state.
  *
  * [prefixRevision] increments strictly when the active manifest is added, replaced, expired, or
- * cleared/released (never on hover block changes), signalling downstream prefix recomputation and
- * Fit reset without re-reading A68 history.
+ * revoked/cleared (never on hover block changes), signalling downstream prefix recomputation
+ * without re-reading A68 history.
  */
 internal data class ContextCurrentSourcesState(
     val scan: ContextCurrentSourcesScanState = ContextCurrentSourcesScanState.Idle,
@@ -211,7 +266,10 @@ internal data class ContextCurrentSourcesState(
 /** Direct outcome returned by [ContextCurrentSourcesCoordinator.scanCurrent]. */
 internal sealed interface ContextCurrentSourcesScanOutcome {
     data class Ready(val snapshot: ContextCurrentSourcesSnapshot) : ContextCurrentSourcesScanOutcome
-    data object SourceUnavailable : ContextCurrentSourcesScanOutcome
+    data class SourceUnavailable(
+        val issues: List<ContextSourcesIssue> = emptyList(),
+    ) : ContextCurrentSourcesScanOutcome
+    data object Expired : ContextCurrentSourcesScanOutcome
     data class Failed(val failure: ContextCurrentSourcesFailure) : ContextCurrentSourcesScanOutcome
     data object Superseded : ContextCurrentSourcesScanOutcome
 }
@@ -255,18 +313,17 @@ internal sealed interface ContextCurrentSourcesMergeResult {
  * Pure prefix-merge compatibility gate for A73 current sources.
  *
  * Requires identical Agent, revert clock, saved settings position, runner kind, meter ID,
- * unexpired TTL, and non-`Unavailable` coverage (`Complete` empty sets and `Partial` scans remain
- * eligible; `observedHead.headIndex` is intentionally independent of the fixed inspection head so
- * same-generation appends do not cause false mismatches).
+ * unexpired monotonic TTL, and non-`Unavailable` coverage (`Complete` empty sets and `Partial`
+ * scans remain eligible; `observedHead.headIndex` is intentionally independent of the inspection
+ * head so same-generation appends reuse the snapshot).
  */
 internal fun evaluateContextCurrentSourcesMerge(
     snapshot: ContextCurrentSourcesSnapshot?,
     target: ContextCurrentSourcesMergeTarget,
-    now: Instant,
     expectedMeterId: String = ContextSourcesLimits.MeterId,
 ): ContextCurrentSourcesMergeResult {
     if (snapshot == null) return ContextCurrentSourcesMergeResult.Absent
-    if (snapshot.isExpired(now)) {
+    if (snapshot.isExpired()) {
         return ContextCurrentSourcesMergeResult.Incompatible(ContextCurrentSourcesMismatchReason.SnapshotExpired)
     }
     if (snapshot.agentId != target.agentId) {
@@ -295,7 +352,6 @@ internal fun evaluateContextCurrentSourcesMerge(
     snapshot: ContextCurrentSourcesSnapshot?,
     agentId: AgentId,
     directory: AcceptedContextAxisDirectory,
-    now: Instant,
     expectedMeterId: String = ContextSourcesLimits.MeterId,
 ): ContextCurrentSourcesMergeResult = evaluateContextCurrentSourcesMerge(
     snapshot = snapshot,
@@ -305,7 +361,6 @@ internal fun evaluateContextCurrentSourcesMerge(
         savedPrefix = directory.savedPrefix,
         meterId = directory.meterId,
     ),
-    now = now,
     expectedMeterId = expectedMeterId,
 )
 
@@ -314,9 +369,10 @@ internal fun evaluateContextCurrentSourcesMerge(
  * single-block item reads.
  *
  * Uses the already-authenticated [AgentBusiness] from the active session binding without creating
- * a second HTTP session, never persists to client SQLite, never initiates background/reconnect
- * scans or automatic retries, never re-reads A68 history when updated or cleared, retains only
- * the current hover item's current block, and drops stale/late/wrong-instance responses.
+ * a second HTTP session, never persists to client SQLite, enforces monotonic non-renewing TTL,
+ * fails directly without a timer on `Unavailable` coverage, locks scan failures by known settings
+ * position or initiating head, latches standalone A73 `Forbidden` for the binding lifetime without
+ * affecting A68 history, and pauses normal settlement while detail reading is active.
  */
 internal class ContextCurrentSourcesCoordinator(
     val agentId: AgentId,
@@ -326,17 +382,24 @@ internal class ContextCurrentSourcesCoordinator(
     private val isBindingActive: () -> Boolean,
     private val isAuthorized: () -> Boolean,
     private val isUpgradeQuiesced: () -> Boolean = { false },
+    private val settlementGate: ContextInspectionSettlementGate = ContextInspectionSettlementGate(),
     private val onAuthExpired: (Throwable) -> Unit = {},
     private val onUpgradeRequired: (Throwable) -> Unit = {},
+    private val onTargetUnavailable: (Throwable) -> Unit = {},
+    private val onRevertClockMismatch: (RevertClock) -> Unit = {},
     private val expectedMeterId: String = ContextSourcesLimits.MeterId,
-    private val now: () -> Instant = { Clock.System.now() },
+    private val timeSource: TimeSource = TimeSource.Monotonic,
 ) {
     private data class InternalState(
         val closed: Boolean = false,
+        val sourcesAccessDenied: Boolean = false,
+        val terminalHardFailure: ContextCurrentSourcesFailure? = null,
+        val rejectedRevertClock: RevertClock? = null,
+        val failureLock: ContextCurrentSourcesFailureLock? = null,
         val lifecycleEpoch: Long = 0L,
         val stateRevertClock: RevertClock? = null,
         val activeScanToken: Long = 0L,
-        val activeScanJob: Job? = null,
+        val activeScanJob: Deferred<ContextCurrentSourcesScanOutcome>? = null,
         val activeReadToken: Long = 0L,
         val activeReadJob: Job? = null,
         val expiryJob: Job? = null,
@@ -350,8 +413,16 @@ internal class ContextCurrentSourcesCoordinator(
 
     private val internal = MutableStateFlow(InternalState())
 
-    /** Observable state for the binding/axis coordinator and downstream U4 view-model. */
+    /** Observable state for the binding/axis coordinator and Context Inspection ViewModel. */
     val state: StateFlow<ContextCurrentSourcesState> = internal.projectState { it.publicState }
+
+    val isAccessDenied: Boolean
+        get() = internal.value.sourcesAccessDenied
+
+    val failureLock: ContextCurrentSourcesFailureLock?
+        get() = internal.value.failureLock
+
+    fun isScanInFlight(): Boolean = internal.value.activeScanJob != null
 
     init {
         scope.coroutineContext[Job]?.invokeOnCompletion {
@@ -360,21 +431,23 @@ internal class ContextCurrentSourcesCoordinator(
     }
 
     /**
-     * Explicit user-triggered `Read current sources` scan. Launches on the binding scope, cancels
-     * any superseded scan/hover read, and publishes into [state] only if still current.
+     * Initiates at most one in-flight A73 `scan_current` request for the current generation.
+     * Never cancels an already in-flight same-generation scan (§2/§3).
      */
-    fun requestScanCurrent(): Job? = when (val started = startScan()) {
-        is ScanStart.Started -> started.deferred
-        is ScanStart.Immediate -> null
-    }
-
-    /**
-     * Explicit user-triggered `Read current sources` scan returning the direct settled outcome.
-     * Cancelling the caller cancels the in-flight A73 request; being superseded by a newer scan or
-     * lifecycle clear returns [ContextCurrentSourcesScanOutcome.Superseded].
-     */
-    suspend fun scanCurrent(): ContextCurrentSourcesScanOutcome {
-        val deferred = when (val started = startScan()) {
+    suspend fun scanCurrent(
+        initiatingHead: TimelineHead? = null,
+        knownSettingsPosition: HistoryPosition? = null,
+        bypassPauseGate: Boolean = false,
+        clearFailureLock: Boolean = false,
+    ): ContextCurrentSourcesScanOutcome {
+        val deferred = when (
+            val started = startScan(
+                initiatingHead = initiatingHead,
+                knownSettingsPosition = knownSettingsPosition,
+                bypassPauseGate = bypassPauseGate,
+                clearFailureLock = clearFailureLock,
+            )
+        ) {
             is ScanStart.Started -> started.deferred
             is ScanStart.Immediate -> return started.outcome
         }
@@ -391,18 +464,8 @@ internal class ContextCurrentSourcesCoordinator(
     }
 
     /**
-     * Explicit hover-triggered single-block read for [index] at progressive UTF-16 [block]
-     * (`0` = first block, `k >= 1` = continuation block, `null` = last block).
-     */
-    fun requestReadItem(index: Int, block: Int?): Job? {
-        val immediate = tryResolveReadLocally(index, block)
-        if (immediate != null) return null
-        return startReadDeferred(index, block)
-    }
-
-    /**
-     * Explicit hover-triggered single-block read returning the direct settled outcome.
-     * Replaces any previously retained hover block; only the current item's current block is kept.
+     * Hover-triggered single-block read returning the direct settled outcome.
+     * Replaces any previously retained hover block; never converts into a scan.
      */
     suspend fun readItem(index: Int, block: Int?): ContextCurrentSourcesReadOutcome {
         val immediate = tryResolveReadLocally(index, block)
@@ -441,34 +504,76 @@ internal class ContextCurrentSourcesCoordinator(
     }
 
     /**
-     * Releases current sources and hover block on explicit release without re-reading A68 history.
+     * Revokes a held snapshot whose `settingsPosition` is strictly older than the latest accepted
+     * A68 directory (§3). Does not mark `Expired`, allowing one follow-up scan if followable.
      */
-    fun releaseSources() {
-        clearAll(
-            nextScan = ContextCurrentSourcesScanState.Idle,
-            nextHover = ContextCurrentSourcesHoverState.Idle,
-            markClosed = false,
-        )
+    fun revokeStaleSnapshotForNewerSettings(expectedSnapshotId: ContextSourcesSnapshotId): Boolean {
+        var jobsToCancel: List<Job> = emptyList()
+        var revoked = false
+        internal.update { current ->
+            if (current.closed || current.publicState.activeSnapshot?.snapshotId != expectedSnapshotId) {
+                jobsToCancel = emptyList()
+                revoked = false
+                return@update current
+            }
+            revoked = true
+            jobsToCancel = listOfNotNull(current.activeReadJob, current.expiryJob)
+            val nextScan = if (current.sourcesAccessDenied) {
+                ContextCurrentSourcesScanState.Failed(ContextCurrentSourcesFailure.Forbidden)
+            } else {
+                ContextCurrentSourcesScanState.Idle
+            }
+            current.copy(
+                failureLock = null,
+                activeReadToken = current.activeReadToken + 1L,
+                activeReadJob = null,
+                expiryJob = null,
+                publicState = ContextCurrentSourcesState(
+                    scan = nextScan,
+                    hover = ContextCurrentSourcesHoverState.Idle,
+                    prefixRevision = current.publicState.prefixRevision + 1L,
+                ),
+            )
+        }
+        jobsToCancel.forEach { it.cancel() }
+        return revoked
     }
 
-    /** Releases current sources and hover block when the context inspection panel closes. */
-    fun onPanelClosed() {
-        clearAll(
-            nextScan = ContextCurrentSourcesScanState.Idle,
+    /**
+     * Releases current sources and hover block without re-reading A68 history.
+     * Preserves binding-scoped `sourcesAccessDenied`, `terminalHardFailure`, and `rejectedRevertClock`.
+     */
+    fun releaseSources() {
+        clearPanelOrTransient(
+            nextScan = null,
             nextHover = ContextCurrentSourcesHoverState.Idle,
             markClosed = false,
+            clearFailureLock = true,
         )
     }
 
     /**
-     * Clears current sources and hover block when the confirmed Agent timeline generation changes.
-     * Same-generation head advances do not clear or alter a valid manifest.
+     * Releases ephemeral sources, hover, timers, and failure lock when the panel closes.
+     * Preserves binding-scoped `sourcesAccessDenied`, `terminalHardFailure`, and `rejectedRevertClock` (§1).
+     */
+    fun onPanelClosed() {
+        clearPanelOrTransient(
+            nextScan = null,
+            nextHover = ContextCurrentSourcesHoverState.Idle,
+            markClosed = false,
+            clearFailureLock = true,
+        )
+    }
+
+    /**
+     * Clears old-generation sources, hover, timers, and failure lock when confirmed revert clock changes.
+     * Preserves binding-scoped `sourcesAccessDenied` (§1).
      */
     fun onGenerationChanged(currentRevertClock: RevertClock) {
         var jobsToCancel: List<Job> = emptyList()
         internal.update { current ->
             val snapshotClock = current.publicState.activeSnapshot?.observedHead?.revertClock
-            val recordedClock = snapshotClock ?: current.stateRevertClock
+            val recordedClock = snapshotClock ?: current.stateRevertClock ?: current.failureLock?.revertClock
             if (recordedClock == null || recordedClock == currentRevertClock) {
                 jobsToCancel = emptyList()
                 return@update current
@@ -479,7 +584,105 @@ internal class ContextCurrentSourcesCoordinator(
             } else {
                 current.publicState.prefixRevision
             }
+            val nextScan = when {
+                current.terminalHardFailure != null ->
+                    ContextCurrentSourcesScanState.Failed(current.terminalHardFailure)
+                current.sourcesAccessDenied ->
+                    ContextCurrentSourcesScanState.Failed(ContextCurrentSourcesFailure.Forbidden)
+                else -> ContextCurrentSourcesScanState.Idle
+            }
             current.copy(
+                lifecycleEpoch = current.lifecycleEpoch + 1L,
+                stateRevertClock = null,
+                failureLock = null,
+                activeScanToken = current.activeScanToken + 1L,
+                activeScanJob = null,
+                activeReadToken = current.activeReadToken + 1L,
+                activeReadJob = null,
+                expiryJob = null,
+                publicState = ContextCurrentSourcesState(
+                    scan = nextScan,
+                    hover = ContextCurrentSourcesHoverState.Idle,
+                    prefixRevision = nextRevision,
+                ),
+            )
+        }
+        jobsToCancel.forEach { it.cancel() }
+    }
+
+    /**
+     * Records an explicit `REVERT_CLOCK_MISMATCH` for [rejectedClock] across panel open/close cycles.
+     * Late errors from an older generation strictly behind the currently observed generation never
+     * clear the newer generation (§1). Returns `true` iff live state was cleared.
+     */
+    fun onGenerationRejected(rejectedClock: RevertClock): Boolean {
+        val observed = currentHeadOrNull()?.revertClock
+        var cleared = false
+        var jobsToCancel: List<Job> = emptyList()
+        internal.update { current ->
+            val nextRejected =
+                if (current.rejectedRevertClock == null || rejectedClock.value > current.rejectedRevertClock.value) {
+                    rejectedClock
+                } else {
+                    current.rejectedRevertClock
+                }
+            if (observed != null && observed.value > rejectedClock.value) {
+                cleared = false
+                jobsToCancel = emptyList()
+                return@update current.copy(rejectedRevertClock = nextRejected)
+            }
+            cleared = true
+            jobsToCancel = listOfNotNull(current.activeScanJob, current.activeReadJob, current.expiryJob)
+            val nextRevision = if (current.publicState.activeSnapshot != null) {
+                current.publicState.prefixRevision + 1L
+            } else {
+                current.publicState.prefixRevision
+            }
+            val nextScan = when {
+                current.terminalHardFailure != null ->
+                    ContextCurrentSourcesScanState.Failed(current.terminalHardFailure)
+                current.sourcesAccessDenied ->
+                    ContextCurrentSourcesScanState.Failed(ContextCurrentSourcesFailure.Forbidden)
+                else -> ContextCurrentSourcesScanState.Idle
+            }
+            current.copy(
+                rejectedRevertClock = nextRejected,
+                lifecycleEpoch = current.lifecycleEpoch + 1L,
+                stateRevertClock = null,
+                failureLock = null,
+                activeScanToken = current.activeScanToken + 1L,
+                activeScanJob = null,
+                activeReadToken = current.activeReadToken + 1L,
+                activeReadJob = null,
+                expiryJob = null,
+                publicState = ContextCurrentSourcesState(
+                    scan = nextScan,
+                    hover = ContextCurrentSourcesHoverState.Idle,
+                    prefixRevision = nextRevision,
+                ),
+            )
+        }
+        jobsToCancel.forEach { it.cancel() }
+        return cleared
+    }
+
+    /**
+     * Binding-terminal hard reset converged from [BuiltInSessionCore] (auth loss, upgrade, target
+     * disappearance, or History-level access revocation). Clears sources and latches until a new binding.
+     */
+    fun onHardReset(failure: ContextCurrentSourcesFailure) {
+        var jobsToCancel: List<Job> = emptyList()
+        internal.update { current ->
+            jobsToCancel = listOfNotNull(current.activeScanJob, current.activeReadJob, current.expiryJob)
+            val nextRevision = if (current.publicState.activeSnapshot != null) {
+                current.publicState.prefixRevision + 1L
+            } else {
+                current.publicState.prefixRevision
+            }
+            current.copy(
+                terminalHardFailure = current.terminalHardFailure ?: failure,
+                sourcesAccessDenied = current.sourcesAccessDenied || failure == ContextCurrentSourcesFailure.Forbidden,
+                failureLock = null,
                 lifecycleEpoch = current.lifecycleEpoch + 1L,
                 stateRevertClock = null,
                 activeScanToken = current.activeScanToken + 1L,
@@ -488,7 +691,8 @@ internal class ContextCurrentSourcesCoordinator(
                 activeReadJob = null,
                 expiryJob = null,
                 publicState = ContextCurrentSourcesState(
-                    scan = ContextCurrentSourcesScanState.Idle,
+                    scan = if (current.closed) ContextCurrentSourcesScanState.Idle
+                    else ContextCurrentSourcesScanState.Failed(failure),
                     hover = ContextCurrentSourcesHoverState.Idle,
                     prefixRevision = nextRevision,
                 ),
@@ -499,20 +703,12 @@ internal class ContextCurrentSourcesCoordinator(
 
     /** Clears current sources and hover block upon authentication loss or permission revocation. */
     fun onAuthorizationLost(failure: ContextCurrentSourcesFailure = ContextCurrentSourcesFailure.Unauthenticated) {
-        clearAll(
-            nextScan = ContextCurrentSourcesScanState.Failed(failure),
-            nextHover = ContextCurrentSourcesHoverState.Idle,
-            markClosed = false,
-        )
+        onHardReset(failure)
     }
 
     /** Clears current sources and hover block when the backend requires a client upgrade (426). */
     fun onUpgradeRequired() {
-        clearAll(
-            nextScan = ContextCurrentSourcesScanState.Failed(ContextCurrentSourcesFailure.UpgradeRequired),
-            nextHover = ContextCurrentSourcesHoverState.Idle,
-            markClosed = false,
-        )
+        onHardReset(ContextCurrentSourcesFailure.UpgradeRequired)
     }
 
     /**
@@ -520,24 +716,24 @@ internal class ContextCurrentSourcesCoordinator(
      * in-flight A73 requests and releasing all ephemeral state.
      */
     fun close() {
-        clearAll(
+        clearPanelOrTransient(
             nextScan = ContextCurrentSourcesScanState.Idle,
             nextHover = ContextCurrentSourcesHoverState.Idle,
             markClosed = true,
+            clearFailureLock = true,
         )
     }
 
     /**
-     * Synchronously expires and clears the held manifest if its non-renewing TTL has elapsed.
-     * Returns `true` iff a previously active manifest was expired by this call.
+     * Synchronously expires and clears the held manifest if its non-renewing monotonic TTL has
+     * elapsed. Never renews TTL or triggers an immediate rescan (§3).
      */
     fun expireIfNeeded(): Boolean {
-        val currentTime = now()
         var jobsToCancel: List<Job> = emptyList()
         var expiredNow = false
         internal.update { current ->
             val snapshot = current.publicState.activeSnapshot
-            if (snapshot == null || !snapshot.isExpired(currentTime)) {
+            if (snapshot == null || !snapshot.isExpired()) {
                 jobsToCancel = emptyList()
                 expiredNow = false
                 return@update current
@@ -550,6 +746,7 @@ internal class ContextCurrentSourcesCoordinator(
                 ContextCurrentSourcesHoverState.Idle
             }
             current.copy(
+                failureLock = null,
                 activeReadToken = current.activeReadToken + 1L,
                 activeReadJob = null,
                 expiryJob = null,
@@ -570,7 +767,6 @@ internal class ContextCurrentSourcesCoordinator(
         return evaluateContextCurrentSourcesMerge(
             snapshot = internal.value.publicState.activeSnapshot,
             target = target,
-            now = now(),
             expectedMeterId = expectedMeterId,
         )
     }
@@ -582,15 +778,28 @@ internal class ContextCurrentSourcesCoordinator(
             snapshot = internal.value.publicState.activeSnapshot,
             agentId = agentId,
             directory = directory,
-            now = now(),
             expectedMeterId = expectedMeterId,
         )
     }
 
-    private fun startScan(): ScanStart {
-        if (internal.value.closed || !isBindingActive()) {
+    private fun startScan(
+        initiatingHead: TimelineHead?,
+        knownSettingsPosition: HistoryPosition?,
+        bypassPauseGate: Boolean,
+        clearFailureLock: Boolean,
+    ): ScanStart {
+        val currentBefore = internal.value
+        if (currentBefore.closed || !isBindingActive()) {
             if (!isBindingActive()) close()
             return ScanStart.Immediate(ContextCurrentSourcesScanOutcome.Superseded)
+        }
+        currentBefore.terminalHardFailure?.let { hard ->
+            return ScanStart.Immediate(ContextCurrentSourcesScanOutcome.Failed(hard))
+        }
+        if (currentBefore.sourcesAccessDenied) {
+            return ScanStart.Immediate(
+                ContextCurrentSourcesScanOutcome.Failed(ContextCurrentSourcesFailure.Forbidden),
+            )
         }
         if (isUpgradeQuiesced()) {
             onUpgradeRequired()
@@ -606,15 +815,19 @@ internal class ContextCurrentSourcesCoordinator(
         }
         val head = currentHeadOrNull()
         if (head == null || head.headIndex <= 0L) {
-            clearAll(
-                nextScan = ContextCurrentSourcesScanState.Failed(ContextCurrentSourcesFailure.AgentNotInitialized),
-                nextHover = ContextCurrentSourcesHoverState.Idle,
-                markClosed = false,
-            )
             return ScanStart.Immediate(
                 ContextCurrentSourcesScanOutcome.Failed(ContextCurrentSourcesFailure.AgentNotInitialized),
             )
         }
+        val rejectedClock = currentBefore.rejectedRevertClock
+        if (rejectedClock != null && head.revertClock.value <= rejectedClock.value) {
+            return ScanStart.Immediate(
+                ContextCurrentSourcesScanOutcome.Failed(ContextCurrentSourcesFailure.RevertClockMismatch),
+            )
+        }
+
+        val effectiveInitiatingHead =
+            initiatingHead?.takeIf { it.revertClock == head.revertClock && it.headIndex > 0L } ?: head
         val requestedRevertClock = head.revertClock
 
         var assignedEpoch = 0L
@@ -624,50 +837,67 @@ internal class ContextCurrentSourcesCoordinator(
             runScan(
                 expectedEpoch = assignedEpoch,
                 scanToken = assignedToken,
-                expectedRevertClock = requestedRevertClock,
+                initiatingHead = effectiveInitiatingHead,
+                knownSettingsPosition = knownSettingsPosition,
+                bypassPauseGate = bypassPauseGate,
                 selfJob = deferred,
             )
         }
 
-        var jobsToCancel: List<Job> = emptyList()
+        var existingInFlight: Deferred<ContextCurrentSourcesScanOutcome>? = null
         var accepted = false
         internal.update { current ->
-            if (current.closed || !isBindingActive() || isUpgradeQuiesced() || !isAuthorized()) {
+            if (current.closed ||
+                current.terminalHardFailure != null ||
+                current.sourcesAccessDenied ||
+                !isBindingActive() ||
+                isUpgradeQuiesced() ||
+                !isAuthorized()
+            ) {
                 accepted = false
-                jobsToCancel = emptyList()
+                existingInFlight = null
+                return@update current
+            }
+            if (current.rejectedRevertClock != null && requestedRevertClock.value <= current.rejectedRevertClock.value) {
+                accepted = false
+                existingInFlight = null
+                return@update current
+            }
+            // At most one in-flight scan per generation: never cancel and restart an active scan (§2/§3).
+            val liveScan = current.activeScanJob
+            if (liveScan != null && current.stateRevertClock == requestedRevertClock) {
+                accepted = false
+                existingInFlight = liveScan
                 return@update current
             }
             accepted = true
-            jobsToCancel = listOfNotNull(current.activeScanJob, current.activeReadJob, current.expiryJob)
+            existingInFlight = null
             val nextScanToken = current.activeScanToken + 1L
-            val nextReadToken = current.activeReadToken + 1L
-            val nextRevision = if (current.publicState.activeSnapshot != null) {
-                current.publicState.prefixRevision + 1L
-            } else {
-                current.publicState.prefixRevision
-            }
             assignedEpoch = current.lifecycleEpoch
             assignedToken = nextScanToken
+            val nextScanState = if (current.publicState.activeSnapshot == null) {
+                ContextCurrentSourcesScanState.Scanning
+            } else {
+                current.publicState.scan
+            }
             current.copy(
                 stateRevertClock = requestedRevertClock,
+                failureLock = if (clearFailureLock) null else current.failureLock,
                 activeScanToken = nextScanToken,
                 activeScanJob = deferred,
-                activeReadToken = nextReadToken,
-                activeReadJob = null,
-                expiryJob = null,
-                publicState = ContextCurrentSourcesState(
-                    scan = ContextCurrentSourcesScanState.Scanning,
-                    hover = ContextCurrentSourcesHoverState.Idle,
-                    prefixRevision = nextRevision,
-                ),
+                publicState = current.publicState.copy(scan = nextScanState),
             )
         }
 
+        val joined = existingInFlight
+        if (joined != null) {
+            deferred.cancel()
+            return ScanStart.Started(joined)
+        }
         if (!accepted) {
             deferred.cancel()
             return ScanStart.Immediate(ContextCurrentSourcesScanOutcome.Superseded)
         }
-        jobsToCancel.forEach { it.cancel() }
         deferred.start()
         return ScanStart.Started(deferred)
     }
@@ -675,9 +905,13 @@ internal class ContextCurrentSourcesCoordinator(
     private suspend fun runScan(
         expectedEpoch: Long,
         scanToken: Long,
-        expectedRevertClock: RevertClock,
+        initiatingHead: TimelineHead,
+        knownSettingsPosition: HistoryPosition?,
+        bypassPauseGate: Boolean,
         selfJob: Job,
     ): ContextCurrentSourcesScanOutcome {
+        val expectedRevertClock = initiatingHead.revertClock
+        val requestStartedMark = timeSource.markNow()
         val result = try {
             currentCoroutineContext().ensureActive()
             validateScanStillEligible(expectedEpoch, scanToken, expectedRevertClock)?.let { return it }
@@ -686,7 +920,15 @@ internal class ContextCurrentSourcesCoordinator(
             clearCancelledScanIfSelf(selfJob)
             throw cancelled
         } catch (failure: Throwable) {
-            return handleScanFailure(expectedEpoch, scanToken, selfJob, failure)
+            return handleScanFailure(
+                expectedEpoch = expectedEpoch,
+                scanToken = scanToken,
+                initiatingHead = initiatingHead,
+                knownSettingsPosition = knownSettingsPosition,
+                bypassPauseGate = bypassPauseGate,
+                selfJob = selfJob,
+                failure = failure,
+            )
         }
 
         try {
@@ -697,36 +939,55 @@ internal class ContextCurrentSourcesCoordinator(
         }
         validateScanStillEligible(expectedEpoch, scanToken, expectedRevertClock)?.let { return it }
 
-        return when (result) {
-            is ContextSourcesResult.Manifest -> acceptScanManifest(
-                expectedEpoch = expectedEpoch,
-                scanToken = scanToken,
-                expectedRevertClock = expectedRevertClock,
-                manifest = result,
-                selfJob = selfJob,
-            )
-            ContextSourcesResult.SourceUnavailable -> {
-                val committed = commitScanTerminalState(
+        return try {
+            when (result) {
+                is ContextSourcesResult.Manifest -> acceptScanManifest(
                     expectedEpoch = expectedEpoch,
                     scanToken = scanToken,
+                    initiatingHead = initiatingHead,
+                    requestStartedMark = requestStartedMark,
+                    manifest = result,
+                    bypassPauseGate = bypassPauseGate,
                     selfJob = selfJob,
-                    nextScan = ContextCurrentSourcesScanState.Unavailable,
                 )
-                if (committed) ContextCurrentSourcesScanOutcome.SourceUnavailable
-                else ContextCurrentSourcesScanOutcome.Superseded
+                ContextSourcesResult.SourceUnavailable -> {
+                    val lock = knownSettingsPosition?.let {
+                        ContextCurrentSourcesFailureLock.KnownSettingsPosition(expectedRevertClock, it)
+                    } ?: ContextCurrentSourcesFailureLock.InitiatingHeadBound(initiatingHead)
+                    val committed = awaitAndCommitScanTerminalState(
+                        expectedEpoch = expectedEpoch,
+                        scanToken = scanToken,
+                        expectedRevertClock = expectedRevertClock,
+                        bypassPauseGate = bypassPauseGate,
+                        selfJob = selfJob,
+                        nextScan = ContextCurrentSourcesScanState.Unavailable(),
+                        nextFailureLock = lock,
+                    )
+                    if (committed) ContextCurrentSourcesScanOutcome.SourceUnavailable()
+                    else ContextCurrentSourcesScanOutcome.Superseded
+                }
+                ContextSourcesResult.SnapshotUnavailable,
+                is ContextSourcesResult.Item,
+                -> {
+                    val lock = knownSettingsPosition?.let {
+                        ContextCurrentSourcesFailureLock.KnownSettingsPosition(expectedRevertClock, it)
+                    } ?: ContextCurrentSourcesFailureLock.InitiatingHeadBound(initiatingHead)
+                    val committed = awaitAndCommitScanTerminalState(
+                        expectedEpoch = expectedEpoch,
+                        scanToken = scanToken,
+                        expectedRevertClock = expectedRevertClock,
+                        bypassPauseGate = bypassPauseGate,
+                        selfJob = selfJob,
+                        nextScan = ContextCurrentSourcesScanState.Failed(ContextCurrentSourcesFailure.ProtocolMismatch),
+                        nextFailureLock = lock,
+                    )
+                    if (committed) ContextCurrentSourcesScanOutcome.Failed(ContextCurrentSourcesFailure.ProtocolMismatch)
+                    else ContextCurrentSourcesScanOutcome.Superseded
+                }
             }
-            ContextSourcesResult.SnapshotUnavailable,
-            is ContextSourcesResult.Item,
-            -> {
-                val committed = commitScanTerminalState(
-                    expectedEpoch = expectedEpoch,
-                    scanToken = scanToken,
-                    selfJob = selfJob,
-                    nextScan = ContextCurrentSourcesScanState.Failed(ContextCurrentSourcesFailure.ProtocolMismatch),
-                )
-                if (committed) ContextCurrentSourcesScanOutcome.Failed(ContextCurrentSourcesFailure.ProtocolMismatch)
-                else ContextCurrentSourcesScanOutcome.Superseded
-            }
+        } catch (cancelled: CancellationException) {
+            clearCancelledScanIfSelf(selfJob)
+            throw cancelled
         }
     }
 
@@ -741,6 +1002,12 @@ internal class ContextCurrentSourcesCoordinator(
         ) {
             return ContextCurrentSourcesScanOutcome.Superseded
         }
+        current.terminalHardFailure?.let { hard ->
+            return ContextCurrentSourcesScanOutcome.Failed(hard)
+        }
+        if (current.sourcesAccessDenied) {
+            return ContextCurrentSourcesScanOutcome.Failed(ContextCurrentSourcesFailure.Forbidden)
+        }
         if (isUpgradeQuiesced()) {
             onUpgradeRequired()
             return ContextCurrentSourcesScanOutcome.Failed(ContextCurrentSourcesFailure.UpgradeRequired)
@@ -748,6 +1015,10 @@ internal class ContextCurrentSourcesCoordinator(
         if (!isAuthorized()) {
             onAuthorizationLost(ContextCurrentSourcesFailure.Unauthenticated)
             return ContextCurrentSourcesScanOutcome.Failed(ContextCurrentSourcesFailure.Unauthenticated)
+        }
+        val rejected = current.rejectedRevertClock
+        if (rejected != null && expectedRevertClock.value <= rejected.value) {
+            return ContextCurrentSourcesScanOutcome.Failed(ContextCurrentSourcesFailure.RevertClockMismatch)
         }
         val latestClock = currentHeadOrNull()?.revertClock
         if (latestClock == null || latestClock != expectedRevertClock) {
@@ -757,98 +1028,166 @@ internal class ContextCurrentSourcesCoordinator(
         return null
     }
 
-    private fun acceptScanManifest(
+    private suspend fun acceptScanManifest(
         expectedEpoch: Long,
         scanToken: Long,
-        expectedRevertClock: RevertClock,
+        initiatingHead: TimelineHead,
+        requestStartedMark: TimeMark,
         manifest: ContextSourcesResult.Manifest,
+        bypassPauseGate: Boolean,
         selfJob: Job,
     ): ContextCurrentSourcesScanOutcome {
+        val expectedRevertClock = initiatingHead.revertClock
         if (manifest.observedHead.revertClock != expectedRevertClock) {
-            val committed = commitScanTerminalState(
-                expectedEpoch = expectedEpoch,
-                scanToken = scanToken,
-                selfJob = selfJob,
-                nextScan = ContextCurrentSourcesScanState.Failed(ContextCurrentSourcesFailure.RevertClockMismatch),
-            )
-            return if (committed) {
-                ContextCurrentSourcesScanOutcome.Failed(ContextCurrentSourcesFailure.RevertClockMismatch)
-            } else {
-                ContextCurrentSourcesScanOutcome.Superseded
-            }
+            // Hard generation mismatch never waits on reading pause.
+            onGenerationRejected(expectedRevertClock)
+            onRevertClockMismatch(expectedRevertClock)
+            return ContextCurrentSourcesScanOutcome.Failed(ContextCurrentSourcesFailure.RevertClockMismatch)
         }
-        val ttl = (manifest.expiresAt - manifest.readAt).coerceAtMost(ContextSourcesLimits.SnapshotTtl)
-        if (manifest.meterId != expectedMeterId || ttl <= Duration.ZERO) {
-            val committed = commitScanTerminalState(
+        val manifestLock = ContextCurrentSourcesFailureLock.KnownSettingsPosition(
+            revertClock = manifest.observedHead.revertClock,
+            settingsPosition = manifest.settingsPosition,
+        )
+        if (manifest.meterId != expectedMeterId) {
+            val committed = awaitAndCommitScanTerminalState(
                 expectedEpoch = expectedEpoch,
                 scanToken = scanToken,
+                expectedRevertClock = expectedRevertClock,
+                bypassPauseGate = bypassPauseGate,
                 selfJob = selfJob,
                 nextScan = ContextCurrentSourcesScanState.Failed(ContextCurrentSourcesFailure.ProtocolMismatch),
+                nextFailureLock = manifestLock,
             )
-            return if (committed) {
-                ContextCurrentSourcesScanOutcome.Failed(ContextCurrentSourcesFailure.ProtocolMismatch)
-            } else {
-                ContextCurrentSourcesScanOutcome.Superseded
-            }
+            return if (committed) ContextCurrentSourcesScanOutcome.Failed(ContextCurrentSourcesFailure.ProtocolMismatch)
+            else ContextCurrentSourcesScanOutcome.Superseded
         }
 
-        val acceptedAt = now()
+        // Coverage Unavailable fails directly with NO expiry timer and locks the manifest's settingsPosition (§3).
+        if (manifest.coverage == ContextSourcesCoverage.Unavailable) {
+            val committed = awaitAndCommitScanTerminalState(
+                expectedEpoch = expectedEpoch,
+                scanToken = scanToken,
+                expectedRevertClock = expectedRevertClock,
+                bypassPauseGate = bypassPauseGate,
+                selfJob = selfJob,
+                nextScan = ContextCurrentSourcesScanState.Unavailable(manifest.issues),
+                nextFailureLock = manifestLock,
+            )
+            return if (committed) ContextCurrentSourcesScanOutcome.SourceUnavailable(manifest.issues)
+            else ContextCurrentSourcesScanOutcome.Superseded
+        }
+
+        val serverTtl = (manifest.expiresAt - manifest.readAt).coerceAtMost(ContextSourcesLimits.SnapshotTtl)
+        if (serverTtl <= Duration.ZERO) {
+            val committed = awaitAndCommitScanTerminalState(
+                expectedEpoch = expectedEpoch,
+                scanToken = scanToken,
+                expectedRevertClock = expectedRevertClock,
+                bypassPauseGate = bypassPauseGate,
+                selfJob = selfJob,
+                nextScan = ContextCurrentSourcesScanState.Failed(ContextCurrentSourcesFailure.ProtocolMismatch),
+                nextFailureLock = manifestLock,
+            )
+            return if (committed) ContextCurrentSourcesScanOutcome.Failed(ContextCurrentSourcesFailure.ProtocolMismatch)
+            else ContextCurrentSourcesScanOutcome.Superseded
+        }
+
         val snapshot = ContextCurrentSourcesSnapshot(
             agentId = agentId,
             manifest = manifest,
-            acceptedAt = acceptedAt,
-            localExpiresAt = acceptedAt + ttl,
+            requestStartedMark = requestStartedMark,
+            boundedServerTtl = serverTtl,
         )
 
-        lateinit var timerJob: Job
-        timerJob = scope.launch(start = CoroutineStart.LAZY) {
-            delay(ttl)
-            expireSnapshotIfCurrent(expectedEpoch, scanToken, snapshot.snapshotId, timerJob)
-        }
-
-        var jobsToCancel: List<Job> = emptyList()
-        var committed = false
-        internal.update { current ->
-            val stillValid = !current.closed &&
-                current.lifecycleEpoch == expectedEpoch &&
-                current.activeScanToken == scanToken &&
-                isBindingActive() &&
-                !isUpgradeQuiesced() &&
-                isAuthorized() &&
-                currentHeadOrNull()?.revertClock == expectedRevertClock
-            if (!stillValid) {
-                committed = false
-                jobsToCancel = emptyList()
-                return@update current
+        while (true) {
+            if (!awaitUnpausedScanCommit(expectedEpoch, scanToken, expectedRevertClock, bypassPauseGate)) {
+                return ContextCurrentSourcesScanOutcome.Superseded
             }
-            committed = true
-            jobsToCancel = listOfNotNull(current.activeReadJob, current.expiryJob)
-            current.copy(
-                stateRevertClock = expectedRevertClock,
-                activeScanJob = if (current.activeScanJob === selfJob) null else current.activeScanJob,
-                activeReadToken = current.activeReadToken + 1L,
-                activeReadJob = null,
-                expiryJob = timerJob,
-                publicState = ContextCurrentSourcesState(
-                    scan = ContextCurrentSourcesScanState.Ready(snapshot),
-                    hover = ContextCurrentSourcesHoverState.Idle,
-                    prefixRevision = current.publicState.prefixRevision + 1L,
-                ),
-            )
-        }
+            val remainingTtl = snapshot.remainingTtl()
+            if (remainingTtl <= Duration.ZERO) {
+                // Non-positive remaining monotonic TTL expires directly without renewal or timer (§3).
+                val committed = commitExpiredScanDirectly(
+                    expectedEpoch = expectedEpoch,
+                    scanToken = scanToken,
+                    expectedRevertClock = expectedRevertClock,
+                    bypassPauseGate = bypassPauseGate,
+                    selfJob = selfJob,
+                )
+                if (committed == null) continue
+                return if (committed) ContextCurrentSourcesScanOutcome.Expired
+                else ContextCurrentSourcesScanOutcome.Superseded
+            }
 
-        if (!committed) {
-            timerJob.cancel()
-            return ContextCurrentSourcesScanOutcome.Superseded
+            lateinit var timerJob: Job
+            timerJob = scope.launch(start = CoroutineStart.LAZY) {
+                delay(remainingTtl)
+                expireSnapshotIfCurrent(expectedEpoch, scanToken, snapshot.snapshotId, timerJob)
+            }
+
+            var jobsToCancel: List<Job> = emptyList()
+            var committed = false
+            var retryForPause = false
+            internal.update { current ->
+                val stillValid = !current.closed &&
+                    current.terminalHardFailure == null &&
+                    !current.sourcesAccessDenied &&
+                    current.lifecycleEpoch == expectedEpoch &&
+                    current.activeScanToken == scanToken &&
+                    isBindingActive() &&
+                    !isUpgradeQuiesced() &&
+                    isAuthorized() &&
+                    (current.rejectedRevertClock == null || expectedRevertClock.value > current.rejectedRevertClock.value) &&
+                    currentHeadOrNull()?.revertClock == expectedRevertClock
+                if (!stillValid) {
+                    committed = false
+                    retryForPause = false
+                    jobsToCancel = emptyList()
+                    return@update current
+                }
+                if (!bypassPauseGate && settlementGate.isPausedNow) {
+                    committed = false
+                    retryForPause = true
+                    jobsToCancel = emptyList()
+                    return@update current
+                }
+                committed = true
+                retryForPause = false
+                jobsToCancel = listOfNotNull(current.activeReadJob, current.expiryJob)
+                current.copy(
+                    stateRevertClock = expectedRevertClock,
+                    failureLock = null,
+                    activeScanJob = if (current.activeScanJob === selfJob) null else current.activeScanJob,
+                    activeReadToken = current.activeReadToken + 1L,
+                    activeReadJob = null,
+                    expiryJob = timerJob,
+                    publicState = ContextCurrentSourcesState(
+                        scan = ContextCurrentSourcesScanState.Ready(snapshot),
+                        hover = ContextCurrentSourcesHoverState.Idle,
+                        prefixRevision = current.publicState.prefixRevision + 1L,
+                    ),
+                )
+            }
+
+            if (retryForPause) {
+                timerJob.cancel()
+                continue
+            }
+            if (!committed) {
+                timerJob.cancel()
+                return ContextCurrentSourcesScanOutcome.Superseded
+            }
+            jobsToCancel.forEach { it.cancel() }
+            timerJob.start()
+            return ContextCurrentSourcesScanOutcome.Ready(snapshot)
         }
-        jobsToCancel.forEach { it.cancel() }
-        timerJob.start()
-        return ContextCurrentSourcesScanOutcome.Ready(snapshot)
     }
 
-    private fun handleScanFailure(
+    private suspend fun handleScanFailure(
         expectedEpoch: Long,
         scanToken: Long,
+        initiatingHead: TimelineHead,
+        knownSettingsPosition: HistoryPosition?,
+        bypassPauseGate: Boolean,
         selfJob: Job,
         failure: Throwable,
     ): ContextCurrentSourcesScanOutcome {
@@ -858,66 +1197,262 @@ internal class ContextCurrentSourcesCoordinator(
         ) {
             return ContextCurrentSourcesScanOutcome.Superseded
         }
+        val expectedRevertClock = initiatingHead.revertClock
         val code = failure.toCurrentSourcesFailure()
-        if (code == ContextCurrentSourcesFailure.Unauthenticated) {
-            clearAll(
-                nextScan = ContextCurrentSourcesScanState.Failed(code),
-                nextHover = ContextCurrentSourcesHoverState.Idle,
-                markClosed = false,
-            )
-            onAuthExpired(failure)
-            return ContextCurrentSourcesScanOutcome.Failed(code)
+        when (code) {
+            ContextCurrentSourcesFailure.Unauthenticated -> {
+                onHardReset(code)
+                onAuthExpired(failure)
+                return ContextCurrentSourcesScanOutcome.Failed(code)
+            }
+            ContextCurrentSourcesFailure.UpgradeRequired -> {
+                onHardReset(code)
+                onUpgradeRequired(failure)
+                return ContextCurrentSourcesScanOutcome.Failed(code)
+            }
+            ContextCurrentSourcesFailure.TargetNotFound -> {
+                onHardReset(code)
+                onTargetUnavailable(failure)
+                return ContextCurrentSourcesScanOutcome.Failed(code)
+            }
+            ContextCurrentSourcesFailure.RevertClockMismatch -> {
+                onGenerationRejected(expectedRevertClock)
+                onRevertClockMismatch(expectedRevertClock)
+                return ContextCurrentSourcesScanOutcome.Failed(code)
+            }
+            ContextCurrentSourcesFailure.Forbidden -> {
+                // Standalone A73 Forbidden latches for this binding and revokes ONLY sources (§1).
+                latchStandaloneSourcesForbidden()
+                return ContextCurrentSourcesScanOutcome.Failed(code)
+            }
+            else -> Unit
         }
-        if (code == ContextCurrentSourcesFailure.UpgradeRequired) {
-            clearAll(
-                nextScan = ContextCurrentSourcesScanState.Failed(code),
-                nextHover = ContextCurrentSourcesHoverState.Idle,
-                markClosed = false,
+        val lock = knownSettingsPosition?.let {
+            ContextCurrentSourcesFailureLock.KnownSettingsPosition(expectedRevertClock, it)
+        } ?: ContextCurrentSourcesFailureLock.InitiatingHeadBound(initiatingHead)
+        val nextScan = ContextCurrentSourcesScanState.Failed(code)
+        val committed = try {
+            awaitAndCommitScanTerminalState(
+                expectedEpoch = expectedEpoch,
+                scanToken = scanToken,
+                expectedRevertClock = expectedRevertClock,
+                bypassPauseGate = bypassPauseGate,
+                selfJob = selfJob,
+                nextScan = nextScan,
+                nextFailureLock = lock,
             )
-            onUpgradeRequired(failure)
-            return ContextCurrentSourcesScanOutcome.Failed(code)
+        } catch (cancelled: CancellationException) {
+            clearCancelledScanIfSelf(selfJob)
+            throw cancelled
         }
-        val committed = commitScanTerminalState(
-            expectedEpoch = expectedEpoch,
-            scanToken = scanToken,
-            selfJob = selfJob,
-            nextScan = ContextCurrentSourcesScanState.Failed(code),
-        )
         return if (committed) ContextCurrentSourcesScanOutcome.Failed(code)
         else ContextCurrentSourcesScanOutcome.Superseded
     }
 
-    private fun commitScanTerminalState(
+    private suspend fun awaitUnpausedScanCommit(
         expectedEpoch: Long,
         scanToken: Long,
+        expectedRevertClock: RevertClock,
+        bypassPauseGate: Boolean,
+    ): Boolean {
+        currentCoroutineContext().ensureActive()
+        if (!isScanStillCurrent(expectedEpoch, scanToken, expectedRevertClock)) return false
+        if (bypassPauseGate) return true
+        return settlementGate.awaitUnpaused(
+            shouldAbort = { !isScanStillCurrent(expectedEpoch, scanToken, expectedRevertClock) },
+        )
+    }
+
+    private fun isScanStillCurrent(
+        expectedEpoch: Long,
+        scanToken: Long,
+        expectedRevertClock: RevertClock,
+    ): Boolean {
+        val current = internal.value
+        if (current.closed ||
+            current.terminalHardFailure != null ||
+            current.sourcesAccessDenied ||
+            current.lifecycleEpoch != expectedEpoch ||
+            current.activeScanToken != scanToken
+        ) {
+            return false
+        }
+        if (!isBindingActive() || isUpgradeQuiesced() || !isAuthorized()) return false
+        val rejected = current.rejectedRevertClock
+        if (rejected != null && expectedRevertClock.value <= rejected.value) return false
+        return currentHeadOrNull()?.revertClock == expectedRevertClock
+    }
+
+    private suspend fun awaitAndCommitScanTerminalState(
+        expectedEpoch: Long,
+        scanToken: Long,
+        expectedRevertClock: RevertClock,
+        bypassPauseGate: Boolean,
         selfJob: Job,
         nextScan: ContextCurrentSourcesScanState,
+        nextFailureLock: ContextCurrentSourcesFailureLock?,
     ): Boolean {
+        while (true) {
+            if (!awaitUnpausedScanCommit(expectedEpoch, scanToken, expectedRevertClock, bypassPauseGate)) {
+                return false
+            }
+            var committed = false
+            var retryForPause = false
+            var jobsToCancel: List<Job> = emptyList()
+            internal.update { current ->
+                val valid = !current.closed &&
+                    current.terminalHardFailure == null &&
+                    !current.sourcesAccessDenied &&
+                    current.lifecycleEpoch == expectedEpoch &&
+                    current.activeScanToken == scanToken &&
+                    isBindingActive() &&
+                    !isUpgradeQuiesced() &&
+                    isAuthorized() &&
+                    (current.rejectedRevertClock == null || expectedRevertClock.value > current.rejectedRevertClock.value) &&
+                    currentHeadOrNull()?.revertClock == expectedRevertClock
+                if (!valid) {
+                    committed = false
+                    retryForPause = false
+                    jobsToCancel = emptyList()
+                    return@update current
+                }
+                if (!bypassPauseGate && settlementGate.isPausedNow) {
+                    committed = false
+                    retryForPause = true
+                    jobsToCancel = emptyList()
+                    return@update current
+                }
+                committed = true
+                retryForPause = false
+                jobsToCancel = listOfNotNull(current.activeReadJob, current.expiryJob)
+                val nextRevision = if (current.publicState.activeSnapshot != null) {
+                    current.publicState.prefixRevision + 1L
+                } else {
+                    current.publicState.prefixRevision
+                }
+                current.copy(
+                    failureLock = nextFailureLock,
+                    activeScanJob = if (current.activeScanJob === selfJob) null else current.activeScanJob,
+                    activeReadToken = current.activeReadToken + 1L,
+                    activeReadJob = null,
+                    expiryJob = null,
+                    publicState = ContextCurrentSourcesState(
+                        scan = nextScan,
+                        hover = ContextCurrentSourcesHoverState.Idle,
+                        prefixRevision = nextRevision,
+                    ),
+                )
+            }
+            if (retryForPause) continue
+            jobsToCancel.forEach { it.cancel() }
+            return committed
+        }
+    }
+
+    /** Returns `true` if committed, `false` if superseded, or `null` if re-paused before commit. */
+    private fun commitExpiredScanDirectly(
+        expectedEpoch: Long,
+        scanToken: Long,
+        expectedRevertClock: RevertClock,
+        bypassPauseGate: Boolean,
+        selfJob: Job,
+    ): Boolean? {
         var committed = false
+        var retryForPause = false
+        var jobsToCancel: List<Job> = emptyList()
         internal.update { current ->
-            if (current.closed || current.lifecycleEpoch != expectedEpoch || current.activeScanToken != scanToken) {
+            val valid = !current.closed &&
+                current.terminalHardFailure == null &&
+                !current.sourcesAccessDenied &&
+                current.lifecycleEpoch == expectedEpoch &&
+                current.activeScanToken == scanToken &&
+                isBindingActive() &&
+                !isUpgradeQuiesced() &&
+                isAuthorized() &&
+                (current.rejectedRevertClock == null || expectedRevertClock.value > current.rejectedRevertClock.value) &&
+                currentHeadOrNull()?.revertClock == expectedRevertClock
+            if (!valid) {
                 committed = false
+                retryForPause = false
+                jobsToCancel = emptyList()
+                return@update current
+            }
+            if (!bypassPauseGate && settlementGate.isPausedNow) {
+                committed = false
+                retryForPause = true
+                jobsToCancel = emptyList()
                 return@update current
             }
             committed = true
+            retryForPause = false
+            jobsToCancel = listOfNotNull(current.activeReadJob, current.expiryJob)
+            val nextRevision = if (current.publicState.activeSnapshot != null) {
+                current.publicState.prefixRevision + 1L
+            } else {
+                current.publicState.prefixRevision
+            }
             current.copy(
+                failureLock = null,
                 activeScanJob = if (current.activeScanJob === selfJob) null else current.activeScanJob,
-                publicState = current.publicState.copy(
-                    scan = nextScan,
+                activeReadToken = current.activeReadToken + 1L,
+                activeReadJob = null,
+                expiryJob = null,
+                publicState = ContextCurrentSourcesState(
+                    scan = ContextCurrentSourcesScanState.Expired,
                     hover = ContextCurrentSourcesHoverState.Idle,
+                    prefixRevision = nextRevision,
                 ),
             )
         }
+        if (retryForPause) return null
+        jobsToCancel.forEach { it.cancel() }
         return committed
+    }
+
+    private fun latchStandaloneSourcesForbidden() {
+        var jobsToCancel: List<Job> = emptyList()
+        internal.update { current ->
+            jobsToCancel = listOfNotNull(current.activeScanJob, current.activeReadJob, current.expiryJob)
+            val nextRevision = if (current.publicState.activeSnapshot != null) {
+                current.publicState.prefixRevision + 1L
+            } else {
+                current.publicState.prefixRevision
+            }
+            current.copy(
+                sourcesAccessDenied = true,
+                failureLock = null,
+                lifecycleEpoch = current.lifecycleEpoch + 1L,
+                stateRevertClock = null,
+                activeScanToken = current.activeScanToken + 1L,
+                activeScanJob = null,
+                activeReadToken = current.activeReadToken + 1L,
+                activeReadJob = null,
+                expiryJob = null,
+                publicState = ContextCurrentSourcesState(
+                    scan = if (current.closed) ContextCurrentSourcesScanState.Idle
+                    else ContextCurrentSourcesScanState.Failed(ContextCurrentSourcesFailure.Forbidden),
+                    hover = ContextCurrentSourcesHoverState.Idle,
+                    prefixRevision = nextRevision,
+                ),
+            )
+        }
+        jobsToCancel.forEach { it.cancel() }
     }
 
     private fun tryResolveReadLocally(
         index: Int,
         block: Int?,
     ): ContextCurrentSourcesReadOutcome? {
-        if (internal.value.closed || !isBindingActive()) {
+        val initial = internal.value
+        if (initial.closed || !isBindingActive()) {
             if (!isBindingActive()) close()
             return ContextCurrentSourcesReadOutcome.Superseded
+        }
+        initial.terminalHardFailure?.let { hard ->
+            return ContextCurrentSourcesReadOutcome.Failed(hard)
+        }
+        if (initial.sourcesAccessDenied) {
+            return ContextCurrentSourcesReadOutcome.Failed(ContextCurrentSourcesFailure.Forbidden)
         }
         if (isUpgradeQuiesced()) {
             onUpgradeRequired()
@@ -952,6 +1487,10 @@ internal class ContextCurrentSourcesCoordinator(
         val latestClock = currentHeadOrNull()?.revertClock
         if (latestClock == null || latestClock != active.observedHead.revertClock) {
             if (latestClock != null) onGenerationChanged(latestClock)
+            return ContextCurrentSourcesReadOutcome.Failed(ContextCurrentSourcesFailure.RevertClockMismatch)
+        }
+        val rejected = stateSnapshot.rejectedRevertClock
+        if (rejected != null && active.observedHead.revertClock.value <= rejected.value) {
             return ContextCurrentSourcesReadOutcome.Failed(ContextCurrentSourcesFailure.RevertClockMismatch)
         }
 
@@ -1027,16 +1566,19 @@ internal class ContextCurrentSourcesCoordinator(
 
         var previousReadJob: Job? = null
         var accepted = false
-        val startNow = now()
         internal.update { current ->
             val live = current.publicState.activeSnapshot
             val canStart = !current.closed &&
+                current.terminalHardFailure == null &&
+                !current.sourcesAccessDenied &&
                 live != null &&
                 live.snapshotId == currentSnapshot.snapshotId &&
-                !live.isExpired(startNow) &&
+                !live.isExpired() &&
                 isBindingActive() &&
                 !isUpgradeQuiesced() &&
                 isAuthorized() &&
+                (current.rejectedRevertClock == null ||
+                    live.observedHead.revertClock.value > current.rejectedRevertClock.value) &&
                 currentHeadOrNull()?.revertClock == live.observedHead.revertClock
             if (!canStart) {
                 accepted = false
@@ -1093,7 +1635,13 @@ internal class ContextCurrentSourcesCoordinator(
             clearCancelledReadIfSelf(selfJob)
             throw cancelled
         } catch (failure: Throwable) {
-            return handleReadFailure(expectedEpoch, readToken, expectedSnapshot.snapshotId, selfJob, failure)
+            return handleReadFailure(
+                expectedEpoch = expectedEpoch,
+                readToken = readToken,
+                expectedSnapshot = expectedSnapshot,
+                selfJob = selfJob,
+                failure = failure,
+            )
         }
 
         try {
@@ -1185,6 +1733,12 @@ internal class ContextCurrentSourcesCoordinator(
         ) {
             return ContextCurrentSourcesReadOutcome.Superseded
         }
+        current.terminalHardFailure?.let { hard ->
+            return ContextCurrentSourcesReadOutcome.Failed(hard)
+        }
+        if (current.sourcesAccessDenied) {
+            return ContextCurrentSourcesReadOutcome.Failed(ContextCurrentSourcesFailure.Forbidden)
+        }
         if (isUpgradeQuiesced()) {
             onUpgradeRequired()
             return ContextCurrentSourcesReadOutcome.Failed(ContextCurrentSourcesFailure.UpgradeRequired)
@@ -1193,12 +1747,16 @@ internal class ContextCurrentSourcesCoordinator(
             onAuthorizationLost(ContextCurrentSourcesFailure.Unauthenticated)
             return ContextCurrentSourcesReadOutcome.Failed(ContextCurrentSourcesFailure.Unauthenticated)
         }
+        val rejected = current.rejectedRevertClock
+        if (rejected != null && expectedSnapshot.observedHead.revertClock.value <= rejected.value) {
+            return ContextCurrentSourcesReadOutcome.Failed(ContextCurrentSourcesFailure.RevertClockMismatch)
+        }
         val latestClock = currentHeadOrNull()?.revertClock
         if (latestClock == null || latestClock != expectedSnapshot.observedHead.revertClock) {
             if (latestClock != null) onGenerationChanged(latestClock)
             return ContextCurrentSourcesReadOutcome.Failed(ContextCurrentSourcesFailure.RevertClockMismatch)
         }
-        if (expectedSnapshot.isExpired(now())) {
+        if (expectedSnapshot.isExpired()) {
             expireIfNeeded()
             return ContextCurrentSourcesReadOutcome.Unavailable(
                 ContextCurrentSourcesUnavailableReason.SnapshotUnavailable,
@@ -1210,7 +1768,7 @@ internal class ContextCurrentSourcesCoordinator(
     private fun handleReadFailure(
         expectedEpoch: Long,
         readToken: Long,
-        expectedSnapshotId: ContextSourcesSnapshotId,
+        expectedSnapshot: ContextCurrentSourcesSnapshot,
         selfJob: Job,
         failure: Throwable,
     ): ContextCurrentSourcesReadOutcome {
@@ -1218,25 +1776,51 @@ internal class ContextCurrentSourcesCoordinator(
         if (current.closed || !isBindingActive() ||
             current.lifecycleEpoch != expectedEpoch ||
             current.activeReadToken != readToken ||
-            current.publicState.activeSnapshot?.snapshotId != expectedSnapshotId
+            current.publicState.activeSnapshot?.snapshotId != expectedSnapshot.snapshotId
         ) {
             return ContextCurrentSourcesReadOutcome.Superseded
         }
         val code = failure.toCurrentSourcesFailure()
-        if (code.clearsEntireSourcesState()) {
-            clearAll(
-                nextScan = ContextCurrentSourcesScanState.Failed(code),
-                nextHover = ContextCurrentSourcesHoverState.Failed(code),
-                markClosed = false,
-            )
-            if (code == ContextCurrentSourcesFailure.Unauthenticated) onAuthExpired(failure)
-            if (code == ContextCurrentSourcesFailure.UpgradeRequired) onUpgradeRequired(failure)
-            return ContextCurrentSourcesReadOutcome.Failed(code)
+        when (code) {
+            ContextCurrentSourcesFailure.Unauthenticated -> {
+                onHardReset(code)
+                onAuthExpired(failure)
+                return ContextCurrentSourcesReadOutcome.Failed(code)
+            }
+            ContextCurrentSourcesFailure.UpgradeRequired -> {
+                onHardReset(code)
+                onUpgradeRequired(failure)
+                return ContextCurrentSourcesReadOutcome.Failed(code)
+            }
+            ContextCurrentSourcesFailure.TargetNotFound -> {
+                onHardReset(code)
+                onTargetUnavailable(failure)
+                return ContextCurrentSourcesReadOutcome.Failed(code)
+            }
+            ContextCurrentSourcesFailure.RevertClockMismatch -> {
+                onGenerationRejected(expectedSnapshot.observedHead.revertClock)
+                onRevertClockMismatch(expectedSnapshot.observedHead.revertClock)
+                return ContextCurrentSourcesReadOutcome.Failed(code)
+            }
+            ContextCurrentSourcesFailure.Forbidden -> {
+                latchStandaloneSourcesForbidden()
+                return ContextCurrentSourcesReadOutcome.Failed(code)
+            }
+            ContextCurrentSourcesFailure.AgentNotInitialized -> {
+                clearPanelOrTransient(
+                    nextScan = ContextCurrentSourcesScanState.Failed(code),
+                    nextHover = ContextCurrentSourcesHoverState.Failed(code),
+                    markClosed = false,
+                    clearFailureLock = false,
+                )
+                return ContextCurrentSourcesReadOutcome.Failed(code)
+            }
+            else -> Unit
         }
         val committed = commitReadHoverState(
             expectedEpoch = expectedEpoch,
             readToken = readToken,
-            expectedSnapshotId = expectedSnapshotId,
+            expectedSnapshotId = expectedSnapshot.snapshotId,
             selfJob = selfJob,
             nextHover = ContextCurrentSourcesHoverState.Failed(code),
         )
@@ -1263,6 +1847,7 @@ internal class ContextCurrentSourcesCoordinator(
                 current.activeReadJob?.takeIf { it !== selfJob }?.let { add(it) }
             }
             current.copy(
+                failureLock = null,
                 activeReadToken = current.activeReadToken + 1L,
                 activeReadJob = null,
                 expiryJob = null,
@@ -1286,18 +1871,21 @@ internal class ContextCurrentSourcesCoordinator(
         nextHover: ContextCurrentSourcesHoverState,
     ): Boolean {
         var committed = false
-        val commitNow = now()
         internal.update { current ->
             val live = current.publicState.activeSnapshot
             val stillCurrent = !current.closed &&
+                current.terminalHardFailure == null &&
+                !current.sourcesAccessDenied &&
                 current.lifecycleEpoch == expectedEpoch &&
                 current.activeReadToken == readToken &&
                 live != null &&
                 live.snapshotId == expectedSnapshotId &&
-                !live.isExpired(commitNow) &&
+                !live.isExpired() &&
                 isBindingActive() &&
                 !isUpgradeQuiesced() &&
                 isAuthorized() &&
+                (current.rejectedRevertClock == null ||
+                    live.observedHead.revertClock.value > current.rejectedRevertClock.value) &&
                 currentHeadOrNull()?.revertClock == live.observedHead.revertClock
             if (!stillCurrent) {
                 committed = false
@@ -1365,6 +1953,7 @@ internal class ContextCurrentSourcesCoordinator(
                 ContextCurrentSourcesHoverState.Idle
             }
             current.copy(
+                failureLock = null,
                 activeReadToken = current.activeReadToken + 1L,
                 activeReadJob = null,
                 expiryJob = if (current.expiryJob === selfTimer) null else current.expiryJob,
@@ -1381,18 +1970,22 @@ internal class ContextCurrentSourcesCoordinator(
     private fun clearCancelledScanIfSelf(selfJob: Job) {
         internal.update { current ->
             if (current.activeScanJob !== selfJob) return@update current
+            val nextScan = when {
+                current.publicState.scan !is ContextCurrentSourcesScanState.Scanning -> current.publicState.scan
+                current.terminalHardFailure != null ->
+                    ContextCurrentSourcesScanState.Failed(current.terminalHardFailure)
+                current.sourcesAccessDenied ->
+                    ContextCurrentSourcesScanState.Failed(ContextCurrentSourcesFailure.Forbidden)
+                else -> ContextCurrentSourcesScanState.Idle
+            }
             current.copy(
                 stateRevertClock = null,
                 activeScanToken = current.activeScanToken + 1L,
                 activeScanJob = null,
-                publicState = if (current.publicState.scan is ContextCurrentSourcesScanState.Scanning) {
-                    current.publicState.copy(
-                        scan = ContextCurrentSourcesScanState.Idle,
-                        hover = ContextCurrentSourcesHoverState.Idle,
-                    )
-                } else {
-                    current.publicState
-                },
+                publicState = current.publicState.copy(
+                    scan = nextScan,
+                    hover = ContextCurrentSourcesHoverState.Idle,
+                ),
             )
         }
     }
@@ -1412,10 +2005,11 @@ internal class ContextCurrentSourcesCoordinator(
         }
     }
 
-    private fun clearAll(
-        nextScan: ContextCurrentSourcesScanState,
+    private fun clearPanelOrTransient(
+        nextScan: ContextCurrentSourcesScanState?,
         nextHover: ContextCurrentSourcesHoverState,
         markClosed: Boolean,
+        clearFailureLock: Boolean,
     ) {
         var jobsToCancel: List<Job> = emptyList()
         internal.update { current ->
@@ -1426,17 +2020,27 @@ internal class ContextCurrentSourcesCoordinator(
                 current.publicState.prefixRevision
             }
             val closed = current.closed || markClosed
+            val resolvedScan = when {
+                closed -> ContextCurrentSourcesScanState.Idle
+                nextScan != null -> nextScan
+                current.terminalHardFailure != null ->
+                    ContextCurrentSourcesScanState.Failed(current.terminalHardFailure)
+                current.sourcesAccessDenied ->
+                    ContextCurrentSourcesScanState.Failed(ContextCurrentSourcesFailure.Forbidden)
+                else -> ContextCurrentSourcesScanState.Idle
+            }
             current.copy(
                 closed = closed,
                 lifecycleEpoch = current.lifecycleEpoch + 1L,
                 stateRevertClock = null,
+                failureLock = if (clearFailureLock) null else current.failureLock,
                 activeScanToken = current.activeScanToken + 1L,
                 activeScanJob = null,
                 activeReadToken = current.activeReadToken + 1L,
                 activeReadJob = null,
                 expiryJob = null,
                 publicState = ContextCurrentSourcesState(
-                    scan = if (closed) ContextCurrentSourcesScanState.Idle else nextScan,
+                    scan = resolvedScan,
                     hover = if (closed) ContextCurrentSourcesHoverState.Idle else nextHover,
                     prefixRevision = nextRevision,
                 ),
@@ -1480,24 +2084,6 @@ private fun validateHoverBlockOrNull(
     )
 }
 
-private fun ContextCurrentSourcesFailure.clearsEntireSourcesState(): Boolean = when (this) {
-    ContextCurrentSourcesFailure.Unauthenticated,
-    ContextCurrentSourcesFailure.UpgradeRequired,
-    ContextCurrentSourcesFailure.Forbidden,
-    ContextCurrentSourcesFailure.RevertClockMismatch,
-    ContextCurrentSourcesFailure.TargetNotFound,
-    ContextCurrentSourcesFailure.AgentNotInitialized,
-    -> true
-    ContextCurrentSourcesFailure.SourceUnavailable,
-    ContextCurrentSourcesFailure.Busy,
-    ContextCurrentSourcesFailure.Timeout,
-    ContextCurrentSourcesFailure.Unavailable,
-    ContextCurrentSourcesFailure.InvalidRequest,
-    ContextCurrentSourcesFailure.ProtocolMismatch,
-    ContextCurrentSourcesFailure.Unexpected,
-    -> false
-}
-
 private fun Throwable.toCurrentSourcesFailure(): ContextCurrentSourcesFailure = when {
     this is RevertClockMismatchException || hasBusinessErrorCode(BusinessErrorCode.REVERT_CLOCK_MISMATCH) ->
         ContextCurrentSourcesFailure.RevertClockMismatch
@@ -1514,15 +2100,19 @@ private fun Throwable.toCurrentSourcesFailure(): ContextCurrentSourcesFailure = 
     hasBusinessErrorCode(BusinessErrorCode.AGENT_NOT_INITIALIZED) ->
         ContextCurrentSourcesFailure.AgentNotInitialized
     hasBusinessErrorCode(BusinessErrorCode.INVALID_ENVIRONMENT_OR_DIRECTORY) ->
-        ContextCurrentSourcesFailure.SourceUnavailable
+        ContextCurrentSourcesFailure.InvalidEnvironmentOrDirectory
     hasBusinessErrorCode(BusinessErrorCode.BUSY) || hasBusinessErrorCode(BusinessErrorCode.RATE_LIMITED) ->
         ContextCurrentSourcesFailure.Busy
     hasBusinessErrorCode(BusinessErrorCode.DEADLINE_EXCEEDED) ->
         ContextCurrentSourcesFailure.Timeout
+    hasBusinessErrorCode(BusinessErrorCode.RESPONSE_LIMIT) ||
+        hasBusinessErrorCode(BusinessErrorCode.REQUEST_TOO_LARGE) ->
+        ContextCurrentSourcesFailure.ResponseTooLarge
     hasBusinessErrorCode(BusinessErrorCode.INVALID_REQUEST) ->
         ContextCurrentSourcesFailure.InvalidRequest
     this is BusinessTransportUnavailable ||
         hasBusinessErrorCode(BusinessErrorCode.UNAVAILABLE) ||
+        hasBusinessErrorCode(BusinessErrorCode.PROVIDER_UNAVAILABLE) ||
         findBusinessCall()?.let { it.failure == BusinessCallFailure.Transient || it.cause is BusinessTransportUnavailable } == true ->
         ContextCurrentSourcesFailure.Unavailable
     else -> ContextCurrentSourcesFailure.Unexpected

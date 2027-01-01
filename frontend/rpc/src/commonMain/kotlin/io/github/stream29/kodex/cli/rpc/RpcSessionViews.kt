@@ -520,13 +520,17 @@ internal class RpcSessionViews private constructor(
     }
 
     internal suspend fun admitReady(
-        tab: RpcAgentTab, binding: RpcSessionBinding, bindingJob: Job, failed: CompletableDeferred<Throwable>,
+        tab: RpcAgentTab,
+        binding: RpcSessionBinding,
+        agent: AgentViewModel,
+        bindingJob: Job,
+        failed: CompletableDeferred<Throwable>,
     ): Boolean = mutex.withLock {
         currentCoroutineContext().ensureActive()
         if (views[tab.agentId] !== tab || !tab.isOpen || !tab.isOpenBinding(binding)) return@withLock false
         val firstReady = !tab.isInitiallyReady
         bindingJob.ensureActive()
-        val admitted = !failed.isCompleted && tab.readyLocked()
+        val admitted = !failed.isCompleted && tab.readyLocked(agent)
         if (admitted && firstReady) {
             if (tabInvalidations != null && !scopedReady) tab.readBeforeReady = true
             checkUnknownParentLocked(tab)
@@ -970,8 +974,13 @@ internal class RpcAgentTab internal constructor(
         return false
     }
 
-    internal fun readyLocked(): Boolean {
-        if (!mutableStatus.compareAndSet(SessionViewStatus.Loading, SessionViewStatus.Ready)) return false
+    internal fun readyLocked(agent: AgentViewModel): Boolean {
+        if (!owner.isActive || mutableStatus.value != SessionViewStatus.Loading) return false
+        mutableAgent.value = agent
+        if (!mutableStatus.compareAndSet(SessionViewStatus.Loading, SessionViewStatus.Ready)) {
+            if (mutableAgent.compareAndSet(agent, null)) agent.close()
+            return false
+        }
         initiallyReady.value = true
         return true
     }
@@ -1093,6 +1102,7 @@ internal class RpcAgentTab internal constructor(
             val bindingScope = CoroutineScope(localScope.coroutineContext + bindingJob + handler)
             bindingJob.invokeOnCompletion { cause -> if (cause != null) failed.complete(cause) }
             var failure: Throwable? = null
+            var unadmittedAgent: AgentViewModel? = null
             try {
                 val next = openBinding(bindingScope, failed)
                 owner.ensureActive()
@@ -1109,13 +1119,16 @@ internal class RpcAgentTab internal constructor(
                     acpClients = acpClients,
                     toastHost = toastHost,
                 )
+                unadmittedAgent = nextAgent
                 owner.ensureActive()
-                mutableAgent.value = nextAgent
-                if (registry.admitReady(this, next, bindingJob, failed)) {
+                if (registry.admitReady(this, next, nextAgent, bindingJob, failed)) {
+                    unadmittedAgent = null
                     backoff.reset()
                     outage.recovered()
-                } else if (!failed.isCompleted) {
-                    return
+                } else {
+                    unadmittedAgent = null
+                    nextAgent.close()
+                    if (!failed.isCompleted) return
                 }
                 failure = failed.await()
             } catch (error: Throwable) {
@@ -1124,8 +1137,9 @@ internal class RpcAgentTab internal constructor(
             } finally {
                 withContext(NonCancellable) {
                     mutableBinding.value = null
-                    mutableAgent.value?.close()
-                    mutableAgent.value = null
+                    unadmittedAgent?.close()
+                    unadmittedAgent = null
+                    mutableAgent.getAndUpdate { null }?.close()
                     bindingJob.cancelAndJoin()
                 }
             }

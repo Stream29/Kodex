@@ -5,6 +5,7 @@ import io.github.stream29.kodex.frontend.component.agent.contract.*
 import io.github.stream29.kodex.frontend.component.composer.viewmodel.contract.*
 import io.github.stream29.kodex.frontend.component.historyindex.viewmodel.contract.*
 import io.github.stream29.kodex.frontend.component.requestuserinput.viewmodel.contract.*
+import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.ApplicationPopupState
 import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.TerminalOutputItem
 import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.TerminalOutputPhase
 import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.TerminalOutputReader
@@ -48,13 +49,38 @@ public actual fun SessionSidebarContent(
                     if (side == SessionSidebarSide.Left) HistoryIndexSide.Left else HistoryIndexSide.Right,
                 )
                 tool == ToolWindowId.ContextInspection -> {
-                    if (resolvedContextRenderer != null) {
-                        ContextInspectionSidebarContent(
-                            side = side,
-                            selectedAgent = selectedAgent,
-                            renderer = resolvedContextRenderer,
-                            overlays = overlays,
-                        )
+                    val hostEnv = LocalContextInspectionHostEnvironment.current
+                    val panelHost = LocalContextInspectionPanelHost.current as? ContextInspectionPanelHostImpl
+                    if (!hostEnv.canShowContent) {
+                        DismissContextAxisHoverForSide(overlays, side)
+                        DisposableEffect(panelHost) {
+                            panelHost?.closeActiveSessionImmediately(overlays)
+                            onDispose {}
+                        }
+                    } else if (resolvedContextRenderer != null) {
+                        val agentLifecycle = selectedAgent.lifecycle.collectAsState().value
+                        if (agentLifecycle == AgentLifecycleState.Open) {
+                            ContextInspectionSidebarContentImpl(
+                                side = side,
+                                selectedAgent = selectedAgent,
+                                renderer = resolvedContextRenderer,
+                                overlays = overlays,
+                                isPopupOpen = false,
+                            )
+                        } else {
+                            DisposableEffect(panelHost) {
+                                panelHost?.closeActiveSessionImmediately(overlays)
+                                onDispose {}
+                            }
+                            ContextInspectionStaticStatusContent(
+                                side = side,
+                                status = ContextInspectionPanelStatus.AgentUnavailable,
+                                renderer = resolvedContextRenderer,
+                                overlays = overlays,
+                                onRetry = null,
+                                retryableOverride = false,
+                            )
+                        }
                     } else {
                         renderer.ShellStatus("Context inspection renderer unavailable.", false, null)
                     }
@@ -108,53 +134,116 @@ public actual fun SessionSidebarContent(
         return
     }
     val resolvedContextRenderer = contextInspectionRenderer ?: renderer.contextInspectionRenderer
+    val hostEnv = LocalContextInspectionHostEnvironment.current
+    val panelHost = LocalContextInspectionPanelHost.current as? ContextInspectionPanelHostImpl
     renderer.Frame(
         side,
         header = { renderer.Header(side, ContextInspectionUiSpec.PanelTitle, onToggleExpanded) },
         body = {
             val selectedTab = frame.navigation.selectedTab
             when {
+                !hostEnv.canShowContent -> {
+                    DismissContextAxisHoverForSide(overlays, side)
+                    DisposableEffect(panelHost) {
+                        panelHost?.closeActiveSessionImmediately(overlays)
+                        onDispose {}
+                    }
+                }
                 selectedTab == null -> {
                     DismissContextAxisHoverForSide(overlays, side)
+                    DisposableEffect(panelHost) {
+                        panelHost?.closeActiveSessionImmediately(overlays)
+                        onDispose {}
+                    }
                     renderer.NoAgent()
                 }
                 resolvedContextRenderer == null -> {
                     DismissContextAxisHoverForSide(overlays, side)
+                    DisposableEffect(panelHost) {
+                        panelHost?.closeActiveSessionImmediately(overlays)
+                        onDispose {}
+                    }
                     renderer.ShellStatus("Context inspection renderer unavailable.", false, null)
                 }
                 else -> key(ApplicationChildKey(selectedTab)) {
                     val child = frame.selectedAgent
+                    val isPopupOpen = frame.popup != ApplicationPopupState.Closed
                     when (val lifecycle = frame.selectedLifecycle) {
-                        is PersistedSessionLifecycleState.Failed -> ContextInspectionStaticStatusContent(
-                            side = side,
-                            status = ContextInspectionPanelStatus.LoadFailed,
-                            renderer = resolvedContextRenderer,
-                            overlays = overlays,
-                            onRetry = if (lifecycle.retryable) selectedTab::retry else null,
-                        )
-                        PersistedSessionLifecycleState.Closed -> ContextInspectionStaticStatusContent(
-                            side = side,
-                            status = ContextInspectionPanelStatus.AgentUnavailable,
-                            renderer = resolvedContextRenderer,
-                            overlays = overlays,
-                            onRetry = null,
-                        )
-                        else -> if (child != null) {
-                            key(ApplicationChildKey(child)) {
-                                ContextInspectionSidebarContent(
+                        is PersistedSessionLifecycleState.Failed -> {
+                            DisposableEffect(panelHost) {
+                                panelHost?.closeActiveSessionImmediately(overlays)
+                                onDispose {}
+                            }
+                            ContextInspectionStaticStatusContent(
+                                side = side,
+                                status = ContextInspectionPanelStatus.LoadFailed,
+                                renderer = resolvedContextRenderer,
+                                overlays = overlays,
+                                onRetry = if (lifecycle.retryable) selectedTab::retry else null,
+                                retryableOverride = lifecycle.retryable,
+                            )
+                        }
+                        PersistedSessionLifecycleState.Closed -> {
+                            DisposableEffect(panelHost) {
+                                panelHost?.closeActiveSessionImmediately(overlays)
+                                onDispose {}
+                            }
+                            ContextInspectionStaticStatusContent(
+                                side = side,
+                                status = ContextInspectionPanelStatus.AgentUnavailable,
+                                renderer = resolvedContextRenderer,
+                                overlays = overlays,
+                                onRetry = null,
+                                retryableOverride = false,
+                            )
+                        }
+                        PersistedSessionLifecycleState.Open -> {
+                            val agentLifecycle = child?.let { agent ->
+                                key(ApplicationChildKey(agent)) { agent.lifecycle.collectAsState().value }
+                            }
+                            if (child != null && agentLifecycle == AgentLifecycleState.Open) {
+                                key(ApplicationChildKey(child)) {
+                                    ContextInspectionSidebarContentImpl(
+                                        side = side,
+                                        selectedAgent = child,
+                                        renderer = resolvedContextRenderer,
+                                        overlays = overlays,
+                                        isPopupOpen = isPopupOpen,
+                                    )
+                                }
+                            } else {
+                                DisposableEffect(panelHost) {
+                                    panelHost?.closeActiveSessionImmediately(overlays)
+                                    onDispose {}
+                                }
+                                ContextInspectionStaticStatusContent(
                                     side = side,
-                                    selectedAgent = child,
+                                    status = if (child == null) {
+                                        ContextInspectionPanelStatus.Loading
+                                    } else {
+                                        ContextInspectionPanelStatus.AgentUnavailable
+                                    },
                                     renderer = resolvedContextRenderer,
                                     overlays = overlays,
+                                    onRetry = null,
+                                    retryableOverride = false,
                                 )
                             }
-                        } else {
+                        }
+                        PersistedSessionLifecycleState.Loading,
+                        null,
+                        -> {
+                            DisposableEffect(panelHost) {
+                                panelHost?.closeActiveSessionImmediately(overlays)
+                                onDispose {}
+                            }
                             ContextInspectionStaticStatusContent(
                                 side = side,
                                 status = ContextInspectionPanelStatus.Loading,
                                 renderer = resolvedContextRenderer,
                                 overlays = overlays,
                                 onRetry = null,
+                                retryableOverride = false,
                             )
                         }
                     }

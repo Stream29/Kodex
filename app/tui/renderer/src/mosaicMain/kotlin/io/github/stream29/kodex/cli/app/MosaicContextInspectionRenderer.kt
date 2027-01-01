@@ -15,12 +15,13 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import com.jakewharton.mosaic.LocalTerminalState
+import com.jakewharton.mosaic.focus.FocusRequester
 import com.jakewharton.mosaic.focus.FocusState
+import com.jakewharton.mosaic.focus.focusRequester
 import com.jakewharton.mosaic.focus.focusable
 import com.jakewharton.mosaic.focus.onFocusChanged
 import com.jakewharton.mosaic.layout.background
 import com.jakewharton.mosaic.layout.drawBehind
-import com.jakewharton.mosaic.layout.fillMaxSize
 import com.jakewharton.mosaic.layout.fillMaxWidth
 import com.jakewharton.mosaic.layout.height
 import com.jakewharton.mosaic.layout.onKeyEvent
@@ -46,7 +47,6 @@ import com.jakewharton.mosaic.ui.unit.IntOffset
 import com.jakewharton.mosaic.ui.unit.IntSize
 import io.github.stream29.kodex.app.tui.components.EllipsizedText
 import io.github.stream29.kodex.app.tui.components.LazyColumn
-import io.github.stream29.kodex.app.tui.components.LazyListState
 import io.github.stream29.kodex.app.tui.components.TuiButton
 import io.github.stream29.kodex.app.tui.components.TuiColorScheme
 import io.github.stream29.kodex.app.tui.components.TuiPopup
@@ -54,13 +54,15 @@ import io.github.stream29.kodex.app.tui.components.TuiPopupAnchor
 import io.github.stream29.kodex.app.tui.components.TuiPopupAnchorBounds
 import io.github.stream29.kodex.app.tui.components.TuiPopupPositionProvider
 import io.github.stream29.kodex.app.tui.components.TuiTheme
-import io.github.stream29.kodex.app.tui.components.buttonWidth
 import io.github.stream29.kodex.app.tui.components.ellipsizeToTerminalWidth
 import io.github.stream29.kodex.app.tui.components.items
 import io.github.stream29.kodex.app.tui.components.rememberTuiPopupAnchor
 import io.github.stream29.kodex.app.tui.components.tuiPopupAnchor
 import io.github.stream29.kodex.app.tui.components.wrapToTerminalWidth
+import io.github.stream29.kodex.utils.terminaltext.takeFirstFittingTerminalWidth
+import io.github.stream29.kodex.utils.terminaltext.terminalCellSegments
 import io.github.stream29.kodex.utils.terminaltext.terminalCellWidth
+import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.time.TimeMark
@@ -277,74 +279,29 @@ private class MosaicContextInspectionRenderer(
         val terminal = LocalTerminalState.current
         val surfaceSize = IntSize(terminal.size.columns.coerceAtLeast(0), terminal.size.rows.coerceAtLeast(0))
         val latestActions by rememberUpdatedState(actions)
-        val effectiveSupportsHover = state.supportsHover && pointerCapability.hasObservedRealMotion
+        val isBlocked = state.isInteractionBlocked
+        val effectiveSupportsHover = state.supportsHover && pointerCapability.hasObservedRealMotion && !isBlocked
 
         var lastAxisActionMark by remember { mutableStateOf<TimeMark?>(null) }
-        fun dismissHoverAfterAxisAction() {
+        fun dismissHoverAfterUserAxisAction() {
             lastAxisActionMark = TimeSource.Monotonic.markNow()
             latestActions.onDismissHover()
         }
 
-        // Release hover immediately when the terminal loses focus, layout resizes, or panel leaves composition.
-        LaunchedEffect(terminal.focused) {
-            if (!terminal.focused) latestActions.onDismissHover()
-        }
+        // Layout resize resets the quiet window without marking a system hover dismissal as user resume (§1, §3).
         LaunchedEffect(columns, rows, popupBudgetColumns, popupBudgetRows) {
             lastAxisActionMark = TimeSource.Monotonic.markNow()
-            latestActions.onDismissHover()
         }
         DisposableEffect(Unit) {
             onDispose {
-                latestActions.onDismissHover()
                 latestActions.onAxisPlacementChanged(null)
             }
         }
 
-        val header = state.header
-        val controlsOneLineWidth =
-            buttonWidth(ContextInspectionUiSpec.ZoomOutLabel) + 1 +
-                buttonWidth(ContextInspectionUiSpec.ZoomInLabel) + 1 +
-                buttonWidth(ContextInspectionUiSpec.FitButtonLabel) + 1 +
-                header.zoomLabel.terminalCellWidth() +
-                if (header.hasNewerHead && actions.onInspectLatest != null) {
-                    1 + buttonWidth(ContextInspectionUiSpec.InspectLatestLabel)
-                } else {
-                    0
-                }
-        val wrapInspectLatest = header.hasNewerHead && actions.onInspectLatest != null && controlsOneLineWidth > columns
-        val metadataLine = listOfNotNull(header.checkpointLabel, header.runnerBadgeLabel)
-            .joinToString(" · ")
-            .takeIf(String::isNotBlank)
-        val sources = header.currentSources
-        val sourcesDetailLines = remember(sources.detailMessages, columns) {
-            if (sources.detailMessages.isEmpty()) emptyList()
-            else sources.detailMessages.joinToString(" · ").wrapToTerminalWidth(columns.coerceAtLeast(1)).take(2)
-        }
-        val structureNotice = if (!effectiveSupportsHover) {
-            state.structureOnlyNotice ?: ContextInspectionUiSpec.StructureOnlyNoticeLabel
-        } else {
-            null
-        }
-
-        // Reserve rows cleanly so controls stay usable and the axis receives all remaining vertical cells.
-        var usedHeaderRows = 1 // Zoom controls row
-        if (wrapInspectLatest) usedHeaderRows += 1
-        val showTotalRow = header.totalSummaryLabel.isNotBlank() && rows - usedHeaderRows >= 2
-        if (showTotalRow) usedHeaderRows += 1
-        val showMetadataRow = metadataLine != null && rows - usedHeaderRows >= 3
-        if (showMetadataRow) usedHeaderRows += 1
-        val showSourcesRow = rows - usedHeaderRows >= 2
-        if (showSourcesRow) usedHeaderRows += 1
-        val visibleSourceDetails = if (showSourcesRow && rows - usedHeaderRows >= 4) {
-            sourcesDetailLines.take((rows - usedHeaderRows - 2).coerceAtLeast(0))
-        } else {
-            emptyList()
-        }
-        usedHeaderRows += visibleSourceDetails.size
-        val showStructureNotice = structureNotice != null && rows - usedHeaderRows >= 2
-        if (showStructureNotice) usedHeaderRows += 1
-
-        val bodyRows = (rows - usedHeaderRows).coerceAtLeast(0)
+        val status = state.status
+        val snapshot = state.snapshot
+        val legend = state.legend
+        val sourcesNotice = legend.sourcesNotice
 
         Column(
             modifier = Modifier
@@ -356,176 +313,159 @@ private class MosaicContextInspectionRenderer(
                     false
                 },
         ) {
-            Row(Modifier.fillMaxWidth().height(1)) {
-                TuiButton(
-                    label = ContextInspectionUiSpec.ZoomOutLabel,
-                    enabled = header.canZoomOut,
-                    color = colors.onSurface,
-                    onClick = {
-                        dismissHoverAfterAxisAction()
-                        latestActions.onZoomOut()
-                    },
-                )
-                Spacer(Modifier.width(1))
-                TuiButton(
-                    label = ContextInspectionUiSpec.ZoomInLabel,
-                    enabled = header.canZoomIn,
-                    color = colors.onSurface,
-                    onClick = {
-                        dismissHoverAfterAxisAction()
-                        latestActions.onZoomIn()
-                    },
-                )
-                Spacer(Modifier.width(1))
-                TuiButton(
-                    label = ContextInspectionUiSpec.FitButtonLabel,
-                    enabled = header.canResetFit,
-                    color = colors.onSurface,
-                    onClick = {
-                        dismissHoverAfterAxisAction()
-                        latestActions.onResetFit()
-                    },
-                )
-                Spacer(Modifier.width(1))
-                EllipsizedText(
-                    value = header.zoomLabel,
-                    modifier = Modifier.weight(1f),
-                    color = colors.onSurfaceVariant,
-                )
-                if (!wrapInspectLatest && header.hasNewerHead && actions.onInspectLatest != null) {
-                    Spacer(Modifier.width(1))
-                    TuiButton(
-                        label = ContextInspectionUiSpec.InspectLatestLabel,
-                        color = colors.primary,
-                        onClick = {
-                            dismissHoverAfterAxisAction()
-                            latestActions.onInspectLatest?.invoke()
-                        },
-                    )
-                }
-            }
-            if (wrapInspectLatest && actions.onInspectLatest != null) {
-                Row(Modifier.fillMaxWidth().height(1)) {
-                    TuiButton(
-                        label = ContextInspectionUiSpec.InspectLatestLabel,
-                        color = colors.primary,
-                        onClick = {
-                            dismissHoverAfterAxisAction()
-                            latestActions.onInspectLatest?.invoke()
-                        },
-                    )
-                }
-            }
-            if (showTotalRow) {
-                EllipsizedText(
-                    value = header.totalSummaryLabel,
-                    modifier = Modifier.fillMaxWidth().height(1),
-                    color = colors.onSurface,
-                    textStyle = TextStyle.Bold,
-                )
-            }
-            if (showMetadataRow) {
-                EllipsizedText(
-                    value = metadataLine,
-                    modifier = Modifier.fillMaxWidth().height(1),
-                    color = colors.onSurfaceVariant,
-                    textStyle = TextStyle.Dim,
-                )
-            }
-            if (showSourcesRow) {
-                Row(Modifier.fillMaxWidth().height(1)) {
-                    val canTriggerSources = sources.canTriggerRead && actions.onReadCurrentSources != null
-                    TuiButton(
-                        label = sources.actionLabel,
-                        enabled = canTriggerSources,
-                        color = if (sources.isError) colors.error else colors.primary,
-                        onClick = {
-                            dismissHoverAfterAxisAction()
-                            latestActions.onReadCurrentSources?.invoke()
-                        },
-                    )
-                    sources.badgeLabel?.takeIf(String::isNotBlank)?.let { badge ->
-                        Spacer(Modifier.width(1))
-                        EllipsizedText(
-                            value = badge,
-                            modifier = Modifier.weight(1f),
-                            color = if (sources.isError) colors.error else colors.onSurfaceVariant,
-                            textStyle = TextStyle.Dim,
-                        )
-                    }
-                }
-                for (detail in visibleSourceDetails) {
-                    EllipsizedText(
-                        value = detail,
-                        modifier = Modifier.fillMaxWidth().height(1),
-                        color = if (sources.isError) colors.error else colors.onSurfaceVariant,
-                        textStyle = TextStyle.Dim,
-                    )
-                }
-            }
-            if (showStructureNotice) {
-                EllipsizedText(
-                    value = structureNotice,
-                    modifier = Modifier.fillMaxWidth().height(1),
-                    color = colors.onSurfaceVariant,
-                    textStyle = TextStyle.Dim,
-                )
-            }
-
-            if (bodyRows <= 0) return@Column
-
-            val status = state.status
-            val snapshot = state.snapshot
             if (status != null && (snapshot == null || status.clearsAxisState)) {
                 ContextInspectionStatusBody(
                     status = status,
-                    onRetry = actions.onRetry,
+                    onRetry = if (isBlocked) null else actions.onRetryAxis,
                     columns = columns,
-                    rows = bodyRows,
+                    rows = rows,
                 )
-            } else if (snapshot != null) {
-                val showInlineStatus = status != null && !status.clearsAxisState && bodyRows >= 2
-                if (showInlineStatus) {
-                    val statusColor = if (status.isError) colors.error else colors.onSurfaceVariant
-                    Row(Modifier.fillMaxWidth().height(1)) {
-                        EllipsizedText(
-                            value = status.message,
-                            modifier = Modifier.weight(1f),
-                            color = statusColor,
-                            textStyle = TextStyle.Dim,
+                return@Column
+            }
+
+            if (snapshot == null) {
+                return@Column
+            }
+
+            // When only 1 row is available in TUI, give it directly to the axis track (§6).
+            val showLegendRow = rows >= 2
+            var remainingRows = rows - if (showLegendRow) 1 else 0
+
+            val inlineAxisStatus = status?.takeIf { !it.clearsAxisState }
+            val visibleInlineStatus = if (inlineAxisStatus != null && remainingRows >= 2) {
+                remainingRows -= 1
+                inlineAxisStatus
+            } else {
+                null
+            }
+            val visibleSourcesNotice = if (sourcesNotice != null && remainingRows >= 2) {
+                remainingRows -= 1
+                sourcesNotice
+            } else {
+                null
+            }
+
+            if (showLegendRow) {
+                val effectiveStructureOnly = legend.structureOnlyLabel
+                    ?: if (!pointerCapability.hasObservedRealMotion) ContextInspectionUiSpec.StructureOnlyNoticeLabel else null
+                val pendingTag = when {
+                    legend.isReadingPaused && legend.hasPendingUpdate -> "Update paused"
+                    legend.hasPendingUpdate && inlineAxisStatus == null -> "Update pending"
+                    else -> null
+                }
+                val foldedInlineStatus = if (visibleInlineStatus == null) inlineAxisStatus?.message else null
+                val foldedSourcesTag = if (visibleSourcesNotice == null) sourcesNotice?.label else null
+                val legendLine = listOfNotNull(
+                    legend.meterUnitLabel.takeIf(String::isNotBlank),
+                    legend.partialHistoryLabel?.takeIf(String::isNotBlank),
+                    legend.runnerNoticeLabel?.takeIf(String::isNotBlank),
+                    effectiveStructureOnly?.takeIf(String::isNotBlank),
+                    pendingTag,
+                    foldedInlineStatus?.takeIf(String::isNotBlank),
+                    foldedSourcesTag?.takeIf(String::isNotBlank),
+                ).joinToString("  ")
+
+                val tightRetryAction: (() -> Unit)? = when {
+                    isBlocked -> null
+                    visibleInlineStatus == null && inlineAxisStatus?.canRetry == true && actions.onRetryAxis != null ->
+                        actions.onRetryAxis
+                    visibleSourcesNotice == null && sourcesNotice?.canRetry == true && actions.onRetryCurrentSources != null ->
+                        actions.onRetryCurrentSources
+                    else -> null
+                }
+                Row(Modifier.fillMaxWidth().height(1)) {
+                    EllipsizedText(
+                        value = legendLine,
+                        modifier = Modifier.weight(1f),
+                        color = colors.onSurfaceVariant,
+                        textStyle = TextStyle.Dim,
+                    )
+                    if (tightRetryAction != null) {
+                        Spacer(Modifier.width(1))
+                        TuiButton(
+                            label = ContextInspectionUiSpec.RetryLabel,
+                            color = colors.error,
+                            onClick = {
+                                dismissHoverAfterUserAxisAction()
+                                tightRetryAction()
+                            },
                         )
-                        if (status.canRetry && actions.onRetry != null) {
-                            Spacer(Modifier.width(1))
-                            TuiButton(
-                                label = ContextInspectionUiSpec.RetryLabel,
-                                color = statusColor,
-                                onClick = { latestActions.onRetry?.invoke() },
-                            )
-                        }
                     }
                 }
-                val axisRows = (bodyRows - if (showInlineStatus) 1 else 0).coerceAtLeast(0)
-                if (axisRows > 0) {
-                    val resolvedAnchor = axisAnchor ?: rememberTuiPopupAnchor()
-                    ContextInspectionAxisTrack(
-                        snapshot = snapshot,
-                        viewport = state.viewport,
-                        activeHoveredEntryIndex = state.activeHoveredEntryIndex,
-                        supportsHover = effectiveSupportsHover,
-                        terminalFocused = terminal.focused,
-                        isLightTheme = terminal.theme == Terminal.Theme.Light,
-                        columns = columns,
-                        rows = axisRows,
-                        anchor = resolvedAnchor,
-                        surfaceSize = surfaceSize,
-                        popupBudgetColumns = popupBudgetColumns,
-                        popupBudgetRows = popupBudgetRows,
-                        pointerCapability = pointerCapability,
-                        lastAxisActionMark = { lastAxisActionMark },
-                        onAxisAction = ::dismissHoverAfterAxisAction,
-                        actions = latestActions,
+            }
+
+            if (visibleInlineStatus != null) {
+                val statusColor = if (visibleInlineStatus.isError) colors.error else colors.onSurfaceVariant
+                Row(Modifier.fillMaxWidth().height(1)) {
+                    EllipsizedText(
+                        value = visibleInlineStatus.message,
+                        modifier = Modifier.weight(1f),
+                        color = statusColor,
+                        textStyle = TextStyle.Dim,
                     )
+                    if (visibleInlineStatus.canRetry && actions.onRetryAxis != null && !isBlocked) {
+                        Spacer(Modifier.width(1))
+                        TuiButton(
+                            label = ContextInspectionUiSpec.RetryLabel,
+                            color = statusColor,
+                            onClick = {
+                                dismissHoverAfterUserAxisAction()
+                                latestActions.onRetryAxis?.invoke()
+                            },
+                        )
+                    }
                 }
+            }
+
+            if (visibleSourcesNotice != null) {
+                val noticeColor = if (visibleSourcesNotice.isError) colors.error else colors.onSurfaceVariant
+                val noticeText = buildList {
+                    if (visibleSourcesNotice.label.isNotBlank()) add(visibleSourcesNotice.label)
+                    visibleSourcesNotice.detailMessages.firstOrNull { it.isNotBlank() }?.let(::add)
+                }.joinToString("  ")
+                Row(Modifier.fillMaxWidth().height(1)) {
+                    EllipsizedText(
+                        value = noticeText,
+                        modifier = Modifier.weight(1f),
+                        color = noticeColor,
+                        textStyle = TextStyle.Dim,
+                    )
+                    if (visibleSourcesNotice.canRetry && actions.onRetryCurrentSources != null && !isBlocked) {
+                        Spacer(Modifier.width(1))
+                        TuiButton(
+                            label = ContextInspectionUiSpec.RetryLabel,
+                            color = noticeColor,
+                            onClick = {
+                                dismissHoverAfterUserAxisAction()
+                                latestActions.onRetryCurrentSources?.invoke()
+                            },
+                        )
+                    }
+                }
+            }
+
+            val axisRows = remainingRows.coerceAtLeast(0)
+            if (axisRows > 0) {
+                val resolvedAnchor = axisAnchor ?: rememberTuiPopupAnchor()
+                ContextInspectionAxisTrack(
+                    snapshot = snapshot,
+                    viewport = state.viewport,
+                    activeHoveredEntryIndex = state.activeHoveredEntryIndex,
+                    supportsHover = effectiveSupportsHover,
+                    isInteractionBlocked = isBlocked,
+                    terminalFocused = terminal.focused,
+                    isLightTheme = terminal.theme == Terminal.Theme.Light,
+                    columns = columns,
+                    rows = axisRows,
+                    anchor = resolvedAnchor,
+                    surfaceSize = surfaceSize,
+                    popupBudgetColumns = popupBudgetColumns,
+                    popupBudgetRows = popupBudgetRows,
+                    pointerCapability = pointerCapability,
+                    lastAxisActionMark = { lastAxisActionMark },
+                    onUserAxisAction = ::dismissHoverAfterUserAxisAction,
+                    actions = latestActions,
+                )
             }
         }
     }
@@ -593,6 +533,7 @@ private fun ContextInspectionAxisTrack(
     viewport: ContextAxisViewportState,
     activeHoveredEntryIndex: Int?,
     supportsHover: Boolean,
+    isInteractionBlocked: Boolean,
     terminalFocused: Boolean,
     isLightTheme: Boolean,
     columns: Int,
@@ -603,15 +544,16 @@ private fun ContextInspectionAxisTrack(
     popupBudgetRows: Int,
     pointerCapability: TuiPointerMotionCapability,
     lastAxisActionMark: () -> TimeMark?,
-    onAxisAction: () -> Unit,
+    onUserAxisAction: () -> Unit,
     actions: ContextInspectionPanelActions,
 ) {
     val colors = TuiTheme.colorScheme
     val latestViewport by rememberUpdatedState(viewport)
     val latestSupportsHover by rememberUpdatedState(supportsHover)
+    val latestInteractionBlocked by rememberUpdatedState(isInteractionBlocked)
     val latestTerminalFocused by rememberUpdatedState(terminalFocused)
     val latestActions by rememberUpdatedState(actions)
-    val latestOnAxisAction by rememberUpdatedState(onAxisAction)
+    val latestOnUserAxisAction by rememberUpdatedState(onUserAxisAction)
     val latestSurfaceSize by rememberUpdatedState(surfaceSize)
     val latestPopupBudgetColumns by rememberUpdatedState(popupBudgetColumns)
     val latestPopupBudgetRows by rememberUpdatedState(popupBudgetRows)
@@ -645,13 +587,33 @@ private fun ContextInspectionAxisTrack(
             )
         }
     }
+    val formattedSideLabels = remember(sideLabelProjection.labels, labelCols) {
+        if (labelCols <= 0 || sideLabelProjection.labels.isEmpty()) {
+            emptyList()
+        } else {
+            sideLabelProjection.labels.map { label ->
+                formatContextAxisSideLabelForWidth(label, labelCols)
+            }
+        }
+    }
+    val alignedShareColWidth = remember(formattedSideLabels) {
+        formattedSideLabels.maxOfOrNull { it.shareText?.terminalCellWidth() ?: 0 } ?: 0
+    }
 
     val latestBandProjection by rememberUpdatedState(bandProjection)
     val latestSideLabelProjection by rememberUpdatedState(sideLabelProjection)
 
     val axisState = remember { TuiAxisInteractionState() }
+    val axisFocusRequester = remember { FocusRequester() }
     var axisFocused by remember { mutableStateOf(false) }
     var placedBounds by remember(anchor) { mutableStateOf<TuiPopupAnchorBounds?>(null) }
+
+    fun endActiveDragGesture(userInitiated: Boolean) {
+        if (axisState.isDragging) {
+            axisState.isDragging = false
+            latestActions.onGestureActiveChanged(false, userInitiated)
+        }
+    }
 
     fun publishPlacement(
         bounds: TuiPopupAnchorBounds?,
@@ -692,9 +654,18 @@ private fun ContextInspectionAxisTrack(
         )
     }
 
+    // Clear active drag and local hover surface on occlusion or window blur without triggering active resume (§1).
+    LaunchedEffect(isInteractionBlocked, terminalFocused) {
+        if (isInteractionBlocked || !terminalFocused) {
+            endActiveDragGesture(userInitiated = false)
+            axisState.hoverSurface = null
+        }
+    }
     DisposableEffect(anchor) {
         publishPlacement(placedBounds, latestSurfaceSize, latestPopupBudgetColumns, latestPopupBudgetRows)
         onDispose {
+            endActiveDragGesture(userInitiated = false)
+            axisState.hoverSurface = null
             placedBounds = null
             axisState.lastReportedLayoutToken = null
             latestActions.onAxisPlacementChanged(null)
@@ -716,7 +687,7 @@ private fun ContextInspectionAxisTrack(
     fun applyViewportStep(step: ContextAxisViewportStep): Boolean {
         if (step.changed) {
             axisState.hoverSurface = null
-            latestOnAxisAction()
+            latestOnUserAxisAction()
             latestActions.onViewportChanged(step.viewport)
         }
         return step.consumed
@@ -732,29 +703,97 @@ private fun ContextInspectionAxisTrack(
                 placedBounds = bounds
                 publishPlacement(bounds, latestSurfaceSize, latestPopupBudgetColumns, latestPopupBudgetRows)
             }
-            .onFocusChanged { state -> axisFocused = state == FocusState.Active }
+            .focusRequester(axisFocusRequester)
+            .onFocusChanged { state ->
+                val focused = state == FocusState.Active
+                axisFocused = focused
+                if (!focused) {
+                    endActiveDragGesture(userInitiated = false)
+                }
+            }
             .focusable(autoFocus = false)
             .onKeyEvent { event ->
-                // Focused-axis-only navigation; no global shortcuts and no keyboard body-reading trigger.
-                if (!axisFocused || event.ctrl || event.alt || event.shift) return@onKeyEvent false
+                // Focused-axis-only zoom/Fit/pan (§4); no global shortcuts and no keyboard body-reading trigger.
+                if (!axisFocused || latestInteractionBlocked) return@onKeyEvent false
+                val command = resolveContextAxisKeyCommand(
+                    character = event.key.singleOrNull(),
+                    isEqualsKey = event.key == "=",
+                    isPlusKey = event.key == "+",
+                    isMinusKey = event.key == "-",
+                    isZeroKey = event.key == "0",
+                    isArrowUp = event.key == "ArrowUp",
+                    isArrowDown = event.key == "ArrowDown",
+                    isPageUp = event.key == "PageUp",
+                    isPageDown = event.key == "PageDown",
+                    ctrlPressed = event.ctrl,
+                    metaPressed = false,
+                    altPressed = event.alt,
+                    shiftPressed = event.shift,
+                    isImeComposing = false,
+                ) ?: return@onKeyEvent false
+
                 val currentViewport = latestViewport
-                if (currentViewport.isFit || rows <= 0) return@onKeyEvent false
-                val lineStep = min(3, rows).toDouble() / rows.toDouble()
-                val step = when (event.key) {
-                    "ArrowUp" -> panContextAxisViewportByFraction(currentViewport, -lineStep)
-                    "ArrowDown" -> panContextAxisViewportByFraction(currentViewport, lineStep)
-                    "PageUp" -> panContextAxisViewportByFraction(currentViewport, -1.0)
-                    "PageDown" -> panContextAxisViewportByFraction(currentViewport, 1.0)
-                    else -> return@onKeyEvent false
+                when (command) {
+                    ContextAxisKeyCommand.ZoomIn -> {
+                        val step = applyContextAxisKeyCommand(currentViewport, command)
+                        if (step.changed) {
+                            axisState.hoverSurface = null
+                            latestOnUserAxisAction()
+                            latestActions.onZoomStep(true)
+                        }
+                        step.consumed
+                    }
+
+                    ContextAxisKeyCommand.ZoomOut -> {
+                        val step = applyContextAxisKeyCommand(currentViewport, command)
+                        if (step.changed) {
+                            axisState.hoverSurface = null
+                            latestOnUserAxisAction()
+                            latestActions.onZoomStep(false)
+                        }
+                        step.consumed
+                    }
+
+                    ContextAxisKeyCommand.ResetFit -> {
+                        axisState.hoverSurface = null
+                        latestOnUserAxisAction()
+                        latestActions.onResetFit()
+                        true
+                    }
+
+                    ContextAxisKeyCommand.PanUp,
+                    ContextAxisKeyCommand.PanDown,
+                    ContextAxisKeyCommand.PageUp,
+                    ContextAxisKeyCommand.PageDown,
+                    -> {
+                        if (currentViewport.isFit || rows <= 0) return@onKeyEvent false
+                        val lineStep = min(3, rows).toDouble() / rows.toDouble()
+                        val step = applyContextAxisKeyCommand(
+                            viewport = currentViewport,
+                            command = command,
+                            lineStepFraction = lineStep,
+                            pageStepFraction = 1.0,
+                        )
+                        applyViewportStep(step)
+                    }
                 }
-                applyViewportStep(step)
             }
             .onPointerHover(
                 // Layout-replayed Enter must never trigger hover on its own; only exit clears hover.
                 onPointerEnter = {},
-                onPointerExit = { clearLocalHoverSurface() },
+                onPointerExit = {
+                    if (!latestInteractionBlocked) {
+                        clearLocalHoverSurface()
+                    } else {
+                        axisState.hoverSurface = null
+                    }
+                },
             )
             .onPointerEvent { event ->
+                if (latestInteractionBlocked) {
+                    endActiveDragGesture(userInitiated = false)
+                    return@onPointerEvent false
+                }
                 when (event.type) {
                     MouseEvent.Type.Press -> when (event.button) {
                         MouseEvent.Button.WheelUp,
@@ -773,14 +812,19 @@ private fun ContextInspectionAxisTrack(
                         }
 
                         MouseEvent.Button.Left -> {
-                            val currentViewport = latestViewport
-                            if (event.shift || event.alt || event.ctrl || currentViewport.isFit || !currentViewport.canZoomOrPan) {
+                            if (event.shift || event.alt || event.ctrl) {
                                 return@onPointerEvent false
                             }
-                            axisState.isDragging = true
-                            axisState.dragLastRow = event.position.y
-                            axisState.hoverSurface = null
-                            latestOnAxisAction()
+                            // Primary click focuses the axis even in Fit without stealing focus on open (§4).
+                            axisFocusRequester.requestFocus()
+                            val currentViewport = latestViewport
+                            if (!currentViewport.isFit && currentViewport.canZoomOrPan) {
+                                axisState.isDragging = true
+                                axisState.dragLastRow = event.position.y
+                                axisState.hoverSurface = null
+                                latestActions.onGestureActiveChanged(true, true)
+                                latestOnUserAxisAction()
+                            }
                             true
                         }
 
@@ -802,8 +846,8 @@ private fun ContextInspectionAxisTrack(
 
                     MouseEvent.Type.Release -> {
                         if (!axisState.isDragging) return@onPointerEvent false
-                        axisState.isDragging = false
-                        latestOnAxisAction()
+                        endActiveDragGesture(userInitiated = true)
+                        latestOnUserAxisAction()
                         true
                     }
 
@@ -937,7 +981,7 @@ private fun ContextInspectionAxisTrack(
                         drawText(
                             row = notchRow,
                             column = 0,
-                            string = if (isHovered) "◆" else "·",
+                            string = if (isHovered) "◆" else "▪",
                             foreground = if (isHovered) colors.primary else colors.onSurfaceVariant,
                             background = colors.surfaceContainer,
                             textStyle = if (isHovered) TextStyle.Bold else TextStyle.Empty,
@@ -945,11 +989,13 @@ private fun ContextInspectionAxisTrack(
                     }
                 }
 
-                // Draw leader connectors and 1-row side callout labels decoupled from color-band height.
+                // Draw leader connectors and 1-row hierarchical side labels with right-aligned token/share columns (§6).
                 if (labelCols > 0) {
                     val labelStartCol = trackCols + leaderCols
                     if (sideLabelProjection.labels.isNotEmpty()) {
-                        for (label in sideLabelProjection.labels) {
+                        for (index in sideLabelProjection.labels.indices) {
+                            val label = sideLabelProjection.labels[index]
+                            val formatted = formattedSideLabels[index]
                             val labelRow = label.labelTop.toInt().coerceIn(0, rows - 1)
                             val anchorRow = label.anchorY.toInt().coerceIn(0, rows - 1)
                             val isHovered = activeHoveredEntryIndex != null && activeHoveredEntryIndex in label.range
@@ -968,31 +1014,110 @@ private fun ContextInspectionAxisTrack(
                                     textStyle = if (isHovered) TextStyle.Bold else TextStyle.Dim,
                                 )
                             }
-                            val combined = if (label.metricsLabel.isNotBlank()) {
-                                "${label.title} · ${label.metricsLabel}"
-                            } else {
-                                label.title
+
+                            val rowBg = if (isHovered) colors.surfaceContainerHover else colors.surfaceContainer
+                            if (isHovered) {
+                                drawText(
+                                    row = labelRow,
+                                    column = labelStartCol,
+                                    string = " ".repeat(labelCols),
+                                    foreground = colors.primary,
+                                    background = rowBg,
+                                    textStyle = TextStyle.Empty,
+                                )
                             }
-                            val fitted = combined.ellipsizeToTerminalWidth(labelCols)
-                            val bg = if (isHovered) colors.surfaceContainerHover else colors.surfaceContainer
-                            val fg = when {
+
+                            val primaryFg = when {
                                 isHovered -> colors.primary
+                                label.isEmphasized -> colors.onSurface
+                                label.isIndented -> colors.onSurfaceVariant
                                 label.isPinned -> colors.onSurface
                                 else -> colors.onSurfaceVariant
                             }
-                            val style = when {
-                                isHovered -> TextStyle.Bold
-                                label.isPinned -> TextStyle.Bold
+                            val primaryStyle = when {
+                                isHovered || label.isEmphasized || label.isPinned -> TextStyle.Bold
                                 else -> TextStyle.Empty
                             }
+                            val tokenFg = when {
+                                isHovered -> colors.primary
+                                label.isEmphasized -> colors.onSurface
+                                else -> colors.onSurfaceVariant
+                            }
+                            val tokenStyle = if (isHovered || label.isEmphasized) TextStyle.Bold else TextStyle.Empty
+                            val shareFg = if (isHovered) colors.primary else colors.onSurfaceVariant
+                            val shareStyle = if (isHovered) TextStyle.Bold else TextStyle.Dim
+
+                            val shareText = formatted.shareText
+                            val tokenText = formatted.tokenText
+                            val shareWidth = shareText?.terminalCellWidth() ?: 0
+                            val tokenWidth = tokenText?.terminalCellWidth() ?: 0
+                            val primaryWidth = formatted.primaryText.terminalCellWidth()
+
+                            var rightCursor = labelCols
+                            var shareStartOffset = -1
+                            var tokenStartOffset = -1
+
+                            if (shareText != null && shareWidth > 0 && shareWidth + 3 <= rightCursor) {
+                                val alignedSlot = if (
+                                    alignedShareColWidth > shareWidth &&
+                                    primaryWidth + (if (tokenWidth > 0) 2 + tokenWidth else 0) + 2 + alignedShareColWidth <= labelCols
+                                ) {
+                                    alignedShareColWidth
+                                } else {
+                                    shareWidth
+                                }
+                                shareStartOffset = labelCols - shareWidth
+                                rightCursor = (labelCols - alignedSlot - 2).coerceAtLeast(1)
+                            } else if (
+                                shareText == null &&
+                                label.shareText == null &&
+                                alignedShareColWidth > 0 &&
+                                tokenWidth > 0 &&
+                                primaryWidth + 2 + tokenWidth + 2 + alignedShareColWidth <= labelCols
+                            ) {
+                                rightCursor = labelCols - alignedShareColWidth - 2
+                            }
+
+                            if (tokenText != null && tokenWidth > 0 && tokenWidth + 3 <= rightCursor) {
+                                tokenStartOffset = rightCursor - tokenWidth
+                                rightCursor = tokenStartOffset - 2
+                            }
+
+                            val primaryBudget = rightCursor.coerceAtLeast(1)
+                            val primaryText = if (primaryWidth <= primaryBudget) {
+                                formatted.primaryText
+                            } else {
+                                formatted.primaryText.ellipsizeToTerminalWidth(primaryBudget)
+                            }
+
                             drawText(
                                 row = labelRow,
                                 column = labelStartCol,
-                                string = fitted,
-                                foreground = fg,
-                                background = bg,
-                                textStyle = style,
+                                string = primaryText,
+                                foreground = primaryFg,
+                                background = rowBg,
+                                textStyle = primaryStyle,
                             )
+                            if (tokenText != null && tokenStartOffset >= 0) {
+                                drawText(
+                                    row = labelRow,
+                                    column = labelStartCol + tokenStartOffset,
+                                    string = tokenText,
+                                    foreground = tokenFg,
+                                    background = rowBg,
+                                    textStyle = tokenStyle,
+                                )
+                            }
+                            if (shareText != null && shareStartOffset >= 0) {
+                                drawText(
+                                    row = labelRow,
+                                    column = labelStartCol + shareStartOffset,
+                                    string = shareText,
+                                    foreground = shareFg,
+                                    background = rowBg,
+                                    textStyle = shareStyle,
+                                )
+                            }
                         }
                     } else if (bandProjection.notches.isNotEmpty()) {
                         val drawnRows = mutableSetOf<Int>()
@@ -1153,62 +1278,133 @@ private fun ContextInspectionTuiHoverPopupContent(
         onDispose { actionsState.value.onPopupMountChanged(false) }
     }
 
-    val showSubheader = popupHeight >= 4
-    val showFooter = popupHeight >= 3
-    val bodyRows = (popupHeight - 1 - (if (showSubheader) 1 else 0) - (if (showFooter) 1 else 0)).coerceAtLeast(1)
+    val showFooter = popupHeight >= 6 && !state.footerHintLabel.isNullOrBlank()
+    val contentRows = (popupHeight - 1 - if (showFooter) 1 else 0).coerceAtLeast(1)
 
-    val bodyText = when (val body = state.body) {
-        ContextInspectionHoverBodyState.Loading -> "Loading content..."
-        is ContextInspectionHoverBodyState.TextBlock -> body.text
-        is ContextInspectionHoverBodyState.LocalTemplate -> body.text
-        ContextInspectionHoverBodyState.IdentityMarker -> {
-            val disclosure = state.disclosureNote?.takeIf(String::isNotBlank)
-            val subtitle = state.subtitle?.takeIf(String::isNotBlank)
-            if (disclosure != null) {
-                if (subtitle != null) "Selected target: $subtitle\n$disclosure" else disclosure
-            } else {
-                "Target identity marker only (0 estimated tokens)."
+    // Key virtual scroll and wrap-start caches by stable blockIdentity (excluding entryIndex; §6.1).
+    val contentIdentity: Any = state.blockIdentity ?: Pair(state.target.targetKey, state.body::class)
+    val resolvedLineIndex = state.lineIndex ?: remember(contentIdentity, state.body) {
+        buildContextBlockLineIndexOrNull(state.body)
+    }
+
+    val hasAccentBar = resolvedLineIndex != null &&
+        state.bodyStyle != ContextInspectionHoverBodyStyle.Plain &&
+        popupWidth >= 12
+    val bodyTextWidth = (popupWidth - if (hasAccentBar) 2 else 0).coerceAtLeast(1)
+
+    val metadataRows = remember(
+        state.hierarchyPath,
+        state.groupSummaryLabel,
+        state.metricLabel,
+        state.blockPositionLabel,
+        state.provenanceLabel,
+        state.readAtLabel,
+        state.checkpointLabel,
+        state.disclosureNote,
+        state.bodyStyle,
+        state.bodySectionHeader,
+        popupWidth,
+        contentRows,
+    ) {
+        buildTuiHoverMetadataRows(
+            state = state,
+            popupWidth = popupWidth,
+            compactSpacing = contentRows < 6,
+        )
+    }
+
+    val showRetryButton = state.canRetryBody && actions.onRetryBody != null
+    val shortBodyRows = remember(
+        resolvedLineIndex,
+        state.body,
+        state.disclosureNote,
+        metadataRows,
+        showRetryButton,
+        popupWidth,
+    ) {
+        if (resolvedLineIndex != null) {
+            emptyList()
+        } else {
+            buildTuiHoverShortFallbackRows(
+                state = state,
+                metadataRows = metadataRows,
+                prioritizeBodyFirst = showRetryButton,
+                popupWidth = popupWidth,
+            )
+        }
+    }
+
+    // Virtual visible-row cursor for arrived text blocks (§6.3): zero full-block pre-wrapping.
+    var blockScrollAnchor by remember(contentIdentity, state.alignToBottomOnOpen) {
+        mutableStateOf<TuiHoverScrollAnchor?>(null)
+    }
+    var shortScrollOffset by remember(contentIdentity, state.alignToBottomOnOpen) {
+        mutableStateOf<Int?>(null)
+    }
+    val wrapCache = remember(contentIdentity, bodyTextWidth) {
+        TuiBlockWrapStartsCache()
+    }
+    val virtualLayout = remember(metadataRows, resolvedLineIndex, bodyTextWidth, wrapCache) {
+        resolvedLineIndex?.let { lineIndex ->
+            TuiHoverBlockVirtualLayout(
+                prefixRows = metadataRows,
+                lineIndex = lineIndex,
+                bodyWidth = bodyTextWidth,
+                wrapCache = wrapCache,
+            )
+        }
+    }
+    val activeBlockStart = virtualLayout?.resolveAnchor(
+        anchor = blockScrollAnchor,
+        alignToBottom = state.alignToBottomOnOpen,
+        viewportRows = contentRows,
+    )
+
+    val shortViewportRows = (contentRows - if (showRetryButton) 1 else 0).coerceAtLeast(1)
+    val maxShortOffset = (shortBodyRows.size - shortViewportRows).coerceAtLeast(0)
+    val clampedShortOffset = (
+        shortScrollOffset ?: if (state.alignToBottomOnOpen && !showRetryButton) maxShortOffset else 0
+        ).coerceIn(0, maxShortOffset)
+
+    val latestVirtualLayout by rememberUpdatedState(virtualLayout)
+    val latestActiveBlockStart by rememberUpdatedState(activeBlockStart)
+    val latestContentRows by rememberUpdatedState(contentRows)
+    val latestShortViewportRows by rememberUpdatedState(shortViewportRows)
+    val latestShortRowCount by rememberUpdatedState(shortBodyRows.size)
+    val latestClampedShortOffset by rememberUpdatedState(clampedShortOffset)
+
+    fun stepBlockOrItemAtEdge(current: ContextInspectionHoverPopupState, forward: Boolean) {
+        val currentActions = actionsState.value
+        when (val currentBody = current.body) {
+            is ContextInspectionHoverBodyState.TextBlock -> {
+                if (forward && currentBody.hasNextBlock) {
+                    currentActions.onStepBlock(true)
+                } else if (!forward && currentBody.hasPreviousBlock) {
+                    currentActions.onStepBlock(false)
+                } else if (current.target.rangeCount > 1) {
+                    currentActions.onStepItemInRange(forward)
+                }
+            }
+
+            is ContextInspectionHoverBodyState.LocalTemplate -> {
+                if (forward && currentBody.hasNextBlock) {
+                    currentActions.onStepBlock(true)
+                } else if (!forward && currentBody.hasPreviousBlock) {
+                    currentActions.onStepBlock(false)
+                } else if (current.target.rangeCount > 1) {
+                    currentActions.onStepItemInRange(forward)
+                }
+            }
+
+            else -> {
+                if (current.target.rangeCount > 1) {
+                    currentActions.onStepItemInRange(forward)
+                }
             }
         }
-        is ContextInspectionHoverBodyState.Restricted -> body.explanation
-        is ContextInspectionHoverBodyState.Media -> body.explanation
-        ContextInspectionHoverBodyState.Unknown -> "Opaque unknown history entry (content unavailable)."
-        ContextInspectionHoverBodyState.InsufficientSpace -> ContextInspectionUiSpec.InsufficientHoverSpaceLabel
-        ContextInspectionHoverBodyState.SnapshotUnavailable ->
-            "Current workspace snapshot expired. Use ${ContextInspectionUiSpec.RefreshCurrentSourcesLabel} to scan again."
-        ContextInspectionHoverBodyState.SourceUnavailable ->
-            "Authorized workspace source is currently unavailable."
-        ContextInspectionHoverBodyState.LoadFailed -> "Failed to load content."
-    }
-    val bodyLines = remember(bodyText, popupWidth) {
-        if (bodyText.isEmpty()) listOf("") else bodyText.wrapToTerminalWidth(popupWidth)
-    }
-    val activeBlock = when (val body = state.body) {
-        is ContextInspectionHoverBodyState.TextBlock -> body.block
-        is ContextInspectionHoverBodyState.LocalTemplate -> body.block
-        else -> null
-    }
-    val listState = remember(state.target.targetKey, state.target.currentEntryIndex, activeBlock) {
-        LazyListState()
-    }
-    LaunchedEffect(state.target.targetKey, state.target.currentEntryIndex, activeBlock, state.alignToBottomOnOpen) {
-        if (state.alignToBottomOnOpen) {
-            listState.requestScrollToEnd()
-        } else {
-            listState.requestScrollToStart()
-        }
     }
 
-    val isErrorBody = state.body is ContextInspectionHoverBodyState.LoadFailed ||
-        state.body is ContextInspectionHoverBodyState.SnapshotUnavailable ||
-        state.body is ContextInspectionHoverBodyState.SourceUnavailable
-    val isDimBody = state.body is ContextInspectionHoverBodyState.Loading ||
-        state.body is ContextInspectionHoverBodyState.IdentityMarker ||
-        state.body is ContextInspectionHoverBodyState.Restricted ||
-        state.body is ContextInspectionHoverBodyState.Media ||
-        state.body is ContextInspectionHoverBodyState.Unknown
-
-    // Single natural-scroll path inside popup: scroll body first, step block/item at edge, consume all wheel events.
+    // Single natural-scroll path inside popup: scroll local cursor first, step block/item ONLY at edge (§6.3).
     Column(
         modifier = Modifier
             .width(popupWidth)
@@ -1227,52 +1423,40 @@ private fun ContextInspectionTuiHoverPopupContent(
                 if (current.body is ContextInspectionHoverBodyState.Loading) {
                     return@onPointerEvent true
                 }
-                val consumed = listState.scrollBy(delta)
-                if (consumed == 0) {
-                    val forward = delta > 0
-                    val currentActions = actionsState.value
-                    when (val currentBody = current.body) {
-                        is ContextInspectionHoverBodyState.TextBlock -> {
-                            if (forward && currentBody.hasNextBlock) {
-                                currentActions.onStepBlock(true)
-                            } else if (!forward && currentBody.hasPreviousBlock) {
-                                currentActions.onStepBlock(false)
-                            } else if (current.target.rangeCount > 1) {
-                                currentActions.onStepItemInRange(forward)
-                            }
-                        }
-
-                        is ContextInspectionHoverBodyState.LocalTemplate -> {
-                            if (forward && currentBody.hasNextBlock) {
-                                currentActions.onStepBlock(true)
-                            } else if (!forward && currentBody.hasPreviousBlock) {
-                                currentActions.onStepBlock(false)
-                            } else if (current.target.rangeCount > 1) {
-                                currentActions.onStepItemInRange(forward)
-                            }
-                        }
-
-                        else -> {
-                            if (current.target.rangeCount > 1) {
-                                currentActions.onStepItemInRange(forward)
-                            }
-                        }
+                val layout = latestVirtualLayout
+                val currentStart = latestActiveBlockStart
+                if (layout != null && currentStart != null) {
+                    val next = layout.scroll(currentStart, delta, latestContentRows)
+                    if (next != currentStart) {
+                        blockScrollAnchor = layout.toAnchor(next)
+                    } else {
+                        stepBlockOrItemAtEdge(current, forward = delta > 0)
+                    }
+                } else {
+                    val maxOffset = (latestShortRowCount - latestShortViewportRows).coerceAtLeast(0)
+                    val cur = latestClampedShortOffset
+                    val next = (cur + delta).coerceIn(0, maxOffset)
+                    if (next != cur) {
+                        shortScrollOffset = next
+                    } else {
+                        stepBlockOrItemAtEdge(current, forward = delta > 0)
                     }
                 }
                 true
             },
     ) {
-        // Header row (fixed): title + ordinal.
+        // Fixed first row only (§6): fixed current item name + #N ordinal, never renamed by toolCallFormat.
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .height(1)
                 .background(colors.surfaceContainerHigh),
         ) {
-            val ordinal = state.ordinalLabel
-            val titleMaxCols = (popupWidth - ordinal.terminalCellWidth() - 1).coerceAtLeast(1)
+            val ordinal = state.ordinalLabel.orEmpty()
+            val ordinalGap = if (ordinal.isNotBlank()) ordinal.terminalCellWidth() + 1 else 0
+            val titleMaxCols = (popupWidth - ordinalGap).coerceAtLeast(1)
             EllipsizedText(
-                value = state.target.title.ellipsizeToTerminalWidth(titleMaxCols),
+                value = state.title.ellipsizeToTerminalWidth(titleMaxCols),
                 modifier = Modifier.weight(1f),
                 color = colors.onSurface,
                 textStyle = TextStyle.Bold,
@@ -1287,72 +1471,49 @@ private fun ContextInspectionTuiHoverPopupContent(
             }
         }
 
-        // Subheader row (fixed): metric + optional subtitle + provenance.
-        if (showSubheader) {
-            val extraSubtitle = state.subtitle
-                ?.takeIf { it.isNotBlank() && !state.provenanceLabel.contains(it) }
-            val subheader = listOfNotNull(
-                state.metricLabel.takeIf(String::isNotBlank),
-                extraSubtitle,
-                state.provenanceLabel.takeIf(String::isNotBlank),
-            ).joinToString(" · ")
-            EllipsizedText(
-                value = subheader,
-                modifier = Modifier.fillMaxWidth().height(1).background(colors.surfaceContainer),
-                color = colors.onSurfaceVariant,
-                textStyle = TextStyle.Dim,
-            )
-        }
-
-        // Body pane (fixed height): wraps original text verbatim without translation.
-        Box(
+        // Scrollable detail + body pane: metadata, section headers, and virtual visible rows share this area.
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(bodyRows)
+                .height(contentRows)
                 .background(colors.surfaceContainer),
         ) {
-            val bodyColor = when {
-                isErrorBody -> colors.error
-                isDimBody -> colors.onSurfaceVariant
-                else -> colors.onSurface
-            }
-            val bodyStyle = if (isDimBody) TextStyle.Dim else TextStyle.Empty
-            val showRetryButton = state.body is ContextInspectionHoverBodyState.LoadFailed && actions.onRetryBody != null
-            Column(Modifier.fillMaxSize()) {
-                if (showRetryButton && actions.onRetryBody != null) {
-                    TuiButton(
-                        label = ContextInspectionUiSpec.RetryLabel,
-                        color = colors.error,
-                        onClick = { actionsState.value.onRetryBody?.invoke() },
+            if (virtualLayout != null && activeBlockStart != null) {
+                val accentColor = hoverBodyAccentColor(state.bodyStyle, colors)
+                val visible = virtualLayout.visibleRows(activeBlockStart, contentRows)
+                for (row in visible) {
+                    RenderTuiHoverRow(
+                        row = row,
+                        popupWidth = popupWidth,
+                        hasAccentBar = hasAccentBar,
+                        accentColor = accentColor,
+                        colors = colors,
                     )
                 }
-                val listHeight = (bodyRows - if (showRetryButton) 1 else 0).coerceAtLeast(0)
-                if (listHeight > 0) {
-                    LazyColumn(
-                        modifier = Modifier.width(popupWidth).height(listHeight),
-                        state = listState,
-                        userScrollEnabled = false,
-                    ) {
-                        items(bodyLines) { line ->
-                            Text(
-                                value = line.ifEmpty { " " },
-                                color = bodyColor,
-                                textStyle = bodyStyle,
-                            )
-                        }
+            } else {
+                if (showRetryButton && actions.onRetryBody != null) {
+                    Row(Modifier.fillMaxWidth().height(1)) {
+                        TuiButton(
+                            label = ContextInspectionUiSpec.RetryLabel,
+                            color = colors.error,
+                            onClick = { actionsState.value.onRetryBody?.invoke() },
+                        )
                     }
+                }
+                val visibleShortRows = shortBodyRows.drop(clampedShortOffset).take(shortViewportRows)
+                for (row in visibleShortRows) {
+                    RenderTuiHoverRow(
+                        row = row,
+                        popupWidth = popupWidth,
+                        hasAccentBar = false,
+                        accentColor = colors.onSurface,
+                        colors = colors,
+                    )
                 }
             }
         }
 
-        // Footer row (fixed): block/range scroll hint + optional disclosure note.
         if (showFooter) {
-            val footerDisclosure = state.disclosureNote
-                ?.takeIf { it.isNotBlank() && state.body !is ContextInspectionHoverBodyState.IdentityMarker }
-            val footerText = listOfNotNull(
-                state.footerHintLabel?.takeIf(String::isNotBlank),
-                footerDisclosure,
-            ).joinToString(" · ")
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -1360,7 +1521,7 @@ private fun ContextInspectionTuiHoverPopupContent(
                     .background(colors.surfaceContainerHigh),
             ) {
                 EllipsizedText(
-                    value = footerText,
+                    value = state.footerHintLabel.orEmpty(),
                     modifier = Modifier.fillMaxWidth(),
                     color = colors.onSurfaceVariant,
                     textStyle = TextStyle.Dim,
@@ -1368,6 +1529,481 @@ private fun ContextInspectionTuiHoverPopupContent(
             }
         }
     }
+}
+
+@Composable
+private fun RenderTuiHoverRow(
+    row: TuiHoverRenderedRow,
+    popupWidth: Int,
+    hasAccentBar: Boolean,
+    accentColor: Color,
+    colors: TuiColorScheme,
+) {
+    when (row) {
+        TuiHoverRenderedRow.Blank -> Text(
+            value = " ",
+            color = colors.onSurface,
+        )
+
+        is TuiHoverRenderedRow.MetaDim -> Text(
+            value = row.text.ifEmpty { " " },
+            color = colors.onSurfaceVariant,
+            textStyle = TextStyle.Dim,
+        )
+
+        is TuiHoverRenderedRow.MetaPrimary -> Text(
+            value = row.text.ifEmpty { " " },
+            color = colors.onSurface,
+            textStyle = TextStyle.Bold,
+        )
+
+        is TuiHoverRenderedRow.SectionHeader -> Text(
+            value = row.label.ellipsizeToTerminalWidth(popupWidth),
+            color = hoverBodyAccentColor(row.style, colors),
+            textStyle = TextStyle.Bold,
+        )
+
+        is TuiHoverRenderedRow.BodyLine -> {
+            if (hasAccentBar) {
+                Row(Modifier.width(popupWidth).height(1)) {
+                    Text(
+                        value = "│ ",
+                        color = accentColor,
+                        textStyle = TextStyle.Bold,
+                    )
+                    Text(
+                        value = row.text.ifEmpty { " " },
+                        color = colors.onSurface,
+                    )
+                }
+            } else {
+                Text(
+                    value = row.text.ifEmpty { " " },
+                    color = colors.onSurface,
+                )
+            }
+        }
+
+        is TuiHoverRenderedRow.ErrorLine -> Text(
+            value = row.text.ifEmpty { " " },
+            color = colors.error,
+        )
+    }
+}
+
+private sealed interface TuiHoverRenderedRow {
+    data object Blank : TuiHoverRenderedRow
+    data class MetaDim(val text: String) : TuiHoverRenderedRow
+    data class MetaPrimary(val text: String) : TuiHoverRenderedRow
+    data class SectionHeader(val label: String, val style: ContextInspectionHoverBodyStyle) : TuiHoverRenderedRow
+    data class BodyLine(val text: String) : TuiHoverRenderedRow
+    data class ErrorLine(val text: String) : TuiHoverRenderedRow
+}
+
+private fun buildTuiHoverMetadataRows(
+    state: ContextInspectionHoverPopupState,
+    popupWidth: Int,
+    compactSpacing: Boolean,
+): List<TuiHoverRenderedRow> {
+    val safeWidth = popupWidth.coerceAtLeast(1)
+    return buildList {
+        state.hierarchyPath?.takeIf(String::isNotBlank)?.let { path ->
+            path.wrapToTerminalWidth(safeWidth).forEach { add(TuiHoverRenderedRow.MetaDim(it)) }
+        }
+        state.groupSummaryLabel?.takeIf(String::isNotBlank)?.let { summary ->
+            summary.wrapToTerminalWidth(safeWidth).forEach { add(TuiHoverRenderedRow.MetaPrimary(it)) }
+        }
+        val metricAndBlock = listOfNotNull(
+            state.metricLabel.takeIf(String::isNotBlank),
+            state.blockPositionLabel?.takeIf(String::isNotBlank),
+        ).joinToString("   ")
+        if (metricAndBlock.isNotBlank()) {
+            metricAndBlock.wrapToTerminalWidth(safeWidth).forEach { add(TuiHoverRenderedRow.MetaDim(it)) }
+        }
+        val provenanceAndReadAt = listOfNotNull(
+            state.provenanceLabel.takeIf(String::isNotBlank),
+            state.readAtLabel?.takeIf(String::isNotBlank),
+        ).joinToString("   ")
+        if (provenanceAndReadAt.isNotBlank()) {
+            provenanceAndReadAt.wrapToTerminalWidth(safeWidth).forEach { add(TuiHoverRenderedRow.MetaDim(it)) }
+        }
+        state.checkpointLabel?.takeIf(String::isNotBlank)?.let { checkpoint ->
+            checkpoint.wrapToTerminalWidth(safeWidth).forEach { add(TuiHoverRenderedRow.MetaDim(it)) }
+        }
+        val extraDisclosure = state.disclosureNote
+            ?.takeIf { it.isNotBlank() && state.body !is ContextInspectionHoverBodyState.IdentityMarker }
+        if (extraDisclosure != null) {
+            extraDisclosure.wrapToTerminalWidth(safeWidth).forEach { add(TuiHoverRenderedRow.MetaDim(it)) }
+        }
+        val sectionHeader = state.bodySectionHeader?.takeIf(String::isNotBlank)
+        if (sectionHeader != null) {
+            if (isNotEmpty() && !compactSpacing) {
+                add(TuiHoverRenderedRow.Blank)
+            }
+            add(TuiHoverRenderedRow.SectionHeader(sectionHeader, state.bodyStyle))
+        } else if (isNotEmpty() && !compactSpacing) {
+            add(TuiHoverRenderedRow.Blank)
+        }
+    }
+}
+
+private fun buildTuiHoverShortFallbackRows(
+    state: ContextInspectionHoverPopupState,
+    metadataRows: List<TuiHoverRenderedRow>,
+    prioritizeBodyFirst: Boolean,
+    popupWidth: Int,
+): List<TuiHoverRenderedRow> {
+    val safeWidth = popupWidth.coerceAtLeast(1)
+    val isError = state.body is ContextInspectionHoverBodyState.LoadFailed ||
+        state.body is ContextInspectionHoverBodyState.SnapshotUnavailable ||
+        state.body is ContextInspectionHoverBodyState.SourceUnavailable
+    val message = when (val body = state.body) {
+        ContextInspectionHoverBodyState.Loading -> "Loading content..."
+        ContextInspectionHoverBodyState.IdentityMarker ->
+            state.disclosureNote?.takeIf(String::isNotBlank)
+                ?: "Target identity marker only (0 estimated tokens)."
+        is ContextInspectionHoverBodyState.Restricted -> body.explanation
+        is ContextInspectionHoverBodyState.Media -> body.explanation
+        ContextInspectionHoverBodyState.Unknown -> "Opaque unknown history entry (content unavailable)."
+        ContextInspectionHoverBodyState.InsufficientSpace -> ContextInspectionUiSpec.InsufficientHoverSpaceLabel
+        ContextInspectionHoverBodyState.SnapshotUnavailable -> "Current workspace snapshot expired."
+        ContextInspectionHoverBodyState.SourceUnavailable -> "Authorized workspace source is currently unavailable."
+        ContextInspectionHoverBodyState.LoadFailed -> "Failed to load content."
+        is ContextInspectionHoverBodyState.TextBlock,
+        is ContextInspectionHoverBodyState.LocalTemplate,
+        -> ""
+    }
+    val wrappedMessage = if (message.isEmpty()) {
+        emptyList()
+    } else {
+        message.wrapToTerminalWidth(safeWidth).map { line ->
+            if (isError) TuiHoverRenderedRow.ErrorLine(line) else TuiHoverRenderedRow.MetaDim(line)
+        }
+    }
+    return if (prioritizeBodyFirst) {
+        wrappedMessage + metadataRows
+    } else {
+        metadataRows + wrappedMessage
+    }
+}
+
+private sealed interface TuiHoverVirtualRowPos : Comparable<TuiHoverVirtualRowPos> {
+    data class Prefix(val rowIndex: Int) : TuiHoverVirtualRowPos
+    data class Body(val logicalLine: Int, val wrapIndex: Int) : TuiHoverVirtualRowPos
+
+    override fun compareTo(other: TuiHoverVirtualRowPos): Int = when (this) {
+        is Prefix -> when (other) {
+            is Prefix -> rowIndex.compareTo(other.rowIndex)
+            is Body -> -1
+        }
+
+        is Body -> when (other) {
+            is Prefix -> 1
+            is Body -> {
+                logicalLine.compareTo(other.logicalLine).let { cmp ->
+                    if (cmp != 0) cmp else wrapIndex.compareTo(other.wrapIndex)
+                }
+            }
+        }
+    }
+}
+
+private sealed interface TuiHoverScrollAnchor {
+    data class Prefix(val rowIndex: Int) : TuiHoverScrollAnchor
+    data class Body(val logicalLine: Int, val charOffsetInLine: Int) : TuiHoverScrollAnchor
+}
+
+/**
+ * Bounded per-window LRU cache of UTF-16 soft-wrap start offsets keyed by logical line index (§6.3).
+ * Cleared automatically whenever block identity or available popup width changes.
+ */
+private class TuiBlockWrapStartsCache(
+    private val maxEntries: Int = MaxCachedWrappedLogicalLines,
+) {
+    private val cache = LinkedHashMap<Int, IntArray>()
+
+    fun get(logicalLine: Int): IntArray? {
+        val existing = cache.remove(logicalLine) ?: return null
+        cache[logicalLine] = existing
+        return existing
+    }
+
+    fun put(logicalLine: Int, starts: IntArray) {
+        cache.remove(logicalLine)
+        if (cache.size >= maxEntries) {
+            cache.remove(cache.keys.first())
+        }
+        cache[logicalLine] = starts
+    }
+}
+
+/**
+ * On-demand visible-row cursor over [ContextBlockLineIndex] adapted from `MosaicTerminalOutput`'s
+ * bounded viewport algorithm without importing terminal output business models (§6.3).
+ *
+ * Computes soft-wrap start offsets via [terminalCellSegments] strictly for logical lines intersecting
+ * the current viewport or crossed during a scroll step, never pre-wrapping the full text block.
+ */
+private class TuiHoverBlockVirtualLayout(
+    private val prefixRows: List<TuiHoverRenderedRow>,
+    private val lineIndex: ContextBlockLineIndex,
+    bodyWidth: Int,
+    private val wrapCache: TuiBlockWrapStartsCache,
+) {
+    private val safeWidth: Int = bodyWidth.coerceAtLeast(1)
+
+    private fun wrapStarts(logicalLine: Int, knownLineText: String? = null): IntArray {
+        wrapCache.get(logicalLine)?.let { return it }
+        val text = knownLineText ?: lineIndex.lineText(logicalLine)
+        val computed = computeLogicalLineWrapStarts(text, safeWidth)
+        wrapCache.put(logicalLine, computed)
+        return computed
+    }
+
+    private fun firstPosition(): TuiHoverVirtualRowPos =
+        if (prefixRows.isNotEmpty()) TuiHoverVirtualRowPos.Prefix(0) else TuiHoverVirtualRowPos.Body(0, 0)
+
+    private fun lastPosition(): TuiHoverVirtualRowPos {
+        val lastLine = lineIndex.lastLineIndex
+        val lastWraps = wrapStarts(lastLine)
+        return TuiHoverVirtualRowPos.Body(lastLine, lastWraps.lastIndex)
+    }
+
+    private fun advance(position: TuiHoverVirtualRowPos, forward: Boolean): TuiHoverVirtualRowPos? = when (position) {
+        is TuiHoverVirtualRowPos.Prefix -> {
+            if (forward) {
+                if (position.rowIndex + 1 < prefixRows.size) {
+                    TuiHoverVirtualRowPos.Prefix(position.rowIndex + 1)
+                } else {
+                    TuiHoverVirtualRowPos.Body(0, 0)
+                }
+            } else {
+                if (position.rowIndex > 0) TuiHoverVirtualRowPos.Prefix(position.rowIndex - 1) else null
+            }
+        }
+
+        is TuiHoverVirtualRowPos.Body -> {
+            if (forward) {
+                val wraps = wrapStarts(position.logicalLine)
+                if (position.wrapIndex + 1 < wraps.size) {
+                    TuiHoverVirtualRowPos.Body(position.logicalLine, position.wrapIndex + 1)
+                } else if (position.logicalLine + 1 < lineIndex.lineCount) {
+                    TuiHoverVirtualRowPos.Body(position.logicalLine + 1, 0)
+                } else {
+                    null
+                }
+            } else {
+                if (position.wrapIndex > 0) {
+                    TuiHoverVirtualRowPos.Body(position.logicalLine, position.wrapIndex - 1)
+                } else if (position.logicalLine > 0) {
+                    val previousLine = position.logicalLine - 1
+                    val previousWraps = wrapStarts(previousLine)
+                    TuiHoverVirtualRowPos.Body(previousLine, previousWraps.lastIndex)
+                } else if (prefixRows.isNotEmpty()) {
+                    TuiHoverVirtualRowPos.Prefix(prefixRows.lastIndex)
+                } else {
+                    null
+                }
+            }
+        }
+    }
+
+    /**
+     * Checks in O([viewportRows]) whether [start] has enough following rows to fill the viewport
+     * without ever inspecting or wrapping the far tail of the block (#11).
+     */
+    private fun hasFullViewportFrom(
+        start: TuiHoverVirtualRowPos,
+        viewportRows: Int,
+    ): Boolean {
+        var cursor = start
+        repeat((viewportRows - 1).coerceAtLeast(0)) {
+            cursor = advance(cursor, forward = true) ?: return false
+        }
+        return true
+    }
+
+    /**
+     * Walks backward from the tail of the final logical line to fill [viewportRows];
+     * shorter content automatically stops at [firstPosition] and stays top-aligned (§6.3).
+     * Called ONLY when reverse bottom-alignment is requested or the local viewport reaches EOF.
+     */
+    private fun bottomAlignedStart(viewportRows: Int): TuiHoverVirtualRowPos {
+        var edge = lastPosition()
+        repeat((viewportRows - 1).coerceAtLeast(0)) {
+            edge = advance(edge, forward = false) ?: return firstPosition()
+        }
+        return edge
+    }
+
+    fun resolveAnchor(
+        anchor: TuiHoverScrollAnchor?,
+        alignToBottom: Boolean,
+        viewportRows: Int,
+    ): TuiHoverVirtualRowPos {
+        if (anchor == null) {
+            return if (alignToBottom) bottomAlignedStart(viewportRows) else firstPosition()
+        }
+        val candidate = when (anchor) {
+            is TuiHoverScrollAnchor.Prefix -> {
+                if (prefixRows.isEmpty()) {
+                    TuiHoverVirtualRowPos.Body(0, 0)
+                } else {
+                    TuiHoverVirtualRowPos.Prefix(anchor.rowIndex.coerceIn(0, prefixRows.lastIndex))
+                }
+            }
+
+            is TuiHoverScrollAnchor.Body -> {
+                val clampedLine = anchor.logicalLine.coerceIn(0, lineIndex.lastLineIndex)
+                val wraps = wrapStarts(clampedLine)
+                val wrapIdx = findWrapIndexAtOrBefore(wraps, anchor.charOffsetInLine)
+                TuiHoverVirtualRowPos.Body(clampedLine, wrapIdx)
+            }
+        }
+        // Only touch bottomAlignedStart when candidate is actually within viewportRows of EOF (#11).
+        return if (hasFullViewportFrom(candidate, viewportRows)) candidate else bottomAlignedStart(viewportRows)
+    }
+
+    fun scroll(
+        from: TuiHoverVirtualRowPos,
+        delta: Int,
+        viewportRows: Int,
+    ): TuiHoverVirtualRowPos {
+        if (delta == 0) return from
+        if (delta < 0) {
+            var target = from
+            repeat(abs(delta)) {
+                target = advance(target, forward = false) ?: return target
+            }
+            return target
+        }
+        val safeViewportRows = viewportRows.coerceAtLeast(1)
+        // Advance viewport top and viewport bottom in lockstep so forward scrolling stays strictly
+        // O(viewportRows + delta) and never pre-wraps the far end of a long block (#11).
+        var tail = from
+        var filled = 1
+        while (filled < safeViewportRows) {
+            val nextTail = advance(tail, forward = true) ?: break
+            tail = nextTail
+            filled++
+        }
+        if (filled < safeViewportRows) {
+            return bottomAlignedStart(safeViewportRows)
+        }
+        var target = from
+        repeat(delta) {
+            val nextTail = advance(tail, forward = true) ?: return target
+            val nextTarget = advance(target, forward = true) ?: return target
+            tail = nextTail
+            target = nextTarget
+        }
+        return target
+    }
+
+    fun toAnchor(position: TuiHoverVirtualRowPos): TuiHoverScrollAnchor = when (position) {
+        is TuiHoverVirtualRowPos.Prefix -> TuiHoverScrollAnchor.Prefix(position.rowIndex)
+        is TuiHoverVirtualRowPos.Body -> {
+            val wraps = wrapStarts(position.logicalLine)
+            val offset = wraps[position.wrapIndex.coerceIn(0, wraps.lastIndex)]
+            TuiHoverScrollAnchor.Body(position.logicalLine, offset)
+        }
+    }
+
+    fun visibleRows(
+        from: TuiHoverVirtualRowPos,
+        viewportRows: Int,
+    ): List<TuiHoverRenderedRow> = buildList(viewportRows.coerceAtLeast(0)) {
+        var position: TuiHoverVirtualRowPos? = from
+        // Cache the current logical line's extracted string and wrap starts across consecutive
+        // physical wrapped rows so a long logical line is never re-sliced per row (#11).
+        var cachedLogicalLine = -1
+        var cachedLineText = ""
+        var cachedWraps: IntArray = SingleZeroWrapStart
+        repeat(viewportRows.coerceAtLeast(0)) {
+            val current = position ?: return@buildList
+            when (current) {
+                is TuiHoverVirtualRowPos.Prefix -> add(prefixRows[current.rowIndex])
+                is TuiHoverVirtualRowPos.Body -> {
+                    if (current.logicalLine != cachedLogicalLine) {
+                        cachedLogicalLine = current.logicalLine
+                        cachedLineText = lineIndex.lineText(current.logicalLine)
+                        cachedWraps = wrapStarts(current.logicalLine, cachedLineText)
+                    }
+                    val startOffset = cachedWraps[current.wrapIndex]
+                    val endOffset = if (current.wrapIndex + 1 < cachedWraps.size) {
+                        cachedWraps[current.wrapIndex + 1]
+                    } else {
+                        cachedLineText.length
+                    }
+                    val rawSlice = if (startOffset == 0 && endOffset == cachedLineText.length) {
+                        cachedLineText
+                    } else {
+                        cachedLineText.substring(startOffset, endOffset)
+                    }
+                    add(TuiHoverRenderedRow.BodyLine(rawSlice.takeFirstFittingTerminalWidth(safeWidth)))
+                }
+            }
+            position = advance(current, forward = true)
+        }
+    }
+}
+
+private val SingleZeroWrapStart = intArrayOf(0)
+
+private fun String.isPrintableAsciiLine(): Boolean = all { it in ' '..'~' }
+
+private fun computeLogicalLineWrapStarts(
+    lineText: String,
+    safeWidth: Int,
+): IntArray {
+    if (lineText.isEmpty()) return SingleZeroWrapStart
+    if (lineText.isPrintableAsciiLine()) {
+        if (lineText.length <= safeWidth) return SingleZeroWrapStart
+        val count = (lineText.length + safeWidth - 1) / safeWidth
+        return IntArray(count) { it * safeWidth }
+    }
+    val offsets = ArrayList<Int>(4)
+    offsets.add(0)
+    var lineWidth = 0L
+    val limit = safeWidth.toLong()
+    for (segment in lineText.terminalCellSegments()) {
+        val segmentWidth = segment.cellWidth
+        if (segmentWidth > 0 && lineWidth > 0L && lineWidth + segmentWidth > limit) {
+            offsets.add(segment.sourceStart)
+            lineWidth = 0L
+        }
+        lineWidth += segmentWidth
+    }
+    return if (offsets.size == 1) SingleZeroWrapStart else offsets.toIntArray()
+}
+
+private fun findWrapIndexAtOrBefore(
+    starts: IntArray,
+    targetOffset: Int,
+): Int {
+    var low = 0
+    var high = starts.lastIndex
+    var best = 0
+    while (low <= high) {
+        val mid = (low + high) ushr 1
+        if (starts[mid] <= targetOffset) {
+            best = mid
+            low = mid + 1
+        } else {
+            high = mid - 1
+        }
+    }
+    return best
+}
+
+private fun hoverBodyAccentColor(
+    style: ContextInspectionHoverBodyStyle,
+    colors: TuiColorScheme,
+): Color = when (style) {
+    ContextInspectionHoverBodyStyle.Plain -> colors.onSurface
+    ContextInspectionHoverBodyStyle.Script -> colors.warning
+    ContextInspectionHoverBodyStyle.Patch -> colors.primary
+    ContextInspectionHoverBodyStyle.ToolOutput -> colors.success
 }
 
 private class HoverPopupContentCache(
@@ -1474,3 +2110,4 @@ private fun contextAxisPaletteColor(
 
 private const val MaxTuiHoverPopupCols: Int = 72
 private const val MaxTuiHoverPopupRows: Int = 18
+private const val MaxCachedWrappedLogicalLines: Int = 96

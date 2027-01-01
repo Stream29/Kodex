@@ -15,6 +15,10 @@ import io.github.stream29.kodex.agentstorage.contract.ContextRunnerKind
 import io.github.stream29.kodex.agentstorage.contract.ContextSavedPrefix
 import io.github.stream29.kodex.agentstorage.contract.ContextSettingField
 import io.github.stream29.kodex.agentstorage.contract.ContextSourceGroup
+import kotlinx.collections.immutable.PersistentList
+import kotlinx.collections.immutable.PersistentMap
+import kotlinx.collections.immutable.persistentListOf
+import kotlinx.collections.immutable.persistentMapOf
 import kotlin.math.max
 import kotlin.math.min
 
@@ -206,7 +210,15 @@ internal data class ContextAxisEntry(
     val weight: ContextAxisEntryWeight,
     val massStart: Long,
     val massEnd: Long,
+    val baseName: String,
+    val occurrenceOrdinal: Int,
 ) {
+    init {
+        require(occurrenceOrdinal >= 1) {
+            "ContextAxisEntry.occurrenceOrdinal must be >= 1: $occurrenceOrdinal."
+        }
+    }
+
     val isPrefix: Boolean
         get() = parentGroup == ContextAxisParentGroup.ContextInjectionPrefix
 
@@ -268,14 +280,15 @@ internal data class ContextAxisSubclassSummary(
 }
 
 /**
- * Complete host-independent unified single-axis model (`W = P + H`) with O(1) prefix-sum lookup
- * and O(log N) binary search for rendering, zooming, hit testing, and bounded hover navigation.
+ * Complete host-independent unified single-axis model (`W = P + H`) backed by structural-sharing
+ * persistent vectors and small per-base-name counts for O(log N) binary search, O(Δ) trailing
+ * Direct appends, rendering, zooming, hit testing, and bounded hover navigation (§3.1).
  */
 internal class ContextAxisModel(
     val meterId: String,
     val runner: ContextRunnerKind,
     val cut: ContextCompactionCut?,
-    val entries: List<ContextAxisEntry>,
+    val entries: PersistentList<ContextAxisEntry>,
     val prefixEntryCount: Int,
     val historyEntryCount: Int,
     val prefixMeasuredTokens: Long,
@@ -290,7 +303,8 @@ internal class ContextAxisModel(
     val largestHistoryEntryIndex: Int?,
     val parentGroups: List<ContextAxisParentGroupSummary>,
     val subclasses: List<ContextAxisSubclassSummary>,
-    val prefixSums: LongArray,
+    val baseNameCounts: PersistentMap<String, Int>,
+    internal val baseNameOf: (ContextAxisEntryKey, ContextAxisSubclass?) -> String = ::defaultContextAxisEntryBaseName,
 ) {
     val isPartialHistory: Boolean
         get() = cut?.ambiguous == true
@@ -306,7 +320,113 @@ internal class ContextAxisModel(
 
     /** Full-axis share of [measuredTokens] against `W = totalMeasuredTokens`, or `null` when `W == 0`. */
     fun shareOfAxis(measuredTokens: Long): Double? =
-        if (totalMeasuredTokens <= 0L) null else measuredTokens.toDouble() / totalMeasuredTokens.toDouble()
+        computeAxisShare(measuredTokens, totalMeasuredTokens)
+
+    /** Total number of entries on the full axis currently sharing [baseName]. */
+    fun baseNameCount(baseName: String): Int = baseNameCounts[baseName] ?: 0
+
+    /**
+     * Derives the concise display label for [entry] against this model's current [baseNameCounts].
+     * Appends `#<occurrenceOrdinal>` if and only if at least 2 entries on the axis share
+     * [ContextAxisEntry.baseName], so the original first item becomes `#1` once a second matching
+     * item is appended (§3.1, §6).
+     */
+    fun displayLabelFor(entry: ContextAxisEntry): String =
+        if (baseNameCount(entry.baseName) >= 2) {
+            "${entry.baseName} #${entry.occurrenceOrdinal}"
+        } else {
+            entry.baseName
+        }
+
+    /** Derives the concise display label for `entries[entryIndex]` on demand without mapping all entries. */
+    fun displayLabelAt(entryIndex: Int): String = displayLabelFor(entries[entryIndex])
+
+    /**
+     * Returns `true` iff every item in `historyItems[fromIndex until historyItems.size]` is a
+     * trailing [ContextAxisSection.Direct] item eligible for incremental [appendDirectEntries].
+     */
+    fun canAppendDirectEntries(
+        historyItems: List<ContextAxisItem>,
+        fromIndex: Int = historyEntryCount,
+    ): Boolean {
+        if (fromIndex < 0 || fromIndex > historyItems.size) return false
+        for (i in fromIndex until historyItems.size) {
+            if (historyItems[i].section != ContextAxisSection.Direct) return false
+        }
+        return true
+    }
+
+    /**
+     * Incrementally appends trailing [ContextAxisSection.Direct] history items starting at
+     * [fromIndex] (defaults to `0` for a tail-only list, or pass `historyEntryCount` with the full
+     * `historyItems` list to avoid slicing).
+     *
+     * Reuses prior [PersistentList] entry nodes and their `[massStart, massEnd]` intervals, reuses
+     * prefix parent-group and subclass bounds and absolute statistics without rescanning entries,
+     * and incrementally continues saturating totals, category counts, first-come largest indices,
+     * and [baseNameCounts] via the same `appendEntry` path as [buildContextAxisModel] (§3.1).
+     */
+    fun appendDirectEntries(
+        newEntries: List<ContextAxisItem>,
+        fromIndex: Int = 0,
+    ): ContextAxisModel {
+        require(fromIndex in 0..newEntries.size) {
+            "fromIndex=$fromIndex out of bounds for newEntries.size=${newEntries.size}."
+        }
+        val appendCount = newEntries.size - fromIndex
+        if (appendCount == 0) return this
+
+        for (i in fromIndex until newEntries.size) {
+            require(newEntries[i].section == ContextAxisSection.Direct) {
+                "appendDirectEntries only accepts Direct items, got ${newEntries[i].section} at index $i."
+            }
+        }
+
+        val accumulator = ContextAxisAccumulator(
+            entriesBuilder = entries.builder(),
+            baseNameCountsBuilder = baseNameCounts.builder(),
+            baseNameOf = baseNameOf,
+            runningMass = totalMeasuredTokens,
+            prefixMeasured = prefixMeasuredTokens,
+            historyMeasured = historyMeasuredTokens,
+            zeroMeasured = zeroMeasuredCount,
+            zeroMarkers = zeroMarkerCount,
+            restricted = restrictedCount,
+            media = mediaCount,
+            unknown = unknownCount,
+            largestIndex = largestEntryIndex,
+            largestMass = largestEntryIndex?.let { entries[it].weight.mass } ?: 0L,
+            largestHistoryIndex = largestHistoryEntryIndex,
+            largestHistoryMass = largestHistoryEntryIndex?.let { entries[it].weight.mass } ?: 0L,
+        )
+        for (i in fromIndex until newEntries.size) {
+            accumulator.appendDirectHistoryItem(newEntries[i])
+        }
+
+        val nextTotalMeasured = accumulator.runningMass
+        return ContextAxisModel(
+            meterId = meterId,
+            runner = runner,
+            cut = cut,
+            entries = accumulator.buildEntries(),
+            prefixEntryCount = prefixEntryCount,
+            historyEntryCount = historyEntryCount + appendCount,
+            prefixMeasuredTokens = accumulator.prefixMeasured,
+            historyMeasuredTokens = accumulator.historyMeasured,
+            totalMeasuredTokens = nextTotalMeasured,
+            zeroMeasuredCount = accumulator.zeroMeasured,
+            zeroMarkerCount = accumulator.zeroMarkers,
+            restrictedCount = accumulator.restricted,
+            mediaCount = accumulator.media,
+            unknownCount = accumulator.unknown,
+            largestEntryIndex = accumulator.largestIndex,
+            largestHistoryEntryIndex = accumulator.largestHistoryIndex,
+            parentGroups = reuseParentGroupsForTotal(parentGroups, totalMeasuredTokens, nextTotalMeasured),
+            subclasses = reuseSubclassesForTotal(subclasses, totalMeasuredTokens, nextTotalMeasured),
+            baseNameCounts = accumulator.buildBaseNameCounts(),
+            baseNameOf = baseNameOf,
+        )
+    }
 
     /**
      * Binary search for the half-open index range `[startInclusive, endExclusive)` of all entries
@@ -507,46 +627,61 @@ internal data class ContextAxisSideLabelLayout(
 )
 
 /**
- * Builds the unified single-axis model from the accepted A68 directory, optional pre-measured
- * local template weights, and optional verified A73 current sources.
- *
- * - Built-in prefix order: Saved Instructions (if non-absent) -> Kodex CLI -> Runtime ->
- *   Agent Identity -> A73 sources (Skills / AGENTS.md in manifest order) -> Working Directory.
- * - ACP prefix order: Kodex CLI -> Runtime -> Agent Identity -> A73 remote sources (in manifest
- *   order, where remote AGENTS.md precedes skills); Saved Instructions and Working Directory are
- *   always omitted for ACP.
- * - History order: preserves exact A68 `items` order; `CompactionPrefix` covers ONLY `Retained`
- *   and `Artifact` sections (never `Active` or `Direct`).
- * - A73 sources whose `(settingsPosition, runner, meterId)` do not match `(savedPrefix, meterId)`
- *   are ignored rather than mixed into the axis.
+ * Resolves the actual base display name for one entry on the axis without occurrence numbering,
+ * delegating to the shared presentation labels so `baseNameCounts` always tracks the exact
+ * rendered category names (§3.1, §6).
  */
-internal fun buildContextAxisModel(
-    savedPrefix: ContextSavedPrefix,
-    cut: ContextCompactionCut?,
-    historyItems: List<ContextAxisItem>,
-    meterId: String = ContextInspectionContract.MeterId,
-    templates: ContextLocalTemplateWeights? = null,
-    currentSources: ContextCurrentSourcesInput? = null,
-): ContextAxisModel {
-    val matchedSources = currentSources?.takeIf { sources ->
-        sources.settingsPosition == savedPrefix.settingsPosition &&
-            sources.runner == savedPrefix.runner &&
-            sources.meterId == meterId
+internal fun defaultContextAxisEntryBaseName(
+    key: ContextAxisEntryKey,
+    subclass: ContextAxisSubclass?,
+): String = when (key) {
+    is ContextAxisEntryKey.SavedSetting -> when (key.field) {
+        ContextSettingField.Instructions -> contextAxisSubclassLabel(ContextAxisSubclassKind.SavedInstructions)
+        ContextSettingField.Cwd -> contextAxisSubclassLabel(ContextAxisSubclassKind.WorkingDirectory)
     }
+    is ContextAxisEntryKey.LocalTemplate -> when (key.template) {
+        ContextLocalTemplateKind.KodexCli -> contextAxisSubclassLabel(ContextAxisSubclassKind.KodexCli)
+        ContextLocalTemplateKind.BuiltInRuntime,
+        ContextLocalTemplateKind.AcpRuntime,
+        -> contextAxisSubclassLabel(ContextAxisSubclassKind.Runtime)
+    }
+    ContextAxisEntryKey.AgentIdentity -> contextAxisSubclassLabel(ContextAxisSubclassKind.AgentIdentity)
+    is ContextAxisEntryKey.CurrentSource -> when (key.category) {
+        ContextCurrentSourceCategory.Skill -> "Skill"
+        ContextCurrentSourceCategory.AgentsMd -> "AGENTS.md"
+    }
+    is ContextAxisEntryKey.HistoryItem -> when (subclass) {
+        ContextAxisSubclass.Handoff -> contextAxisSubclassLabel(ContextAxisSubclassKind.Handoff)
+        ContextAxisSubclass.Summary -> contextAxisSubclassLabel(ContextAxisSubclassKind.Summary)
+        ContextAxisSubclass.NativeArtifact -> contextAxisSubclassLabel(ContextAxisSubclassKind.NativeArtifact)
+        else -> contextAxisHistoryKindLabel(key.kind)
+    }
+}
 
-    val entries = ArrayList<ContextAxisEntry>(historyItems.size + 8 + (matchedSources?.items?.size ?: 0))
-    var runningMass = 0L
-    var prefixMeasured = 0L
-    var historyMeasured = 0L
-    var zeroMeasured = 0
-    var zeroMarkers = 0
-    var restricted = 0
-    var media = 0
-    var unknown = 0
-    var largestIndex: Int? = null
-    var largestMass = 0L
-    var largestHistoryIndex: Int? = null
-    var largestHistoryMass = 0L
+/**
+ * Shared incremental entry accumulator used by both full [buildContextAxisModel] and trailing
+ * [ContextAxisModel.appendDirectEntries] so mass saturation, category counts, first-come largest
+ * entry tracking, base-name counts, and 1-based occurrence ordinals share one exact definition.
+ */
+private class ContextAxisAccumulator(
+    private val entriesBuilder: PersistentList.Builder<ContextAxisEntry>,
+    private val baseNameCountsBuilder: PersistentMap.Builder<String, Int>,
+    private val baseNameOf: (ContextAxisEntryKey, ContextAxisSubclass?) -> String,
+    var runningMass: Long = 0L,
+    var prefixMeasured: Long = 0L,
+    var historyMeasured: Long = 0L,
+    var zeroMeasured: Int = 0,
+    var zeroMarkers: Int = 0,
+    var restricted: Int = 0,
+    var media: Int = 0,
+    var unknown: Int = 0,
+    var largestIndex: Int? = null,
+    var largestMass: Long = 0L,
+    var largestHistoryIndex: Int? = null,
+    var largestHistoryMass: Long = 0L,
+) {
+    val entryCount: Int
+        get() = entriesBuilder.size
 
     fun appendEntry(
         key: ContextAxisEntryKey,
@@ -556,7 +691,7 @@ internal fun buildContextAxisModel(
         weight: ContextAxisEntryWeight,
         isHistory: Boolean,
     ) {
-        val index = entries.size
+        val index = entriesBuilder.size
         val mass = weight.mass
         val start = runningMass
         val end = saturatingAdd(start, mass)
@@ -585,17 +720,117 @@ internal fun buildContextAxisModel(
             largestHistoryIndex = index
         }
 
-        entries += ContextAxisEntry(
-            index = index,
-            key = key,
-            parentGroup = parentGroup,
-            subclass = subclass,
-            colorKey = colorKey,
-            weight = weight,
-            massStart = start,
-            massEnd = end,
+        val baseName = baseNameOf(key, subclass)
+        val ordinal = (baseNameCountsBuilder[baseName] ?: 0) + 1
+        baseNameCountsBuilder[baseName] = ordinal
+
+        entriesBuilder.add(
+            ContextAxisEntry(
+                index = index,
+                key = key,
+                parentGroup = parentGroup,
+                subclass = subclass,
+                colorKey = colorKey,
+                weight = weight,
+                massStart = start,
+                massEnd = end,
+                baseName = baseName,
+                occurrenceOrdinal = ordinal,
+            ),
         )
     }
+
+    fun appendHistoryItem(item: ContextAxisItem) {
+        val parentGroup = when (item.section) {
+            ContextAxisSection.Retained, ContextAxisSection.Artifact -> ContextAxisParentGroup.CompactionPrefix
+            ContextAxisSection.Active, ContextAxisSection.Direct -> null
+        }
+        val subclass = when (item.section) {
+            ContextAxisSection.Retained -> ContextAxisSubclass.RetainedHistory
+            ContextAxisSection.Artifact -> when (item.kind) {
+                ContextItemKind.CompactionHandoff -> ContextAxisSubclass.Handoff
+                ContextItemKind.CompactionSummary -> ContextAxisSubclass.Summary
+                ContextItemKind.CompactionNative -> ContextAxisSubclass.NativeArtifact
+                else -> null
+            }
+            ContextAxisSection.Active, ContextAxisSection.Direct -> null
+        }
+        appendEntry(
+            key = ContextAxisEntryKey.HistoryItem(item.key, item.kind),
+            parentGroup = parentGroup,
+            subclass = subclass,
+            colorKey = item.kind.toAxisColorKey(),
+            weight = item.measure.toAxisEntryWeight(),
+            isHistory = true,
+        )
+    }
+
+    fun appendDirectHistoryItem(item: ContextAxisItem) {
+        appendEntry(
+            key = ContextAxisEntryKey.HistoryItem(item.key, item.kind),
+            parentGroup = null,
+            subclass = null,
+            colorKey = item.kind.toAxisColorKey(),
+            weight = item.measure.toAxisEntryWeight(),
+            isHistory = true,
+        )
+    }
+
+    fun buildEntries(): PersistentList<ContextAxisEntry> = entriesBuilder.build()
+
+    fun buildBaseNameCounts(): PersistentMap<String, Int> = baseNameCountsBuilder.build()
+}
+
+private fun ContextItemKind.toAxisColorKey(): ContextAxisColorKey = when (sourceGroup) {
+    ContextSourceGroup.InputEvent -> ContextAxisColorKey.InputEvent
+    ContextSourceGroup.Model -> ContextAxisColorKey.Model
+    ContextSourceGroup.ToolCall -> ContextAxisColorKey.ToolCall
+    ContextSourceGroup.ToolResult -> ContextAxisColorKey.ToolResult
+    ContextSourceGroup.OtherTool -> ContextAxisColorKey.OtherTool
+    ContextSourceGroup.CheckpointArtifact -> ContextAxisColorKey.CheckpointArtifact
+}
+
+private fun ContextItemMeasure.toAxisEntryWeight(): ContextAxisEntryWeight = when (this) {
+    is ContextItemMeasure.Measured -> ContextAxisEntryWeight.Measured(estimatedTokens)
+    is ContextItemMeasure.Restricted -> ContextAxisEntryWeight.Restricted(reason)
+    is ContextItemMeasure.Media -> ContextAxisEntryWeight.Media(category)
+    ContextItemMeasure.Unknown -> ContextAxisEntryWeight.Unknown
+}
+
+/**
+ * Builds the unified single-axis model from the accepted A68 directory, optional pre-measured
+ * local template weights, and optional verified A73 current sources.
+ *
+ * - Built-in prefix order: Saved Instructions (if non-absent) -> Kodex CLI -> Runtime ->
+ *   Agent Identity -> A73 sources (Skills / AGENTS.md in manifest order) -> Working Directory.
+ * - ACP prefix order: Kodex CLI -> Runtime -> Agent Identity -> A73 remote sources (in manifest
+ *   order, where remote AGENTS.md precedes skills); Saved Instructions and Working Directory are
+ *   always omitted for ACP.
+ * - History order: preserves exact A68 `items` order; `CompactionPrefix` covers ONLY `Retained`
+ *   and `Artifact` sections (never `Active` or `Direct`).
+ * - A73 sources whose `(settingsPosition, runner, meterId)` do not match `(savedPrefix, meterId)`
+ *   are ignored rather than mixed into the axis.
+ */
+internal fun buildContextAxisModel(
+    savedPrefix: ContextSavedPrefix,
+    cut: ContextCompactionCut?,
+    historyItems: List<ContextAxisItem>,
+    meterId: String = ContextInspectionContract.MeterId,
+    templates: ContextLocalTemplateWeights? = null,
+    currentSources: ContextCurrentSourcesInput? = null,
+    baseNameOf: (ContextAxisEntryKey, ContextAxisSubclass?) -> String = ::defaultContextAxisEntryBaseName,
+): ContextAxisModel {
+    val matchedSources = currentSources?.takeIf { sources ->
+        sources.settingsPosition == savedPrefix.settingsPosition &&
+            sources.runner == savedPrefix.runner &&
+            sources.meterId == meterId
+    }
+
+    val accumulator = ContextAxisAccumulator(
+        entriesBuilder = persistentListOf<ContextAxisEntry>().builder(),
+        baseNameCountsBuilder = persistentMapOf<String, Int>().builder(),
+        baseNameOf = baseNameOf,
+    )
 
     fun appendSavedField(field: ContextSettingField, status: ContextFieldStatus, subclass: ContextAxisSubclass) {
         val weight = when (status) {
@@ -603,7 +838,7 @@ internal fun buildContextAxisModel(
             is ContextFieldStatus.Readable -> ContextAxisEntryWeight.Measured(status.estimatedTokens)
             is ContextFieldStatus.Restricted -> ContextAxisEntryWeight.Restricted(status.reason)
         }
-        appendEntry(
+        accumulator.appendEntry(
             key = ContextAxisEntryKey.SavedSetting(savedPrefix.settingsPosition, field),
             parentGroup = ContextAxisParentGroup.ContextInjectionPrefix,
             subclass = subclass,
@@ -624,7 +859,7 @@ internal fun buildContextAxisModel(
                 is ContextCurrentSourceMeasure.Measured -> ContextAxisEntryWeight.Measured(m.estimatedTokens)
                 is ContextCurrentSourceMeasure.Restricted -> ContextAxisEntryWeight.Restricted(m.reason)
             }
-            appendEntry(
+            accumulator.appendEntry(
                 key = ContextAxisEntryKey.CurrentSource(source.index, source.category),
                 parentGroup = ContextAxisParentGroup.ContextInjectionPrefix,
                 subclass = subclass,
@@ -644,7 +879,7 @@ internal fun buildContextAxisModel(
         )
     }
     if (templates != null) {
-        appendEntry(
+        accumulator.appendEntry(
             key = ContextAxisEntryKey.LocalTemplate(ContextLocalTemplateKind.KodexCli),
             parentGroup = ContextAxisParentGroup.ContextInjectionPrefix,
             subclass = ContextAxisSubclass.KodexCli,
@@ -657,7 +892,7 @@ internal fun buildContextAxisModel(
         } else {
             ContextLocalTemplateKind.BuiltInRuntime
         }
-        appendEntry(
+        accumulator.appendEntry(
             key = ContextAxisEntryKey.LocalTemplate(runtimeTemplate),
             parentGroup = ContextAxisParentGroup.ContextInjectionPrefix,
             subclass = ContextAxisSubclass.Runtime,
@@ -666,7 +901,7 @@ internal fun buildContextAxisModel(
             isHistory = false,
         )
     }
-    appendEntry(
+    accumulator.appendEntry(
         key = ContextAxisEntryKey.AgentIdentity,
         parentGroup = ContextAxisParentGroup.ContextInjectionPrefix,
         subclass = ContextAxisSubclass.AgentIdentity,
@@ -683,53 +918,14 @@ internal fun buildContextAxisModel(
         )
     }
 
-    val prefixEntryCount = entries.size
+    val prefixEntryCount = accumulator.entryCount
 
     for (item in historyItems) {
-        val parentGroup = when (item.section) {
-            ContextAxisSection.Retained, ContextAxisSection.Artifact -> ContextAxisParentGroup.CompactionPrefix
-            ContextAxisSection.Active, ContextAxisSection.Direct -> null
-        }
-        val subclass = when (item.section) {
-            ContextAxisSection.Retained -> ContextAxisSubclass.RetainedHistory
-            ContextAxisSection.Artifact -> when (item.kind) {
-                ContextItemKind.CompactionHandoff -> ContextAxisSubclass.Handoff
-                ContextItemKind.CompactionSummary -> ContextAxisSubclass.Summary
-                ContextItemKind.CompactionNative -> ContextAxisSubclass.NativeArtifact
-                else -> null
-            }
-            ContextAxisSection.Active, ContextAxisSection.Direct -> null
-        }
-        val colorKey = when (item.kind.sourceGroup) {
-            ContextSourceGroup.InputEvent -> ContextAxisColorKey.InputEvent
-            ContextSourceGroup.Model -> ContextAxisColorKey.Model
-            ContextSourceGroup.ToolCall -> ContextAxisColorKey.ToolCall
-            ContextSourceGroup.ToolResult -> ContextAxisColorKey.ToolResult
-            ContextSourceGroup.OtherTool -> ContextAxisColorKey.OtherTool
-            ContextSourceGroup.CheckpointArtifact -> ContextAxisColorKey.CheckpointArtifact
-        }
-        val weight = when (val m = item.measure) {
-            is ContextItemMeasure.Measured -> ContextAxisEntryWeight.Measured(m.estimatedTokens)
-            is ContextItemMeasure.Restricted -> ContextAxisEntryWeight.Restricted(m.reason)
-            is ContextItemMeasure.Media -> ContextAxisEntryWeight.Media(m.category)
-            ContextItemMeasure.Unknown -> ContextAxisEntryWeight.Unknown
-        }
-        appendEntry(
-            key = ContextAxisEntryKey.HistoryItem(item.key, item.kind),
-            parentGroup = parentGroup,
-            subclass = subclass,
-            colorKey = colorKey,
-            weight = weight,
-            isHistory = true,
-        )
+        accumulator.appendHistoryItem(item)
     }
 
-    val prefixSums = LongArray(entries.size + 1)
-    for (i in entries.indices) {
-        prefixSums[i + 1] = entries[i].massEnd
-    }
-
-    val totalMeasured = runningMass
+    val entries = accumulator.buildEntries()
+    val totalMeasured = accumulator.runningMass
     val parentGroups = buildParentGroupSummaries(entries, totalMeasured)
     val subclasses = buildSubclassSummaries(entries, totalMeasured)
 
@@ -740,19 +936,20 @@ internal fun buildContextAxisModel(
         entries = entries,
         prefixEntryCount = prefixEntryCount,
         historyEntryCount = historyItems.size,
-        prefixMeasuredTokens = prefixMeasured,
-        historyMeasuredTokens = historyMeasured,
+        prefixMeasuredTokens = accumulator.prefixMeasured,
+        historyMeasuredTokens = accumulator.historyMeasured,
         totalMeasuredTokens = totalMeasured,
-        zeroMeasuredCount = zeroMeasured,
-        zeroMarkerCount = zeroMarkers,
-        restrictedCount = restricted,
-        mediaCount = media,
-        unknownCount = unknown,
-        largestEntryIndex = largestIndex,
-        largestHistoryEntryIndex = largestHistoryIndex,
+        zeroMeasuredCount = accumulator.zeroMeasured,
+        zeroMarkerCount = accumulator.zeroMarkers,
+        restrictedCount = accumulator.restricted,
+        mediaCount = accumulator.media,
+        unknownCount = accumulator.unknown,
+        largestEntryIndex = accumulator.largestIndex,
+        largestHistoryEntryIndex = accumulator.largestHistoryIndex,
         parentGroups = parentGroups,
         subclasses = subclasses,
-        prefixSums = prefixSums,
+        baseNameCounts = accumulator.buildBaseNameCounts(),
+        baseNameOf = baseNameOf,
     )
 }
 
@@ -1014,7 +1211,7 @@ internal fun layoutContextAxisSideLabels(
             bounds = group.bounds,
             anchorY = anchorForMassSpan(group.massStart, group.massEnd),
             measuredTokens = group.measuredTokens,
-            shareOfAxis = group.shareOfAxis,
+            shareOfAxis = model.shareOfAxis(group.measuredTokens),
             itemCount = group.itemCount,
             unmeasuredCount = group.unmeasuredCount,
             isPinned = !yieldParentsToSubclasses,
@@ -1075,7 +1272,7 @@ internal fun layoutContextAxisSideLabels(
                 bounds = sub.bounds,
                 anchorY = anchorForMassSpan(sub.massStart, sub.massEnd),
                 measuredTokens = sub.measuredTokens,
-                shareOfAxis = sub.shareOfAxis,
+                shareOfAxis = model.shareOfAxis(sub.measuredTokens),
                 itemCount = sub.itemCount,
                 unmeasuredCount = sub.unmeasuredCount,
                 isPinned = false,
@@ -1417,6 +1614,31 @@ private fun buildNotchCluster(
         unknownCount = unknown,
     )
 }
+
+private fun reuseParentGroupsForTotal(
+    existing: List<ContextAxisParentGroupSummary>,
+    previousTotalMeasured: Long,
+    newTotalMeasured: Long,
+): List<ContextAxisParentGroupSummary> {
+    if (existing.isEmpty() || newTotalMeasured == previousTotalMeasured) return existing
+    return existing.map { summary ->
+        summary.copy(shareOfAxis = computeAxisShare(summary.measuredTokens, newTotalMeasured))
+    }
+}
+
+private fun reuseSubclassesForTotal(
+    existing: List<ContextAxisSubclassSummary>,
+    previousTotalMeasured: Long,
+    newTotalMeasured: Long,
+): List<ContextAxisSubclassSummary> {
+    if (existing.isEmpty() || newTotalMeasured == previousTotalMeasured) return existing
+    return existing.map { summary ->
+        summary.copy(shareOfAxis = computeAxisShare(summary.measuredTokens, newTotalMeasured))
+    }
+}
+
+private fun computeAxisShare(measuredTokens: Long, totalMeasuredTokens: Long): Double? =
+    if (totalMeasuredTokens <= 0L) null else measuredTokens.toDouble() / totalMeasuredTokens.toDouble()
 
 private fun compareMassToPosition(mass: Long, position: AxisMassPosition): Int {
     mass.compareTo(position.whole).let { if (it != 0) return it }

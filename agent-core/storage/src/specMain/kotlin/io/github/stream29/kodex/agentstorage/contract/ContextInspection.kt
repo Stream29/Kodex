@@ -7,6 +7,8 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ContextTextFirst
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.HistoryPosition
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.contextTextLastBlockIndex
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.contextTextNominalBoundary
+import kotlinx.serialization.EncodeDefault
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
@@ -593,6 +595,21 @@ public sealed interface ContextTextBody : ContextHoverBody {
     ) : ContextTextBody
 }
 
+/**
+ * Reliable rendering format hint for a [ContextItemKind.ToolCall] history hover payload.
+ *
+ * Populated strictly from structured commit types (`StableSpawnTerminal` -> [Script],
+ * `StablePatch` -> [Patch]) and omitted for all other items.
+ */
+@Serializable
+public enum class ContextToolCallFormat {
+    @SerialName("script")
+    Script,
+
+    @SerialName("patch")
+    Patch,
+}
+
 /** Resolved item returned by [AgentHistoryResult.ContextHover]. */
 @Serializable
 public sealed interface ContextHoverFound {
@@ -605,6 +622,9 @@ public sealed interface ContextHoverFound {
         public val key: ContextHistoryKey,
         public val kind: ContextItemKind,
         override val body: ContextHoverBody,
+        @OptIn(ExperimentalSerializationApi::class)
+        @EncodeDefault(EncodeDefault.Mode.NEVER)
+        public val toolCallFormat: ContextToolCallFormat? = null,
     ) : ContextHoverFound {
         override val target: ContextHoverTarget.History
             get() = ContextHoverTarget.History(key)
@@ -625,6 +645,9 @@ public sealed interface ContextHoverFound {
                 require(body == ContextHoverBody.Unknown) {
                     "Kind Unknown must always return ContextHoverBody.Unknown."
                 }
+            }
+            require(toolCallFormat == null || (kind == ContextItemKind.ToolCall && body is ContextTextBody.Content)) {
+                "ContextHoverFound.History toolCallFormat=$toolCallFormat is only valid for ToolCall with ContextTextBody.Content."
             }
         }
     }

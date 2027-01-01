@@ -80,7 +80,7 @@ public data class ContextAxisWorkspaceSources(
     public val items: List<ContextAxisWorkspaceSourceItem>,
 )
 
-/** Top-level semantic parent groups surfaced in Fit when present (`CI-R14c`). */
+/** Top-level semantic parent groups surfaced in Fit when present (`Instructions & sources` / `Compacted context`). */
 public enum class ContextAxisParentGroupKind {
     ContextInjectionPrefix,
     CompactionPrefix,
@@ -209,7 +209,7 @@ public data class ContextAxisEntryRange(
         entryIndex.coerceIn(startInclusive, endExclusive - 1)
 }
 
-/** Renderer-safe description of one entry on the unified axis. Never carries raw text or paths. */
+/** Renderer-safe description of one entry on the unified axis derived on demand. Never carries raw text or paths. */
 public data class ContextAxisEntryView(
     public val index: Int,
     public val key: ContextAxisTargetKey,
@@ -272,16 +272,18 @@ public data class ContextAxisSubclassView(
 }
 
 /**
- * Immutable renderer-safe axis snapshot built once per accepted directory + prefix combination.
+ * Immutable renderer-safe axis snapshot backed by persistent structural sharing (§3.1).
  *
- * Keeps internal prefix-sum arrays and geometry indices encapsulated inside `commonMain` while
- * exposing identical read-only projections to Web and TUI renderers.
+ * Derives individual [ContextAxisEntryView] instances strictly on demand by index without
+ * eagerly mapping all entries, and computes full-axis ratios and `#N` occurrence ordinals against
+ * the current full axis.
  */
 public interface ContextAxisViewSnapshot {
     public val meterId: String
     public val runner: ContextRunnerKind
     public val cut: ContextCompactionCut?
     public val clientVersion: String?
+    public val entryCount: Int
     public val entries: List<ContextAxisEntryView>
     public val prefixEntryCount: Int
     public val historyEntryCount: Int
@@ -297,6 +299,22 @@ public interface ContextAxisViewSnapshot {
     public val largestHistoryEntryIndex: Int?
     public val parentGroups: List<ContextAxisParentGroupView>
     public val subclasses: List<ContextAxisSubclassView>
+
+    /** Derives the full view for entry [index] on demand without materializing unrelated entries. */
+    public fun entryAt(index: Int): ContextAxisEntryView
+
+    /** Derives the full view for entry [index] on demand, or `null` if out of bounds. */
+    public fun entryOrNull(index: Int): ContextAxisEntryView? =
+        if (index in 0 until entryCount) entryAt(index) else null
+
+    /** Returns the domain target key of entry [index] in O(1). */
+    public fun entryKeyAt(index: Int): ContextAxisTargetKey
+
+    /** Finds the current axis index for [key], or `null` if absent. */
+    public fun entryIndexOfKey(key: ContextAxisTargetKey): Int?
+
+    /** Returns the concise display label (including dynamic `#N` ordinal) for entry [index] in O(1). */
+    public fun displayLabelAt(index: Int): String
 
     public val isPartialHistory: Boolean
         get() = cut?.ambiguous == true
@@ -374,12 +392,23 @@ public data class ContextAxisViewportState(
     }
 }
 
-/** Result of one zoom, pan, or wheel gesture on [ContextAxisViewportState]. */
+/** Result of one zoom, pan, keyboard, or wheel gesture on [ContextAxisViewportState]. */
 public data class ContextAxisViewportStep(
     public val viewport: ContextAxisViewportState,
     public val consumed: Boolean,
     public val changed: Boolean,
 )
+
+/** Host-independent keyboard commands supported when the context axis itself has focus (§4). */
+public enum class ContextAxisKeyCommand {
+    ZoomIn,
+    ZoomOut,
+    ResetFit,
+    PanUp,
+    PanDown,
+    PageUp,
+    PageDown,
+}
 
 /** Proportional palette share inside a dense cluster for Web pixel blending or TUI hatch choice. */
 public data class ContextAxisClusterColorShare(
@@ -475,6 +504,20 @@ public sealed interface ContextAxisTrackHit {
     }
 }
 
+/** Measurement presentation category distinguishing genuine zero, pure marker, unmeasured, and partial sums (§6). */
+public enum class ContextAxisMetricDisplayKind {
+    /** Positive measured tokens with all items in this row measured. */
+    Measured,
+    /** Genuine zero estimated tokens (`0` measured tokens, not unmeasured or marker). */
+    GenuineZero,
+    /** Pure structural zero-area marker (e.g. Agent identity) with no measured tokens. */
+    ZeroMarker,
+    /** No measured tokens; all items in this row are restricted/media/unknown. */
+    Unmeasured,
+    /** Known measured tokens combined with one or more unmeasured items in this group. */
+    PartialMeasured,
+}
+
 /** Semantic identity of one side callout label placed outside the color-band track. */
 public sealed interface ContextAxisSideLabelKind {
     public data class ParentGroup(public val summary: ContextAxisParentGroupView) : ContextAxisSideLabelKind
@@ -483,13 +526,34 @@ public sealed interface ContextAxisSideLabelKind {
 }
 
 /**
- * Side callout hit rectangle paired with its color-band [anchorY] for leader-line drawing.
- * Hit height (`labelBottom - labelTop >= labelRowHeight`) stays decoupled from color-band height.
+ * Side callout hit rectangle paired with its color-band [anchorY] for leader-line drawing and
+ * separated right-aligned token/share columns for hierarchical Web and TUI rendering (§6).
  */
 public data class ContextAxisSideLabelView(
     public val kind: ContextAxisSideLabelKind,
+    /** Primary row label (e.g. `"Instructions & sources"`, `"Skills"`, `"Tool output #2"`). */
     public val title: String,
+    /** Short parent prefix for indented subgroups (e.g. `"Input"`, `"Compacted"`), `null` for parent groups/single items. */
+    public val parentShortLabel: String?,
+    /** Optional item count suffix (e.g. `"(8)"`) for parent groups and multi-item subgroups. */
+    public val itemCountBadge: String?,
+    /** True for top-level parent groups (`Instructions & sources`, `Compacted context`). */
+    public val isEmphasized: Boolean,
+    /** True for indented subgroup rows (`Input / Skills`). */
+    public val isIndented: Boolean,
+    /** Distinguishes measured, genuine zero, marker, unmeasured, and partially measured rows. */
+    public val metricKind: ContextAxisMetricDisplayKind,
+    /** Full grouped integer token column (e.g. `"12,840"`, `"0"`), or `null` when unmeasured/marker. */
+    public val tokenText: String?,
+    /** Compact token column for narrow layouts (e.g. `"12.8k"`, `"0"`), or `null` when unmeasured/marker. */
+    public val compactTokenText: String?,
+    /** Right-aligned share column (e.g. `"16%"`, `"1.6%"`, `"<0.01%"`), or `null` when no denominator or unmeasured. */
+    public val shareText: String?,
+    /** Concise status note when row is unmeasured, marker, or partially measured (never uses middle dot). */
+    public val metricNote: String?,
+    /** Space-separated metrics summary without middle dots. */
     public val metricsLabel: String,
+    /** Full accessible label carrying hierarchy, exact counts, exact tokens/status, and share percentage. */
     public val accessibilityLabel: String,
     public val range: ContextAxisEntryRange,
     public val anchorY: Double,
@@ -500,6 +564,17 @@ public data class ContextAxisSideLabelView(
     public val itemCount: Int,
     public val unmeasuredCount: Int,
     public val isPinned: Boolean,
+) {
+    /** Full display title including short parent prefix for subgroups (`"Input / Skills"`). */
+    public val hierarchyTitle: String
+        get() = if (parentShortLabel != null) "$parentShortLabel / $title" else title
+}
+
+/** Narrow-width column layout output for one [ContextAxisSideLabelView] (§6). */
+public data class ContextAxisFormattedSideLabelColumns(
+    public val primaryText: String,
+    public val tokenText: String?,
+    public val shareText: String?,
 )
 
 /** Complete side-label layout strictly separated from [ContextAxisBandProjection]. */
@@ -508,7 +583,7 @@ public data class ContextAxisSideLabelProjection(
     public val labels: List<ContextAxisSideLabelView>,
 )
 
-/** Builds an immutable [ContextAxisViewSnapshot] backed by the pure geometry engine. */
+/** Builds an immutable [ContextAxisViewSnapshot] backed by the pure persistent geometry engine. */
 public expect fun buildContextAxisViewSnapshot(
     savedPrefix: ContextSavedPrefix,
     cut: ContextCompactionCut?,
@@ -518,7 +593,7 @@ public expect fun buildContextAxisViewSnapshot(
     currentSources: ContextAxisWorkspaceSources? = null,
 ): ContextAxisViewSnapshot
 
-/** Projects true proportional color bands and separate edge notches for [viewport] onto `[0, axisHeight]`. */
+/** Projects true proportional color bands and separate edge notches for [viewport] onto `[0, axisHeight]` (reused on identical inputs). */
 public expect fun ContextAxisViewSnapshot.projectAxisBands(
     viewport: ContextAxisViewportState,
     axisHeight: Double,
@@ -532,7 +607,7 @@ public expect fun hitTestContextAxisProjection(
     localY: Double,
 ): ContextAxisTrackHit?
 
-/** Computes non-overlapping side-label hit rectangles (`24dp` Web / `1` row TUI) with leader-line anchors. */
+/** Computes non-overlapping side-label hit rectangles (`24dp` Web / `1` row TUI) with leader-line anchors without copying dense clusters. */
 public expect fun ContextAxisViewSnapshot.layoutAxisSideLabels(
     viewport: ContextAxisViewportState,
     bandProjection: ContextAxisBandProjection,
@@ -546,6 +621,16 @@ public expect fun hitTestContextAxisSideLabels(
     projection: ContextAxisSideLabelProjection,
     localY: Double,
 ): ContextAxisSideLabelView?
+
+/**
+ * Formats one [label] into narrow-width primary/token/share columns following §6 degradation order:
+ * compact numbers first, then drop share, then drop item count, then truncate base name while
+ * preserving hierarchy prefix and trailing `#N` ordinal.
+ */
+public expect fun formatContextAxisSideLabelForWidth(
+    label: ContextAxisSideLabelView,
+    availableColumns: Int,
+): ContextAxisFormattedSideLabelColumns
 
 /** Steps one item forward or backward strictly inside [range], returning `null` at bounds. */
 public expect fun stepContextAxisEntryInRange(
@@ -562,7 +647,7 @@ public expect fun zoomContextAxisViewportAtAnchor(
     consumeAtLimit: Boolean = true,
 ): ContextAxisViewportStep
 
-/** Center-anchored `±` button zoom (`2x` in / `0.5x` out). */
+/** Center-anchored `2x` / `0.5x` zoom step used by focused-axis `+`/`-` keyboard commands. */
 public expect fun zoomContextAxisViewportByButton(
     viewport: ContextAxisViewportState,
     zoomIn: Boolean,
@@ -603,4 +688,34 @@ public expect fun applyContextAxisViewportTuiWheel(
     ctrlPressed: Boolean,
     hasOtherModifiers: Boolean,
     isDragging: Boolean,
+): ContextAxisViewportStep
+
+/**
+ * Resolves a focused-axis keyboard input to [ContextAxisKeyCommand], prioritizing `+` (including
+ * `Shift+=`), `-`, and `0` BEFORE `isFit` / `Shift` pan filters while ignoring IME composition
+ * and global shortcut modifiers (`Ctrl`, `Meta`, `Alt`) (§4).
+ */
+public expect fun resolveContextAxisKeyCommand(
+    character: Char? = null,
+    isEqualsKey: Boolean = false,
+    isPlusKey: Boolean = false,
+    isMinusKey: Boolean = false,
+    isZeroKey: Boolean = false,
+    isArrowUp: Boolean = false,
+    isArrowDown: Boolean = false,
+    isPageUp: Boolean = false,
+    isPageDown: Boolean = false,
+    ctrlPressed: Boolean = false,
+    metaPressed: Boolean = false,
+    altPressed: Boolean = false,
+    shiftPressed: Boolean = false,
+    isImeComposing: Boolean = false,
+): ContextAxisKeyCommand?
+
+/** Applies a resolved focused-axis [command] to [viewport] (center zoom, hard Fit, or fractional pan; §4). */
+public expect fun applyContextAxisKeyCommand(
+    viewport: ContextAxisViewportState,
+    command: ContextAxisKeyCommand,
+    lineStepFraction: Double = 0.15,
+    pageStepFraction: Double = 0.85,
 ): ContextAxisViewportStep

@@ -32,8 +32,10 @@ import io.github.stream29.kodex.rpc.models.AgentSnapshotResult
 import io.github.stream29.kodex.utils.rpcexception.AgentNotFound
 import io.github.stream29.kodex.utils.rpcexception.SessionNotFound
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.async
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -41,8 +43,142 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.getAndUpdate
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.supervisorScope
 
 private val ContextAxisLogger = KotlinLogging.logger {}
+
+/**
+ * Lock-free pause/resume gate shared by A68 axis and A73 sources coordinators inside one
+ * right-sidebar panel session.
+ *
+ * Normal settled results wait here inside the original operation before replacing the displayed
+ * directory, mutating active sources, or cancelling hover. Hard resets, generation changes, and
+ * panel closes never wait: they immediately advance [State.hardEpoch] and release waiting
+ * operations so they re-verify operation/generation identity and exit without mutating state.
+ */
+internal class ContextInspectionSettlementGate {
+    private data class State(
+        val paused: Boolean = false,
+        val hardEpoch: Long = 0L,
+        val resumeSignal: CompletableDeferred<Unit>? = null,
+        val waitingCount: Int = 0,
+    )
+
+    private val state = MutableStateFlow(State())
+
+    val isPaused: StateFlow<Boolean> = state.projectState { it.paused }
+    val hasWaitingSettlement: StateFlow<Boolean> = state.projectState { it.waitingCount > 0 }
+    val isPausedNow: Boolean get() = state.value.paused
+
+    fun onPanelOpened() {
+        var toRelease: CompletableDeferred<Unit>? = null
+        state.update { current ->
+            toRelease = current.resumeSignal
+            current.copy(
+                paused = false,
+                hardEpoch = current.hardEpoch + 1L,
+                resumeSignal = null,
+            )
+        }
+        toRelease?.complete(Unit)
+    }
+
+    fun onPanelClosed() {
+        var toRelease: CompletableDeferred<Unit>? = null
+        state.update { current ->
+            toRelease = current.resumeSignal
+            current.copy(
+                paused = false,
+                hardEpoch = current.hardEpoch + 1L,
+                resumeSignal = null,
+            )
+        }
+        toRelease?.complete(Unit)
+    }
+
+    fun onHardReset() {
+        var toRelease: CompletableDeferred<Unit>? = null
+        state.update { current ->
+            toRelease = current.resumeSignal
+            current.copy(
+                hardEpoch = current.hardEpoch + 1L,
+                resumeSignal = null,
+            )
+        }
+        toRelease?.complete(Unit)
+    }
+
+    /** Returns `true` iff the paused state actually transitioned. */
+    fun setPaused(paused: Boolean): Boolean {
+        var changed = false
+        var toRelease: CompletableDeferred<Unit>? = null
+        state.update { current ->
+            if (current.paused == paused) {
+                changed = false
+                toRelease = null
+                return@update current
+            }
+            changed = true
+            if (paused) {
+                toRelease = null
+                current.copy(
+                    paused = true,
+                    resumeSignal = current.resumeSignal ?: CompletableDeferred(),
+                )
+            } else {
+                toRelease = current.resumeSignal
+                current.copy(
+                    paused = false,
+                    resumeSignal = null,
+                )
+            }
+        }
+        toRelease?.complete(Unit)
+        return changed
+    }
+
+    /**
+     * Suspends lock-free while paused and [shouldAbort] remains false. Returns `true` once
+     * unpaused and still eligible, or `false` if [shouldAbort] became true.
+     */
+    suspend fun awaitUnpaused(shouldAbort: () -> Boolean): Boolean {
+        while (true) {
+            currentCoroutineContext().ensureActive()
+            if (shouldAbort()) return false
+
+            var waitSignal: CompletableDeferred<Unit>? = null
+            var unpaused = false
+            state.update { current ->
+                if (shouldAbort()) {
+                    waitSignal = null
+                    unpaused = false
+                    return@update current
+                }
+                if (!current.paused) {
+                    waitSignal = null
+                    unpaused = true
+                    return@update current
+                }
+                val signal = current.resumeSignal ?: CompletableDeferred()
+                waitSignal = signal
+                unpaused = false
+                current.copy(
+                    resumeSignal = signal,
+                    waitingCount = current.waitingCount + 1,
+                )
+            }
+            if (unpaused) return true
+            val signal = waitSignal ?: return false
+            try {
+                signal.await()
+            } finally {
+                state.update { current ->
+                    current.copy(waitingCount = (current.waitingCount - 1).coerceAtLeast(0))
+                }
+            }
+        }
+    }
+}
 
 /** Reason why right-sidebar context inspection state (and any attached A73 listener) was reset. */
 internal enum class ContextAxisResetReason {
@@ -73,6 +209,26 @@ internal sealed interface ContextAxisFailureReason {
     data object UnexpectedError : ContextAxisFailureReason
 }
 
+/** Determines local `Retry` eligibility before flattening to UI status codes (§3). */
+internal fun ContextAxisFailureReason.isRetryableLocally(): Boolean = when (this) {
+    ContextAxisFailureReason.TimedOut,
+    ContextAxisFailureReason.Busy,
+    ContextAxisFailureReason.Unavailable,
+    -> true
+    ContextAxisFailureReason.Unauthenticated,
+    ContextAxisFailureReason.AccessDenied,
+    ContextAxisFailureReason.TargetUnavailable,
+    ContextAxisFailureReason.UpgradeRequired,
+    ContextAxisFailureReason.RevertClockMismatch,
+    ContextAxisFailureReason.BindingClosed,
+    ContextAxisFailureReason.InvalidTargetHead,
+    ContextAxisFailureReason.InvalidRequest,
+    ContextAxisFailureReason.ResponseTooLarge,
+    is ContextAxisFailureReason.InvalidResponse,
+    ContextAxisFailureReason.UnexpectedError,
+    -> false
+}
+
 /** Current right-sidebar A68 structure-manifest state bound to one live [RpcSessionBinding]. */
 internal sealed interface ContextAxisPanelState {
     /** Panel has not opened yet or was closed (in-memory state released; SQLite cache untouched). */
@@ -83,7 +239,7 @@ internal sealed interface ContextAxisPanelState {
         val revertClock: RevertClock,
     ) : ContextAxisPanelState
 
-    /** Explicit user-initiated axis read for [targetHead] is in flight. */
+    /** Axis read for [targetHead] is in flight without an existing retained graph. */
     data class Loading(
         val targetHead: TimelineHead,
         val retainedDirectory: AcceptedContextAxisDirectory?,
@@ -107,7 +263,7 @@ internal sealed interface ContextAxisPanelState {
     ) : ContextAxisPanelState
 
     /**
-     * Explicit read failed or was rejected. [retainedDirectory] is always `null` on auth, access,
+     * Read failed or was rejected. [retainedDirectory] is always `null` on auth, access,
      * upgrade, missing-target, revert-clock, or binding-closed failures.
      */
     data class Failed(
@@ -122,7 +278,7 @@ internal sealed interface ContextAxisPanelState {
     ) : ContextAxisPanelState
 }
 
-/** Result returned to the caller of an explicit A68 `context_axis` inspection operation. */
+/** Result returned to the caller of an A68 `context_axis` inspection operation. */
 internal sealed interface ContextAxisLoadOutcome {
     data class Loaded(
         val directory: AcceptedContextAxisDirectory,
@@ -140,6 +296,13 @@ internal sealed interface ContextAxisLoadOutcome {
         val limit: Int,
         val exceededDuringMerge: Boolean,
     ) : ContextAxisLoadOutcome
+
+    /**
+     * Server or merge reported `TooManyItems`, exact old cache entry was evicted, and a newer
+     * same-generation target head had already arrived before settlement so the obsolete overflow
+     * was skipped without clearing the active graph.
+     */
+    data object SkippedStaleTooManyItems : ContextAxisLoadOutcome
 
     data class Failed(
         val reason: ContextAxisFailureReason,
@@ -167,80 +330,68 @@ internal sealed interface ContextAxisHoverOutcome {
  * downstream Context Inspection ViewModel.
  *
  * Reuses the exact binding's [HistoryProjectionPort], [TimelineHead] stream, and account-bound
- * [ContextAxisCachePort]. Never creates independent subscriptions or polling, never fetches
- * automatically on new commits, never displays SQLite candidates offline, and never persists
- * `savedPrefix`, hover bodies, or A73 snapshots.
+ * [ContextAxisCachePort]. Never creates independent subscriptions or polling, never displays
+ * SQLite candidates offline, and never persists `savedPrefix`, hover bodies, or A73 snapshots.
  */
 internal interface ContextAxisInspectionPort {
     val agentId: AgentId
 
-    /** Same confirmed [TimelineHead] stream as [RpcSessionBinding.head] for `Inspect latest` UI. */
+    /** Same confirmed [TimelineHead] stream as [RpcSessionBinding.head]. */
     val head: StateFlow<TimelineHead>
 
     /** Current right-sidebar axis state for this exact binding. */
     val state: StateFlow<ContextAxisPanelState>
 
-    /**
-     * Captures the currently confirmed head and explicitly inspects it (used on initial panel open,
-     * `Inspect latest`, or explicit manual `Retry`). Empty head (`headIndex == 0`) yields
-     * [ContextAxisLoadOutcome.NoHistory] without querying commit 0.
-     */
+    /** Shared lock-free reading-pause settlement gate for A68 and A73 updates. */
+    val settlementGate: ContextInspectionSettlementGate
+
+    /** Highest revert generation explicitly rejected by `REVERT_CLOCK_MISMATCH` on this binding. */
+    val rejectedRevertClock: StateFlow<RevertClock?>
+
+    /** Binding-terminal hard reset reason (persists until a new binding replaces this one). */
+    val terminalResetReason: StateFlow<ContextAxisResetReason?>
+
+    fun isOperationInFlight(): Boolean
+
+    fun publishNoHistoryIfCurrent(revertClock: RevertClock)
+
+    fun enforceGenerationRejectedIfCurrent(rejectedClock: RevertClock)
+
     suspend fun openOrInspectLatest(
         forceOnlineRevalidate: Boolean = false,
+        bypassPauseGate: Boolean = false,
+        hasNewerTarget: () -> Boolean = { false },
     ): ContextAxisLoadOutcome
 
-    /**
-     * Explicitly inspects historical commit index [targetIndex] (`1..currentHead.headIndex`) under
-     * the currently confirmed revert clock (for `Go to...` navigation).
-     */
     suspend fun inspectAt(
         targetIndex: Long,
         forceOnlineRevalidate: Boolean = false,
+        bypassPauseGate: Boolean = false,
+        hasNewerTarget: () -> Boolean = { false },
     ): ContextAxisLoadOutcome
 
-    /**
-     * Explicitly inspects [targetHead] using same-panel equal-head reuse, online A68 `Full`/`Append`
-     * verification against in-memory or SQLite candidates, single authorized cold retry on bad
-     * persistent candidates, and strict acceptance/writeback rules.
-     */
     suspend fun inspectAt(
         targetHead: TimelineHead,
         forceOnlineRevalidate: Boolean = false,
+        bypassPauseGate: Boolean = false,
+        hasNewerTarget: () -> Boolean = { false },
     ): ContextAxisLoadOutcome
 
-    /**
-     * On-demand single-item, single-block A68 `context_hover` read bound to the exact currently
-     * accepted [expectedDirectory]. Validates target domain, real key existence, and response
-     * integrity without storing any hover body in the coordinator or SQLite.
-     */
     suspend fun readHover(
         expectedDirectory: AcceptedContextAxisDirectory,
         target: ContextHoverTarget,
         block: Int?,
     ): ContextAxisHoverOutcome
 
-    /** Cancels any in-flight axis read without clearing an already accepted directory. */
     fun cancelInFlightAxis()
 
-    /** Cancels any in-flight hover read (for example on pointer leave, scroll, zoom, or resize). */
     fun cancelInFlightHover()
 
-    /**
-     * Releases all in-memory panel state and cancels in-flight axis/hover reads when the right
-     * sidebar closes, without deleting qualified SQLite structure snapshots. Notifies any
-     * registered A73 binding listener with [ContextAxisResetReason.PanelClosed].
-     */
     fun closePanel()
 }
 
 /**
- * Binding-scoped A73 access and lifecycle seam exposed by [RpcSessionBinding] for `#11592`'s
- * `ContextCurrentSources*.kt` and the future Context Inspection ViewModel.
- *
- * Reuses the exact authenticated binding (`X-Kodex-Expected-Subject`, `mayRetry = { false }`),
- * observed [head], and lifecycle reset hooks without creating second subscriptions or touching
- * client SQLite. A73 failures (such as `SourceUnavailable` or environment `FilesRead` denial) stay
- * isolated from the A68 history axis unless the binding itself loses auth/session/agent/generation.
+ * Binding-scoped A73 access and lifecycle seam exposed by [RpcSessionBinding].
  */
 internal interface ContextSourcesBindingAccess {
     val agentId: AgentId
@@ -250,24 +401,17 @@ internal interface ContextSourcesBindingAccess {
 
     fun ensureBindingActive()
 
-    /** Executes one A73 `scanCurrent` or `read` call on this exact authenticated binding. */
     suspend fun readContextSources(query: ContextSourcesQuery): ContextSourcesResult
 
-    /**
-     * Registers a lightweight synchronous listener invoked on binding close, auth expiry, protocol
-     * upgrade quiescence, missing agent/session, revert-clock advance, or right-sidebar panel close.
-     * Returns an idempotent disposer that unregisters the listener.
-     */
     fun registerResetListener(onReset: (ContextAxisResetReason) -> Unit): () -> Unit
 
-    /** Maps transport/business failures using the same closed English-UI failure taxonomy. */
     fun classifyFailure(failure: Throwable): ContextAxisFailureReason
 }
 
 /**
- * Per-binding coordinator implementing U3 Context Inspection axis reading, shared SQLite candidate
- * lookup/writeback/quarantine, single authorized cold retry, strict hover verification, and
- * binding-scoped A73 handoff.
+ * Per-binding coordinator implementing A68 Context Inspection axis reading, epoch-fenced SQLite
+ * candidate lookup/writeback/quarantine, in-memory baseline priority, single authorized cold retry,
+ * reading-pause settlement gating, strict hover verification, and binding-scoped reset convergence.
  */
 internal class ContextAxisCoordinator(
     override val agentId: AgentId,
@@ -278,27 +422,57 @@ internal class ContextAxisCoordinator(
     private val isAuthExpired: () -> Boolean,
     private val isUpgradeQuiesced: () -> Boolean,
     private val invokeContextSources: suspend (ContextSourcesQuery) -> ContextSourcesResult,
+    override val settlementGate: ContextInspectionSettlementGate = ContextInspectionSettlementGate(),
+    private val onGenerationRejectedNotice: (RevertClock) -> Unit = {},
     private val expectedMeterId: String = ContextInspectionContract.MeterId,
 ) : ContextAxisInspectionPort {
+    private class AxisOperationSupersededException :
+        CancellationException("Context inspection operation superseded.")
+
     private class ActiveAxisOperation(
         val targetHead: TimelineHead,
         val job: Job,
-    )
+    ) {
+        private val cancelledInternally = MutableStateFlow(false)
+
+        val isInternallyCancelled: Boolean
+            get() = cancelledInternally.value
+
+        fun cancelSuperseded() {
+            cancelledInternally.value = true
+            job.cancel(AxisOperationSupersededException())
+        }
+    }
 
     private class ActiveHoverOperation(
         val job: Job,
-    )
+    ) {
+        private val cancelledInternally = MutableStateFlow(false)
+
+        val isInternallyCancelled: Boolean
+            get() = cancelledInternally.value
+
+        fun cancelSuperseded() {
+            cancelledInternally.value = true
+            job.cancel(AxisOperationSupersededException())
+        }
+    }
 
     private val activeAxisOp = MutableStateFlow<ActiveAxisOperation?>(null)
     private val activeHoverOp = MutableStateFlow<ActiveHoverOperation?>(null)
     private val inMemoryAccepted = MutableStateFlow<AcceptedContextAxisDirectory?>(null)
+    private val openSessionEpochToken = MutableStateFlow<ClientCacheEpochToken?>(null)
     private val lastObservedRevertClock = MutableStateFlow<RevertClock?>(null)
+    private val mutableRejectedRevertClock = MutableStateFlow<RevertClock?>(null)
+    private val mutableTerminalResetReason = MutableStateFlow<ContextAxisResetReason?>(null)
     private val resetListeners = MutableStateFlow<List<(ContextAxisResetReason) -> Unit>>(emptyList())
 
     private val mutableState = MutableStateFlow<ContextAxisPanelState>(ContextAxisPanelState.Idle)
     override val head: StateFlow<TimelineHead>
         get() = projection.head
     override val state: StateFlow<ContextAxisPanelState> = mutableState.asStateFlow()
+    override val rejectedRevertClock: StateFlow<RevertClock?> = mutableRejectedRevertClock.asStateFlow()
+    override val terminalResetReason: StateFlow<ContextAxisResetReason?> = mutableTerminalResetReason.asStateFlow()
 
     val contextSourcesAccess: ContextSourcesBindingAccess = object : ContextSourcesBindingAccess {
         override val agentId: AgentId
@@ -311,12 +485,15 @@ internal class ContextAxisCoordinator(
             get() = projection.publishedCore
 
         override val isBindingActive: Boolean
-            get() = isAuthorizedAndActive()
+            get() = isAuthorizedAndActive() && mutableTerminalResetReason.value == null
 
         override fun ensureBindingActive() {
             ensureBindingActiveCheck()
             check(!isAuthExpired()) { "Authentication expired for this workspace binding." }
             check(!isUpgradeQuiesced()) { "Workspace protocol upgrade is required." }
+            check(mutableTerminalResetReason.value == null) {
+                "Context inspection binding was reset (${mutableTerminalResetReason.value})."
+            }
         }
 
         override suspend fun readContextSources(query: ContextSourcesQuery): ContextSourcesResult {
@@ -329,11 +506,11 @@ internal class ContextAxisCoordinator(
         }
 
         override fun registerResetListener(onReset: (ContextAxisResetReason) -> Unit): () -> Unit {
-            if (!isAuthorizedAndActive()) {
+            if (!isAuthorizedAndActive() || mutableTerminalResetReason.value == ContextAxisResetReason.BindingClosed) {
                 return {}
             }
             resetListeners.update { current -> current + onReset }
-            if (!isAuthorizedAndActive()) {
+            if (!isAuthorizedAndActive() || mutableTerminalResetReason.value == ContextAxisResetReason.BindingClosed) {
                 resetListeners.update { current -> current.filter { it !== onReset } }
                 return {}
             }
@@ -346,29 +523,70 @@ internal class ContextAxisCoordinator(
             failure.toContextAxisFailureReason()
     }
 
+    override fun isOperationInFlight(): Boolean = activeAxisOp.value != null
+
+    override fun publishNoHistoryIfCurrent(revertClock: RevertClock) {
+        if (blockedFailureOrNull() != null) return
+        if (isGenerationRejected(revertClock)) {
+            enforceGenerationRejectedIfCurrent(revertClock)
+            return
+        }
+        val observed = currentObservedHeadOrNull() ?: return
+        if (observed.revertClock != revertClock || observed.headIndex > 0L) return
+        if (mutableState.value == ContextAxisPanelState.NoHistory(revertClock)) return
+        publishNoHistory(revertClock)
+    }
+
+    override fun enforceGenerationRejectedIfCurrent(rejectedClock: RevertClock) {
+        val observed = currentObservedHeadOrNull()?.revertClock ?: lastObservedRevertClock.value
+        if (observed != null && observed.value > rejectedClock.value) return
+        cancelActiveAxisOperation()
+        cancelActiveHoverOperation()
+        inMemoryAccepted.value = null
+        openSessionEpochToken.value = null
+        mutableState.value = ContextAxisPanelState.Cleared(ContextAxisResetReason.RevertClockChanged)
+    }
+
     override suspend fun openOrInspectLatest(
         forceOnlineRevalidate: Boolean,
+        bypassPauseGate: Boolean,
+        hasNewerTarget: () -> Boolean,
     ): ContextAxisLoadOutcome {
         blockedFailureOrNull()?.let { blocked ->
             return ContextAxisLoadOutcome.Failed(blocked)
         }
         val currentHead = currentObservedHeadOrNull()
             ?: return ContextAxisLoadOutcome.Failed(ContextAxisFailureReason.BindingClosed)
+        if (isGenerationRejected(currentHead.revertClock)) {
+            enforceGenerationRejectedIfCurrent(currentHead.revertClock)
+            return ContextAxisLoadOutcome.Failed(ContextAxisFailureReason.RevertClockMismatch)
+        }
         if (currentHead.headIndex <= 0L) {
             return publishNoHistory(currentHead.revertClock)
         }
-        return inspectAt(currentHead, forceOnlineRevalidate = forceOnlineRevalidate)
+        return inspectAt(
+            targetHead = currentHead,
+            forceOnlineRevalidate = forceOnlineRevalidate,
+            bypassPauseGate = bypassPauseGate,
+            hasNewerTarget = hasNewerTarget,
+        )
     }
 
     override suspend fun inspectAt(
         targetIndex: Long,
         forceOnlineRevalidate: Boolean,
+        bypassPauseGate: Boolean,
+        hasNewerTarget: () -> Boolean,
     ): ContextAxisLoadOutcome {
         blockedFailureOrNull()?.let { blocked ->
             return ContextAxisLoadOutcome.Failed(blocked)
         }
         val currentHead = currentObservedHeadOrNull()
             ?: return ContextAxisLoadOutcome.Failed(ContextAxisFailureReason.BindingClosed)
+        if (isGenerationRejected(currentHead.revertClock)) {
+            enforceGenerationRejectedIfCurrent(currentHead.revertClock)
+            return ContextAxisLoadOutcome.Failed(ContextAxisFailureReason.RevertClockMismatch)
+        }
         if (currentHead.headIndex <= 0L) {
             return publishNoHistory(currentHead.revertClock)
         }
@@ -378,12 +596,16 @@ internal class ContextAxisCoordinator(
         return inspectAt(
             targetHead = TimelineHead(currentHead.revertClock, targetIndex),
             forceOnlineRevalidate = forceOnlineRevalidate,
+            bypassPauseGate = bypassPauseGate,
+            hasNewerTarget = hasNewerTarget,
         )
     }
 
     override suspend fun inspectAt(
         targetHead: TimelineHead,
         forceOnlineRevalidate: Boolean,
+        bypassPauseGate: Boolean,
+        hasNewerTarget: () -> Boolean,
     ): ContextAxisLoadOutcome {
         currentCoroutineContext().ensureActive()
         blockedFailureOrNull()?.let { blocked ->
@@ -393,6 +615,12 @@ internal class ContextAxisCoordinator(
             ?: return ContextAxisLoadOutcome.Failed(ContextAxisFailureReason.BindingClosed)
         recordObservedRevertClock(observedHead.revertClock)
 
+        if (isGenerationRejected(targetHead.revertClock) || isGenerationRejected(observedHead.revertClock)) {
+            enforceGenerationRejectedIfCurrent(
+                maxRevertClock(targetHead.revertClock, observedHead.revertClock),
+            )
+            return ContextAxisLoadOutcome.Failed(ContextAxisFailureReason.RevertClockMismatch)
+        }
         if (observedHead.headIndex <= 0L) {
             return publishNoHistory(observedHead.revertClock)
         }
@@ -408,38 +636,69 @@ internal class ContextAxisCoordinator(
             it.head.revertClock == targetHead.revertClock && it.meterId == expectedMeterId
         }
         if (!forceOnlineRevalidate && currentInMemory != null && currentInMemory.head == targetHead) {
-            cancelActiveAxisOperation()
-            mutableState.value = ContextAxisPanelState.Ready(currentInMemory)
-            return ContextAxisLoadOutcome.Loaded(currentInMemory, reusedInMemory = true)
+            if (mutableState.value is ContextAxisPanelState.Ready) {
+                return ContextAxisLoadOutcome.Loaded(currentInMemory, reusedInMemory = true)
+            }
+            if (bypassPauseGate || !settlementGate.isPausedNow) {
+                mutableState.value = ContextAxisPanelState.Ready(currentInMemory)
+                return ContextAxisLoadOutcome.Loaded(currentInMemory, reusedInMemory = true)
+            }
         }
 
-        return coroutineScope {
-            val opJob = requireNotNull(coroutineContext[Job])
-            val op = ActiveAxisOperation(
-                targetHead = targetHead,
-                job = opJob,
-            )
-            installActiveAxisOperation(op)
-            cancelActiveHoverOperation()
-            mutableState.value = ContextAxisPanelState.Loading(
-                targetHead = targetHead,
-                retainedDirectory = currentInMemory,
-            )
-
-            try {
+        return supervisorScope {
+            lateinit var op: ActiveAxisOperation
+            val worker = async(start = CoroutineStart.LAZY) {
                 executeInspectOperation(
                     op = op,
                     targetHead = targetHead,
                     inMemorySameClock = currentInMemory,
                     forceOnlineRevalidate = forceOnlineRevalidate,
+                    bypassPauseGate = bypassPauseGate,
+                    hasNewerTarget = hasNewerTarget,
                 )
+            }
+            op = ActiveAxisOperation(
+                targetHead = targetHead,
+                job = worker,
+            )
+            installActiveAxisOperation(op)
+            if (isAxisOperationCurrent(op)) {
+                if (currentInMemory == null) {
+                    // Only show Loading when no safe graph is retained; keep hover intact while keeping graph (§2).
+                    if (bypassPauseGate || !settlementGate.isPausedNow) {
+                        cancelActiveHoverOperation()
+                    }
+                    mutableState.value = ContextAxisPanelState.Loading(
+                        targetHead = targetHead,
+                        retainedDirectory = null,
+                    )
+                } else if (mutableState.value is ContextAxisPanelState.Failed) {
+                    // Clear stale failure banner without adding a Loading row or cancelling active hover.
+                    mutableState.value = ContextAxisPanelState.Ready(currentInMemory)
+                }
+            }
+
+            try {
+                worker.start()
+                worker.await()
             } catch (cancelled: CancellationException) {
-                throw cancelled
+                // Propagate external panel/session cancellation; convert internal superseding/generation
+                // resets into Superseded so the caller's follow loop keeps consuming newer heads (§1–§2).
+                currentCoroutineContext().ensureActive()
+                if (op.isInternallyCancelled || activeAxisOp.value !== op) {
+                    ContextAxisLoadOutcome.Superseded
+                } else {
+                    throw cancelled
+                }
             } finally {
+                worker.cancel()
                 if (activeAxisOp.compareAndSet(expect = op, update = null)) {
                     if (mutableState.value is ContextAxisPanelState.Loading) {
                         val retained = inMemoryAccepted.value?.takeIf {
-                            it.head.revertClock == targetHead.revertClock && isAuthorizedAndActive()
+                            it.head.revertClock == targetHead.revertClock &&
+                                isAuthorizedAndActive() &&
+                                mutableTerminalResetReason.value == null &&
+                                !isGenerationRejected(it.head.revertClock)
                         }
                         mutableState.value = if (retained != null) {
                             ContextAxisPanelState.Ready(retained)
@@ -464,6 +723,10 @@ internal class ContextAxisCoordinator(
         blockedFailureOrNull()?.let { blocked ->
             return ContextAxisHoverOutcome.Failed(blocked)
         }
+        if (isGenerationRejected(expectedDirectory.head.revertClock)) {
+            enforceGenerationRejectedIfCurrent(expectedDirectory.head.revertClock)
+            return ContextAxisHoverOutcome.Failed(ContextAxisFailureReason.RevertClockMismatch)
+        }
         if (inMemoryAccepted.value !== expectedDirectory) {
             return ContextAxisHoverOutcome.StaleDirectory
         }
@@ -487,55 +750,68 @@ internal class ContextAxisCoordinator(
             return ContextAxisHoverOutcome.Failed(ContextAxisFailureReason.InvalidRequest)
         }
 
-        return coroutineScope {
-            val hoverJob = requireNotNull(coroutineContext[Job])
-            val hoverOp = ActiveHoverOperation(
-                job = hoverJob,
-            )
-            installActiveHoverOperation(hoverOp)
-            try {
+        return supervisorScope {
+            lateinit var hoverOp: ActiveHoverOperation
+            val worker = async(start = CoroutineStart.LAZY) {
                 val result = try {
                     projection.read(query)
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (failure: Throwable) {
-                    return@coroutineScope handleHoverReadFailure(hoverOp, failure)
+                    return@async handleHoverReadFailure(hoverOp, expectedDirectory.head.revertClock, failure)
                 }
 
                 currentCoroutineContext().ensureActive()
                 if (activeHoverOp.value !== hoverOp) {
-                    return@coroutineScope ContextAxisHoverOutcome.Superseded
+                    return@async ContextAxisHoverOutcome.Superseded
                 }
                 blockedFailureOrNull()?.let { blocked ->
-                    return@coroutineScope ContextAxisHoverOutcome.Failed(blocked)
+                    return@async ContextAxisHoverOutcome.Failed(blocked)
+                }
+                if (isGenerationRejected(expectedDirectory.head.revertClock)) {
+                    return@async ContextAxisHoverOutcome.Failed(ContextAxisFailureReason.RevertClockMismatch)
                 }
                 if (inMemoryAccepted.value !== expectedDirectory) {
-                    return@coroutineScope ContextAxisHoverOutcome.StaleDirectory
+                    return@async ContextAxisHoverOutcome.StaleDirectory
                 }
                 val postHead = currentObservedHeadOrNull()
-                    ?: return@coroutineScope ContextAxisHoverOutcome.Failed(ContextAxisFailureReason.BindingClosed)
+                    ?: return@async ContextAxisHoverOutcome.Failed(ContextAxisFailureReason.BindingClosed)
                 if (postHead.revertClock != expectedDirectory.head.revertClock) {
                     onGenerationChanged(postHead.revertClock)
-                    return@coroutineScope ContextAxisHoverOutcome.Failed(ContextAxisFailureReason.RevertClockMismatch)
+                    return@async ContextAxisHoverOutcome.Failed(ContextAxisFailureReason.RevertClockMismatch)
                 }
 
                 if (result !is AgentHistoryResult.ContextHover) {
-                    return@coroutineScope ContextAxisHoverOutcome.Failed(
+                    return@async ContextAxisHoverOutcome.Failed(
                         ContextAxisFailureReason.InvalidResponse(ContextAxisRejectionReason.UnexpectedResultVariant),
                     )
                 }
                 if (result.head != expectedDirectory.head) {
-                    return@coroutineScope ContextAxisHoverOutcome.Failed(
+                    return@async ContextAxisHoverOutcome.Failed(
                         ContextAxisFailureReason.InvalidResponse(ContextAxisRejectionReason.ResponseHeadMismatch),
                     )
                 }
                 if (!isHoverResponseConsistent(result.found, validatedTarget, block)) {
-                    return@coroutineScope ContextAxisHoverOutcome.Failed(
+                    return@async ContextAxisHoverOutcome.Failed(
                         ContextAxisFailureReason.InvalidResponse(ContextAxisRejectionReason.InvalidItem),
                     )
                 }
                 ContextAxisHoverOutcome.Loaded(result.found)
+            }
+            hoverOp = ActiveHoverOperation(job = worker)
+            installActiveHoverOperation(hoverOp)
+            try {
+                worker.start()
+                worker.await()
+            } catch (cancelled: CancellationException) {
+                currentCoroutineContext().ensureActive()
+                if (hoverOp.isInternallyCancelled || activeHoverOp.value !== hoverOp) {
+                    ContextAxisHoverOutcome.Superseded
+                } else {
+                    throw cancelled
+                }
             } finally {
+                worker.cancel()
                 activeHoverOp.compareAndSet(expect = hoverOp, update = null)
             }
         }
@@ -553,53 +829,100 @@ internal class ContextAxisCoordinator(
         cancelActiveAxisOperation()
         cancelActiveHoverOperation()
         inMemoryAccepted.value = null
-        mutableState.value = ContextAxisPanelState.Idle
+        openSessionEpochToken.value = null
+        val terminal = mutableTerminalResetReason.value
+        mutableState.value = if (terminal != null && terminal != ContextAxisResetReason.PanelClosed) {
+            ContextAxisPanelState.Cleared(terminal)
+        } else {
+            ContextAxisPanelState.Idle
+        }
+        settlementGate.onPanelClosed()
         notifyResetListeners(ContextAxisResetReason.PanelClosed)
     }
 
     /**
      * Called by [BuiltInSessionCore] when a confirmed head or window read observes [currentRevertClock].
-     * Same-clock forward commits are a no-op (never triggers auto-fetch or clears an open panel).
+     * Same-clock forward commits are a no-op; strictly older out-of-order notifications are ignored.
      */
     fun onGenerationChanged(currentRevertClock: RevertClock) {
-        val previousClock = lastObservedRevertClock.getAndUpdate { currentRevertClock }
-        val clockChanged = previousClock != null && previousClock != currentRevertClock
-        val hasStaleInMemory = inMemoryAccepted.value?.let { it.head.revertClock != currentRevertClock } == true
-        val hasStaleAxisOp = activeAxisOp.value?.let { it.targetHead.revertClock != currentRevertClock } == true
+        var previousClock: RevertClock? = null
+        lastObservedRevertClock.update { existing ->
+            previousClock = existing
+            if (existing == null || currentRevertClock.value > existing.value) currentRevertClock else existing
+        }
+        val latestClock = lastObservedRevertClock.value ?: currentRevertClock
+        if (currentRevertClock.value < latestClock.value) return
+
+        val clockChanged = previousClock != null && previousClock != latestClock
+        val hasStaleInMemory = inMemoryAccepted.value?.let { it.head.revertClock != latestClock } == true
+        val hasStaleAxisOp = activeAxisOp.value?.let { it.targetHead.revertClock != latestClock } == true
         val hasStaleState = when (val current = mutableState.value) {
             ContextAxisPanelState.Idle,
             is ContextAxisPanelState.Cleared,
             -> false
-            is ContextAxisPanelState.NoHistory -> current.revertClock != currentRevertClock
-            is ContextAxisPanelState.Loading -> current.targetHead.revertClock != currentRevertClock
-            is ContextAxisPanelState.Ready -> current.directory.head.revertClock != currentRevertClock
-            is ContextAxisPanelState.TooManyItems -> current.head.revertClock != currentRevertClock
-            is ContextAxisPanelState.Failed -> current.targetHead.revertClock != currentRevertClock
+            is ContextAxisPanelState.NoHistory -> current.revertClock != latestClock
+            is ContextAxisPanelState.Loading -> current.targetHead.revertClock != latestClock
+            is ContextAxisPanelState.Ready -> current.directory.head.revertClock != latestClock
+            is ContextAxisPanelState.TooManyItems -> current.head.revertClock != latestClock
+            is ContextAxisPanelState.Failed -> current.targetHead.revertClock != latestClock
         }
         if (!clockChanged && !hasStaleInMemory && !hasStaleAxisOp && !hasStaleState) return
 
         cancelActiveAxisOperation()
         cancelActiveHoverOperation()
         inMemoryAccepted.value = null
-        if (mutableState.value !is ContextAxisPanelState.Idle) {
+        openSessionEpochToken.value = null
+        if (mutableState.value !is ContextAxisPanelState.Idle && mutableTerminalResetReason.value == null) {
             mutableState.value = ContextAxisPanelState.Cleared(ContextAxisResetReason.RevertClockChanged)
         }
+        settlementGate.onHardReset()
         notifyResetListeners(ContextAxisResetReason.RevertClockChanged)
     }
 
     /**
-     * Called by [BuiltInSessionCore] on binding closure, auth expiration, protocol upgrade
-     * quiescence, target disappearance, or access revocation.
+     * Records an explicit `REVERT_CLOCK_MISMATCH` for [rejectedClock] across panel open/close cycles.
+     * Late errors belonging to a generation strictly older than the currently observed generation
+     * never clear the newer generation (§1). Returns `true` iff live state was cleared.
      */
-    fun onBindingReset(reason: ContextAxisResetReason) {
+    fun onGenerationRejected(rejectedClock: RevertClock): Boolean {
+        mutableRejectedRevertClock.update { existing ->
+            if (existing == null || rejectedClock.value > existing.value) rejectedClock else existing
+        }
+        val observed = currentObservedHeadOrNull()?.revertClock ?: lastObservedRevertClock.value
+        if (observed != null && observed.value > rejectedClock.value) {
+            return false
+        }
         cancelActiveAxisOperation()
         cancelActiveHoverOperation()
         inMemoryAccepted.value = null
+        openSessionEpochToken.value = null
+        if (mutableState.value !is ContextAxisPanelState.Idle && mutableTerminalResetReason.value == null) {
+            mutableState.value = ContextAxisPanelState.Cleared(ContextAxisResetReason.RevertClockChanged)
+        }
+        settlementGate.onHardReset()
+        return true
+    }
+
+    /**
+     * Called by [BuiltInSessionCore] on binding closure, auth expiration, protocol upgrade
+     * quiescence, target disappearance, or history access revocation.
+     */
+    fun onBindingReset(reason: ContextAxisResetReason) {
+        if (reason != ContextAxisResetReason.PanelClosed && reason != ContextAxisResetReason.RevertClockChanged) {
+            mutableTerminalResetReason.update { existing ->
+                if (existing == ContextAxisResetReason.BindingClosed) existing else reason
+            }
+        }
+        cancelActiveAxisOperation()
+        cancelActiveHoverOperation()
+        inMemoryAccepted.value = null
+        openSessionEpochToken.value = null
         mutableState.value = if (reason == ContextAxisResetReason.PanelClosed) {
             ContextAxisPanelState.Idle
         } else {
             ContextAxisPanelState.Cleared(reason)
         }
+        settlementGate.onHardReset()
         notifyResetListeners(reason)
         if (reason == ContextAxisResetReason.BindingClosed) {
             resetListeners.value = emptyList()
@@ -611,45 +934,61 @@ internal class ContextAxisCoordinator(
         targetHead: TimelineHead,
         inMemorySameClock: AcceptedContextAxisDirectory?,
         forceOnlineRevalidate: Boolean,
+        bypassPauseGate: Boolean,
+        hasNewerTarget: () -> Boolean,
     ): ContextAxisLoadOutcome {
         val cache = contextAxisCache
         var epochToken: ClientCacheEpochToken? = null
         var persistentStructure: ContextAxisStructure? = null
 
-        if (cache != null) {
-            val lookup = cache.loadLatestCandidate(
-                agentId = agentId,
-                meterId = expectedMeterId,
-            )
-            currentCoroutineContext().ensureActive()
-            if (!isAxisOperationCurrent(op)) return ContextAxisLoadOutcome.Superseded
+        val hasEligibleInMemory = inMemorySameClock != null &&
+            inMemorySameClock.head.revertClock == targetHead.revertClock &&
+            inMemorySameClock.head.headIndex in 1L..targetHead.headIndex &&
+            inMemorySameClock.meterId == expectedMeterId
 
-            epochToken = lookup.epochToken
-            val cached = lookup.candidate
-            if (cached != null) {
-                when (
-                    val validated = validateContextAxisStructure(
-                        head = cached.head,
-                        meterId = cached.meterId,
-                        cut = cached.cut,
-                        items = cached.items,
-                        expectedMeterId = expectedMeterId,
-                    )
-                ) {
-                    is ContextAxisStructureValidation.Valid -> {
-                        persistentStructure = validated.structure
-                    }
-                    is ContextAxisStructureValidation.Invalid -> {
-                        ContextAxisLogger.warn {
-                            "Agent #${agentId.value} cached context axis failed validation (${validated.reason}); quarantining exact version."
+        if (cache != null) {
+            val capturedEpoch = openSessionEpochToken.value
+            val canSkipPersistentLookup = hasEligibleInMemory &&
+                capturedEpoch != null &&
+                cache.isEpochTokenCurrent(capturedEpoch)
+            if (canSkipPersistentLookup) {
+                epochToken = capturedEpoch
+            } else {
+                val lookup = cache.loadLatestCandidate(
+                    agentId = agentId,
+                    meterId = expectedMeterId,
+                )
+                currentCoroutineContext().ensureActive()
+                if (!isAxisOperationCurrent(op)) return ContextAxisLoadOutcome.Superseded
+
+                epochToken = lookup.epochToken
+                openSessionEpochToken.value = lookup.epochToken
+                val cached = lookup.candidate
+                if (cached != null && !hasEligibleInMemory) {
+                    when (
+                        val validated = validateContextAxisStructure(
+                            head = cached.head,
+                            meterId = cached.meterId,
+                            cut = cached.cut,
+                            items = cached.items,
+                            expectedMeterId = expectedMeterId,
+                        )
+                    ) {
+                        is ContextAxisStructureValidation.Valid -> {
+                            persistentStructure = validated.structure
                         }
-                        if (validated.reason != ContextAxisRejectionReason.MeterIdMismatch) {
-                            cache.removeExactVersion(
-                                agentId = agentId,
-                                meterId = cached.meterId,
-                                head = cached.head,
-                                epochToken = epochToken,
-                            )
+                        is ContextAxisStructureValidation.Invalid -> {
+                            ContextAxisLogger.warn {
+                                "Agent #${agentId.value} cached context axis failed validation (${validated.reason}); quarantining exact version."
+                            }
+                            if (validated.reason != ContextAxisRejectionReason.MeterIdMismatch) {
+                                cache.removeExactVersion(
+                                    agentId = agentId,
+                                    meterId = cached.meterId,
+                                    head = cached.head,
+                                    epochToken = epochToken,
+                                )
+                            }
                         }
                     }
                 }
@@ -662,32 +1001,44 @@ internal class ContextAxisCoordinator(
             persistentCandidate = persistentStructure,
             forceOnlineRevalidate = forceOnlineRevalidate,
             expectedMeterId = expectedMeterId,
+            inMemoryBaselineToken = inMemorySameClock?.baselineToken,
         )
-        return when (plan) {
+        when (plan) {
             ContextAxisQueryPlan.InvalidTargetHead -> {
-                if (isAxisOperationCurrent(op)) {
+                while (true) {
+                    if (!awaitUnpausedBeforeCommit(op, bypassPauseGate)) {
+                        return ContextAxisLoadOutcome.Superseded
+                    }
+                    if (!bypassPauseGate && settlementGate.isPausedNow) continue
+                    if (!isAxisOperationCurrent(op)) return ContextAxisLoadOutcome.Superseded
                     mutableState.value = ContextAxisPanelState.Failed(
                         targetHead = targetHead,
                         reason = ContextAxisFailureReason.InvalidTargetHead,
                         retainedDirectory = inMemorySameClock,
                     )
+                    return ContextAxisLoadOutcome.Failed(ContextAxisFailureReason.InvalidTargetHead)
                 }
-                ContextAxisLoadOutcome.Failed(ContextAxisFailureReason.InvalidTargetHead)
             }
             is ContextAxisQueryPlan.ReuseInMemory -> {
                 val reused = inMemorySameClock
-                if (reused != null && isAxisOperationCurrent(op)) {
+                if (reused == null) return ContextAxisLoadOutcome.Superseded
+                while (true) {
+                    if (!awaitUnpausedBeforeCommit(op, bypassPauseGate)) {
+                        return ContextAxisLoadOutcome.Superseded
+                    }
+                    if (!bypassPauseGate && settlementGate.isPausedNow) continue
+                    if (!isAxisOperationCurrent(op)) return ContextAxisLoadOutcome.Superseded
                     mutableState.value = ContextAxisPanelState.Ready(reused)
-                    ContextAxisLoadOutcome.Loaded(reused, reusedInMemory = true)
-                } else {
-                    ContextAxisLoadOutcome.Superseded
+                    return ContextAxisLoadOutcome.Loaded(reused, reusedInMemory = true)
                 }
             }
-            is ContextAxisQueryPlan.Fetch -> executePlannedFetch(
+            is ContextAxisQueryPlan.Fetch -> return executePlannedFetch(
                 op = op,
                 plan = plan,
                 epochToken = epochToken,
                 retainedDirectory = inMemorySameClock,
+                bypassPauseGate = bypassPauseGate,
+                hasNewerTarget = hasNewerTarget,
             )
         }
     }
@@ -697,6 +1048,8 @@ internal class ContextAxisCoordinator(
         plan: ContextAxisQueryPlan.Fetch,
         epochToken: ClientCacheEpochToken?,
         retainedDirectory: AcceptedContextAxisDirectory?,
+        bypassPauseGate: Boolean,
+        hasNewerTarget: () -> Boolean,
     ): ContextAxisLoadOutcome {
         if (!isAxisOperationCurrent(op)) return ContextAxisLoadOutcome.Superseded
 
@@ -710,6 +1063,7 @@ internal class ContextAxisCoordinator(
                 targetHead = plan.query.atHead,
                 retainedDirectory = retainedDirectory,
                 failure = failure,
+                bypassPauseGate = bypassPauseGate,
             )
         }
 
@@ -721,9 +1075,6 @@ internal class ContextAxisCoordinator(
         val usedPersistentCandidate = baseline?.source == ContextAxisBaselineSource.PersistentCandidate
         val epochStillCurrent = cache != null && epochToken != null && cache.isEpochTokenCurrent(epochToken)
 
-        // If a persistent candidate's cache epoch was revoked/cleared while Append was in flight,
-        // never merge or display from the revoked candidate; perform at most one cold read only if
-        // this binding itself remains authorized and still targets the same valid head.
         if (usedPersistentCandidate &&
             rawResult is AgentHistoryResult.ContextAxis &&
             rawResult.body is ContextAxisBody.Append &&
@@ -737,6 +1088,8 @@ internal class ContextAxisCoordinator(
                 targetHead = plan.query.atHead,
                 epochToken = null,
                 retainedDirectory = retainedDirectory,
+                bypassPauseGate = bypassPauseGate,
+                hasNewerTarget = hasNewerTarget,
             )
         }
 
@@ -754,6 +1107,8 @@ internal class ContextAxisCoordinator(
             retainedDirectory = retainedDirectory,
             allowColdRetry = true,
             usedInMemoryBaseline = baseline?.source == ContextAxisBaselineSource.InMemoryAccepted,
+            bypassPauseGate = bypassPauseGate,
+            hasNewerTarget = hasNewerTarget,
         )
     }
 
@@ -765,38 +1120,58 @@ internal class ContextAxisCoordinator(
         retainedDirectory: AcceptedContextAxisDirectory?,
         allowColdRetry: Boolean,
         usedInMemoryBaseline: Boolean,
+        bypassPauseGate: Boolean,
+        hasNewerTarget: () -> Boolean,
     ): ContextAxisLoadOutcome {
         if (!isAxisOperationCurrent(op)) return ContextAxisLoadOutcome.Superseded
 
-        return when (acceptance) {
+        when (acceptance) {
             is ContextAxisAcceptance.Accepted -> {
-                val directory = acceptance.directory
-                if (inMemoryAccepted.value !== directory) {
-                    cancelActiveHoverOperation()
+                while (true) {
+                    if (!awaitUnpausedBeforeCommit(op, bypassPauseGate)) {
+                        return ContextAxisLoadOutcome.Superseded
+                    }
+                    if (!bypassPauseGate && settlementGate.isPausedNow) continue
+                    if (!isAxisOperationCurrent(op)) return ContextAxisLoadOutcome.Superseded
+                    val directory = acceptance.directory
+                    if (inMemoryAccepted.value !== directory) {
+                        cancelActiveHoverOperation()
+                    }
+                    inMemoryAccepted.value = directory
+                    mutableState.value = ContextAxisPanelState.Ready(directory)
+                    applyPostAcceptCacheEffect(acceptance.cacheEffect, epochToken)
+                    return ContextAxisLoadOutcome.Loaded(directory, reusedInMemory = false)
                 }
-                inMemoryAccepted.value = directory
-                mutableState.value = ContextAxisPanelState.Ready(directory)
-                applyPostAcceptCacheEffect(acceptance.cacheEffect, epochToken)
-                ContextAxisLoadOutcome.Loaded(directory, reusedInMemory = false)
             }
             is ContextAxisAcceptance.TooManyItems -> {
+                // Evict exact outdated cache immediately without disturbing an active paused view.
                 applyRemovalCacheEffect(acceptance.cacheEffect, epochToken)
-                cancelActiveHoverOperation()
-                inMemoryAccepted.value = null
-                mutableState.value = ContextAxisPanelState.TooManyItems(
-                    head = acceptance.head,
-                    meterId = acceptance.meterId,
-                    savedPrefix = acceptance.savedPrefix,
-                    limit = acceptance.limit,
-                    exceededDuringMerge = acceptance.exceededDuringMerge,
-                )
-                ContextAxisLoadOutcome.TooManyItems(
-                    head = acceptance.head,
-                    meterId = acceptance.meterId,
-                    savedPrefix = acceptance.savedPrefix,
-                    limit = acceptance.limit,
-                    exceededDuringMerge = acceptance.exceededDuringMerge,
-                )
+                while (true) {
+                    if (!awaitUnpausedBeforeCommit(op, bypassPauseGate)) {
+                        return ContextAxisLoadOutcome.Superseded
+                    }
+                    if (!bypassPauseGate && settlementGate.isPausedNow) continue
+                    if (!isAxisOperationCurrent(op)) return ContextAxisLoadOutcome.Superseded
+                    if (hasNewerTarget()) {
+                        return ContextAxisLoadOutcome.SkippedStaleTooManyItems
+                    }
+                    cancelActiveHoverOperation()
+                    inMemoryAccepted.value = null
+                    mutableState.value = ContextAxisPanelState.TooManyItems(
+                        head = acceptance.head,
+                        meterId = acceptance.meterId,
+                        savedPrefix = acceptance.savedPrefix,
+                        limit = acceptance.limit,
+                        exceededDuringMerge = acceptance.exceededDuringMerge,
+                    )
+                    return ContextAxisLoadOutcome.TooManyItems(
+                        head = acceptance.head,
+                        meterId = acceptance.meterId,
+                        savedPrefix = acceptance.savedPrefix,
+                        limit = acceptance.limit,
+                        exceededDuringMerge = acceptance.exceededDuringMerge,
+                    )
+                }
             }
             is ContextAxisAcceptance.Rejected -> {
                 applyRemovalCacheEffect(acceptance.cacheEffect, epochToken)
@@ -809,33 +1184,40 @@ internal class ContextAxisCoordinator(
                         targetHead = targetHead,
                         epochToken = epochToken,
                         retainedDirectory = retainedDirectory,
+                        bypassPauseGate = bypassPauseGate,
+                        hasNewerTarget = hasNewerTarget,
                     )
                 }
                 if (acceptance.reason == ContextAxisRejectionReason.RevertClockMismatch) {
-                    val liveHead = currentObservedHeadOrNull()
-                    if (liveHead != null) {
-                        onGenerationChanged(liveHead.revertClock)
-                    } else {
-                        onBindingReset(ContextAxisResetReason.RevertClockChanged)
-                    }
+                    // Hard generation mismatch never waits on reading pause.
+                    onGenerationRejected(targetHead.revertClock)
+                    onGenerationRejectedNotice(targetHead.revertClock)
                     return ContextAxisLoadOutcome.Failed(ContextAxisFailureReason.RevertClockMismatch)
                 }
-                val nextRetained = if (usedInMemoryBaseline) {
-                    cancelActiveHoverOperation()
-                    inMemoryAccepted.value = null
-                    null
-                } else {
-                    retainedDirectory
+                while (true) {
+                    if (!awaitUnpausedBeforeCommit(op, bypassPauseGate)) {
+                        return ContextAxisLoadOutcome.Superseded
+                    }
+                    if (!bypassPauseGate && settlementGate.isPausedNow) continue
+                    if (!isAxisOperationCurrent(op)) return ContextAxisLoadOutcome.Superseded
+                    val nextRetained = if (usedInMemoryBaseline) {
+                        cancelActiveHoverOperation()
+                        inMemoryAccepted.value = null
+                        null
+                    } else {
+                        retainedDirectory
+                    }
+                    val failureReason = ContextAxisFailureReason.InvalidResponse(acceptance.reason)
+                    mutableState.value = ContextAxisPanelState.Failed(
+                        targetHead = targetHead,
+                        reason = failureReason,
+                        retainedDirectory = nextRetained,
+                    )
+                    return ContextAxisLoadOutcome.Failed(failureReason)
                 }
-                val failureReason = ContextAxisFailureReason.InvalidResponse(acceptance.reason)
-                mutableState.value = ContextAxisPanelState.Failed(
-                    targetHead = targetHead,
-                    reason = failureReason,
-                    retainedDirectory = nextRetained,
-                )
-                ContextAxisLoadOutcome.Failed(failureReason)
             }
         }
+        error("Unreachable acceptance settlement branch.")
     }
 
     private suspend fun executeSingleAuthorizedColdRetry(
@@ -843,6 +1225,8 @@ internal class ContextAxisCoordinator(
         targetHead: TimelineHead,
         epochToken: ClientCacheEpochToken?,
         retainedDirectory: AcceptedContextAxisDirectory?,
+        bypassPauseGate: Boolean,
+        hasNewerTarget: () -> Boolean,
     ): ContextAxisLoadOutcome {
         currentCoroutineContext().ensureActive()
         blockedFailureOrNull()?.let { blocked ->
@@ -856,12 +1240,19 @@ internal class ContextAxisCoordinator(
             return ContextAxisLoadOutcome.Failed(ContextAxisFailureReason.RevertClockMismatch)
         }
         if (targetHead.headIndex !in 1L..liveHead.headIndex) {
-            mutableState.value = ContextAxisPanelState.Failed(
-                targetHead = targetHead,
-                reason = ContextAxisFailureReason.InvalidTargetHead,
-                retainedDirectory = retainedDirectory,
-            )
-            return ContextAxisLoadOutcome.Failed(ContextAxisFailureReason.InvalidTargetHead)
+            while (true) {
+                if (!awaitUnpausedBeforeCommit(op, bypassPauseGate)) {
+                    return ContextAxisLoadOutcome.Superseded
+                }
+                if (!bypassPauseGate && settlementGate.isPausedNow) continue
+                if (!isAxisOperationCurrent(op)) return ContextAxisLoadOutcome.Superseded
+                mutableState.value = ContextAxisPanelState.Failed(
+                    targetHead = targetHead,
+                    reason = ContextAxisFailureReason.InvalidTargetHead,
+                    retainedDirectory = retainedDirectory,
+                )
+                return ContextAxisLoadOutcome.Failed(ContextAxisFailureReason.InvalidTargetHead)
+            }
         }
 
         val coldQuery = AgentHistoryQuery.ContextAxis(atHead = targetHead, baseHead = null)
@@ -875,6 +1266,7 @@ internal class ContextAxisCoordinator(
                 targetHead = targetHead,
                 retainedDirectory = retainedDirectory,
                 failure = failure,
+                bypassPauseGate = bypassPauseGate,
             )
         }
 
@@ -895,7 +1287,19 @@ internal class ContextAxisCoordinator(
             retainedDirectory = retainedDirectory,
             allowColdRetry = false,
             usedInMemoryBaseline = false,
+            bypassPauseGate = bypassPauseGate,
+            hasNewerTarget = hasNewerTarget,
         )
+    }
+
+    private suspend fun awaitUnpausedBeforeCommit(
+        op: ActiveAxisOperation,
+        bypassPauseGate: Boolean,
+    ): Boolean {
+        currentCoroutineContext().ensureActive()
+        if (!isAxisOperationCurrent(op)) return false
+        if (bypassPauseGate) return true
+        return settlementGate.awaitUnpaused(shouldAbort = { !isAxisOperationCurrent(op) })
     }
 
     private fun applyPostAcceptCacheEffect(
@@ -906,11 +1310,16 @@ internal class ContextAxisCoordinator(
         when (effect) {
             ContextAxisCacheEffect.NoWrite -> Unit
             is ContextAxisCacheEffect.Persist -> {
-                if (epochToken == null || !isAuthorizedAndActive() || !cache.isEpochTokenCurrent(epochToken)) {
+                if (epochToken == null ||
+                    !isAuthorizedAndActive() ||
+                    mutableTerminalResetReason.value != null ||
+                    !cache.isEpochTokenCurrent(epochToken)
+                ) {
                     return
                 }
                 val liveHead = currentObservedHeadOrNull() ?: return
                 if (liveHead.revertClock != effect.structure.head.revertClock) return
+                if (isGenerationRejected(effect.structure.head.revertClock)) return
                 val manifest = effect.structure.toCachedManifestOrNull() ?: return
                 cache.submitAcceptedManifest(
                     epochToken = epochToken,
@@ -965,48 +1374,69 @@ internal class ContextAxisCoordinator(
         }
     }
 
-    private fun handleAxisReadFailure(
+    private suspend fun handleAxisReadFailure(
         op: ActiveAxisOperation,
         targetHead: TimelineHead,
         retainedDirectory: AcceptedContextAxisDirectory?,
         failure: Throwable,
+        bypassPauseGate: Boolean,
     ): ContextAxisLoadOutcome {
-        if (activeAxisOp.value !== op) return ContextAxisLoadOutcome.Superseded
+        val currentOp = activeAxisOp.value
+        if (currentOp != null && currentOp !== op) return ContextAxisLoadOutcome.Superseded
         val reason = failure.toContextAxisFailureReason()
+        if (reason == ContextAxisFailureReason.RevertClockMismatch) {
+            // Hard generation mismatch never waits on reading pause (even if already converged by projection.read).
+            onGenerationRejected(targetHead.revertClock)
+            onGenerationRejectedNotice(targetHead.revertClock)
+            return ContextAxisLoadOutcome.Failed(reason)
+        }
         val resetReason = reason.toResetReasonOrNull()
         if (resetReason != null) {
-            cancelActiveHoverOperation()
-            inMemoryAccepted.value = null
+            // Hard failures never wait on reading pause (even if already converged by projection.read).
+            onBindingReset(resetReason)
+            return ContextAxisLoadOutcome.Failed(reason)
+        }
+        if (currentOp !== op) return ContextAxisLoadOutcome.Superseded
+        while (true) {
+            if (!awaitUnpausedBeforeCommit(op, bypassPauseGate)) {
+                return ContextAxisLoadOutcome.Superseded
+            }
+            if (!bypassPauseGate && settlementGate.isPausedNow) continue
+            if (!isAxisOperationCurrent(op)) return ContextAxisLoadOutcome.Superseded
+            val safeRetained = retainedDirectory?.takeIf {
+                isAuthorizedAndActive() &&
+                    mutableTerminalResetReason.value == null &&
+                    !isGenerationRejected(it.head.revertClock) &&
+                    currentObservedHeadOrNull()?.revertClock == it.head.revertClock
+            }
             mutableState.value = ContextAxisPanelState.Failed(
                 targetHead = targetHead,
                 reason = reason,
-                retainedDirectory = null,
+                retainedDirectory = safeRetained,
             )
-            notifyResetListeners(resetReason)
             return ContextAxisLoadOutcome.Failed(reason)
         }
-        val safeRetained = retainedDirectory?.takeIf {
-            isAuthorizedAndActive() &&
-                currentObservedHeadOrNull()?.revertClock == it.head.revertClock
-        }
-        mutableState.value = ContextAxisPanelState.Failed(
-            targetHead = targetHead,
-            reason = reason,
-            retainedDirectory = safeRetained,
-        )
-        return ContextAxisLoadOutcome.Failed(reason)
     }
 
     private fun handleHoverReadFailure(
         hoverOp: ActiveHoverOperation,
+        expectedRevertClock: RevertClock,
         failure: Throwable,
     ): ContextAxisHoverOutcome {
-        if (activeHoverOp.value !== hoverOp) return ContextAxisHoverOutcome.Superseded
+        val currentHover = activeHoverOp.value
+        if (currentHover != null && currentHover !== hoverOp) return ContextAxisHoverOutcome.Superseded
         val reason = failure.toContextAxisFailureReason()
+        if (reason == ContextAxisFailureReason.RevertClockMismatch) {
+            onGenerationRejected(expectedRevertClock)
+            onGenerationRejectedNotice(expectedRevertClock)
+            return ContextAxisHoverOutcome.Failed(reason)
+        }
         val resetReason = reason.toResetReasonOrNull()
         if (resetReason != null) {
             onBindingReset(resetReason)
+            return ContextAxisHoverOutcome.Failed(reason)
         }
+        if (currentHover !== hoverOp) return ContextAxisHoverOutcome.Superseded
         return ContextAxisHoverOutcome.Failed(reason)
     }
 
@@ -1019,6 +1449,12 @@ internal class ContextAxisCoordinator(
     }
 
     private fun blockedFailureOrNull(): ContextAxisFailureReason? {
+        mutableTerminalResetReason.value?.let { terminal ->
+            if (mutableState.value !is ContextAxisPanelState.Cleared) {
+                mutableState.value = ContextAxisPanelState.Cleared(terminal)
+            }
+            return terminal.toFailureReason()
+        }
         if (isAuthExpired()) {
             onBindingReset(ContextAxisResetReason.AuthExpired)
             return ContextAxisFailureReason.Unauthenticated
@@ -1034,9 +1470,16 @@ internal class ContextAxisCoordinator(
         return null
     }
 
+    private fun isGenerationRejected(clock: RevertClock): Boolean {
+        val rejected = mutableRejectedRevertClock.value ?: return false
+        return clock.value <= rejected.value
+    }
+
     private fun isAxisOperationCurrent(op: ActiveAxisOperation): Boolean {
         if (activeAxisOp.value !== op) return false
+        if (mutableTerminalResetReason.value != null) return false
         if (!isAuthorizedAndActive()) return false
+        if (isGenerationRejected(op.targetHead.revertClock)) return false
         val liveHead = currentObservedHeadOrNull() ?: return false
         return liveHead.revertClock == op.targetHead.revertClock
     }
@@ -1048,27 +1491,29 @@ internal class ContextAxisCoordinator(
     }
 
     private fun recordObservedRevertClock(clock: RevertClock) {
-        lastObservedRevertClock.value = clock
+        lastObservedRevertClock.update { existing ->
+            if (existing == null || clock.value > existing.value) clock else existing
+        }
     }
 
     private fun installActiveAxisOperation(next: ActiveAxisOperation) {
         val previous = activeAxisOp.getAndUpdate { next }
-        previous?.job?.cancel()
+        previous?.cancelSuperseded()
     }
 
     private fun cancelActiveAxisOperation() {
         val previous = activeAxisOp.getAndUpdate { null }
-        previous?.job?.cancel()
+        previous?.cancelSuperseded()
     }
 
     private fun installActiveHoverOperation(next: ActiveHoverOperation) {
         val previous = activeHoverOp.getAndUpdate { next }
-        previous?.job?.cancel()
+        previous?.cancelSuperseded()
     }
 
     private fun cancelActiveHoverOperation() {
         val previous = activeHoverOp.getAndUpdate { null }
-        previous?.job?.cancel()
+        previous?.cancelSuperseded()
     }
 
     private fun notifyResetListeners(reason: ContextAxisResetReason) {
@@ -1083,6 +1528,20 @@ internal class ContextAxisCoordinator(
             }
         }
     }
+}
+
+private fun maxRevertClock(a: RevertClock, b: RevertClock): RevertClock =
+    if (a.value >= b.value) a else b
+
+private fun ContextAxisResetReason.toFailureReason(): ContextAxisFailureReason = when (this) {
+    ContextAxisResetReason.AuthExpired -> ContextAxisFailureReason.Unauthenticated
+    ContextAxisResetReason.AccessDenied -> ContextAxisFailureReason.AccessDenied
+    ContextAxisResetReason.UpgradeRequired -> ContextAxisFailureReason.UpgradeRequired
+    ContextAxisResetReason.TargetUnavailable -> ContextAxisFailureReason.TargetUnavailable
+    ContextAxisResetReason.RevertClockChanged -> ContextAxisFailureReason.RevertClockMismatch
+    ContextAxisResetReason.PanelClosed,
+    ContextAxisResetReason.BindingClosed,
+    -> ContextAxisFailureReason.BindingClosed
 }
 
 private sealed interface ValidatedHoverTarget {
@@ -1213,6 +1672,7 @@ internal fun Throwable.toContextAxisFailureReason(): ContextAxisFailureReason = 
         hasBusinessErrorCode(BusinessErrorCode.NOT_FOUND) ->
         ContextAxisFailureReason.InvalidRequest
     hasBusinessErrorCode(BusinessErrorCode.UNAVAILABLE) ||
+        hasBusinessErrorCode(BusinessErrorCode.PROVIDER_UNAVAILABLE) ||
         this is BusinessTransportUnavailable ||
         isRetryableRpcRead() ->
         ContextAxisFailureReason.Unavailable

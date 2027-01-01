@@ -36,6 +36,7 @@ kotlin {
             implementation(project(":frontend-component-request-user-input-viewmodel"))
             implementation(project(":frontend-component-runtime-configuration-viewmodel"))
             implementation(project(":utils-sqlite"))
+            implementation(libs.kotlinx.collections.immutable)
             implementation(libs.kotlin.logging)
         }
     }

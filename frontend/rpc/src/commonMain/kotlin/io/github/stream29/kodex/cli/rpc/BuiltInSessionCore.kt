@@ -7,6 +7,7 @@ import io.github.stream29.kodex.agentstorage.contract.AgentHistoryQuery
 import io.github.stream29.kodex.agentstorage.contract.AgentHistoryResult
 import io.github.stream29.kodex.agentstorage.contract.HistoryPaging
 import io.github.stream29.kodex.agentstorage.contract.InitialWindow
+import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
 import io.github.stream29.kodex.agentstorage.contract.TimelineHead
 import io.github.stream29.kodex.agentstorage.contract.TurnClock
@@ -197,42 +198,51 @@ internal class BuiltInSessionCore(
             }
 
         override suspend fun read(query: AgentHistoryQuery): AgentHistoryResult {
-            val coordinator = olderCache
-            if (coordinator != null) {
-                when (query) {
-                    is AgentHistoryQuery.Window -> {
-                        val windowQuery = query.query
-                        if (windowQuery is WindowQuery.Older) {
-                            return coordinator.readOlder(windowQuery) { runtime.history(agentId, it) }
+            try {
+                val coordinator = olderCache
+                if (coordinator != null) {
+                    when (query) {
+                        is AgentHistoryQuery.Window -> {
+                            val windowQuery = query.query
+                            if (windowQuery is WindowQuery.Older) {
+                                return coordinator.readOlder(windowQuery) { runtime.history(agentId, it) }
+                            }
                         }
+                        is AgentHistoryQuery.Group -> {
+                            return coordinator.readGroup(query) { runtime.history(agentId, it) }
+                        }
+                        else -> Unit
                     }
-                    is AgentHistoryQuery.Group -> {
-                        return coordinator.readGroup(query) { runtime.history(agentId, it) }
-                    }
-                    else -> Unit
                 }
+                page.coroutineContext.ensureActive()
+                query.atHead?.let { currentHead().requireHistoryBoundary(it) }
+                val result = runtime.history(agentId, query)
+                currentCoroutineContext().ensureActive()
+                page.coroutineContext.ensureActive()
+                query.atHead?.let { check(result.head == it) { "History returned a different cut." } }
+                if (result is AgentHistoryResult.Window || result is AgentHistoryResult.NoWindow) {
+                    projections.update { it.acceptWindow(result.head) }
+                    olderCache?.onGenerationChanged(result.head.revertClock)
+                    contextAxisCoordinator.onGenerationChanged(result.head.revertClock)
+                    contextCurrentSourcesCoordinator.onGenerationChanged(result.head.revertClock)
+                } else {
+                    projections.value.checkGeneration(result.head)
+                }
+                return result
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Throwable) {
+                observeHistoryOrCoreFailureForContextInspection(query.atHead, failure)
+                throw failure
             }
-            page.coroutineContext.ensureActive()
-            query.atHead?.let { currentHead().requireHistoryBoundary(it) }
-            val result = runtime.history(agentId, query)
-            currentCoroutineContext().ensureActive()
-            page.coroutineContext.ensureActive()
-            query.atHead?.let { check(result.head == it) { "History returned a different cut." } }
-            if (result is AgentHistoryResult.Window || result is AgentHistoryResult.NoWindow) {
-                projections.update { it.acceptWindow(result.head) }
-                olderCache?.onGenerationChanged(result.head.revertClock)
-                contextAxisCoordinator.onGenerationChanged(result.head.revertClock)
-                contextCurrentSourcesCoordinator.onGenerationChanged(result.head.revertClock)
-            } else {
-                projections.value.checkGeneration(result.head)
-            }
-            return result
         }
 
         override fun onOlderResultSettled(result: AgentHistoryResult, accepted: Boolean) {
             olderCache?.onOlderResultSettled(result, accepted)
         }
     }
+
+    private val contextSettlementGate: ContextInspectionSettlementGate = ContextInspectionSettlementGate()
 
     private val contextAxisCoordinator: ContextAxisCoordinator = ContextAxisCoordinator(
         agentId = agentId,
@@ -247,6 +257,10 @@ internal class BuiltInSessionCore(
         isAuthExpired = { notifications.authenticationExpired.value != null },
         isUpgradeQuiesced = { notifications.upgradeQuiesced.value },
         invokeContextSources = { query -> runtime.contextSources(agentId, query) },
+        settlementGate = contextSettlementGate,
+        onGenerationRejectedNotice = { rejectedClock ->
+            convergeContextInspectionRevertClockMismatch(rejectedClock)
+        },
     )
     val contextAxis: ContextAxisInspectionPort
         get() = contextAxisCoordinator
@@ -263,14 +277,22 @@ internal class BuiltInSessionCore(
                 page.coroutineContext.isActive && notifications.authenticationExpired.value == null
             },
             isUpgradeQuiesced = { notifications.upgradeQuiesced.value },
+            settlementGate = contextSettlementGate,
             onAuthExpired = { failure ->
                 olderCache?.clearAllState()
-                contextAxisCoordinator.onBindingReset(ContextAxisResetReason.AuthExpired)
+                convergeContextInspectionHardFailure(ContextAxisResetReason.AuthExpired)
                 notifications.onAuthExpired(failure)
             },
             onUpgradeRequired = { _ ->
                 olderCache?.clearAllState()
-                contextAxisCoordinator.onBindingReset(ContextAxisResetReason.UpgradeRequired)
+                convergeContextInspectionHardFailure(ContextAxisResetReason.UpgradeRequired)
+            },
+            onTargetUnavailable = { _ ->
+                olderCache?.clearAllState()
+                convergeContextInspectionHardFailure(ContextAxisResetReason.TargetUnavailable)
+            },
+            onRevertClockMismatch = { rejectedClock ->
+                convergeContextInspectionRevertClockMismatch(rejectedClock)
             },
         )
     val contextCurrentSources: ContextCurrentSourcesCoordinator
@@ -303,13 +325,13 @@ internal class BuiltInSessionCore(
                     }
                 }
                 ContextAxisResetReason.AuthExpired ->
-                    contextCurrentSourcesCoordinator.onAuthorizationLost(ContextCurrentSourcesFailure.Unauthenticated)
+                    contextCurrentSourcesCoordinator.onHardReset(ContextCurrentSourcesFailure.Unauthenticated)
                 ContextAxisResetReason.AccessDenied ->
-                    contextCurrentSourcesCoordinator.onAuthorizationLost(ContextCurrentSourcesFailure.Forbidden)
+                    contextCurrentSourcesCoordinator.onHardReset(ContextCurrentSourcesFailure.Forbidden)
                 ContextAxisResetReason.UpgradeRequired ->
-                    contextCurrentSourcesCoordinator.onUpgradeRequired()
+                    contextCurrentSourcesCoordinator.onHardReset(ContextCurrentSourcesFailure.UpgradeRequired)
                 ContextAxisResetReason.TargetUnavailable ->
-                    contextCurrentSourcesCoordinator.onAuthorizationLost(ContextCurrentSourcesFailure.TargetNotFound)
+                    contextCurrentSourcesCoordinator.onHardReset(ContextCurrentSourcesFailure.TargetNotFound)
                 ContextAxisResetReason.BindingClosed ->
                     contextCurrentSourcesCoordinator.close()
             }
@@ -487,6 +509,7 @@ internal class BuiltInSessionCore(
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
+                observeHistoryOrCoreFailureForContextInspection(target, failure)
                 if (!failure.isHeadMismatch()) {
                     round.failure.complete(RoundFailure("state snapshot", failure))
                     return@createTrailingRefreshScheduler
@@ -590,12 +613,61 @@ internal class BuiltInSessionCore(
                 }
                 return
             } catch (failure: Exception) {
+                observeHistoryOrCoreFailureForContextInspection(null, failure)
                 if (!failure.isHeadMismatch() || (initialWindow as? InitialWindow.Around)?.expectedClock != null) throw failure
                 if (retried) {
                     throw BusinessCallException(BusinessCallFailure.Transient, "A67", "Snapshot generation changed", failure)
                 }
                 retried = true
             }
+        }
+    }
+
+    /**
+     * Converges known hard failures from main history `projection.read` (including Older/Group),
+     * A68 axis/hover, and A67 Core reads into both Context Inspection domains without altering
+     * main-area return values, exceptions, or recovery.
+     */
+    private fun observeHistoryOrCoreFailureForContextInspection(
+        queryHead: TimelineHead?,
+        failure: Throwable,
+    ) {
+        when {
+            failure.isHeadMismatch() -> {
+                val rejectedClock = queryHead?.revertClock
+                    ?: (failure as? RevertClockMismatchException)?.expected
+                    ?: projections.value.head?.revertClock
+                convergeContextInspectionRevertClockMismatch(rejectedClock)
+            }
+            failure.hasBusinessErrorCode(BusinessErrorCode.UNAUTHENTICATED) -> {
+                convergeContextInspectionHardFailure(ContextAxisResetReason.AuthExpired)
+            }
+            failure.hasBusinessErrorCode(BusinessErrorCode.UPGRADE_REQUIRED) -> {
+                convergeContextInspectionHardFailure(ContextAxisResetReason.UpgradeRequired)
+            }
+            failure is AgentNotFound || failure is SessionNotFound ||
+                failure.hasBusinessErrorCode(BusinessErrorCode.AGENT_NOT_FOUND) ||
+                failure.hasBusinessErrorCode(BusinessErrorCode.SESSION_NOT_FOUND) -> {
+                convergeContextInspectionHardFailure(ContextAxisResetReason.TargetUnavailable)
+            }
+            failure.hasBusinessErrorCode(BusinessErrorCode.FORBIDDEN) ||
+                failure.hasBusinessErrorCode(BusinessErrorCode.FORBIDDEN_SCOPE) -> {
+                convergeContextInspectionHardFailure(ContextAxisResetReason.AccessDenied)
+            }
+        }
+    }
+
+    private fun convergeContextInspectionHardFailure(reason: ContextAxisResetReason) {
+        contextAxisCoordinator.onBindingReset(reason)
+        contextSettlementGate.onHardReset()
+    }
+
+    private fun convergeContextInspectionRevertClockMismatch(rejectedClock: RevertClock?) {
+        val clock = rejectedClock ?: projections.value.head?.revertClock ?: return
+        val axisAffected = contextAxisCoordinator.onGenerationRejected(clock)
+        val sourcesAffected = contextCurrentSourcesCoordinator.onGenerationRejected(clock)
+        if (axisAffected || sourcesAffected) {
+            contextSettlementGate.onHardReset()
         }
     }
 

@@ -33,10 +33,13 @@ import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationSta
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeRunnerConfiguration
 import io.github.stream29.kodex.app.runtimeconfiguration.projectRuntimeMenuControls
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.frontend.component.agent.contract.AgentCoreSyncState
 import io.github.stream29.kodex.frontend.component.agent.contract.AgentViewModel
+import io.github.stream29.kodex.frontend.component.agent.contract.ResponseTpsSample
 import io.github.stream29.kodex.frontend.component.requestuserinput.viewmodel.contract.RequestUserInputState
+import io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry
 import io.github.stream29.kodex.app.settings.contract.SessionSettingsDataState
 import io.github.stream29.kodex.app.settings.contract.SessionSettingsViewModel
 import io.github.stream29.kodex.app.settings.contract.hasConfigurableSettings
@@ -100,9 +103,13 @@ internal fun ComposeBuiltInSessionConfigBody(
             ?.firstOrNull { it.environmentId.value == settings.cwd.environmentId }
         "Revert to ${formatEnvironmentDirectory(committedEnvironment.workspaceDisplayName(), settings.cwd.path)}"
     } else null
-    val metrics = remember(tokenCount, llmRequestMeta, settings.runner, providerCatalog, latestResponseTpsSample) {
-        agentPageStatusMetrics(tokenCount, settings.runner, latestResponseTpsSample, llmRequestMeta, providerCatalog)
-    }
+    val metrics = rememberAgentStatusMetrics(
+        tokenCount = tokenCount,
+        runner = settings.runner,
+        latestResponseTpsSample = latestResponseTpsSample,
+        llmRequestMeta = llmRequestMeta,
+        providerCatalog = providerCatalog,
+    )
 
     val colors = MaterialTheme.colorScheme
     val scroll = rememberScrollState()
@@ -688,89 +695,153 @@ private fun WorkspaceStatusTag(label: String) {
     }
 }
 
+/**
+ * Collects the exact five Open-Agent status-metrics inputs from [agent] (`tokenCount`,
+ * `settings.runner`, `latestResponseTpsSample`, `llmRequestMeta`, `providerCatalog`) and derives
+ * [AgentStatusMetrics] via [agentPageStatusMetrics] for Web right-sidebar panels (§4).
+ */
 @Composable
-private fun ContextUsageSectionContent(metrics: AgentStatusMetrics?) {
+internal fun rememberAgentStatusMetrics(agent: AgentViewModel): AgentStatusMetrics? {
+    val settings by agent.settings.collectAsState()
+    val tokenCount by agent.tokenCount.collectAsState()
+    val llmRequestMeta by agent.llmRequestMeta.collectAsState()
+    val providerCatalog by agent.providerCatalog.collectAsState()
+    val latestResponseTpsSample by agent.latestResponseTpsSample.collectAsState()
+    return rememberAgentStatusMetrics(
+        tokenCount = tokenCount,
+        runner = settings.runner,
+        latestResponseTpsSample = latestResponseTpsSample,
+        llmRequestMeta = llmRequestMeta,
+        providerCatalog = providerCatalog,
+    )
+}
+
+/** Remembered five-input [agentPageStatusMetrics] projection shared by Session Config and Context Inspection (§4). */
+@Composable
+internal fun rememberAgentStatusMetrics(
+    tokenCount: Long?,
+    runner: AgentRunnerSettings,
+    latestResponseTpsSample: ResponseTpsSample?,
+    llmRequestMeta: LlmRequestMeta?,
+    providerCatalog: List<ProviderCatalogEntry>,
+): AgentStatusMetrics? = remember(tokenCount, runner, latestResponseTpsSample, llmRequestMeta, providerCatalog) {
+    agentPageStatusMetrics(tokenCount, runner, latestResponseTpsSample, llmRequestMeta, providerCatalog)
+}
+
+/**
+ * Returns whether [ComposeContextUsageBar] emits visible usage content for [this] snapshot.
+ *
+ * Returns `true` for known usage (including known zero) and for the true missing state (neither
+ * usage nor speed present), and `false` when only output speed has a value so neither Session
+ * Config nor Context Inspection renders usage or reserves an empty row (§4).
+ */
+internal fun AgentStatusMetrics?.showsContextUsageBar(): Boolean =
+    this == null || rawUsedTokens != null || outputSpeedLabel == null
+
+/**
+ * Shared pure Web context-usage bar reused by Session Config and the top of Context Inspection (§4).
+ *
+ * Follows `checklist/agent-tps.md` denominator rules (applicable positive auto-compaction
+ * threshold, else positive effective context window, else usage-only), preserves known zero
+ * (`rawUsedTokens == 0L`), handles missing usage, and uses [AgentStatusMetrics.usageTooltipText].
+ * Emits nothing (zero height, without applying [modifier]) when only output speed is available.
+ * Section heading and output-speed row remain exclusive to Session Config.
+ */
+@Composable
+internal fun ComposeContextUsageBar(
+    metrics: AgentStatusMetrics?,
+    modifier: Modifier = Modifier,
+) {
+    if (!metrics.showsContextUsageBar()) return
     val colors = MaterialTheme.colorScheme
-    if (metrics == null || (metrics.rawUsedTokens == null && metrics.outputSpeedLabel == null)) {
-        Text("No context usage yet.", style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+    val used = metrics?.rawUsedTokens
+    if (used == null) {
+        Text(
+            "No context usage yet.",
+            modifier = modifier,
+            style = MaterialTheme.typography.bodySmall,
+            color = colors.onSurfaceVariant,
+        )
         return
     }
-    val used = metrics.rawUsedTokens
     val threshold = metrics.activeCompactionThreshold
     val window = metrics.effectiveContextWindow
     val denominator = metrics.usageDenominator
     val percentLabel = metrics.usagePercentLabel
     val tooltip = metrics.usageTooltipText()
-    if (used != null) {
-        val statusDetail = contextUsageStatusDetail(threshold, window, metrics.compactionThresholdPolicy)
-        ToolWindowTooltip(tooltip) {
-            Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(5.dp)) {
-                if (denominator != null && percentLabel != null) {
-                    val progress = (used.toDouble() / denominator.toDouble()).toFloat().coerceIn(0f, 1f)
-                    Row(
-                        Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text(
-                            "${formatCompactTokenCount(used)} / ${formatCompactTokenCount(denominator)}",
-                            style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
-                            fontWeight = FontWeight.Medium,
-                            color = colors.onSurface,
-                        )
-                        Text(
-                            percentLabel,
-                            style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
-                            color = colors.onSurfaceVariant,
-                        )
-                    }
-                    LinearProgressIndicator(
-                        progress = { progress },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(5.dp)
-                            .clip(RoundedCornerShape(999.dp)),
-                        color = colors.primary,
-                        trackColor = colors.surfaceContainerHighest,
+    val statusDetail = contextUsageStatusDetail(threshold, window, metrics.compactionThresholdPolicy)
+    ToolWindowTooltip(tooltip) {
+        Column(modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+            if (denominator != null && percentLabel != null) {
+                val progress = (used.toDouble() / denominator.toDouble()).toFloat().coerceIn(0f, 1f)
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        "${formatCompactTokenCount(used)} / ${formatCompactTokenCount(denominator)}",
+                        style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
+                        fontWeight = FontWeight.Medium,
+                        color = colors.onSurface,
                     )
-                } else {
-                    Row(
-                        Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text("Current context", style = MaterialTheme.typography.labelSmall, color = colors.onSurfaceVariant)
-                        Text(
-                            formatCompactTokenCount(used),
-                            style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
-                            fontWeight = FontWeight.Medium,
-                            color = colors.onSurface,
-                        )
-                    }
+                    Text(
+                        percentLabel,
+                        style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
+                        color = colors.onSurfaceVariant,
+                    )
                 }
-                Text(
-                    statusDetail,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = colors.onSurfaceVariant,
+                LinearProgressIndicator(
+                    progress = { progress },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(5.dp)
+                        .clip(RoundedCornerShape(999.dp)),
+                    color = colors.primary,
+                    trackColor = colors.surfaceContainerHighest,
                 )
+            } else {
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text("Current context", style = MaterialTheme.typography.labelSmall, color = colors.onSurfaceVariant)
+                    Text(
+                        formatCompactTokenCount(used),
+                        style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
+                        fontWeight = FontWeight.Medium,
+                        color = colors.onSurface,
+                    )
+                }
             }
+            Text(
+                statusDetail,
+                style = MaterialTheme.typography.labelSmall,
+                color = colors.onSurfaceVariant,
+            )
         }
     }
-    metrics.outputSpeedLabel?.let { label ->
-        ToolWindowTooltip(tooltip) {
-            Row(
-                Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(metrics.outputSpeedTitle, style = MaterialTheme.typography.labelSmall, color = colors.onSurfaceVariant)
-                Text(
-                    label,
-                    style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
-                    fontWeight = FontWeight.Medium,
-                    color = colors.onSurface,
-                )
-            }
+}
+
+@Composable
+private fun ContextUsageSectionContent(metrics: AgentStatusMetrics?) {
+    val colors = MaterialTheme.colorScheme
+    ComposeContextUsageBar(metrics)
+    val speedLabel = metrics?.outputSpeedLabel ?: return
+    ToolWindowTooltip(metrics.usageTooltipText()) {
+        Row(
+            Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(metrics.outputSpeedTitle, style = MaterialTheme.typography.labelSmall, color = colors.onSurfaceVariant)
+            Text(
+                speedLabel,
+                style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
+                fontWeight = FontWeight.Medium,
+                color = colors.onSurface,
+            )
         }
     }
 }
