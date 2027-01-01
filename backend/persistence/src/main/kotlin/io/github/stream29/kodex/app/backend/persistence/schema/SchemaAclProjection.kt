@@ -1041,7 +1041,7 @@ private fun readAdminMemberships(
             SELECT t.oid
             FROM pg_catalog.pg_roles t
             WHERE t.oid = ANY (?::text[]::oid[])
-              AND pg_catalog.pg_has_role(?::oid, t.oid, 'ADMIN')
+              AND pg_catalog.pg_has_role(?::oid, t.oid, 'MEMBER WITH ADMIN OPTION')
             """.trimIndent(),
         ).use { stmt ->
             stmt.setArray(1, targetArray)
