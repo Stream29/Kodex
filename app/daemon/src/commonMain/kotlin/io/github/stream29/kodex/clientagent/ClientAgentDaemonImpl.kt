@@ -170,6 +170,12 @@ public actual class ClientAgentDaemon internal constructor(
     @Volatile
     private var supervisorCancelled: Boolean = false
     internal val wasSupervisorCancelled: Boolean get() = supervisorCancelled
+    @Volatile
+    private var terminalExitCategory: KodexManagedExitCategory = KodexManagedExitCategory.CleanStop
+    internal val lastTerminalExitCategory: KodexManagedExitCategory get() = terminalExitCategory
+    @Volatile
+    private var protocolRejectionNeedsInstallCheck: Boolean = false
+    internal val requiresPostProtocolRejectionInstallCheck: Boolean get() = protocolRejectionNeedsInstallCheck
     internal fun localCleanupFailure(): Throwable? = synchronized(cleanupLock) { cleanupFailure }
     internal fun stagedAutoUpdateHandoff(): KodexInstallationHandoffExpectation? = autoUpdater?.stagedHandoffTarget
     private val supervisorJob = daemonScope.launch(start = CoroutineStart.LAZY) {
@@ -186,6 +192,7 @@ public actual class ClientAgentDaemon internal constructor(
             supervisorCancelled = true
             throw cancelled
         } catch (failure: Throwable) {
+            terminalExitCategory = KodexManagedExitCategory.GeneralFailure
             recordLocalCleanupFailure("run daemon loop", failure)
             if (failure is Error) throw failure
         } finally {
@@ -375,6 +382,7 @@ public actual class ClientAgentDaemon internal constructor(
                         else -> classifyHttpUpgradeRejection(failure)
                     }
                     if (rejection != null) {
+                        var managedProtocolTerminal = false
                         if (rejection.code == HandshakeErrorCode.UNSUPPORTED_PROTOCOL ||
                             rejection.code == HandshakeErrorCode.INVALID_HELLO
                         ) {
@@ -393,7 +401,9 @@ public actual class ClientAgentDaemon internal constructor(
                                         delay(action.delayMillis)
                                         continue
                                     }
-                                    DaemonProtocolRejectionAction.TerminalReject -> Unit
+                                    DaemonProtocolRejectionAction.TerminalReject -> {
+                                        managedProtocolTerminal = true
+                                    }
                                 }
                             } else {
                                 emitUpdateSummary(
@@ -405,6 +415,8 @@ public actual class ClientAgentDaemon internal constructor(
                             }
                         }
                         if (drainReason.value == null) {
+                            terminalExitCategory = KodexManagedExitCategory.GeneralFailure
+                            protocolRejectionNeedsInstallCheck = managedProtocolTerminal
                             mutableState.value = rejection
                         }
                         return

@@ -7,6 +7,22 @@ import kotlinx.io.files.Path
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
+/** One-shot supervisor contract env var consumed and stripped at earliest CLI entry (`linux` or `launchd`). */
+public const val KodexDaemonSupervisorEnvVar: String = "KODEX_DAEMON_SUPERVISOR"
+
+/** Linux supervised exit code for proven retryable startup failure before side effects (`EX_TEMPFAIL`). */
+public const val DaemonSupervisorRetryableExitCode: Int = 75
+
+/** Linux supervised exit code for confirmed permanent installation block (`EX_CONFIG`). */
+public const val DaemonSupervisorPermanentBlockExitCode: Int = 78
+
+/** Platform-matched external/system supervisor mode parsed from [KodexDaemonSupervisorEnvVar]. */
+public enum class KodexDaemonSupervisorMode {
+    None,
+    Linux,
+    Launchd,
+}
+
 /**
  * Single-binary managed launch and post-handoff verification context (§2–§3).
  *
@@ -52,6 +68,7 @@ public data class ClientAgentRunHandoffTarget(
         expectedSha256 = expectation.expectedSha256,
         releaseOrigin = expectation.releaseOrigin,
         allowInsecureLoopback = expectation.allowInsecureLoopback,
+        linuxHandoffDirTuple = expectation.linuxHandoffDirTuple,
     )
 }
 
@@ -67,6 +84,7 @@ public data class ClientAgentRunHandoffPayload(
     @SerialName("expected_sha256") public val expectedSha256: String,
     @SerialName("release_origin") public val releaseOrigin: String,
     @SerialName("allow_insecure_loopback") public val allowInsecureLoopback: Boolean = false,
+    @SerialName("linux_handoff_dir_tuple") public val linuxHandoffDirTuple: KodexLinuxHandoffDirTuple? = null,
 ) {
     /** Converts this validated wire payload into a [ClientAgentManagedLaunchContext] for successor admission. */
     public fun toManagedLaunchContext(
@@ -79,6 +97,7 @@ public data class ClientAgentRunHandoffPayload(
             expectedSha256 = expectedSha256,
             releaseOrigin = releaseOrigin,
             allowInsecureLoopback = allowInsecureLoopback,
+            linuxHandoffDirTuple = linuxHandoffDirTuple,
         ),
         allowClaimOfficialUnbound = allowClaimOfficialUnbound,
     )
@@ -93,7 +112,10 @@ public data class ClientAgentRunHandoffPayload(
 public sealed interface ClientAgentRunOutcome {
     public val exitCode: Int
 
-    public data class Exited(override val exitCode: Int) : ClientAgentRunOutcome
+    public data class Exited(
+        override val exitCode: Int,
+        public val exitCategory: KodexManagedExitCategory = KodexManagedExitCategory.GeneralFailure,
+    ) : ClientAgentRunOutcome
 
     public data class Handoff(
         override val exitCode: Int = DaemonAutoUpdateRestartExitCode,
@@ -118,6 +140,8 @@ public data class ClientAgentDaemonOptions(
     public val autoUpdateHandoff: Boolean = false,
     /** Explicit single-binary managed launch context. */
     public val managedLaunch: ClientAgentManagedLaunchContext? = null,
+    /** Platform-matched supervisor mode captured once at earliest CLI entry (never guessed). */
+    public val supervisorMode: KodexDaemonSupervisorMode = KodexDaemonSupervisorMode.None,
 ) {
     override fun toString(): String =
         "ClientAgentDaemonOptions(" +
@@ -247,6 +271,7 @@ public data class ClientAgentEnrollPreRedeemHandoffTarget(
             releaseOrigin = expectation.releaseOrigin,
             allowInsecureLoopback = expectation.allowInsecureLoopback,
             manifestVerified = manifestVerified,
+            linuxHandoffDirTuple = expectation.linuxHandoffDirTuple,
         )
 }
 
@@ -263,6 +288,7 @@ public data class ClientAgentEnrollPreRedeemHandoffPayload(
     @SerialName("release_origin") public val releaseOrigin: String,
     @SerialName("allow_insecure_loopback") public val allowInsecureLoopback: Boolean = false,
     @SerialName("manifest_verified") public val manifestVerified: Boolean = false,
+    @SerialName("linux_handoff_dir_tuple") public val linuxHandoffDirTuple: KodexLinuxHandoffDirTuple? = null,
 ) {
     /** Converts this validated wire payload into a single-reentry [ClientAgentEnrollManagedLaunchContext]. */
     public fun toManagedLaunchContext(): ClientAgentEnrollManagedLaunchContext =
@@ -274,6 +300,7 @@ public data class ClientAgentEnrollPreRedeemHandoffPayload(
                 expectedSha256 = expectedSha256,
                 releaseOrigin = releaseOrigin,
                 allowInsecureLoopback = allowInsecureLoopback,
+                linuxHandoffDirTuple = linuxHandoffDirTuple,
             ),
             allowClaimOfficialUnbound = false,
             preRedeemUpdateAttempted = true,
@@ -461,3 +488,13 @@ public expect suspend fun executeClientAgentEnroll(
     output: (message: String, error: Boolean) -> Unit = { message, _ -> println(message) },
     env: ((String) -> String?)? = null,
 ): Int
+
+/** Executes verified Linux same-PID `fexecve` from a dirfd-relative ELF fd; never retries by path. */
+public expect fun executeLinuxVerifiedFdHandoff(
+    installDir: Path,
+    entryFileName: String,
+    expectedTuple: KodexLinuxHandoffDirTuple,
+    expectedSha256: String,
+    arguments: List<String>,
+    environment: Map<String, String?>,
+): Nothing

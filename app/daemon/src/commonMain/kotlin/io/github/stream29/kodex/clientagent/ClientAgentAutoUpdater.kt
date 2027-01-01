@@ -5,12 +5,9 @@ package io.github.stream29.kodex.clientagent
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.env.protocol.HandshakeErrorCode
 import io.github.stream29.kodex.env.protocol.NormalizedBackendEndpoint
-import io.github.stream29.kodex.env.protocol.OfficialKodexBackendOrigin
-import io.github.stream29.kodex.env.protocol.OsPlatform
 import io.github.stream29.kodex.env.protocol.validateBackendEndpoint
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.writePrivateStringAtomically
-import io.github.stream29.kodex.utils.osenvironment.userHomeDirectory
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
@@ -68,9 +65,10 @@ internal sealed interface DaemonProtocolRejectionAction {
 internal class KodexManagedDaemonUpdateSource(
     val layout: KodexInstallationLayout,
     val compiledVersion: String,
+    val startupArtifact: KodexInstalledArtifact,
     val binding: KodexInstallationBinding,
     val cache: DaemonCache,
-    val service: KodexManagedDistributionService = createKodexManagedDistributionService(),
+    val service: DefaultKodexManagedDistributionService = createDefaultKodexManagedDistributionService(),
     val allowClaimOfficialUnbound: Boolean = false,
 )
 
@@ -149,9 +147,10 @@ internal class ClientAgentAutoUpdater private constructor(
     private val backend: NormalizedBackendEndpoint,
     private val layout: KodexInstallationLayout,
     private val compiledVersion: String,
+    private val startupArtifact: KodexInstalledArtifact,
     private val binding: KodexInstallationBinding,
     private val allowClaimOfficialUnbound: Boolean,
-    private val service: KodexManagedDistributionService,
+    private val service: DefaultKodexManagedDistributionService,
     private val cacheDir: Path,
     private val legacyGuardPaths: List<Path>,
     private val nowEpochMillis: () -> Long,
@@ -163,7 +162,6 @@ internal class ClientAgentAutoUpdater private constructor(
 ) {
     private val mutex = Mutex()
     private var etag: String? = null
-    private var readyToDrain: Boolean = false
     private var consecutiveRejectionRetries: Int = 0
 
     /**
@@ -318,7 +316,8 @@ internal class ClientAgentAutoUpdater private constructor(
                 summary.localReceipt = "timeout"
                 return false
             }
-            if (snapshot.eligibility !is KodexInstallationEligibility.Ready) {
+            val readyEligibility = snapshot.eligibility as? KodexInstallationEligibility.Ready
+            if (readyEligibility == null) {
                 summary.localReceipt = "ineligible"
                 return false
             }
@@ -337,7 +336,7 @@ internal class ClientAgentAutoUpdater private constructor(
                 return false
             }
             val regularEntry = snapshot.entry as? KodexRegularFileInspection.Regular
-            if (regularEntry == null || !entryMatchesArtifact(regularEntry, active)) {
+            if (regularEntry == null || !entryMatchesArtifact(regularEntry, active, readyEligibility, validReceipt.schemaVersion)) {
                 summary.localReceipt = "entry_mismatch"
                 return false
             }
@@ -367,7 +366,7 @@ internal class ClientAgentAutoUpdater private constructor(
         }
 
         try {
-            if (readyToDrain && stagedHandoffTarget != null) {
+            if (stagedHandoffTarget != null) {
                 summary.stage = "already_ready"
                 summary.result = "drain_ready"
                 return@withLock UpgradeAttemptEvaluation.ReadyToDrain
@@ -382,9 +381,12 @@ internal class ClientAgentAutoUpdater private constructor(
             }
 
             summary.stage = "manifest"
-            val manifestResult = try {
-                service.checkManifest(
+            val discovery = try {
+                service.discoverUpdateCandidate(
+                    layout = layout,
                     binding = binding,
+                    compiledVersion = compiledVersion,
+                    startupArtifact = startupArtifact,
                     ifNoneMatch = if (force) null else etag,
                     bypassCache = force,
                 )
@@ -400,111 +402,138 @@ internal class ClientAgentAutoUpdater private constructor(
                 }
             }
 
-            val manifestAvailable = when (manifestResult) {
-                is KodexManagedManifestCheckResult.Available -> {
+            val candidate = when (discovery) {
+                is KodexDaemonManifestDiscovery.UpgradeCandidate -> {
                     summary.manifest = "ok"
                     summary.httpStatus = 200
-                    manifestResult
+                    summary.stage = "target"
+                    discovery
                 }
-                is KodexManagedManifestCheckResult.NotModified -> {
-                    summary.manifest = "not_modified"
-                    summary.httpStatus = 304
-                    manifestResult.etag?.let { etag = it }
+                is KodexDaemonManifestDiscovery.UpToDate -> {
+                    if (discovery.notModified) {
+                        summary.manifest = "not_modified"
+                        summary.httpStatus = discovery.httpStatus
+                        discovery.etag?.let { etag = it }
+                    } else {
+                        summary.manifest = "ok"
+                        summary.httpStatus = discovery.httpStatus
+                        summary.stage = "target"
+                        summary.target = "same"
+                        etag = discovery.etag
+                    }
                     return@withLock UpgradeAttemptEvaluation.NoCandidate(definitiveValidManifest = true)
                 }
-                KodexManagedManifestCheckResult.NotFound -> {
-                    summary.manifest = "not_found"
-                    summary.httpStatus = 404
-                    return@withLock if (verifyLocalReceiptOnce(null, null)) {
-                        UpgradeAttemptEvaluation.ReadyToDrain
-                    } else {
-                        UpgradeAttemptEvaluation.Retryable("manifest not found (404)")
-                    }
-                }
-                is KodexManagedManifestCheckResult.RedirectForbidden -> {
-                    summary.manifest = "redirect_forbidden"
-                    summary.httpStatus = manifestResult.statusCode
-                    reportFailure("CLI manifest request rejected redirect HTTP ${manifestResult.statusCode}.")
-                    return@withLock UpgradeAttemptEvaluation.Retryable("manifest redirect rejected")
-                }
-                is KodexManagedManifestCheckResult.HttpError -> {
-                    summary.manifest = "http_status"
-                    summary.httpStatus = manifestResult.statusCode
-                    reportFailure("CLI manifest request failed with HTTP ${manifestResult.statusCode}.")
-                    return@withLock if (verifyLocalReceiptOnce(null, null)) {
-                        UpgradeAttemptEvaluation.ReadyToDrain
-                    } else {
-                        UpgradeAttemptEvaluation.Retryable(
-                            reason = "manifest HTTP ${manifestResult.statusCode}",
-                            retryAfterSeconds = manifestResult.retryAfterSeconds,
-                        )
-                    }
-                }
-                KodexManagedManifestCheckResult.TooLarge -> {
-                    summary.manifest = "too_large"
+                is KodexDaemonManifestDiscovery.DowngradeForbidden -> {
+                    summary.manifest = "ok"
                     summary.httpStatus = 200
-                    reportFailure("CLI manifest response exceeded allowed byte limit.")
-                    return@withLock UpgradeAttemptEvaluation.Retryable("manifest too large")
+                    summary.stage = "target"
+                    summary.target = "downgrade_forbidden"
+                    etag = null
+                    return@withLock UpgradeAttemptEvaluation.NoCandidate(definitiveValidManifest = true)
                 }
-                is KodexManagedManifestCheckResult.InvalidManifest -> {
-                    summary.manifest = "invalid_manifest"
+                is KodexDaemonManifestDiscovery.SameVersionContentMismatch -> {
+                    summary.manifest = "ok"
                     summary.httpStatus = 200
-                    reportFailure("CLI manifest v2 validation failed: ${manifestResult.reason}")
-                    return@withLock if (verifyLocalReceiptOnce(null, null)) {
-                        UpgradeAttemptEvaluation.ReadyToDrain
-                    } else {
-                        UpgradeAttemptEvaluation.Retryable("invalid manifest v2")
+                    summary.stage = "target"
+                    summary.target = "same_version_mismatch"
+                    etag = null
+                    reportFailure("CLI manifest rejected: ${discovery.detail}")
+                    return@withLock UpgradeAttemptEvaluation.NoCandidate(definitiveValidManifest = true)
+                }
+                is KodexDaemonManifestDiscovery.UnsupportedTarget -> {
+                    summary.stage = "target"
+                    summary.target = "missing"
+                    return@withLock UpgradeAttemptEvaluation.NoCandidate(definitiveValidManifest = true)
+                }
+                is KodexDaemonManifestDiscovery.InvalidStartupArtifact -> {
+                    summary.stage = "startup_artifact"
+                    summary.result = "invalid_startup_artifact"
+                    reportFailure("Daemon auto-update unavailable: ${discovery.detail}")
+                    return@withLock UpgradeAttemptEvaluation.TerminalUnavailable("invalid startup artifact")
+                }
+                is KodexDaemonManifestDiscovery.Unavailable -> {
+                    return@withLock when (val unavailable = discovery.result) {
+                        KodexManagedManifestCheckResult.NotFound -> {
+                            summary.manifest = "not_found"
+                            summary.httpStatus = 404
+                            if (verifyLocalReceiptOnce(null, null)) {
+                                UpgradeAttemptEvaluation.ReadyToDrain
+                            } else {
+                                UpgradeAttemptEvaluation.Retryable("manifest not found (404)")
+                            }
+                        }
+                        is KodexManagedManifestCheckResult.RedirectForbidden -> {
+                            summary.manifest = "redirect_forbidden"
+                            summary.httpStatus = unavailable.statusCode
+                            reportFailure("CLI manifest request rejected redirect HTTP ${unavailable.statusCode}.")
+                            UpgradeAttemptEvaluation.Retryable("manifest redirect rejected")
+                        }
+                        is KodexManagedManifestCheckResult.HttpError -> {
+                            summary.manifest = "http_status"
+                            summary.httpStatus = unavailable.statusCode
+                            if (unavailable.statusCode == 304) {
+                                etag = null
+                            }
+                            reportFailure("CLI manifest request failed with HTTP ${unavailable.statusCode}.")
+                            if (verifyLocalReceiptOnce(null, null)) {
+                                UpgradeAttemptEvaluation.ReadyToDrain
+                            } else {
+                                UpgradeAttemptEvaluation.Retryable(
+                                    reason = "manifest HTTP ${unavailable.statusCode}",
+                                    retryAfterSeconds = unavailable.retryAfterSeconds,
+                                )
+                            }
+                        }
+                        KodexManagedManifestCheckResult.TooLarge -> {
+                            summary.manifest = "too_large"
+                            summary.httpStatus = 200
+                            reportFailure("CLI manifest response exceeded allowed byte limit.")
+                            UpgradeAttemptEvaluation.Retryable("manifest too large")
+                        }
+                        is KodexManagedManifestCheckResult.InvalidManifest -> {
+                            summary.manifest = "invalid_manifest"
+                            summary.httpStatus = 200
+                            reportFailure("CLI manifest v2 validation failed: ${unavailable.reason}")
+                            if (verifyLocalReceiptOnce(null, null)) {
+                                UpgradeAttemptEvaluation.ReadyToDrain
+                            } else {
+                                UpgradeAttemptEvaluation.Retryable("invalid manifest v2")
+                            }
+                        }
+                        KodexManagedManifestCheckResult.TimedOut -> {
+                            summary.manifest = "timeout"
+                            reportFailure("CLI manifest request timed out.")
+                            if (verifyLocalReceiptOnce(null, null)) {
+                                UpgradeAttemptEvaluation.ReadyToDrain
+                            } else {
+                                UpgradeAttemptEvaluation.Retryable("manifest timed out")
+                            }
+                        }
+                        is KodexManagedManifestCheckResult.TransportError -> {
+                            summary.manifest = "transport_error"
+                            reportFailure("CLI manifest request failed: ${unavailable.reason}")
+                            if (verifyLocalReceiptOnce(null, null)) {
+                                UpgradeAttemptEvaluation.ReadyToDrain
+                            } else {
+                                UpgradeAttemptEvaluation.Retryable("manifest transport error")
+                            }
+                        }
+                        is KodexManagedManifestCheckResult.Available,
+                        is KodexManagedManifestCheckResult.NotModified,
+                        -> {
+                            summary.manifest = "transport_error"
+                            UpgradeAttemptEvaluation.Retryable("unexpected manifest discovery state")
+                        }
                     }
                 }
-                KodexManagedManifestCheckResult.TimedOut -> {
-                    summary.manifest = "timeout"
-                    reportFailure("CLI manifest request timed out.")
-                    return@withLock if (verifyLocalReceiptOnce(null, null)) {
-                        UpgradeAttemptEvaluation.ReadyToDrain
-                    } else {
-                        UpgradeAttemptEvaluation.Retryable("manifest timed out")
-                    }
-                }
-                is KodexManagedManifestCheckResult.TransportError -> {
-                    summary.manifest = "transport_error"
-                    reportFailure("CLI manifest request failed: ${manifestResult.reason}")
-                    return@withLock if (verifyLocalReceiptOnce(null, null)) {
-                        UpgradeAttemptEvaluation.ReadyToDrain
-                    } else {
-                        UpgradeAttemptEvaluation.Retryable("manifest transport error")
-                    }
-                }
-            }
-
-            summary.stage = "target"
-            val manifest = manifestAvailable.manifest
-            val targetEntry = manifest.targets[layout.targetPlatform]
-            if (targetEntry == null) {
-                summary.target = "missing"
-                return@withLock UpgradeAttemptEvaluation.NoCandidate(definitiveValidManifest = true)
-            }
-            val targetSemVer = KodexSemVer.parseOrNull(manifest.version)
-            if (targetSemVer == null || !Sha256.matches(targetEntry.sha256)) {
-                summary.target = "invalid_metadata"
-                reportFailure("CLI manifest v2 target '${layout.targetPlatform}' has invalid version or SHA-256.")
-                return@withLock UpgradeAttemptEvaluation.Retryable("invalid manifest target metadata")
-            }
-
-            if (targetSemVer < runningSemVer) {
-                summary.target = "downgrade_forbidden"
-                etag = null
-                return@withLock UpgradeAttemptEvaluation.NoCandidate(definitiveValidManifest = true)
-            }
-            if (targetSemVer == runningSemVer) {
-                summary.target = "same"
-                etag = manifestAvailable.etag
-                return@withLock UpgradeAttemptEvaluation.NoCandidate(definitiveValidManifest = true)
             }
 
             // A failed or cooled-down candidate must be reconsidered even if the manifest does not change.
             etag = null
             summary.target = "different"
-            val sha256 = targetEntry.sha256
+            val candidateManifest = candidate.manifest
+            val candidateVersion = candidateManifest.version.raw
+            val sha256 = candidate.targetArtifact.sha256
 
             summary.stage = "guard"
             val recorded = when (val attempt = recordAttempt(sha256)) {
@@ -516,7 +545,7 @@ internal class ClientAgentAutoUpdater private constructor(
                 is GuardAttemptOutcome.Cooldown -> {
                     summary.guard = attempt.guardKind
                     summary.remainingMs = attempt.remainingMs
-                    return@withLock if (verifyLocalReceiptOnce(manifest.version, sha256)) {
+                    return@withLock if (verifyLocalReceiptOnce(candidateVersion, sha256)) {
                         UpgradeAttemptEvaluation.ReadyToDrain
                     } else {
                         UpgradeAttemptEvaluation.Cooldown(
@@ -527,7 +556,7 @@ internal class ClientAgentAutoUpdater private constructor(
                 }
                 GuardAttemptOutcome.IoFailure -> {
                     summary.guard = "read_io_error"
-                    return@withLock if (verifyLocalReceiptOnce(manifest.version, sha256)) {
+                    return@withLock if (verifyLocalReceiptOnce(candidateVersion, sha256)) {
                         UpgradeAttemptEvaluation.ReadyToDrain
                     } else {
                         UpgradeAttemptEvaluation.Retryable("guard read I/O failure")
@@ -535,7 +564,7 @@ internal class ClientAgentAutoUpdater private constructor(
                 }
                 GuardAttemptOutcome.WriteFailure -> {
                     summary.guard = "write_error"
-                    return@withLock if (verifyLocalReceiptOnce(manifest.version, sha256)) {
+                    return@withLock if (verifyLocalReceiptOnce(candidateVersion, sha256)) {
                         UpgradeAttemptEvaluation.ReadyToDrain
                     } else {
                         UpgradeAttemptEvaluation.Retryable("guard write failure")
@@ -546,8 +575,8 @@ internal class ClientAgentAutoUpdater private constructor(
             summary.stage = "update"
             val updateStart = TimeSource.Monotonic.markNow()
             val updateOutcome = try {
-                service.updateBoundInstallation(
-                    KodexManagedUpdateRequest(
+                service.updateBoundInstallationWithDiscoveredManifest(
+                    request = KodexManagedUpdateRequest(
                         layout = layout,
                         compiledVersion = compiledVersion,
                         expectedBinding = binding,
@@ -555,6 +584,8 @@ internal class ClientAgentAutoUpdater private constructor(
                         ifNoneMatch = null,
                         bypassCache = true,
                     ),
+                    discoveredManifest = candidateManifest,
+                    budget = candidate.budget,
                 )
             } catch (cancelled: CancellationException) {
                 summary.updateMs = updateStart.elapsedNow().inWholeMilliseconds
@@ -570,7 +601,7 @@ internal class ClientAgentAutoUpdater private constructor(
                 summary.result = "not_staged"
                 markAttemptCompleted(sha256, recorded.attemptId, recorded.attemptedAtEpochMs)
                 reportFailure("Managed update outcome unknown: ${failure.safeClientAgentCause()}")
-                return@withLock if (verifyLocalReceiptOnce(manifest.version, sha256)) {
+                return@withLock if (verifyLocalReceiptOnce(candidateVersion, sha256)) {
                     UpgradeAttemptEvaluation.ReadyToDrain
                 } else {
                     UpgradeAttemptEvaluation.Retryable("managed update outcome unknown")
@@ -609,7 +640,7 @@ internal class ClientAgentAutoUpdater private constructor(
                         summary.update = "receipt_invalid"
                         summary.result = "not_staged"
                         reportFailure("Managed update returned an unverified receipt; refusing handoff.")
-                        if (verifyLocalReceiptOnce(manifest.version, sha256)) {
+                        if (verifyLocalReceiptOnce(candidateVersion, sha256)) {
                             UpgradeAttemptEvaluation.ReadyToDrain
                         } else {
                             UpgradeAttemptEvaluation.Retryable("post-update receipt invalid")
@@ -661,7 +692,7 @@ internal class ClientAgentAutoUpdater private constructor(
                     summary.result = "not_staged"
                     val retryAfter = (updateOutcome.result as? KodexManagedManifestCheckResult.HttpError)?.retryAfterSeconds
                     reportFailure("Managed update manifest re-verification failed: ${updateOutcome.result}")
-                    if (verifyLocalReceiptOnce(manifest.version, sha256)) {
+                    if (verifyLocalReceiptOnce(candidateVersion, sha256)) {
                         UpgradeAttemptEvaluation.ReadyToDrain
                     } else {
                         UpgradeAttemptEvaluation.Retryable("manifest unavailable during update", retryAfterSeconds = retryAfter)
@@ -670,10 +701,13 @@ internal class ClientAgentAutoUpdater private constructor(
                 is KodexManagedUpdateOutcome.ManifestChangedDuringDownload -> {
                     summary.update = "manifest_changed"
                     summary.result = "not_staged"
-                    reportFailure(
-                        "Manifest rotated during download (${updateOutcome.initialVersion} -> ${updateOutcome.refreshedVersion}); retrying.",
-                    )
-                    if (verifyLocalReceiptOnce(manifest.version, sha256)) {
+                    val changeDetail = if (updateOutcome.initialVersion == updateOutcome.refreshedVersion) {
+                        "Manifest metadata changed during download for ${updateOutcome.initialVersion}"
+                    } else {
+                        "Manifest rotated during download (${updateOutcome.initialVersion} -> ${updateOutcome.refreshedVersion})"
+                    }
+                    reportFailure("$changeDetail; skipping commit without retrying replacement candidate.")
+                    if (verifyLocalReceiptOnce(candidateVersion, sha256)) {
                         UpgradeAttemptEvaluation.ReadyToDrain
                     } else {
                         UpgradeAttemptEvaluation.Retryable("manifest changed during download")
@@ -685,7 +719,7 @@ internal class ClientAgentAutoUpdater private constructor(
                     summary.httpStatus = updateOutcome.failure.httpStatus
                     summary.result = "not_staged"
                     reportFailure("Managed update download failed (${updateOutcome.failure.kind}): ${updateOutcome.failure.reason}")
-                    if (verifyLocalReceiptOnce(manifest.version, sha256)) {
+                    if (verifyLocalReceiptOnce(candidateVersion, sha256)) {
                         UpgradeAttemptEvaluation.ReadyToDrain
                     } else {
                         UpgradeAttemptEvaluation.Retryable(
@@ -698,7 +732,7 @@ internal class ClientAgentAutoUpdater private constructor(
                     summary.update = "busy"
                     summary.result = "not_staged"
                     reportFailure("Managed update deferred because installation entry is busy: ${updateOutcome.detail}")
-                    if (verifyLocalReceiptOnce(manifest.version, sha256)) {
+                    if (verifyLocalReceiptOnce(candidateVersion, sha256)) {
                         UpgradeAttemptEvaluation.ReadyToDrain
                     } else {
                         UpgradeAttemptEvaluation.Retryable("installation entry busy")
@@ -735,7 +769,7 @@ internal class ClientAgentAutoUpdater private constructor(
                         KodexInstallationFailureReason.StagedCandidateVerificationFailed,
                         KodexInstallationFailureReason.InstallationDirectoryChanged,
                         -> {
-                            if (verifyLocalReceiptOnce(manifest.version, sha256)) {
+                            if (verifyLocalReceiptOnce(candidateVersion, sha256)) {
                                 UpgradeAttemptEvaluation.ReadyToDrain
                             } else {
                                 UpgradeAttemptEvaluation.Retryable("update rejected (${updateOutcome.reason})")
@@ -749,7 +783,7 @@ internal class ClientAgentAutoUpdater private constructor(
                     summary.update = "failed_${updateOutcome.reason.name.lowercase()}"
                     summary.result = "not_staged"
                     reportFailure("Managed update failed (${updateOutcome.reason}): ${updateOutcome.detail}")
-                    if (verifyLocalReceiptOnce(manifest.version, sha256)) {
+                    if (verifyLocalReceiptOnce(candidateVersion, sha256)) {
                         UpgradeAttemptEvaluation.ReadyToDrain
                     } else {
                         UpgradeAttemptEvaluation.Retryable("update failed (${updateOutcome.reason})")
@@ -761,7 +795,7 @@ internal class ClientAgentAutoUpdater private constructor(
             throw cancelled
         } finally {
             emitSummary(summary.format())
-            if (summary.result != "cancelled" && summary.target == "different" && !readyToDrain) {
+            if (summary.result != "cancelled" && summary.target == "different" && stagedHandoffTarget == null) {
                 emitSummary(
                     "Daemon update not confirmed. Check 'kodex daemon status --config <path>', " +
                         "'kodex launcher status', and 'kodex environment list' for the original environment.",
@@ -781,7 +815,6 @@ internal class ClientAgentAutoUpdater private constructor(
             releaseOrigin = releaseOrigin,
             allowInsecureLoopback = allowInsecureLoopback,
         )
-        readyToDrain = true
     }
 
     private fun computeNextRejectionDelayMillis(
@@ -1059,49 +1092,6 @@ internal class ClientAgentAutoUpdater private constructor(
 
     companion object {
         /**
-         * Resolves a managed single-binary update source from the canonical backend target,
-         * compiled version, and real installation directory.
-         *
-         * `KODEX_NO_AUTO_UPDATE` and legacy launcher environment flags are intentionally ignored
-         * and never disable managed updates (§3).
-         */
-        fun resolveManagedSource(
-            backendUrl: String,
-            compiledVersion: String,
-            env: (String) -> String?,
-            allowInsecureLoopback: Boolean = false,
-            explicitInstallDir: Path? = null,
-            service: KodexManagedDistributionService = createKodexManagedDistributionService(),
-            allowClaimOfficialUnbound: Boolean = false,
-            osPlatform: OsPlatform = currentOsPlatform(),
-            homeDirectory: () -> Path? = ::userHomeDirectory,
-        ): KodexManagedDaemonUpdateSource? {
-            if (KodexSemVer.parseOrNull(compiledVersion) == null) return null
-            val endpoint = validateBackendEndpoint(backendUrl, allowInsecureLoopback, stripAgentConnectSuffix = true)
-            val isLoopbackHost = endpoint.host == "localhost" || endpoint.host == "127.0.0.1" || endpoint.host == "[::1]"
-            val effectiveLoopback = allowInsecureLoopback && isLoopbackHost && endpoint.httpBaseUrl != OfficialKodexBackendOrigin
-            val binding = if (endpoint.httpBaseUrl == OfficialKodexBackendOrigin) {
-                KodexInstallationBinding.official()
-            } else {
-                KodexInstallationBinding.customSelfHosted(endpoint.httpBaseUrl, effectiveLoopback)
-            }
-            val layout = service.resolveLayout(
-                explicitInstallDir = explicitInstallDir,
-                targetPlatform = null,
-                env = env,
-            ) ?: return null
-            val cache = DaemonCache.resolve(env, osPlatform, homeDirectory) ?: return null
-            return KodexManagedDaemonUpdateSource(
-                layout = layout,
-                compiledVersion = compiledVersion,
-                binding = binding,
-                cache = cache,
-                service = service,
-                allowClaimOfficialUnbound = allowClaimOfficialUnbound,
-            )
-        }
-
-        /**
          * Creates a managed [ClientAgentAutoUpdater] bound to [source].
          *
          * Enforces that [backendUrl] matches [source.binding] and never inspects ambient opt-out
@@ -1126,6 +1116,7 @@ internal class ClientAgentAutoUpdater private constructor(
                 backend = backend,
                 layout = source.layout,
                 compiledVersion = source.compiledVersion,
+                startupArtifact = source.startupArtifact,
                 binding = source.binding,
                 allowClaimOfficialUnbound = source.allowClaimOfficialUnbound,
                 service = source.service,

@@ -293,7 +293,8 @@ internal suspend fun admitAndUpdateBeforeEnrollRedeem(
     }
 
     val statusSnapshot = distributionService.inspectStatus(layout, protocolVersion)
-    if (statusSnapshot.eligibility !is KodexInstallationEligibility.Ready) {
+    val readyEligibility = statusSnapshot.eligibility as? KodexInstallationEligibility.Ready
+    if (readyEligibility == null) {
         return ManagedEnrollAdmission.Rejected(
             "Managed enroll installation directory is not ready (${statusSnapshot.eligibility}). Enrollment token was not redeemed.",
         )
@@ -334,7 +335,7 @@ internal suspend fun admitAndUpdateBeforeEnrollRedeem(
                 "refusing enroll. Enrollment token was not redeemed.",
         )
     }
-    if (!runningMatchesInstalledArtifact(statusSnapshot.running, active, liveEntry)) {
+    if (!runningMatchesInstalledArtifact(statusSnapshot.running, active, liveEntry, readyEligibility, receipt.schemaVersion)) {
         return ManagedEnrollAdmission.Rejected(
             "Running executable startup image does not match verified installed entry ${canonicalLayout.entryPath}. " +
                 "Enrollment token was not redeemed.",
@@ -519,7 +520,7 @@ private suspend fun verifyPreRedeemHandoffTarget(
     } catch (_: Exception) {
         return null
     }
-    if (snapshot.eligibility !is KodexInstallationEligibility.Ready) return null
+    val readyEligibility = snapshot.eligibility as? KodexInstallationEligibility.Ready ?: return null
     if (snapshot.requiresRescue || snapshot.requiresReconciliation) return null
 
     val receipt = (snapshot.receiptStatus as? KodexReceiptStatus.Valid)?.receipt ?: return null
@@ -527,7 +528,7 @@ private suspend fun verifyPreRedeemHandoffTarget(
     if (receipt.binding() != binding) return null
 
     val entry = snapshot.entry as? KodexRegularFileInspection.Regular ?: return null
-    if (!entryMatchesArtifact(entry, active)) return null
+    if (!entryMatchesArtifact(entry, active, readyEligibility, receipt.schemaVersion)) return null
 
     val activeSemVer = KodexSemVer.parseOrNull(active.version) ?: return null
     if (activeSemVer <= runningSemVer) return null
@@ -571,7 +572,8 @@ private suspend fun verifyAdmittedCurrentEntry(
             "Pre-redeem installation recheck failed (${failure.message ?: failure::class.simpleName}). Enrollment token was not redeemed.",
         )
     }
-    if (snapshot.eligibility !is KodexInstallationEligibility.Ready) {
+    val readyEligibility = snapshot.eligibility as? KodexInstallationEligibility.Ready
+    if (readyEligibility == null) {
         return ManagedEnrollAdmission.Rejected(
             "Managed enroll installation directory is no longer ready (${snapshot.eligibility}). Enrollment token was not redeemed.",
         )
@@ -598,7 +600,7 @@ private suspend fun verifyAdmittedCurrentEntry(
         ?: return ManagedEnrollAdmission.Rejected(
             "Managed enroll formal entry is missing or invalid on pre-redeem recheck. Enrollment token was not redeemed.",
         )
-    if (!entryMatchesArtifact(entry, active)) {
+    if (!entryMatchesArtifact(entry, active, readyEligibility, receipt.schemaVersion)) {
         return ManagedEnrollAdmission.Rejected(
             "Managed enroll formal entry does not match committed receipt on pre-redeem recheck. Enrollment token was not redeemed.",
         )
@@ -613,7 +615,7 @@ private suspend fun verifyAdmittedCurrentEntry(
                 "Enrollment token was not redeemed.",
         )
     }
-    if (!runningMatchesInstalledArtifact(snapshot.running, active, entry)) {
+    if (!runningMatchesInstalledArtifact(snapshot.running, active, entry, readyEligibility, receipt.schemaVersion)) {
         return ManagedEnrollAdmission.Rejected(
             "Running executable startup image does not match verified installed entry ${snapshot.layout.entryPath}. " +
                 "Enrollment token was not redeemed.",

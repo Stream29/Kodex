@@ -5,6 +5,9 @@ import io.github.stream29.kodex.env.protocol.EnvironmentCliTarget
 import io.github.stream29.kodex.env.protocol.OsPlatform
 import kotlinx.io.files.Path
 
+/** Thrown when the installation lock is currently busy (transient, retryable before side effects). */
+public class KodexInstallationLockBusyException(message: String, cause: Throwable? = null) : IllegalStateException(message, cause)
+
 /** Result of reading a private installation-owned UTF-8 text file without following symlinks. */
 public sealed interface KodexPrivateTextRead {
     public data object Absent : KodexPrivateTextRead
@@ -165,6 +168,34 @@ public interface KodexInstallationPlatformPort {
 
     /** Lists direct child entry names inside [dir] (non-recursive, excluding `.` and `..`). */
     public suspend fun listDirectoryNames(dir: Path): List<String>
+
+    /** Inspects a regular file inside a verified installation directory without crossing mounts or following symlinks. */
+    public suspend fun inspectRegularFileInDirectory(
+        installDir: Path,
+        fileName: String,
+        expectedDirIdentity: KodexDirectoryIdentity? = null,
+        expectedMountId: Long? = null,
+        computeSha256: Boolean = true,
+    ): KodexRegularFileInspection = inspectRegularFile(Path(installDir, fileName), computeSha256)
+
+    /** Acquires a non-blocking/exclusive per-slot lock across lock-free download when supported (Linux). */
+    public suspend fun holdStagingSlotLock(slot: KodexStagingSlot): AutoCloseable? = null
+
+    /** Sweeps an unreferenced staging file, returning [KodexDeleteResult.Busy] without blocking if a slot lock is held. */
+    public suspend fun trySweepUnreferencedStagingFile(
+        installDir: Path,
+        fileName: String,
+    ): KodexDeleteResult = deleteOwnedFile(Path(installDir, fileName))
+
+    /** Executes verified Linux same-PID `fexecve` from a dirfd-relative read-only ELF fd; never retries by path. */
+    public fun executeLinuxFdHandoff(
+        installDir: Path,
+        entryFileName: String,
+        expectedTuple: KodexLinuxHandoffDirTuple,
+        expectedSha256: String,
+        arguments: List<String>,
+        environment: Map<String, String?>,
+    ): Nothing = throw UnsupportedOperationException("Linux fd handoff is unavailable on this platform.")
 }
 
 /**
@@ -280,6 +311,20 @@ public interface KodexInstallationService {
         layout: KodexInstallationLayout,
         orphanStagingMinAgeMillis: Long = DefaultOrphanStagingMinAgeMillis,
     ): KodexCleanOutcome
+
+    /** Single-lock unified managed admission & handoff verification reused by `daemon run` without lockless reread. */
+    public suspend fun admitManagedLaunch(
+        layout: KodexInstallationLayout,
+        compiledVersion: String,
+        expectation: KodexInstallationHandoffExpectation? = null,
+    ): KodexManagedAdmissionOutcome
+
+    /** Explicitly migrates a healthy Linux v1 receipt to schema 2 (`linux-ext4:<uuid>`) after exact byte-digest verification. */
+    public suspend fun bindVolume(
+        layout: KodexInstallationLayout,
+        expectedReceiptSha256: String,
+        compiledVersion: String,
+    ): KodexBindVolumeOutcome
 }
 
 /** Creates the common transaction engine backed by a host-specific [platform] primitive port. */

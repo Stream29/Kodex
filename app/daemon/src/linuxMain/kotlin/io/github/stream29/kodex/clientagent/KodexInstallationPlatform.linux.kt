@@ -2,21 +2,43 @@
 
 package io.github.stream29.kodex.clientagent
 
+import io.github.stream29.kodex.clientagent.regular.agent_linux_clear_nonblock
+import io.github.stream29.kodex.clientagent.regular.agent_linux_dev_major_minor
+import io.github.stream29.kodex.clientagent.regular.agent_linux_environ
+import io.github.stream29.kodex.clientagent.regular.agent_linux_fexecve
+import io.github.stream29.kodex.clientagent.regular.agent_linux_flock_nb
+import io.github.stream29.kodex.clientagent.regular.agent_linux_fstatat_nofollow
+import io.github.stream29.kodex.clientagent.regular.agent_linux_fsync
+import io.github.stream29.kodex.clientagent.regular.agent_linux_funlock
+import io.github.stream29.kodex.clientagent.regular.agent_linux_get_fs_uuid
+import io.github.stream29.kodex.clientagent.regular.agent_linux_linkat_nofollow
+import io.github.stream29.kodex.clientagent.regular.agent_linux_mkdirat
+import io.github.stream29.kodex.clientagent.regular.agent_linux_openat_nofollow
+import io.github.stream29.kodex.clientagent.regular.agent_linux_renameat
+import io.github.stream29.kodex.clientagent.regular.agent_linux_unlinkat
 import io.github.stream29.kodex.env.protocol.OsPlatform
+import io.github.stream29.kodex.utils.osenvironment.ProcessHandoffException
 import kotlinx.cinterop.ByteVar
+import kotlinx.cinterop.CPointerVar
+import kotlinx.cinterop.IntVar
+import kotlinx.cinterop.LongVar
+import kotlinx.cinterop.UIntVar
+import kotlinx.cinterop.ULongVar
 import kotlinx.cinterop.addressOf
 import kotlinx.cinterop.alloc
 import kotlinx.cinterop.allocArray
+import kotlinx.cinterop.cstr
+import kotlinx.cinterop.get
 import kotlinx.cinterop.memScoped
 import kotlinx.cinterop.ptr
 import kotlinx.cinterop.set
 import kotlinx.cinterop.toKString
 import kotlinx.cinterop.usePinned
+import kotlinx.cinterop.value
 import org.kotlincrypto.hash.sha2.SHA256
 import platform.linux.AT_SECURE
 import platform.linux.ST_RDONLY
 import platform.linux.fgetxattr
-import platform.linux.flock
 import platform.linux.fstatfs
 import platform.linux.fstatvfs
 import platform.linux.getauxval
@@ -24,36 +46,42 @@ import platform.linux.statfs
 import platform.linux.statvfs
 import platform.posix.EINTR
 import platform.posix.ENODATA
+import platform.posix.ENOENT
 import platform.posix.ENOTSUP
 import platform.posix.EOPNOTSUPP
 import platform.posix.O_CLOEXEC
 import platform.posix.O_DIRECTORY
 import platform.posix.O_NOFOLLOW
+import platform.posix.O_NONBLOCK
 import platform.posix.O_RDONLY
+import platform.posix.S_IRUSR
+import platform.posix.S_ISGID
+import platform.posix.S_ISUID
+import platform.posix.S_IWGRP
+import platform.posix.S_IWOTH
+import platform.posix.S_IXUSR
 import platform.posix.errno
 import platform.posix.fstat
-import platform.posix.fsync
 import platform.posix.getegid
 import platform.posix.geteuid
 import platform.posix.getgid
 import platform.posix.getuid
-import platform.posix.link
 import platform.posix.lstat
 import platform.posix.readlink
-import platform.posix.rename
 import platform.posix.stat
-import platform.posix.unlink
 
 private const val LinuxProcSuperMagic: Long = 0x9FA0L
 private const val LinuxTmpfsMagic: Long = 0x01021994L
 private const val LinuxRamfsMagic: Long = 0x858458F6L
+private const val LinuxOverlayFsMagic: Long = 0x794C7630L
+private const val LinuxExt4SuperMagic: Long = 0xEF53L
 
 // Linux kernel UAPI ST_NOEXEC (0x8) from <bits/statvfs.h>, omitted by platform.linux without _GNU_SOURCE.
 private const val LinuxStNoExecFlag: ULong = 0x8UL
 
 // Verified local POSIX filesystems supporting ownership, hardlinks, fsync, and atomic rename.
 private val LinuxSupportedLocalFsMagics: Set<Long> = setOf(
-    0xEF53L, // ext2 / ext3 / ext4
+    LinuxExt4SuperMagic, // ext2 / ext3 / ext4
     0x58465342L, // xfs
     0x9123683EL, // btrfs
     0x2FC12FC1L, // zfs
@@ -75,8 +103,18 @@ private const val LinuxAclPermWrite: Int = 0x02
 private const val LinuxAclPermExec: Int = 0x01
 private const val LinuxMaxAclXattrBytes: Int = 64 * 1024
 private const val LinuxProcStatusMaxBytes: Int = 64 * 1024
+private const val LinuxProcFdInfoMaxBytes: Int = 64 * 1024
+private const val LinuxProcMountInfoMaxBytes: Int = 4 * 1024 * 1024
 private const val LinuxProcExeReadBufferBytes: Int = 64 * 1024
 private const val LinuxReadlinkBufferBytes: Int = 4096
+private const val LinuxElf64HeaderBytes: Int = 64
+private const val LinuxElfClass64: Byte = 2
+private const val LinuxElfData2Lsb: Byte = 1
+private const val LinuxElfVersionCurrent: Byte = 1
+private const val LinuxElfTypeExec: Int = 2
+private const val LinuxElfTypeDyn: Int = 3
+private const val LinuxElfMachineX86_64: Int = 62
+private const val LinuxElfMachineAarch64: Int = 183
 
 private val LinuxKodexInstallationPlatformPort: KodexInstallationPlatformPort =
     PosixKodexInstallationPlatformPort(LinuxKodexInstallationHost)
@@ -88,6 +126,7 @@ private object LinuxKodexInstallationHost : PosixInstallationHost {
 
     override val osPlatform: OsPlatform = OsPlatform.Linux
     override val caseInsensitivePathMatch: Boolean = false
+    override val supportsStagingSlotLock: Boolean = true
 
     override fun isElevatedProcess(): Boolean {
         val uid = getuid()
@@ -117,14 +156,82 @@ private object LinuxKodexInstallationHost : PosixInstallationHost {
         st.toPosixSnapshot()
     }
 
+    override fun openAtNoFollow(
+        dirFd: Int,
+        parentCanonicalPath: String,
+        name: String,
+        flags: Int,
+        mode: Int?,
+    ): Int = agent_linux_openat_nofollow(dirFd, name, flags, mode ?: 0)
+
+    override fun fstatAtNoFollow(
+        dirFd: Int,
+        parentCanonicalPath: String,
+        name: String,
+    ): PosixFstatAtResult = memScoped {
+        val devOut = alloc<ULongVar>()
+        val inoOut = alloc<ULongVar>()
+        val modeOut = alloc<IntVar>()
+        val nlinkOut = alloc<LongVar>()
+        val uidOut = alloc<UIntVar>()
+        val gidOut = alloc<UIntVar>()
+        val sizeOut = alloc<LongVar>()
+        val mtimeMsOut = alloc<LongVar>()
+        val rc = agent_linux_fstatat_nofollow(
+            dirFd,
+            name,
+            devOut.ptr,
+            inoOut.ptr,
+            modeOut.ptr,
+            nlinkOut.ptr,
+            uidOut.ptr,
+            gidOut.ptr,
+            sizeOut.ptr,
+            mtimeMsOut.ptr,
+        )
+        if (rc != 0) {
+            val code = errno
+            return@memScoped if (code == ENOENT) {
+                PosixFstatAtResult.Absent
+            } else {
+                PosixFstatAtResult.Failed(code)
+            }
+        }
+        PosixFstatAtResult.Found(
+            PosixStatSnapshot(
+                dev = devOut.value,
+                ino = inoOut.value,
+                mode = modeOut.value,
+                nlink = nlinkOut.value,
+                uid = uidOut.value,
+                gid = gidOut.value,
+                size = sizeOut.value,
+                mtimeEpochMs = mtimeMsOut.value,
+                hasImmutableOrAppendFlag = false,
+            ),
+        )
+    }
+
+    override fun mkdirAt(
+        dirFd: Int,
+        parentCanonicalPath: String,
+        name: String,
+        mode: Int,
+    ): Int = agent_linux_mkdirat(dirFd, name, mode)
+
     override fun checkFilesystemFd(fd: Int): PosixFsCheckResult = memScoped {
         val fs = alloc<statfs>()
         while (true) {
             if (fstatfs(fd, fs.ptr) == 0) break
             if (errno != EINTR) {
+                val code = errno
                 return@memScoped PosixFsCheckResult.Rejected(
-                    reason = KodexEligibilityRejectionReason.RemoteOrUnsupportedFilesystem,
-                    detail = "fstatfs failed on installation directory (${formatPosixErrno(errno)}).",
+                    reason = if (isTransientPosixErrno(code)) {
+                        KodexEligibilityRejectionReason.TransientIoFailure
+                    } else {
+                        KodexEligibilityRejectionReason.RemoteOrUnsupportedFilesystem
+                    },
+                    detail = "fstatfs failed on installation directory (${formatPosixErrno(code)}).",
                 )
             }
         }
@@ -132,9 +239,14 @@ private object LinuxKodexInstallationHost : PosixInstallationHost {
         while (true) {
             if (fstatvfs(fd, vfs.ptr) == 0) break
             if (errno != EINTR) {
+                val code = errno
                 return@memScoped PosixFsCheckResult.Rejected(
-                    reason = KodexEligibilityRejectionReason.RemoteOrUnsupportedFilesystem,
-                    detail = "fstatvfs failed on installation directory (${formatPosixErrno(errno)}).",
+                    reason = if (isTransientPosixErrno(code)) {
+                        KodexEligibilityRejectionReason.TransientIoFailure
+                    } else {
+                        KodexEligibilityRejectionReason.RemoteOrUnsupportedFilesystem
+                    },
+                    detail = "fstatvfs failed on installation directory (${formatPosixErrno(code)}).",
                 )
             }
         }
@@ -154,6 +266,12 @@ private object LinuxKodexInstallationHost : PosixInstallationHost {
             return@memScoped PosixFsCheckResult.Rejected(
                 reason = KodexEligibilityRejectionReason.TemporaryOrSharedLocation,
                 detail = "Memory-backed temporary filesystem (magic 0x${fs.f_type.toULong().toString(16)}) cannot host managed installations.",
+            )
+        }
+        if (fs.f_type == LinuxOverlayFsMagic) {
+            return@memScoped PosixFsCheckResult.Rejected(
+                reason = KodexEligibilityRejectionReason.RemoteOrUnsupportedFilesystem,
+                detail = "Overlay filesystem (overlayfs) cannot host managed self-updating installations; install on a supported local persistent mount.",
             )
         }
         if (fs.f_type !in LinuxSupportedLocalFsMagics) {
@@ -199,14 +317,11 @@ private object LinuxKodexInstallationHost : PosixInstallationHost {
         return PosixAclCheckResult.Ok
     }
 
-    override fun flockFd(fd: Int, operation: Int): Int = flock(fd, operation)
+    override fun flockNonBlocking(fd: Int): Int = agent_linux_flock_nb(fd)
 
-    override fun syncFd(fd: Int): Int {
-        while (true) {
-            val rc = fsync(fd)
-            if (rc == 0 || errno != EINTR) return rc
-        }
-    }
+    override fun funlockFd(fd: Int): Int = agent_linux_funlock(fd)
+
+    override fun syncFd(fd: Int): Int = agent_linux_fsync(fd)
 
     override fun linkNoFollow(
         parentDirFd: Int,
@@ -214,10 +329,7 @@ private object LinuxKodexInstallationHost : PosixInstallationHost {
         entryName: String,
         backupPath: String,
         backupName: String,
-    ): Int {
-        // On Linux, link(2) never follows a symbolic link in the source path.
-        return link(entryPath, backupPath)
-    }
+    ): Int = agent_linux_linkat_nofollow(parentDirFd, entryName, backupName)
 
     override fun renameInDir(
         parentDirFd: Int,
@@ -225,13 +337,22 @@ private object LinuxKodexInstallationHost : PosixInstallationHost {
         sourceName: String,
         targetPath: String,
         targetName: String,
-    ): Int = rename(sourcePath, targetPath)
+    ): Int = agent_linux_renameat(parentDirFd, sourceName, targetName)
 
     override fun unlinkInDir(
         parentDirFd: Int,
         path: String,
         name: String,
-    ): Int = unlink(path)
+    ): Int = agent_linux_unlinkat(parentDirFd, name)
+
+    override fun mountIdOfFd(fd: Int): Long? =
+        (readLinuxFdInfoMountId(fd, expectedIno = null) as? LinuxFdMountIdResult.Found)?.mountId
+
+    override fun inspectLinuxVolumeEvidence(
+        dirFd: Int,
+        dirStat: PosixStatSnapshot,
+        canonicalInstallDir: String,
+    ): PosixLinuxDirVolumeInfo = resolveLinuxDirVolumeEvidence(dirFd, dirStat, canonicalInstallDir)
 
     override fun canonicalPathOfFd(fd: Int): PosixFdPathResult {
         if (!verifyRealLinuxProcfs()) return PosixFdPathResult.Unavailable
@@ -329,6 +450,7 @@ private object LinuxKodexInstallationHost : PosixInstallationHost {
                     ),
                 )
             }
+            val liveMountId = (readLinuxFdInfoMountId(fd, expectedIno = before.ino) as? LinuxFdMountIdResult.Found)?.mountId
             KodexRunningImageIdentity(
                 compiledVersion = compiledVersion,
                 evidence = KodexRunningImageEvidence.LinuxProcSelfExe(
@@ -339,6 +461,7 @@ private object LinuxKodexInstallationHost : PosixInstallationHost {
                     ),
                     sha256 = digest.digest().toHexString(),
                     size = totalBytes,
+                    liveMountId = liveMountId,
                 ),
             )
         } finally {
@@ -349,6 +472,749 @@ private object LinuxKodexInstallationHost : PosixInstallationHost {
     override fun createImageEvidenceCollector(): PosixImageEvidenceCollector? = null
 
     override fun readImageEvidenceFromFd(fd: Int, fileSize: Long): KodexFileImageEvidence? = null
+
+    override fun executeVerifiedLinuxFdHandoff(
+        dirFd: Int,
+        dirCanonicalPath: String,
+        dirStat: PosixStatSnapshot,
+        dirMountId: Long?,
+        entryFileName: String,
+        expectedTuple: KodexLinuxHandoffDirTuple,
+        expectedSha256: String,
+        arguments: List<String>,
+        environment: Map<String, String?>,
+    ): Nothing {
+        val hostTarget = currentLauncherTarget()
+            ?: throw IllegalStateException("Unsupported Linux CPU architecture for fd handoff.")
+        if (dirMountId == null || dirMountId != expectedTuple.mountId ||
+            formatPosixVolumeId(dirStat.dev) != expectedTuple.deviceId ||
+            formatPosixNodeId(dirStat.ino) != expectedTuple.directoryId
+        ) {
+            throw IllegalStateException("Installation directory tuple mismatch before Linux fexecve handoff.")
+        }
+
+        // Pre-check entry with dirfd-relative fstatat(AT_SYMLINK_NOFOLLOW) before opening to avoid FIFO blocking.
+        val preStat = when (val preRes = fstatAtNoFollow(dirFd, dirCanonicalPath, entryFileName)) {
+            is PosixFstatAtResult.Found -> preRes.stat
+            PosixFstatAtResult.Absent -> throw ProcessHandoffException(ENOENT)
+            is PosixFstatAtResult.Failed -> throw ProcessHandoffException(preRes.errnoCode)
+        }
+        if (!preStat.isRegularFile || preStat.dev != dirStat.dev) {
+            throw IllegalStateException("Handoff target is not a same-device regular file inside the verified installation directory.")
+        }
+
+        val entryFd = agent_linux_openat_nofollow(dirFd, entryFileName, O_RDONLY or O_NONBLOCK, 0)
+        if (entryFd < 0) {
+            throw ProcessHandoffException(errno)
+        }
+        try {
+            val before = statFd(entryFd)
+                ?: throw IllegalStateException("fstat failed on Linux handoff executable fd (${formatPosixErrno(errno)}).")
+            val currentUid = getuid()
+            val entryMountId = mountIdOfFd(entryFd)
+            if (!before.isRegularFile ||
+                before.dev != dirStat.dev ||
+                before.ino != preStat.ino ||
+                entryMountId == null ||
+                entryMountId != expectedTuple.mountId
+            ) {
+                throw IllegalStateException("Handoff executable failed regular-file, device, or mount verification.")
+            }
+            if (before.size !in LinuxElf64HeaderBytes.toLong()..MaxKodexInstallationBinaryBytes) {
+                throw IllegalStateException("Handoff executable size (${before.size}) is outside allowed ELF bounds.")
+            }
+            if (isElevatedProcess() ||
+                before.uid != currentUid ||
+                (before.mode and (S_ISUID or S_ISGID or S_IWGRP or S_IWOTH)) != 0 ||
+                (before.mode and (S_IRUSR or S_IXUSR)) != (S_IRUSR or S_IXUSR) ||
+                !isExecutableMount(entryFd) ||
+                checkAclFd(entryFd, currentUid, requirePrivate = false, isDirectory = false) !is PosixAclCheckResult.Ok
+            ) {
+                throw IllegalStateException("Handoff executable failed ownership, mode, ACL, or executable-mount checks.")
+            }
+            if (agent_linux_clear_nonblock(entryFd) != 0) {
+                throw IllegalStateException("Failed clearing O_NONBLOCK on verified handoff executable fd (${formatPosixErrno(errno)}).")
+            }
+
+            val digest = SHA256()
+            val header = ByteArray(LinuxElf64HeaderBytes)
+            var headerFilled = 0
+            val buffer = ByteArray(LinuxProcExeReadBufferBytes)
+            var totalBytes = 0L
+            while (true) {
+                val remaining = MaxKodexInstallationBinaryBytes - totalBytes
+                val toRead = minOf(buffer.size.toLong(), remaining + 1L).toInt()
+                val got = readChunkRetryEintr(entryFd, buffer, 0, toRead)
+                if (got < 0L) {
+                    throw IllegalStateException("Read failed while verifying Linux handoff executable (${formatPosixErrno(errno)}).")
+                }
+                if (got == 0L) break
+                val count = got.toInt()
+                totalBytes += got
+                if (totalBytes > MaxKodexInstallationBinaryBytes) {
+                    throw IllegalStateException("Handoff executable exceeded maximum allowed binary size.")
+                }
+                if (headerFilled < LinuxElf64HeaderBytes) {
+                    val take = minOf(LinuxElf64HeaderBytes - headerFilled, count)
+                    buffer.copyInto(header, destinationOffset = headerFilled, startIndex = 0, endIndex = take)
+                    headerFilled += take
+                }
+                digest.update(buffer, 0, count)
+            }
+            if (headerFilled < LinuxElf64HeaderBytes || !verifyLinuxElf64ExecutableHeader(header, hostTarget)) {
+                throw IllegalStateException("Handoff executable failed ELF64 header verification for $hostTarget.")
+            }
+            val actualSha256 = digest.digest().toHexString()
+            if (totalBytes != before.size || actualSha256 != expectedSha256) {
+                throw IllegalStateException("Handoff executable SHA-256 or byte length mismatch.")
+            }
+
+            val after = statFd(entryFd)
+                ?: throw IllegalStateException("Post-hash fstat failed on handoff executable fd.")
+            val dirAfter = statFd(dirFd)
+                ?: throw IllegalStateException("Post-hash fstat failed on installation directory fd.")
+            val liveAtEntry = (fstatAtNoFollow(dirFd, dirCanonicalPath, entryFileName) as? PosixFstatAtResult.Found)?.stat
+            val resolvedDirPath = (canonicalPathOfFd(dirFd) as? PosixFdPathResult.Resolved)
+                ?.path
+                ?.let(::normalizeAbsolutePosixPath)
+            if (!after.isRegularFile || after.dev != before.dev || after.ino != before.ino || after.size != before.size ||
+                mountIdOfFd(entryFd) != expectedTuple.mountId ||
+                !dirAfter.isDirectory || dirAfter.dev != dirStat.dev || dirAfter.ino != dirStat.ino ||
+                mountIdOfFd(dirFd) != expectedTuple.mountId ||
+                resolvedDirPath != dirCanonicalPath ||
+                liveAtEntry == null || !liveAtEntry.isRegularFile || liveAtEntry.dev != before.dev || liveAtEntry.ino != before.ino
+            ) {
+                throw IllegalStateException("Verified installation directory or executable changed prior to fexecve.")
+            }
+
+            val argv0 = joinPosixChild(dirCanonicalPath, entryFileName)
+            val mergedEnv = buildFilteredLinuxEnvironment(environment)
+            val execErr = memScoped {
+                val words = listOf(argv0) + arguments
+                val argv = allocArray<CPointerVar<ByteVar>>(words.size + 1)
+                words.forEachIndexed { index, word -> argv[index] = word.cstr.getPointer(this) }
+                argv[words.size] = null
+
+                val envp = allocArray<CPointerVar<ByteVar>>(mergedEnv.size + 1)
+                mergedEnv.forEachIndexed { index, entry -> envp[index] = entry.cstr.getPointer(this) }
+                envp[mergedEnv.size] = null
+
+                agent_linux_fexecve(entryFd, argv, envp)
+            }
+            // Fail closed: never retry by path after fexecve failure.
+            throw ProcessHandoffException(execErr)
+        } finally {
+            closeRetryEintr(entryFd)
+        }
+    }
+}
+
+private sealed interface LinuxProcReadResult {
+    data class Content(val text: String) : LinuxProcReadResult
+    data class Transient(val detail: String) : LinuxProcReadResult
+    data class Invalid(val detail: String) : LinuxProcReadResult
+}
+
+private sealed interface LinuxFdMountIdResult {
+    data class Found(val mountId: Long) : LinuxFdMountIdResult
+    data class Transient(val detail: String) : LinuxFdMountIdResult
+    data class Invalid(val detail: String) : LinuxFdMountIdResult
+}
+
+private data class LinuxMountInfoEntry(
+    val mountId: Long,
+    val parentId: Long,
+    val devMajor: UInt,
+    val devMinor: UInt,
+    val root: String,
+    val mountPoint: String,
+    val fsType: String,
+    val hasExactPostSepFields: Boolean,
+)
+
+private fun openVerifiedProcSelfDirFd(): Pair<Int, String?> {
+    val procFd = openRetryEintr("/proc", O_RDONLY or O_DIRECTORY or O_NOFOLLOW or O_CLOEXEC)
+    if (procFd < 0) {
+        val code = errno
+        val status = if (isTransientPosixErrno(code)) -1 else -2
+        return status to "Unable to open /proc (${formatPosixErrno(code)})."
+    }
+    val procValid = try {
+        isProcfsFd(procFd)
+    } finally {
+        closeRetryEintr(procFd)
+    }
+    if (!procValid) {
+        return -2 to "/proc is not mounted as real procfs (PROC_SUPER_MAGIC mismatch)."
+    }
+    val selfFd = openRetryEintr("/proc/self", O_RDONLY or O_DIRECTORY or O_CLOEXEC)
+    if (selfFd < 0) {
+        val code = errno
+        val status = if (isTransientPosixErrno(code)) -1 else -2
+        return status to "Unable to open /proc/self (${formatPosixErrno(code)})."
+    }
+    if (!isProcfsFd(selfFd)) {
+        closeRetryEintr(selfFd)
+        return -2 to "/proc/self is not backed by real procfs."
+    }
+    return selfFd to null
+}
+
+private fun readBoundedProcfsFileFromFd(fd: Int, maxBytes: Int, label: String): LinuxProcReadResult {
+    if (!isProcfsFd(fd)) {
+        return LinuxProcReadResult.Invalid("$label is not backed by real procfs.")
+    }
+    val chunks = ArrayList<ByteArray>()
+    val buf = ByteArray(minOf(16 * 1024, maxBytes + 1))
+    var total = 0
+    while (true) {
+        val toRead = minOf(buf.size, (maxBytes + 1) - total)
+        val got = readChunkRetryEintr(fd, buf, 0, toRead)
+        if (got < 0L) {
+            val code = errno
+            return if (isTransientPosixErrno(code)) {
+                LinuxProcReadResult.Transient("Read failed on $label (${formatPosixErrno(code)}).")
+            } else {
+                LinuxProcReadResult.Invalid("Read failed on $label (${formatPosixErrno(code)}).")
+            }
+        }
+        if (got == 0L) break
+        val count = got.toInt()
+        total += count
+        if (total > maxBytes) {
+            return LinuxProcReadResult.Invalid("$label exceeded maximum supported size ($maxBytes bytes).")
+        }
+        chunks.add(buf.copyOf(count))
+    }
+    val combined = ByteArray(total)
+    var offset = 0
+    for (chunk in chunks) {
+        chunk.copyInto(combined, destinationOffset = offset)
+        offset += chunk.size
+    }
+    return try {
+        LinuxProcReadResult.Content(combined.decodeToString(throwOnInvalidSequence = true))
+    } catch (_: CharacterCodingException) {
+        LinuxProcReadResult.Invalid("$label contains invalid UTF-8 bytes.")
+    }
+}
+
+private fun readLinuxFdInfoMountId(targetFd: Int, expectedIno: ULong?): LinuxFdMountIdResult {
+    if (targetFd < 0) return LinuxFdMountIdResult.Invalid("Invalid file descriptor for fdinfo lookup.")
+    val (selfFd, openErr) = openVerifiedProcSelfDirFd()
+    if (selfFd < 0) {
+        return if (selfFd == -2) {
+            LinuxFdMountIdResult.Invalid(openErr ?: "Real procfs verification failed.")
+        } else {
+            LinuxFdMountIdResult.Transient(openErr ?: "Temporarily unable to access /proc/self.")
+        }
+    }
+    return try {
+        val fdinfoDirFd = agent_linux_openat_nofollow(selfFd, "fdinfo", O_RDONLY or O_DIRECTORY, 0)
+        if (fdinfoDirFd < 0) {
+            val code = errno
+            return if (isTransientPosixErrno(code)) {
+                LinuxFdMountIdResult.Transient("Temporarily unable to open /proc/self/fdinfo (${formatPosixErrno(code)}).")
+            } else {
+                LinuxFdMountIdResult.Invalid("Unable to open /proc/self/fdinfo (${formatPosixErrno(code)}).")
+            }
+        }
+        try {
+            if (!isProcfsFd(fdinfoDirFd)) {
+                return LinuxFdMountIdResult.Invalid("/proc/self/fdinfo is not backed by real procfs.")
+            }
+            val infoFd = agent_linux_openat_nofollow(fdinfoDirFd, targetFd.toString(), O_RDONLY, 0)
+            if (infoFd < 0) {
+                val code = errno
+                return if (isTransientPosixErrno(code)) {
+                    LinuxFdMountIdResult.Transient("Temporarily unable to open /proc/self/fdinfo/$targetFd (${formatPosixErrno(code)}).")
+                } else {
+                    LinuxFdMountIdResult.Invalid("Unable to open /proc/self/fdinfo/$targetFd (${formatPosixErrno(code)}).")
+                }
+            }
+            val content = try {
+                readBoundedProcfsFileFromFd(infoFd, LinuxProcFdInfoMaxBytes, "/proc/self/fdinfo/$targetFd")
+            } finally {
+                closeRetryEintr(infoFd)
+            }
+            when (content) {
+                is LinuxProcReadResult.Transient -> LinuxFdMountIdResult.Transient(content.detail)
+                is LinuxProcReadResult.Invalid -> LinuxFdMountIdResult.Invalid(content.detail)
+                is LinuxProcReadResult.Content -> parseFdInfoMountId(content.text, expectedIno)
+            }
+        } finally {
+            closeRetryEintr(fdinfoDirFd)
+        }
+    } finally {
+        closeRetryEintr(selfFd)
+    }
+}
+
+private fun parseFdInfoMountId(text: String, expectedIno: ULong?): LinuxFdMountIdResult {
+    var mountId: Long? = null
+    var mountIdLines = 0
+    var inoValue: ULong? = null
+    for (rawLine in text.lineSequence()) {
+        val line = rawLine.trimEnd('\r')
+        if (line.isEmpty()) continue
+        val colon = line.indexOf(':')
+        if (colon <= 0) continue
+        val key = line.substring(0, colon)
+        val value = line.substring(colon + 1).trim()
+        when (key) {
+            "mnt_id" -> {
+                mountIdLines++
+                val parsed = parseStrictNonNegativeLong(value)
+                    ?: return LinuxFdMountIdResult.Invalid("Malformed mnt_id value in /proc/self/fdinfo.")
+                mountId = parsed
+            }
+            "ino" -> {
+                val parsed = parseStrictUnsignedLong(value)
+                    ?: return LinuxFdMountIdResult.Invalid("Malformed ino value in /proc/self/fdinfo.")
+                inoValue = parsed
+            }
+        }
+    }
+    if (mountIdLines != 1 || mountId == null) {
+        return LinuxFdMountIdResult.Invalid("procfs fdinfo did not contain a unique mnt_id entry.")
+    }
+    if (expectedIno != null && inoValue != null && inoValue != expectedIno) {
+        return LinuxFdMountIdResult.Invalid("procfs fdinfo inode disagrees with open file descriptor fstat.")
+    }
+    return LinuxFdMountIdResult.Found(mountId)
+}
+
+private fun readLinuxMountInfo(): LinuxProcReadResult {
+    val (selfFd, openErr) = openVerifiedProcSelfDirFd()
+    if (selfFd < 0) {
+        return if (selfFd == -2) {
+            LinuxProcReadResult.Invalid(openErr ?: "Real procfs verification failed.")
+        } else {
+            LinuxProcReadResult.Transient(openErr ?: "Temporarily unable to access /proc/self.")
+        }
+    }
+    return try {
+        val mountInfoFd = agent_linux_openat_nofollow(selfFd, "mountinfo", O_RDONLY, 0)
+        if (mountInfoFd < 0) {
+            val code = errno
+            return if (isTransientPosixErrno(code)) {
+                LinuxProcReadResult.Transient("Temporarily unable to open /proc/self/mountinfo (${formatPosixErrno(code)}).")
+            } else {
+                LinuxProcReadResult.Invalid("Unable to open /proc/self/mountinfo (${formatPosixErrno(code)}).")
+            }
+        }
+        try {
+            readBoundedProcfsFileFromFd(mountInfoFd, LinuxProcMountInfoMaxBytes, "/proc/self/mountinfo")
+        } finally {
+            closeRetryEintr(mountInfoFd)
+        }
+    } finally {
+        closeRetryEintr(selfFd)
+    }
+}
+
+private fun parseLinuxMountInfo(text: String): List<LinuxMountInfoEntry>? {
+    if (text.isEmpty()) return null
+    val entries = ArrayList<LinuxMountInfoEntry>()
+    for (rawLine in text.lineSequence()) {
+        if (rawLine.isEmpty()) continue
+        if ('\u0000' in rawLine) return null
+        val tokens = rawLine.split(' ')
+        if (tokens.size < 10) return null
+        var sepIndex = -1
+        for (idx in 6 until tokens.size) {
+            if (tokens[idx] == "-") {
+                sepIndex = idx
+                break
+            }
+        }
+        if (sepIndex < 6 || tokens.size < sepIndex + 4) return null
+        val mountId = parseStrictNonNegativeLong(tokens[0]) ?: return null
+        val parentId = parseStrictNonNegativeLong(tokens[1]) ?: return null
+        val devParts = tokens[2].split(':')
+        if (devParts.size != 2) return null
+        val devMajor = parseStrictNonNegativeUInt(devParts[0]) ?: return null
+        val devMinor = parseStrictNonNegativeUInt(devParts[1]) ?: return null
+        val root = unescapeLinuxMountinfoToken(tokens[3])?.let(::normalizeAbsolutePosixPath) ?: return null
+        val mountPoint = unescapeLinuxMountinfoToken(tokens[4])?.let(::normalizeAbsolutePosixPath) ?: return null
+        val fsType = unescapeLinuxMountinfoToken(tokens[sepIndex + 1])?.takeIf(String::isNotEmpty) ?: return null
+        entries.add(
+            LinuxMountInfoEntry(
+                mountId = mountId,
+                parentId = parentId,
+                devMajor = devMajor,
+                devMinor = devMinor,
+                root = root,
+                mountPoint = mountPoint,
+                fsType = fsType,
+                hasExactPostSepFields = tokens.size == sepIndex + 4,
+            ),
+        )
+    }
+    return entries.takeIf { it.isNotEmpty() }
+}
+
+private fun unescapeLinuxMountinfoToken(raw: String): String? {
+    if (raw.isEmpty() || '\u0000' in raw) return null
+    if ('\\' !in raw) return raw
+    val out = ArrayList<Byte>(raw.length)
+    var spanStart = 0
+    var i = 0
+    while (i < raw.length) {
+        if (raw[i] == '\\') {
+            if (i > spanStart) {
+                for (b in raw.substring(spanStart, i).encodeToByteArray()) out.add(b)
+            }
+            if (i + 3 >= raw.length) return null
+            val d1 = raw[i + 1]
+            val d2 = raw[i + 2]
+            val d3 = raw[i + 3]
+            if (d1 !in '0'..'7' || d2 !in '0'..'7' || d3 !in '0'..'7') return null
+            val byteVal = ((d1 - '0') shl 6) or ((d2 - '0') shl 3) or (d3 - '0')
+            if (byteVal !in 1..255) return null
+            out.add(byteVal.toByte())
+            i += 4
+            spanStart = i
+        } else {
+            i++
+        }
+    }
+    if (spanStart < raw.length) {
+        for (b in raw.substring(spanStart).encodeToByteArray()) out.add(b)
+    }
+    val bytes = ByteArray(out.size) { idx -> out[idx] }
+    return try {
+        bytes.decodeToString(throwOnInvalidSequence = true)
+    } catch (_: CharacterCodingException) {
+        null
+    }
+}
+
+private fun resolveLinuxDirVolumeEvidence(
+    dirFd: Int,
+    dirStat: PosixStatSnapshot,
+    canonicalInstallDir: String,
+): PosixLinuxDirVolumeInfo {
+    val mountId = when (val res = readLinuxFdInfoMountId(dirFd, expectedIno = dirStat.ino)) {
+        is LinuxFdMountIdResult.Found -> res.mountId
+        is LinuxFdMountIdResult.Transient -> return PosixLinuxDirVolumeInfo(
+            mountId = null,
+            evidence = KodexLinuxVolumeEvidence.TransientUnavailable(res.detail),
+        )
+        is LinuxFdMountIdResult.Invalid -> return PosixLinuxDirVolumeInfo(
+            mountId = null,
+            evidence = KodexLinuxVolumeEvidence.ConflictOrInvalid(res.detail),
+        )
+    }
+
+    val mountInfoText = when (val res = readLinuxMountInfo()) {
+        is LinuxProcReadResult.Content -> res.text
+        is LinuxProcReadResult.Transient -> return PosixLinuxDirVolumeInfo(
+            mountId = null,
+            evidence = KodexLinuxVolumeEvidence.TransientUnavailable(res.detail),
+        )
+        is LinuxProcReadResult.Invalid -> return PosixLinuxDirVolumeInfo(
+            mountId = null,
+            evidence = KodexLinuxVolumeEvidence.ConflictOrInvalid(res.detail),
+        )
+    }
+
+    val entries = parseLinuxMountInfo(mountInfoText)
+        ?: return PosixLinuxDirVolumeInfo(
+            mountId = null,
+            evidence = KodexLinuxVolumeEvidence.ConflictOrInvalid("Malformed or empty /proc/self/mountinfo."),
+        )
+
+    val byId = HashMap<Long, LinuxMountInfoEntry>(entries.size * 2)
+    var targetMount: LinuxMountInfoEntry? = null
+    for (entry in entries) {
+        if (byId.put(entry.mountId, entry) != null) {
+            return PosixLinuxDirVolumeInfo(
+                mountId = null,
+                evidence = KodexLinuxVolumeEvidence.ConflictOrInvalid("Duplicate mount ID ${entry.mountId} found in /proc/self/mountinfo."),
+            )
+        }
+        if (entry.mountId == mountId) {
+            targetMount = entry
+        }
+    }
+    val mount = targetMount
+        ?: return PosixLinuxDirVolumeInfo(
+            mountId = null,
+            evidence = KodexLinuxVolumeEvidence.ConflictOrInvalid("Mount ID $mountId was not found in /proc/self/mountinfo."),
+        )
+    if (!mount.hasExactPostSepFields) {
+        return PosixLinuxDirVolumeInfo(
+            mountId = null,
+            evidence = KodexLinuxVolumeEvidence.ConflictOrInvalid("Malformed target mountinfo entry for mount ID $mountId."),
+        )
+    }
+
+    val (dirMajor, dirMinor) = linuxDevMajorMinor(dirStat.dev)
+    if (mount.devMajor != dirMajor || mount.devMinor != dirMinor) {
+        return PosixLinuxDirVolumeInfo(
+            mountId = null,
+            evidence = KodexLinuxVolumeEvidence.ConflictOrInvalid(
+                "mountinfo device ${mount.devMajor}:${mount.devMinor} disagrees with open installation directory st_dev $dirMajor:$dirMinor.",
+            ),
+        )
+    }
+    if (!isLinuxPathSameOrUnder(canonicalInstallDir, mount.mountPoint)) {
+        return PosixLinuxDirVolumeInfo(
+            mountId = null,
+            evidence = KodexLinuxVolumeEvidence.ConflictOrInvalid(
+                "Installation directory canonical path is outside its mountinfo mount point.",
+            ),
+        )
+    }
+
+    // Build ancestor chain of target mount to detect overmounts and path-chain shadowing without
+    // falsely rejecting unrelated mounts outside the path chain (e.g. other mounts sharing st_dev).
+    val ancestorIds = HashSet<Long>()
+    var walkId: Long? = mount.mountId
+    while (walkId != null && ancestorIds.add(walkId)) {
+        walkId = byId[walkId]?.parentId
+    }
+    for (other in entries) {
+        if (other.mountId == mount.mountId) continue
+        if (other.mountPoint == mount.mountPoint) {
+            val isUnderlyingRootfs = mount.mountPoint == "/" &&
+                other.mountId in ancestorIds &&
+                other.fsType == "rootfs"
+            if (!isUnderlyingRootfs) {
+                return PosixLinuxDirVolumeInfo(
+                    mountId = null,
+                    evidence = KodexLinuxVolumeEvidence.ConflictOrInvalid(
+                        "Multiple stacked mounts share installation mount point '${mount.mountPoint}'.",
+                    ),
+                )
+            }
+            continue
+        }
+        val otherIsStrictlyBelowTarget = isLinuxPathSameOrUnder(other.mountPoint, mount.mountPoint)
+        val otherCoversInstallDir = isLinuxPathSameOrUnder(canonicalInstallDir, other.mountPoint)
+        if (otherIsStrictlyBelowTarget && otherCoversInstallDir) {
+            return PosixLinuxDirVolumeInfo(
+                mountId = null,
+                evidence = KodexLinuxVolumeEvidence.ConflictOrInvalid(
+                    "Installation directory path chain is shadowed by a nested mount at '${other.mountPoint}'.",
+                ),
+            )
+        }
+        if (otherCoversInstallDir && other.mountId !in ancestorIds) {
+            return PosixLinuxDirVolumeInfo(
+                mountId = null,
+                evidence = KodexLinuxVolumeEvidence.ConflictOrInvalid(
+                    "Installation directory ancestor path is shadowed by an overmount at '${other.mountPoint}'.",
+                ),
+            )
+        }
+    }
+
+    if (mount.fsType == "overlay" || mount.fsType == "overlayfs") {
+        return PosixLinuxDirVolumeInfo(
+            mountId = null,
+            evidence = KodexLinuxVolumeEvidence.ConflictOrInvalid(
+                "mountinfo reported overlayfs after local filesystem verification.",
+            ),
+        )
+    }
+    if (mount.fsType != "ext4") {
+        return PosixLinuxDirVolumeInfo(
+            mountId = mount.mountId,
+            evidence = KodexLinuxVolumeEvidence.UnsupportedFilesystemOrLayout(
+                "Filesystem '${mount.fsType}' does not use Linux ext4 UUID volume binding (v1 strict mode applies).",
+            ),
+        )
+    }
+    if (!isExt4SuperMagicFd(dirFd)) {
+        return PosixLinuxDirVolumeInfo(
+            mountId = null,
+            evidence = KodexLinuxVolumeEvidence.ConflictOrInvalid(
+                "mountinfo reported ext4 but fstatfs superblock magic did not match EXT4_SUPER_MAGIC.",
+            ),
+        )
+    }
+    if (mount.root != "/") {
+        return PosixLinuxDirVolumeInfo(
+            mountId = mount.mountId,
+            evidence = KodexLinuxVolumeEvidence.UnsupportedFilesystemOrLayout(
+                "Installation directory is on an ext4 subdirectory bind mount rather than full filesystem root '/' (v1 strict mode applies).",
+            ),
+        )
+    }
+
+    val uuidBytes = ByteArray(16)
+    var ioctlErr = 0
+    val ioctlStatus = memScoped {
+        val errOut = alloc<IntVar>()
+        val rc = uuidBytes.usePinned { pinned ->
+            agent_linux_get_fs_uuid(dirFd, pinned.addressOf(0), errOut.ptr)
+        }
+        ioctlErr = errOut.value
+        rc
+    }
+    when (ioctlStatus) {
+        0 -> {
+            val afterStat = LinuxKodexInstallationHost.statFd(dirFd)
+            val afterMount = (readLinuxFdInfoMountId(dirFd, expectedIno = dirStat.ino) as? LinuxFdMountIdResult.Found)?.mountId
+            val afterPath = (LinuxKodexInstallationHost.canonicalPathOfFd(dirFd) as? PosixFdPathResult.Resolved)
+                ?.path
+                ?.let(::normalizeAbsolutePosixPath)
+            if (afterStat == null || afterStat.dev != dirStat.dev || afterStat.ino != dirStat.ino ||
+                afterMount != mount.mountId || afterPath != canonicalInstallDir || !isExt4SuperMagicFd(dirFd)
+            ) {
+                return PosixLinuxDirVolumeInfo(
+                    mountId = null,
+                    evidence = KodexLinuxVolumeEvidence.ConflictOrInvalid(
+                        "Installation directory or mount changed while reading ext4 filesystem UUID.",
+                    ),
+                )
+            }
+            val volumeId = LinuxExt4VolumeIdPrefix + formatLowercaseHex16(uuidBytes)
+            if (!isValidLinuxExt4VolumeId(volumeId)) {
+                return PosixLinuxDirVolumeInfo(
+                    mountId = null,
+                    evidence = KodexLinuxVolumeEvidence.ConflictOrInvalid(
+                        "Kernel returned an invalid or all-zero ext4 filesystem UUID.",
+                    ),
+                )
+            }
+            return PosixLinuxDirVolumeInfo(
+                mountId = mount.mountId,
+                evidence = KodexLinuxVolumeEvidence.Ext4Uuid(
+                    volumeId = volumeId,
+                    mountId = mount.mountId,
+                    liveDeviceId = formatPosixVolumeId(dirStat.dev),
+                ),
+            )
+        }
+        1 -> return PosixLinuxDirVolumeInfo(
+            mountId = mount.mountId,
+            evidence = KodexLinuxVolumeEvidence.UnsupportedFilesystemOrLayout(
+                "Linux kernel does not support FS_IOC_GETFSUUID or EXT4_IOC_GETFSUUID on ext4 (v1 strict mode applies).",
+            ),
+        )
+        -2 -> return PosixLinuxDirVolumeInfo(
+            mountId = null,
+            evidence = KodexLinuxVolumeEvidence.ConflictOrInvalid(
+                "Kernel returned an invalid length, flags, or all-zero ext4 filesystem UUID.",
+            ),
+        )
+        else -> return PosixLinuxDirVolumeInfo(
+            mountId = null,
+            evidence = if (isTransientPosixErrno(ioctlErr)) {
+                KodexLinuxVolumeEvidence.TransientUnavailable(
+                    "Transient error reading ext4 filesystem UUID (${formatPosixErrno(ioctlErr)}).",
+                )
+            } else {
+                KodexLinuxVolumeEvidence.ConflictOrInvalid(
+                    "Failed reading ext4 filesystem UUID (${formatPosixErrno(ioctlErr)}).",
+                )
+            },
+        )
+    }
+}
+
+private fun linuxDevMajorMinor(rawDev: ULong): Pair<UInt, UInt> = memScoped {
+    val majOut = alloc<UIntVar>()
+    val minOut = alloc<UIntVar>()
+    agent_linux_dev_major_minor(rawDev, majOut.ptr, minOut.ptr)
+    majOut.value to minOut.value
+}
+
+private fun isExt4SuperMagicFd(fd: Int): Boolean = memScoped {
+    val fs = alloc<statfs>()
+    while (true) {
+        if (fstatfs(fd, fs.ptr) == 0) break
+        if (errno != EINTR) return@memScoped false
+    }
+    fs.f_type == LinuxExt4SuperMagic
+}
+
+private fun isLinuxPathSameOrUnder(candidate: String, prefix: String): Boolean {
+    if (prefix == "/") return candidate.startsWith("/")
+    return candidate == prefix || candidate.startsWith("$prefix/")
+}
+
+private fun parseStrictNonNegativeLong(raw: String): Long? {
+    if (raw.isEmpty() || !raw.all { it in '0'..'9' }) return null
+    return raw.toLongOrNull()?.takeIf { it >= 0L }
+}
+
+private fun parseStrictUnsignedLong(raw: String): ULong? {
+    if (raw.isEmpty() || !raw.all { it in '0'..'9' }) return null
+    return raw.toULongOrNull()
+}
+
+private fun parseStrictNonNegativeUInt(raw: String): UInt? {
+    if (raw.isEmpty() || !raw.all { it in '0'..'9' }) return null
+    return raw.toUIntOrNull()
+}
+
+private fun formatLowercaseHex16(bytes: ByteArray): String {
+    val hexChars = "0123456789abcdef"
+    val out = CharArray(32)
+    for (i in 0 until 16) {
+        val v = bytes[i].toInt() and 0xFF
+        out[i * 2] = hexChars[v ushr 4]
+        out[i * 2 + 1] = hexChars[v and 0x0F]
+    }
+    return out.concatToString()
+}
+
+private fun verifyLinuxElf64ExecutableHeader(header: ByteArray, hostTarget: String): Boolean {
+    if (header.size < LinuxElf64HeaderBytes) return false
+    if (header[0] != 0x7F.toByte() ||
+        header[1] != 'E'.code.toByte() ||
+        header[2] != 'L'.code.toByte() ||
+        header[3] != 'F'.code.toByte()
+    ) {
+        return false
+    }
+    if (header[4] != LinuxElfClass64 || header[5] != LinuxElfData2Lsb || header[6] != LinuxElfVersionCurrent) {
+        return false
+    }
+    val elfType = readLinuxUInt16Le(header, 16)
+    if (elfType != LinuxElfTypeExec && elfType != LinuxElfTypeDyn) return false
+    val expectedMachine = when (hostTarget) {
+        "linux-x64" -> LinuxElfMachineX86_64
+        "linux-arm64" -> LinuxElfMachineAarch64
+        else -> return false
+    }
+    val elfMachine = readLinuxUInt16Le(header, 18)
+    if (elfMachine != expectedMachine) return false
+    val elfVersion = readLinuxUInt32Le(header, 20)
+    if (elfVersion != 1u) return false
+    val ehSize = readLinuxUInt16Le(header, 52)
+    val phNum = readLinuxUInt16Le(header, 56)
+    return ehSize >= LinuxElf64HeaderBytes && phNum > 0
+}
+
+private fun buildFilteredLinuxEnvironment(overrides: Map<String, String?>): List<String> {
+    val merged = LinkedHashMap<String, String>()
+    val envPtr = agent_linux_environ()
+    if (envPtr != null) {
+        var idx = 0
+        while (true) {
+            val rawEntry = envPtr[idx]?.toKString() ?: break
+            val eq = rawEntry.indexOf('=')
+            if (eq > 0) {
+                val key = rawEntry.substring(0, eq)
+                val value = rawEntry.substring(eq + 1)
+                merged[key] = value
+            }
+            idx++
+        }
+    }
+    for ((key, value) in overrides) {
+        if (value == null) {
+            merged.remove(key)
+        } else {
+            merged[key] = value
+        }
+    }
+    return merged.entries.map { (k, v) -> "$k=$v" }
 }
 
 private fun stat.toPosixSnapshot(): PosixStatSnapshot = PosixStatSnapshot(

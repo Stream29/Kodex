@@ -5,6 +5,7 @@ import io.github.stream29.kodex.env.protocol.BackendInstanceId
 import io.github.stream29.kodex.env.protocol.DaemonAutoUpdateRestartExitCode
 import io.github.stream29.kodex.env.protocol.DaemonLaunchTarget
 import io.github.stream29.kodex.env.protocol.EnvironmentId
+import io.github.stream29.kodex.env.protocol.HandshakeErrorCode
 import io.github.stream29.kodex.env.protocol.OfficialKodexBackendOrigin
 import io.github.stream29.kodex.env.protocol.validateBackendEndpoint
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem
@@ -76,6 +77,75 @@ private fun validateRunHandoffPayload(payload: ClientAgentRunHandoffPayload) {
             "installDir must not be blank or contain CR, LF, or NUL."
         }
     }
+    payload.linuxHandoffDirTuple?.let { tuple ->
+        require(tuple.deviceId.none { it == '\u0000' || it == '\r' || it == '\n' }) {
+            "linuxHandoffDirTuple.deviceId must not contain CR, LF, or NUL."
+        }
+        require(tuple.directoryId.none { it == '\u0000' || it == '\r' || it == '\n' }) {
+            "linuxHandoffDirTuple.directoryId must not contain CR, LF, or NUL."
+        }
+    }
+}
+
+public actual fun executeLinuxVerifiedFdHandoff(
+    installDir: Path,
+    entryFileName: String,
+    expectedTuple: KodexLinuxHandoffDirTuple,
+    expectedSha256: String,
+    arguments: List<String>,
+    environment: Map<String, String?>,
+): Nothing = kodexInstallationPlatform().executeLinuxFdHandoff(
+    installDir = installDir,
+    entryFileName = entryFileName,
+    expectedTuple = expectedTuple,
+    expectedSha256 = expectedSha256,
+    arguments = arguments,
+    environment = environment,
+)
+
+internal fun resolveSupervisedExitCode(
+    category: KodexManagedExitCategory,
+    supervisorMode: KodexDaemonSupervisorMode,
+    managed: Boolean,
+): Int {
+    if (!managed) return if (category == KodexManagedExitCategory.CleanStop) 0 else 1
+    return when (supervisorMode) {
+        KodexDaemonSupervisorMode.None -> if (category == KodexManagedExitCategory.CleanStop) 0 else 1
+        KodexDaemonSupervisorMode.Linux -> when (category) {
+            KodexManagedExitCategory.CleanStop -> 0
+            KodexManagedExitCategory.PermanentInstallationBlock -> DaemonSupervisorPermanentBlockExitCode
+            KodexManagedExitCategory.RetryableStartupFailure -> DaemonSupervisorRetryableExitCode
+            KodexManagedExitCategory.GeneralFailure -> 1
+        }
+        KodexDaemonSupervisorMode.Launchd -> when (category) {
+            KodexManagedExitCategory.CleanStop -> 0
+            // New launchd plist uses KeepAlive={SuccessfulExit=false}; confirmed permanent installation
+            // block logs clearly to stderr and exits 0 so launchd does not hot-restart.
+            KodexManagedExitCategory.PermanentInstallationBlock -> 0
+            KodexManagedExitCategory.RetryableStartupFailure,
+            KodexManagedExitCategory.GeneralFailure,
+            -> 1
+        }
+    }
+}
+
+private fun supervisedExited(
+    category: KodexManagedExitCategory,
+    options: ClientAgentDaemonOptions,
+    output: (message: String, error: Boolean) -> Unit,
+): ClientAgentRunOutcome.Exited {
+    val managed = options.managedLaunch != null
+    val exitCode = resolveSupervisedExitCode(category, options.supervisorMode, managed)
+    if (managed &&
+        options.supervisorMode == KodexDaemonSupervisorMode.Launchd &&
+        category == KodexManagedExitCategory.PermanentInstallationBlock
+    ) {
+        output(
+            "Error: permanent installation block detected under launchd supervision; exiting 0 to prevent restart loop.",
+            true,
+        )
+    }
+    return ClientAgentRunOutcome.Exited(exitCode = exitCode, exitCategory = category)
 }
 
 internal fun allowDaemonLoopback(explicitFlag: Boolean, env: (String) -> String?): Boolean =
@@ -151,10 +221,10 @@ public actual suspend fun executeClientAgentRunWithOutcome(
         throw cancelled
     } catch (failure: IllegalArgumentException) {
         output("Error: ${failure.message}", true)
-        ClientAgentRunOutcome.Exited(1)
+        ClientAgentRunOutcome.Exited(1, KodexManagedExitCategory.GeneralFailure)
     } catch (failure: IllegalStateException) {
         output("Error: ${failure.message}", true)
-        ClientAgentRunOutcome.Exited(1)
+        ClientAgentRunOutcome.Exited(1, KodexManagedExitCategory.GeneralFailure)
     }
 }
 
@@ -176,7 +246,7 @@ internal suspend fun runDaemonLoop(
     env: (String) -> String?,
     protocolVersion: String,
     acquireLock: suspend (ClientAgentConfig, (String) -> String?) -> DaemonInstanceLockResult = DaemonInstanceLock::acquire,
-    distributionService: KodexManagedDistributionService? = null,
+    distributionService: DefaultKodexManagedDistributionService? = null,
     installationService: KodexInstallationService? = null,
 ): Int = runDaemonLoopWithOutcome(
     options = options,
@@ -194,7 +264,7 @@ internal suspend fun runDaemonLoopWithOutcome(
     env: (String) -> String?,
     protocolVersion: String,
     acquireLock: suspend (ClientAgentConfig, (String) -> String?) -> DaemonInstanceLockResult = DaemonInstanceLock::acquire,
-    distributionService: KodexManagedDistributionService? = null,
+    distributionService: DefaultKodexManagedDistributionService? = null,
     installationService: KodexInstallationService? = null,
 ): ClientAgentRunOutcome {
     val explicitLoopback = allowDaemonLoopback(options.allowInsecureLocal, env)
@@ -252,7 +322,7 @@ internal suspend fun runDaemonLoopWithOutcome(
     val actualRunTarget = config.runTarget()
     val managedContext = options.managedLaunch
     val admitted: ManagedDaemonAdmission.Admitted? = if (managedContext != null) {
-        val resolvedDistribution = distributionService ?: createKodexManagedDistributionService()
+        val resolvedDistribution = distributionService ?: createDefaultKodexManagedDistributionService()
         val resolvedInstallation = installationService ?: defaultKodexInstallationService()
         when (
             val admission = admitManagedDaemonRun(
@@ -280,7 +350,7 @@ internal suspend fun runDaemonLoopWithOutcome(
             }
             is ManagedDaemonAdmission.Rejected -> {
                 output(admission.reason.redactClientAgentCredentials(listOf(config.token)), true)
-                return ClientAgentRunOutcome.Exited(1)
+                return supervisedExited(admission.category, options, output)
             }
         }
     } else {
@@ -297,17 +367,19 @@ internal suspend fun runDaemonLoopWithOutcome(
         is DaemonInstanceLockResult.AlreadyHeld -> {
             val message = "$target is already running (instance lock: ${lock.path})"
             output(message.redactClientAgentCredentials(listOf(config.token)), true)
-            return ClientAgentRunOutcome.Exited(1)
+            // Instance lock contention must never exit 75 (RetryableStartupFailure).
+            return supervisedExited(KodexManagedExitCategory.GeneralFailure, options, output)
         }
         is DaemonInstanceLockResult.Failed -> {
             val location = lock.path?.let { " $it" }.orEmpty()
             val message = "$target: failed to acquire instance lock$location: ${lock.cause}"
             output(message.redactClientAgentCredentials(listOf(config.token)), true)
-            return ClientAgentRunOutcome.Exited(1)
+            return supervisedExited(KodexManagedExitCategory.GeneralFailure, options, output)
         }
     }
 
-    var exitCode = 1
+    var exitCategory = KodexManagedExitCategory.GeneralFailure
+    var protocolRejectionCode: HandshakeErrorCode? = null
     var bodyFailure: Throwable? = null
     var signalUnregisterFailure: Throwable? = null
     var unlockFailure: Throwable? = null
@@ -355,7 +427,8 @@ internal suspend fun runDaemonLoopWithOutcome(
                     val handoffEnabled = admitted != null
                     awaitDaemonExit(created, handoffEnabled, output)
                 }
-                exitCode = outcome.exitCode
+                exitCategory = outcome.exitCategory
+                protocolRejectionCode = outcome.rejectedCode
                 handoffCandidate = outcome.handoffCandidate
             } catch (cancelled: CancellationException) {
                 bodyFailure = cancelled
@@ -411,7 +484,7 @@ internal suspend fun runDaemonLoopWithOutcome(
     (signalUnregisterFailure as? Error)?.let { throw it }
     (unlockFailure as? Error)?.let { throw it }
     if (bodyFailure != null || signalUnregisterFailure != null || unlockFailure != null) {
-        return ClientAgentRunOutcome.Exited(1)
+        return supervisedExited(KodexManagedExitCategory.GeneralFailure, options, output)
     }
     val cleanupFailure = daemon?.localCleanupFailure()
     if (cleanupFailure != null) {
@@ -420,37 +493,47 @@ internal suspend fun runDaemonLoopWithOutcome(
             "$target: local cleanup failed ($reason): ${cleanupFailure.safeClientAgentCause(listOf(config.token))}",
             true,
         )
-        return ClientAgentRunOutcome.Exited(1)
+        return supervisedExited(KodexManagedExitCategory.GeneralFailure, options, output)
     }
     if (handoffCandidate && admitted != null) {
         if (signalSeenAfterUnregister) {
             output("$target: shutdown signal observed during finalization; suppressing auto-update restart", true)
-            return ClientAgentRunOutcome.Exited(0)
+            return supervisedExited(KodexManagedExitCategory.CleanStop, options, output)
         }
         if (daemon?.wasSupervisorCancelled == true) {
             output("$target: daemon cancelled during shutdown; suppressing auto-update restart", true)
-            return ClientAgentRunOutcome.Exited(0)
+            return supervisedExited(KodexManagedExitCategory.CleanStop, options, output)
         }
         val stagedExpectation = daemon?.stagedAutoUpdateHandoff()
-        val verifiedHandoff = verifyPostDrainHandoff(
-            admitted = admitted,
-            config = config,
-            stagedExpectation = stagedExpectation,
-            protocolVersion = protocolVersion,
-        )
-        if (verifiedHandoff == null) {
-            output(
-                "$target: post-drain installation receipt or target recheck failed; refusing auto-update handoff.",
-                true,
+        return when (
+            val postDrain = verifyPostDrainHandoff(
+                admitted = admitted,
+                config = config,
+                stagedExpectation = stagedExpectation,
+                protocolVersion = protocolVersion,
             )
-            return ClientAgentRunOutcome.Exited(1)
+        ) {
+            is PostDrainHandoffResult.Verified -> ClientAgentRunOutcome.Handoff(
+                exitCode = DaemonAutoUpdateRestartExitCode,
+                handoff = postDrain.handoff,
+            )
+            is PostDrainHandoffResult.Failed -> {
+                output("$target: ${postDrain.reason.redactClientAgentCredentials(listOf(config.token))}", true)
+                supervisedExited(postDrain.category, options, output)
+            }
         }
-        return ClientAgentRunOutcome.Handoff(
-            exitCode = DaemonAutoUpdateRestartExitCode,
-            handoff = verifiedHandoff,
-        )
     }
-    return ClientAgentRunOutcome.Exited(exitCode)
+    val finalCategory = if (
+        admitted != null &&
+        daemon?.requiresPostProtocolRejectionInstallCheck == true &&
+        (protocolRejectionCode == HandshakeErrorCode.UNSUPPORTED_PROTOCOL ||
+            protocolRejectionCode == HandshakeErrorCode.INVALID_HELLO)
+    ) {
+        classifyManagedProtocolRejectionCategory(admitted, protocolVersion)
+    } else {
+        exitCategory
+    }
+    return supervisedExited(finalCategory, options, output)
 }
 
 private sealed interface ManagedDaemonAdmission {
@@ -464,8 +547,65 @@ private sealed interface ManagedDaemonAdmission {
         val handoff: ClientAgentRunHandoffTarget,
     ) : ManagedDaemonAdmission
 
-    data class Rejected(val reason: String) : ManagedDaemonAdmission
+    data class Rejected(
+        val reason: String,
+        val category: KodexManagedExitCategory,
+    ) : ManagedDaemonAdmission
 }
+
+private sealed interface PostDrainHandoffResult {
+    data class Verified(val handoff: ClientAgentRunHandoffTarget) : PostDrainHandoffResult
+    data class Failed(val category: KodexManagedExitCategory, val reason: String) : PostDrainHandoffResult
+}
+
+private fun classifyClaimIneligibleCategory(reason: KodexEligibilityRejectionReason): KodexManagedExitCategory =
+    when (reason) {
+        KodexEligibilityRejectionReason.UnsupportedPlatform,
+        KodexEligibilityRejectionReason.ReadOnlyOrUnwritable,
+        KodexEligibilityRejectionReason.ElevatedProcess,
+        KodexEligibilityRejectionReason.TemporaryOrSharedLocation,
+        KodexEligibilityRejectionReason.RemoteOrUnsupportedFilesystem,
+        KodexEligibilityRejectionReason.SymlinkOrReparsePoint,
+        KodexEligibilityRejectionReason.OwnerOrAclViolation,
+        KodexEligibilityRejectionReason.NonRegularEntry,
+        -> KodexManagedExitCategory.PermanentInstallationBlock
+
+        // Claim attempt already started; transient/unknown I/O must neither pretend permanent nor grant 75.
+        KodexEligibilityRejectionReason.TransientIoFailure,
+        KodexEligibilityRejectionReason.PathResolutionFailed,
+        -> KodexManagedExitCategory.GeneralFailure
+    }
+
+private fun classifyClaimReinstallCategory(reason: KodexClaimRejectionReason): KodexManagedExitCategory =
+    when (reason) {
+        KodexClaimRejectionReason.InvalidManifest -> KodexManagedExitCategory.GeneralFailure
+        KodexClaimRejectionReason.NotOfficialDefaultPath,
+        KodexClaimRejectionReason.EntryAbsent,
+        KodexClaimRejectionReason.BindingConflict,
+        KodexClaimRejectionReason.UnsettledTransactionOrCorruptReceipt,
+        KodexClaimRejectionReason.UnsettledArtifactsPresent,
+        KodexClaimRejectionReason.EntryVersionOrDigestMismatch,
+        KodexClaimRejectionReason.RunningImageMismatch,
+        -> KodexManagedExitCategory.PermanentInstallationBlock
+    }
+
+private fun classifyPreClaimManifestCategory(result: KodexManagedManifestCheckResult): KodexManagedExitCategory =
+    when (result) {
+        KodexManagedManifestCheckResult.NotFound,
+        KodexManagedManifestCheckResult.TimedOut,
+        is KodexManagedManifestCheckResult.TransportError,
+        -> KodexManagedExitCategory.RetryableStartupFailure
+
+        is KodexManagedManifestCheckResult.HttpError ->
+            if (result.retryable) KodexManagedExitCategory.RetryableStartupFailure else KodexManagedExitCategory.GeneralFailure
+
+        is KodexManagedManifestCheckResult.Available,
+        is KodexManagedManifestCheckResult.NotModified,
+        is KodexManagedManifestCheckResult.RedirectForbidden,
+        KodexManagedManifestCheckResult.TooLarge,
+        is KodexManagedManifestCheckResult.InvalidManifest,
+        -> KodexManagedExitCategory.GeneralFailure
+    }
 
 private suspend fun admitManagedDaemonRun(
     config: ClientAgentConfig,
@@ -473,20 +613,22 @@ private suspend fun admitManagedDaemonRun(
     protocolVersion: String,
     managedContext: ClientAgentManagedLaunchContext,
     env: (String) -> String?,
-    distributionService: KodexManagedDistributionService,
+    distributionService: DefaultKodexManagedDistributionService,
     installationService: KodexInstallationService,
 ): ManagedDaemonAdmission {
     // Compare non-secret target identity before connecting (allowing same-identity credential rotation).
     if (managedContext.expectedRunTarget != null && managedContext.expectedRunTarget != actualRunTarget) {
         return ManagedDaemonAdmission.Rejected(
-            "Managed daemon target mismatch before connect: expected ${managedContext.expectedRunTarget.environmentId} " +
+            reason = "Managed daemon target mismatch before connect: expected ${managedContext.expectedRunTarget.environmentId} " +
                 "at ${managedContext.expectedRunTarget.httpBaseUrl}, resolved ${actualRunTarget.environmentId} at ${actualRunTarget.httpBaseUrl}.",
+            category = KodexManagedExitCategory.GeneralFailure,
         )
     }
 
     val runningSemVer = KodexSemVer.parseOrNull(protocolVersion)
         ?: return ManagedDaemonAdmission.Rejected(
-            "Managed daemon requires a strict X.Y.Z compiled version, got '$protocolVersion'.",
+            reason = "Managed daemon requires a strict X.Y.Z compiled version, got '$protocolVersion'.",
+            category = KodexManagedExitCategory.PermanentInstallationBlock,
         )
 
     val layout = distributionService.resolveLayout(
@@ -494,105 +636,118 @@ private suspend fun admitManagedDaemonRun(
         targetPlatform = null,
         env = env,
     ) ?: return ManagedDaemonAdmission.Rejected(
-        "Managed daemon cannot resolve a supported single-binary installation target or directory.",
+        reason = "Managed daemon cannot resolve a supported single-binary installation target or directory.",
+        category = if (distributionService.currentTargetPlatform() == null) {
+            KodexManagedExitCategory.PermanentInstallationBlock
+        } else {
+            KodexManagedExitCategory.GeneralFailure
+        },
     )
 
-    // If started from an update handoff, verify startup identity against the handoff expectation first (§2).
-    val handoffExpectation = managedContext.handoffExpectation
-    if (handoffExpectation != null) {
-        when (val verification = distributionService.verifyHandoffLaunch(layout, handoffExpectation, protocolVersion)) {
-            is KodexHandoffVerification.ExactMatch,
-            is KodexHandoffVerification.AcceptedNewerVersion,
-            -> Unit
+    val isPostHandoff = managedContext.handoffExpectation != null
+    var claimAttempted = false
 
-            is KodexHandoffVerification.SupersededByNewerInstalled -> {
-                val receipt = verification.receipt
-                if (!receipt.binding().matchesReleaseOrigin(config.endpoint.httpBaseUrl)) {
-                    return ManagedDaemonAdmission.Rejected(
-                        "Managed daemon target ${config.endpoint.httpBaseUrl} does not match installation binding ${receipt.releaseOrigin}.",
-                    )
-                }
-                val snapshot = distributionService.inspectStatus(layout, protocolVersion)
-                if (snapshot.eligibility !is KodexInstallationEligibility.Ready) {
-                    return ManagedDaemonAdmission.Rejected(
-                        "Installation directory became ineligible during superseded handoff check.",
-                    )
-                }
-                val canonicalLayout = snapshot.layout
-                return ManagedDaemonAdmission.ImmediateHandoff(
-                    ClientAgentRunHandoffTarget(
-                        entryExecutablePath = canonicalLayout.entryPath,
-                        installDir = canonicalLayout.installDir,
-                        runTarget = actualRunTarget,
-                        expectation = KodexInstallationHandoffExpectation(
-                            expectedVersion = verification.installed.version,
-                            expectedSha256 = verification.installed.sha256,
-                            releaseOrigin = receipt.releaseOrigin,
-                            allowInsecureLoopback = receipt.allowInsecureLoopback,
-                        ),
-                    ),
-                )
-            }
-
-            is KodexHandoffVerification.Rejected -> {
-                return ManagedDaemonAdmission.Rejected(
-                    "Post-handoff startup verification failed (${verification.reason}): ${verification.detail}",
-                )
-            }
-        }
+    suspend fun admitSingleLock(
+        targetLayout: KodexInstallationLayout,
+        expectation: KodexInstallationHandoffExpectation?,
+    ): KodexManagedAdmissionOutcome = try {
+        distributionService.admitManagedLaunch(
+            layout = targetLayout,
+            compiledVersion = protocolVersion,
+            expectation = expectation,
+        )
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (busy: KodexInstallationLockBusyException) {
+        KodexManagedAdmissionOutcome.Retryable(
+            reason = "installation_lock_busy",
+            detail = busy.safeClientAgentCause(),
+        )
     }
 
-    // Reconcile installation state under short installation lock (hard reject if read-only, unsupported, or rescue).
-    val reconciled = when (val initial = distributionService.reconcile(layout)) {
-        is KodexReconcileOutcome.UnboundEntry -> {
+    val outcome = when (val initial = admitSingleLock(layout, managedContext.handoffExpectation)) {
+        is KodexManagedAdmissionOutcome.UnboundOfficial -> {
+            if (isPostHandoff) {
+                return ManagedDaemonAdmission.Rejected(
+                    reason = "Post-handoff startup verification failed: installation is unbound without a receipt.",
+                    category = KodexManagedExitCategory.GeneralFailure,
+                )
+            }
             if (!managedContext.allowClaimOfficialUnbound) {
                 return ManagedDaemonAdmission.Rejected(
-                    "Managed daemon entry is unbound without a receipt; trusted reinstallation is required.",
+                    reason = "Managed daemon entry is unbound without a receipt; trusted reinstallation is required.",
+                    category = KodexManagedExitCategory.PermanentInstallationBlock,
                 )
             }
             if (config.endpoint.httpBaseUrl != OfficialKodexBackendOrigin || config.allowInsecureLoopback) {
                 return ManagedDaemonAdmission.Rejected(
-                    "Unbound single binary can only be claimed against the official origin $OfficialKodexBackendOrigin.",
+                    reason = "Unbound single binary can only be claimed against the official origin $OfficialKodexBackendOrigin.",
+                    category = KodexManagedExitCategory.PermanentInstallationBlock,
                 )
             }
-            val manifestCheck = distributionService.checkManifest(
-                binding = KodexInstallationBinding.official(),
-                ifNoneMatch = null,
-                bypassCache = true,
-            )
+            val manifestCheck = try {
+                distributionService.checkManifest(
+                    binding = KodexInstallationBinding.official(),
+                    ifNoneMatch = null,
+                    bypassCache = true,
+                )
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                return ManagedDaemonAdmission.Rejected(
+                    reason = "Cannot claim unbound official binary: manifest verification failed (${failure.safeClientAgentCause()}).",
+                    category = KodexManagedExitCategory.GeneralFailure,
+                )
+            }
             val officialManifest = (manifestCheck as? KodexManagedManifestCheckResult.Available)?.manifest
                 ?: return ManagedDaemonAdmission.Rejected(
-                    "Cannot claim unbound official binary: failed to verify current official manifest ($manifestCheck).",
+                    reason = "Cannot claim unbound official binary: failed to verify current official manifest ($manifestCheck).",
+                    category = classifyPreClaimManifestCategory(manifestCheck),
                 )
             val officialTarget = officialManifest.targets[layout.targetPlatform]
                 ?: return ManagedDaemonAdmission.Rejected(
-                    "Official manifest is missing target '${layout.targetPlatform}'.",
+                    reason = "Official manifest is missing target '${layout.targetPlatform}'.",
+                    category = KodexManagedExitCategory.GeneralFailure,
                 )
-            when (
-                val claim = installationService.claimOfficialUnboundEntry(
-                    layout = layout,
+            claimAttempted = true
+            val canonicalClaimLayout = layout.withCanonicalInstallDir(initial.canonicalInstallDir)
+            val claim = try {
+                installationService.claimOfficialUnboundEntry(
+                    layout = canonicalClaimLayout,
                     manifest = officialManifest,
                     target = officialTarget,
                     compiledVersion = protocolVersion,
                 )
-            ) {
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                // Claim failure or unknown outcome must never grant 75.
+                return ManagedDaemonAdmission.Rejected(
+                    reason = "Failed to claim unbound official binary: ${failure.safeClientAgentCause()}",
+                    category = KodexManagedExitCategory.GeneralFailure,
+                )
+            }
+            when (claim) {
                 is KodexClaimOutcome.Claimed,
                 is KodexClaimOutcome.AlreadyBound,
-                -> distributionService.reconcile(layout)
+                -> admitSingleLock(canonicalClaimLayout, expectation = null)
 
                 is KodexClaimOutcome.Ineligible -> {
                     return ManagedDaemonAdmission.Rejected(
-                        "Managed daemon installation ineligible (${claim.reason}): ${claim.detail}",
+                        reason = "Managed daemon installation ineligible (${claim.reason}): ${claim.detail}",
+                        category = classifyClaimIneligibleCategory(claim.reason),
                     )
                 }
                 is KodexClaimOutcome.ReinstallRequired -> {
                     return ManagedDaemonAdmission.Rejected(
-                        "Unbound official binary cannot be claimed (${claim.reason}): ${claim.detail}. Trusted reinstallation is required.",
+                        reason = "Unbound official binary cannot be claimed (${claim.reason}): ${claim.detail}. Trusted reinstallation is required.",
+                        category = classifyClaimReinstallCategory(claim.reason),
                     )
                 }
                 is KodexClaimOutcome.Failed -> {
                     return ManagedDaemonAdmission.Rejected(
-                        "Failed to claim unbound official binary (${claim.reason}): ${claim.detail}",
+                        reason = "Failed to claim unbound official binary (${claim.reason}): ${claim.detail}",
+                        category = KodexManagedExitCategory.GeneralFailure,
                     )
                 }
             }
@@ -600,86 +755,110 @@ private suspend fun admitManagedDaemonRun(
         else -> initial
     }
 
-    val (receipt, liveEntry) = when (reconciled) {
-        is KodexReconcileOutcome.Healthy -> reconciled.receipt to reconciled.entry
-        is KodexReconcileOutcome.RecoveredCommitted -> reconciled.receipt to reconciled.entry
-        is KodexReconcileOutcome.RecoveredRolledBack -> reconciled.receipt to reconciled.entry
-        is KodexReconcileOutcome.Ineligible -> {
+    val ready = when (outcome) {
+        is KodexManagedAdmissionOutcome.Ready -> outcome
+        is KodexManagedAdmissionOutcome.PermanentBlock -> {
             return ManagedDaemonAdmission.Rejected(
-                "Managed daemon cannot start on ineligible installation (${reconciled.reason}): ${reconciled.detail}",
+                reason = "Managed daemon blocked (${outcome.reason}): ${outcome.detail}",
+                category = KodexManagedExitCategory.PermanentInstallationBlock,
             )
         }
-        is KodexReconcileOutcome.RescueRequired -> {
+        is KodexManagedAdmissionOutcome.Retryable -> {
             return ManagedDaemonAdmission.Rejected(
-                "Managed daemon blocked: installation requires independent rescue (${reconciled.reason}): ${reconciled.detail}",
+                reason = "Managed daemon startup temporarily blocked (${outcome.reason}): ${outcome.detail}",
+                category = if (!isPostHandoff && !claimAttempted) {
+                    KodexManagedExitCategory.RetryableStartupFailure
+                } else {
+                    KodexManagedExitCategory.GeneralFailure
+                },
             )
         }
-        KodexReconcileOutcome.Uninstalled,
-        is KodexReconcileOutcome.RecoveredRolledBackToUninstalled,
-        is KodexReconcileOutcome.UnboundEntry,
-        -> {
+        is KodexManagedAdmissionOutcome.Failed -> {
             return ManagedDaemonAdmission.Rejected(
-                "Managed daemon requires a verified bound installation receipt before connecting.",
+                reason = "Managed daemon admission failed (${outcome.reason}): ${outcome.detail}",
+                category = KodexManagedExitCategory.GeneralFailure,
+            )
+        }
+        is KodexManagedAdmissionOutcome.UnboundOfficial -> {
+            return ManagedDaemonAdmission.Rejected(
+                reason = "Managed daemon requires a verified bound installation receipt before connecting.",
+                category = KodexManagedExitCategory.PermanentInstallationBlock,
             )
         }
     }
 
+    val receipt = ready.receipt
     val active = receipt.active
-        ?: return ManagedDaemonAdmission.Rejected("Committed installation receipt is missing active artifact.")
+        ?: return ManagedDaemonAdmission.Rejected(
+            reason = "Committed installation receipt is missing active artifact.",
+            category = KodexManagedExitCategory.PermanentInstallationBlock,
+        )
 
     val binding = receipt.binding()
     if (!binding.matchesReleaseOrigin(config.endpoint.httpBaseUrl)) {
         return ManagedDaemonAdmission.Rejected(
-            "Managed daemon backend (${config.endpoint.httpBaseUrl}) does not match installation release origin " +
+            reason = "Managed daemon backend (${config.endpoint.httpBaseUrl}) does not match installation release origin " +
                 "(${binding.releaseOrigin}); --backend-url does not rebind an installation.",
+            category = KodexManagedExitCategory.PermanentInstallationBlock,
         )
     }
 
-    val statusSnapshot = distributionService.inspectStatus(layout, protocolVersion)
-    if (statusSnapshot.eligibility !is KodexInstallationEligibility.Ready) {
-        return ManagedDaemonAdmission.Rejected(
-            "Managed daemon installation directory is no longer ready (${statusSnapshot.eligibility}).",
+    val canonicalLayout = layout.withCanonicalInstallDir(ready.canonicalInstallDir)
+    val activeSemVer = KodexSemVer.parseOrNull(active.version)
+        ?: return ManagedDaemonAdmission.Rejected(
+            reason = "Committed installation receipt has invalid version '${active.version}'.",
+            category = KodexManagedExitCategory.PermanentInstallationBlock,
         )
-    }
-    val canonicalLayout = statusSnapshot.layout
-    val activeSemVer = KodexSemVer.parse(active.version)
 
     // Running A, verified installed B > A: hand off to B immediately without connecting or overwriting B (§2).
-    if (activeSemVer > runningSemVer) {
+    if (ready.installedNewerThanRunning || activeSemVer > runningSemVer) {
+        val linuxTuple = if (receipt.schemaVersion == KodexInstallationReceiptSchemaVersionV2) {
+            ready.linuxDirTuple ?: return ManagedDaemonAdmission.Rejected(
+                reason = "Linux v2 installation is missing handoff directory evidence; refusing auto-update handoff.",
+                category = KodexManagedExitCategory.GeneralFailure,
+            )
+        } else {
+            null
+        }
         return ManagedDaemonAdmission.ImmediateHandoff(
             ClientAgentRunHandoffTarget(
-                entryExecutablePath = canonicalLayout.entryPath,
-                installDir = canonicalLayout.installDir,
+                entryExecutablePath = ready.entryExecutablePath,
+                installDir = ready.canonicalInstallDir,
                 runTarget = actualRunTarget,
                 expectation = KodexInstallationHandoffExpectation(
                     expectedVersion = active.version,
                     expectedSha256 = active.sha256,
                     releaseOrigin = receipt.releaseOrigin,
                     allowInsecureLoopback = receipt.allowInsecureLoopback,
+                    linuxHandoffDirTuple = linuxTuple,
                 ),
             ),
         )
     }
     if (activeSemVer < runningSemVer) {
         return ManagedDaemonAdmission.Rejected(
-            "Running version $protocolVersion is ahead of installed receipt version ${active.version}; refusing start.",
+            reason = "Running version $protocolVersion is ahead of installed receipt version ${active.version}; refusing start.",
+            category = KodexManagedExitCategory.PermanentInstallationBlock,
         )
     }
-    if (!runningMatchesInstalledArtifact(statusSnapshot.running, active, liveEntry)) {
+    if (!ready.runningMatchesInstalled) {
         return ManagedDaemonAdmission.Rejected(
-            "Running executable startup image does not match verified installed entry ${canonicalLayout.entryPath}.",
+            reason = "Running executable startup image does not match verified installed entry ${ready.entryExecutablePath}.",
+            category = KodexManagedExitCategory.PermanentInstallationBlock,
         )
     }
 
     val cache = DaemonCache.resolve(env, config.osPlatform)
         ?: return ManagedDaemonAdmission.Rejected(
-            "Managed daemon requires a resolvable local cache directory for the auto-update guard.",
+            reason = "Managed daemon requires a resolvable local cache directory for the auto-update guard.",
+            category = KodexManagedExitCategory.GeneralFailure,
         )
 
     val updateSource = KodexManagedDaemonUpdateSource(
         layout = canonicalLayout,
         compiledVersion = protocolVersion,
         binding = binding,
+        startupArtifact = active,
         cache = cache,
         service = distributionService,
         allowClaimOfficialUnbound = managedContext.allowClaimOfficialUnbound,
@@ -691,62 +870,133 @@ private suspend fun admitManagedDaemonRun(
     )
 }
 
+private suspend fun classifyManagedProtocolRejectionCategory(
+    admitted: ManagedDaemonAdmission.Admitted,
+    protocolVersion: String,
+): KodexManagedExitCategory = try {
+    when (
+        admitted.updateSource.service.admitManagedLaunch(
+            layout = admitted.canonicalLayout,
+            compiledVersion = protocolVersion,
+            expectation = null,
+        )
+    ) {
+        is KodexManagedAdmissionOutcome.PermanentBlock -> KodexManagedExitCategory.PermanentInstallationBlock
+        // Healthy installation (e.g. INVALID_HELLO with no upgrade candidate) or transient/unknown errors
+        // must never be misclassified as a permanent installation block or 75 retryable startup failure.
+        is KodexManagedAdmissionOutcome.Ready,
+        is KodexManagedAdmissionOutcome.UnboundOfficial,
+        is KodexManagedAdmissionOutcome.Retryable,
+        is KodexManagedAdmissionOutcome.Failed,
+        -> KodexManagedExitCategory.GeneralFailure
+    }
+} catch (cancelled: CancellationException) {
+    throw cancelled
+} catch (_: Exception) {
+    KodexManagedExitCategory.GeneralFailure
+}
+
 private suspend fun verifyPostDrainHandoff(
     admitted: ManagedDaemonAdmission.Admitted,
     config: ClientAgentConfig,
     stagedExpectation: KodexInstallationHandoffExpectation?,
     protocolVersion: String,
-): ClientAgentRunHandoffTarget? {
-    if (stagedExpectation == null) return null
+): PostDrainHandoffResult {
+    fun failGeneral(reason: String) = PostDrainHandoffResult.Failed(KodexManagedExitCategory.GeneralFailure, reason)
+
+    if (stagedExpectation == null) {
+        return failGeneral("post-drain handoff expectation is missing; refusing auto-update handoff.")
+    }
     val currentRunTarget = config.runTarget()
-    if (currentRunTarget != admitted.runTarget) return null
+    if (currentRunTarget != admitted.runTarget) {
+        return failGeneral("post-drain daemon target changed; refusing auto-update handoff.")
+    }
 
     val binding = admitted.updateSource.binding
     if (!binding.matchesReleaseOrigin(stagedExpectation.releaseOrigin) ||
         binding.allowInsecureLoopback != stagedExpectation.allowInsecureLoopback
     ) {
-        return null
+        return failGeneral("post-drain release origin does not match installation binding; refusing auto-update handoff.")
     }
 
-    val runningSemVer = KodexSemVer.parseOrNull(protocolVersion) ?: return null
-    val expectedSemVer = KodexSemVer.parseOrNull(stagedExpectation.expectedVersion) ?: return null
-    val snapshot = try {
-        admitted.updateSource.service.inspectStatus(admitted.canonicalLayout, protocolVersion)
+    val runningSemVer = KodexSemVer.parseOrNull(protocolVersion)
+        ?: return failGeneral("running version '$protocolVersion' is invalid; refusing auto-update handoff.")
+    val expectedSemVer = KodexSemVer.parseOrNull(stagedExpectation.expectedVersion)
+        ?: return failGeneral("staged handoff version '${stagedExpectation.expectedVersion}' is invalid; refusing auto-update handoff.")
+
+    val admission = try {
+        admitted.updateSource.service.admitManagedLaunch(
+            layout = admitted.canonicalLayout,
+            compiledVersion = protocolVersion,
+            expectation = null,
+        )
     } catch (cancelled: CancellationException) {
         throw cancelled
     } catch (_: Exception) {
-        return null
+        return failGeneral("post-drain installation receipt recheck failed; refusing auto-update handoff.")
     }
-    if (snapshot.eligibility !is KodexInstallationEligibility.Ready) return null
-    if (snapshot.requiresRescue || snapshot.requiresReconciliation) return null
 
-    val receipt = (snapshot.receiptStatus as? KodexReceiptStatus.Valid)?.receipt ?: return null
-    val active = receipt.takeIf { it.phase == KodexTransactionPhase.Committed }?.active ?: return null
-    if (receipt.binding() != binding) return null
+    val ready = when (admission) {
+        is KodexManagedAdmissionOutcome.Ready -> admission
+        is KodexManagedAdmissionOutcome.PermanentBlock -> {
+            return PostDrainHandoffResult.Failed(
+                category = KodexManagedExitCategory.PermanentInstallationBlock,
+                reason = "post-drain installation check confirmed permanent block (${admission.reason}): ${admission.detail}",
+            )
+        }
+        // Post-drain handoff failures and unknown/retryable outcomes must never grant 75.
+        is KodexManagedAdmissionOutcome.UnboundOfficial,
+        is KodexManagedAdmissionOutcome.Retryable,
+        is KodexManagedAdmissionOutcome.Failed,
+        -> return failGeneral("post-drain installation receipt or target recheck failed; refusing auto-update handoff.")
+    }
 
-    val entry = snapshot.entry as? KodexRegularFileInspection.Regular ?: return null
-    if (!entryMatchesArtifact(entry, active)) return null
+    val receipt = ready.receipt
+    val active = receipt.takeIf { it.phase == KodexTransactionPhase.Committed && it.pending == null }?.active
+        ?: return failGeneral("post-drain installation receipt is not committed; refusing auto-update handoff.")
+    if (receipt.binding() != binding) {
+        return failGeneral("post-drain installation binding changed; refusing auto-update handoff.")
+    }
 
-    val activeSemVer = KodexSemVer.parseOrNull(active.version) ?: return null
-    if (activeSemVer <= runningSemVer) return null
-    if (activeSemVer < expectedSemVer) return null
-    if (activeSemVer == expectedSemVer && active.sha256 != stagedExpectation.expectedSha256) return null
+    val activeSemVer = KodexSemVer.parseOrNull(active.version)
+        ?: return failGeneral("post-drain installed version is invalid; refusing auto-update handoff.")
+    if (!ready.installedNewerThanRunning || activeSemVer <= runningSemVer) {
+        return failGeneral("post-drain installed version is not newer than running version; refusing auto-update handoff.")
+    }
+    if (activeSemVer < expectedSemVer) {
+        return failGeneral("post-drain installed version regressed below staged target; refusing auto-update handoff.")
+    }
+    if (activeSemVer == expectedSemVer && active.sha256 != stagedExpectation.expectedSha256) {
+        return failGeneral("post-drain installed SHA-256 does not match staged target; refusing auto-update handoff.")
+    }
 
-    return ClientAgentRunHandoffTarget(
-        entryExecutablePath = snapshot.layout.entryPath,
-        installDir = snapshot.layout.installDir,
-        runTarget = currentRunTarget,
-        expectation = KodexInstallationHandoffExpectation(
-            expectedVersion = active.version,
-            expectedSha256 = active.sha256,
-            releaseOrigin = receipt.releaseOrigin,
-            allowInsecureLoopback = receipt.allowInsecureLoopback,
+    val linuxTuple = if (receipt.schemaVersion == KodexInstallationReceiptSchemaVersionV2) {
+        ready.linuxDirTuple ?: return failGeneral(
+            "post-drain Linux v2 installation is missing handoff directory evidence; refusing auto-update handoff.",
+        )
+    } else {
+        null
+    }
+
+    return PostDrainHandoffResult.Verified(
+        ClientAgentRunHandoffTarget(
+            entryExecutablePath = ready.entryExecutablePath,
+            installDir = ready.canonicalInstallDir,
+            runTarget = currentRunTarget,
+            expectation = KodexInstallationHandoffExpectation(
+                expectedVersion = active.version,
+                expectedSha256 = active.sha256,
+                releaseOrigin = receipt.releaseOrigin,
+                allowInsecureLoopback = receipt.allowInsecureLoopback,
+                linuxHandoffDirTuple = linuxTuple,
+            ),
         ),
     )
 }
 
 private data class DaemonExitOutcome(
-    val exitCode: Int,
+    val exitCategory: KodexManagedExitCategory,
+    val rejectedCode: HandshakeErrorCode? = null,
     val handoffCandidate: Boolean,
 )
 
@@ -809,16 +1059,27 @@ private suspend fun CoroutineScope.awaitDaemonExit(
     return when (val end = terminal) {
         is ClientAgentSessionState.Rejected -> {
             output("Handshake rejected (${end.code}): ${end.message}", true)
-            DaemonExitOutcome(exitCode = 1, handoffCandidate = false)
+            DaemonExitOutcome(
+                exitCategory = daemon.lastTerminalExitCategory.takeIf { it != KodexManagedExitCategory.CleanStop }
+                    ?: KodexManagedExitCategory.GeneralFailure,
+                rejectedCode = end.code,
+                handoffCandidate = false,
+            )
         }
         ClientAgentSessionState.Closed -> {
             val handoff = handoffEnabled &&
                 !shutdownSignalObserved &&
                 !daemon.wasSupervisorCancelled &&
                 daemon.acceptedShutdownReason == AutoUpdateDrainReason
-            DaemonExitOutcome(exitCode = 0, handoffCandidate = handoff)
+            DaemonExitOutcome(
+                exitCategory = KodexManagedExitCategory.CleanStop,
+                handoffCandidate = handoff,
+            )
         }
-        else -> DaemonExitOutcome(exitCode = 0, handoffCandidate = false)
+        else -> DaemonExitOutcome(
+            exitCategory = KodexManagedExitCategory.CleanStop,
+            handoffCandidate = false,
+        )
     }
 }
 

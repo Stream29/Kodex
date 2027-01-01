@@ -5,11 +5,14 @@ package io.github.stream29.kodex.cli.app
 import io.github.stream29.kodex.cli.app.logininterop.kodex_cli_clear_launch_value
 import io.github.stream29.kodex.cli.app.logininterop.kodex_cli_free
 import io.github.stream29.kodex.cli.app.logininterop.kodex_cli_launch_value
+import io.github.stream29.kodex.clientagent.KodexDaemonSupervisorEnvVar
 import io.github.stream29.kodex.clientagent.KodexHandoffVerification
 import io.github.stream29.kodex.clientagent.KodexInstallationHandoffExpectation
+import io.github.stream29.kodex.clientagent.KodexLinuxHandoffDirTuple
 import io.github.stream29.kodex.clientagent.KodexManagedDistributionService
 import io.github.stream29.kodex.clientagent.KodexSemVer
 import io.github.stream29.kodex.clientagent.createKodexManagedDistributionService
+import io.github.stream29.kodex.clientagent.executeLinuxVerifiedFdHandoff
 import io.github.stream29.kodex.clientagent.isValidKodexSha256
 import io.github.stream29.kodex.env.protocol.BackendPreflightProtocolMismatch
 import io.github.stream29.kodex.env.protocol.validateBackendEndpoint
@@ -185,12 +188,14 @@ internal data class CliReentryOneShotPayload(
     @SerialName("invocation_id") val invocationId: String? = null,
     @SerialName("arguments_sha256") val argumentsSha256: String,
     @SerialName("auth_binding") val authBinding: CliReentryAuthBinding,
+    @SerialName("linux_handoff_dir_tuple") val linuxHandoffDirTuple: KodexLinuxHandoffDirTuple? = null,
 ) {
     fun toHandoffExpectation(): KodexInstallationHandoffExpectation = KodexInstallationHandoffExpectation(
         expectedVersion = expectedVersion,
         expectedSha256 = expectedSha256,
         releaseOrigin = releaseOrigin,
         allowInsecureLoopback = allowInsecureLoopback,
+        linuxHandoffDirTuple = linuxHandoffDirTuple,
     )
 
     override fun toString(): String =
@@ -386,6 +391,14 @@ private fun validateCliReentryOneShotPayload(payload: CliReentryOneShotPayload) 
     require(isValidKodexSha256(payload.argumentsSha256)) {
         "argumentsSha256 must be 64 lowercase hex characters."
     }
+    payload.linuxHandoffDirTuple?.let { tuple ->
+        require(tuple.deviceId.none { it == '\u0000' || it == '\r' || it == '\n' }) {
+            "linuxHandoffDirTuple.deviceId must not contain CR, LF, or NUL."
+        }
+        require(tuple.directoryId.none { it == '\u0000' || it == '\r' || it == '\n' }) {
+            "linuxHandoffDirTuple.directoryId must not contain CR, LF, or NUL."
+        }
+    }
     when (val auth = payload.authBinding) {
         is CliReentryAuthBinding.Credential -> {
             require(payload.operationKind != CliReentryOperationKind.TuiPreLoginPreflight) {
@@ -427,6 +440,14 @@ internal class CliLauncherRecovery(
     private val distributionServiceProvider: () -> KodexManagedDistributionService = ::createKodexManagedDistributionService,
     private val maintenanceProvider: (() -> CliInstallationMaintenance)? = null,
     private val handoff: (String, List<String>, Map<String, String?>) -> Int = ::handoffProcess,
+    private val linuxFdHandoff: (
+        installDir: Path,
+        entryFileName: String,
+        expectedTuple: KodexLinuxHandoffDirTuple,
+        expectedSha256: String,
+        arguments: List<String>,
+        environment: Map<String, String?>,
+    ) -> Nothing = ::executeLinuxVerifiedFdHandoff,
     private val generateSaltHex: () -> String = ::defaultReentrySaltHex,
     private val withUpdateInterrupt: suspend (suspend () -> Unit) -> Unit = ::defaultReentryUpdateInterrupt,
     private val reportStatusFailure: (String) -> Unit = { writeCliText("Unable to run Kodex: $it\n", true) },
@@ -566,15 +587,29 @@ internal class CliLauncherRecovery(
             invocationId = check.contextHeaders.invocationId,
             argumentsSha256 = hashCliArguments(arguments),
             authBinding = authBinding,
+            linuxHandoffDirTuple = ready.expectation.linuxHandoffDirTuple,
         )
         val encoded = encodeCliReentryOneShotPayload(payload)
+        val linuxV2Target = buildCliLinuxV2HandoffTarget(
+            installDir = installDir,
+            entryExecutablePath = entryPath,
+            expectation = ready.expectation,
+        )
 
         currentCoroutineContext().ensureActive()
         val status = try {
-            handoff(
-                entryPathText,
-                arguments,
-                mapOf(KodexCliReentryHandoffEnvVar to encoded),
+            executeVerifiedCliProcessHandoff(
+                executable = entryPathText,
+                arguments = arguments,
+                environment = mapOf(
+                    KodexCliReentryHandoffEnvVar to encoded,
+                    KodexDaemonRunHandoffEnvVar to null,
+                    KodexDaemonEnrollHandoffEnvVar to null,
+                    KodexDaemonSupervisorEnvVar to null,
+                ),
+                linuxV2Target = linuxV2Target,
+                pathHandoff = handoff,
+                linuxFdHandoff = linuxFdHandoff,
             )
         } catch (failure: ProcessHandoffStatusException) {
             try {

@@ -275,6 +275,15 @@ private object JvmReadOnlyKodexInstallationPlatformPort : KodexInstallationPlatf
             names
         }
     }
+
+    override fun executeLinuxFdHandoff(
+        installDir: Path,
+        entryFileName: String,
+        expectedTuple: KodexLinuxHandoffDirTuple,
+        expectedSha256: String,
+        arguments: List<String>,
+        environment: Map<String, String?>,
+    ): Nothing = throw UnsupportedOperationException("Linux verified fd handoff is unavailable on JVM.")
 }
 
 private fun openJvmNoFollowInputStream(path: NioPath): InputStream =

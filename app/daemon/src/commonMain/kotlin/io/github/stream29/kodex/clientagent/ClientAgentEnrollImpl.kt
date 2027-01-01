@@ -42,6 +42,7 @@ public actual fun encodeClientAgentEnrollPreRedeemHandoffPayload(
     payload: ClientAgentEnrollPreRedeemHandoffPayload,
 ): String {
     validateEnrollPreRedeemHandoffPayload(payload)
+    validateEnrollLinuxHandoffTuple(payload.linuxHandoffDirTuple)
     return EnrollPreRedeemHandoffPayloadJson.encodeToString(
         ClientAgentEnrollPreRedeemHandoffPayload.serializer(),
         payload,
@@ -56,11 +57,22 @@ public actual fun decodeClientAgentEnrollPreRedeemHandoffPayload(
         json,
     )
     validateEnrollPreRedeemHandoffPayload(decoded)
+    validateEnrollLinuxHandoffTuple(decoded.linuxHandoffDirTuple)
     decoded
 } catch (_: SerializationException) {
     null
 } catch (_: IllegalArgumentException) {
     null
+}
+
+private fun validateEnrollLinuxHandoffTuple(tuple: KodexLinuxHandoffDirTuple?) {
+    if (tuple == null) return
+    require(tuple.deviceId.none { it == '\u0000' || it == '\r' || it == '\n' }) {
+        "linuxHandoffDirTuple.deviceId must not contain CR, LF, or NUL."
+    }
+    require(tuple.directoryId.none { it == '\u0000' || it == '\r' || it == '\n' }) {
+        "linuxHandoffDirTuple.directoryId must not contain CR, LF, or NUL."
+    }
 }
 
 public actual suspend fun executeClientAgentEnrollWithOutcome(
@@ -176,8 +188,11 @@ internal suspend fun executeClientAgentEnrollInternalWithOutcome(
             null
         }
 
+        var resolvedDistributionForEnroll: KodexManagedDistributionService? = null
         val admitted: ManagedEnrollAdmission.Admitted? = if (managedContext != null) {
-            val resolvedDistribution = distributionService ?: createKodexManagedDistributionService()
+            val resolvedDistribution = (distributionService ?: createKodexManagedDistributionService()).also {
+                resolvedDistributionForEnroll = it
+            }
             val resolvedInstallation = installationService ?: defaultKodexInstallationService()
             when (
                 val admission = admitAndUpdateBeforeEnrollRedeem(
@@ -192,15 +207,28 @@ internal suspend fun executeClientAgentEnrollInternalWithOutcome(
             ) {
                 is ManagedEnrollAdmission.Admitted -> admission
                 is ManagedEnrollAdmission.PreRedeemHandoff -> {
+                    val handoff = attachLinuxV2TupleToPreRedeemHandoff(
+                        handoff = admission.handoff,
+                        osPlatform = osPlatform,
+                        protocolVersion = protocolVersion,
+                        env = effectiveEnv,
+                        distributionService = resolvedDistribution,
+                    ) ?: run {
+                        output(
+                            "Error: Failed to verify Linux v2 installation directory evidence before enroll handoff; enrollment token was not redeemed.",
+                            true,
+                        )
+                        return ClientAgentEnrollOutcome.Exited(1)
+                    }
                     output(
-                        "Kodex binary ${admission.handoff.expectation.expectedVersion} " +
-                            "(${admission.handoff.expectation.expectedSha256}) is ready before enrollment redemption; " +
+                        "Kodex binary ${handoff.expectation.expectedVersion} " +
+                            "(${handoff.expectation.expectedSha256}) is ready before enrollment redemption; " +
                             "handing off once before redeeming.",
                         true,
                     )
                     return ClientAgentEnrollOutcome.PreRedeemUpdateHandoff(
                         exitCode = DaemonAutoUpdateRestartExitCode,
-                        handoff = admission.handoff,
+                        handoff = handoff,
                     )
                 }
                 is ManagedEnrollAdmission.Rejected -> {
@@ -263,6 +291,18 @@ internal suspend fun executeClientAgentEnrollInternalWithOutcome(
                 ) {
                     "Enrollment saved, but the configuration path is not an unchanged absolute path. No daemon start attempted."
                 }
+                val foregroundExpectation = attachLinuxV2TupleToForegroundRun(
+                    admitted = admitted,
+                    osPlatform = osPlatform,
+                    protocolVersion = protocolVersion,
+                    distributionService = checkNotNull(resolvedDistributionForEnroll),
+                ) ?: run {
+                    output(
+                        "Error: Enrollment saved, but Linux v2 installation directory evidence could not be verified for foreground handoff. Run 'kodex daemon run --config $safeSavedPath' directly.",
+                        true,
+                    )
+                    return ClientAgentEnrollOutcome.Exited(1)
+                }
                 return ClientAgentEnrollOutcome.ForegroundRunHandoff(
                     exitCode = 0,
                     handoff = ClientAgentEnrollForegroundRunTarget(
@@ -271,7 +311,7 @@ internal suspend fun executeClientAgentEnrollInternalWithOutcome(
                         savedConfigPath = savedConfigPath,
                         runTarget = savedConfig.runTarget(),
                         allowInsecureLoopback = allowInsecureLoopback,
-                        expectation = admitted.expectation,
+                        expectation = foregroundExpectation,
                     ),
                 )
             }
@@ -391,12 +431,90 @@ private const val WindowsFallbackPowerShellScript =
 private const val PosixFallbackShScript =
     "log=\$1; shift; " +
         "[ -n \"\$log\" ] && [ -n \"\$1\" ] || exit 2; " +
+        "unset $KodexDaemonSupervisorEnvVar; " +
         "command -v nohup >/dev/null 2>&1 || exit 127; " +
         "[ -f \"\$1\" ] && [ -x \"\$1\" ] || exit 126; " +
         "exec </dev/null >>\"\$log\" 2>&1 || exit 3; " +
         "nohup \"\$@\" </dev/null & " +
         "pid=\$!; [ -n \"\$pid\" ] || exit 4; " +
         "exit 0"
+
+private suspend fun attachLinuxV2TupleToPreRedeemHandoff(
+    handoff: ClientAgentEnrollPreRedeemHandoffTarget,
+    osPlatform: OsPlatform,
+    protocolVersion: String,
+    env: (String) -> String?,
+    distributionService: KodexManagedDistributionService,
+): ClientAgentEnrollPreRedeemHandoffTarget? {
+    if (osPlatform != OsPlatform.Linux || handoff.expectation.linuxHandoffDirTuple != null) return handoff
+    val layout = distributionService.resolveLayout(
+        explicitInstallDir = handoff.installDir,
+        targetPlatform = null,
+        env = env,
+    ) ?: return null
+    val admission = try {
+        distributionService.admitManagedLaunch(
+            layout = layout,
+            compiledVersion = protocolVersion,
+            expectation = null,
+        )
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (_: Exception) {
+        return null
+    }
+    val ready = admission as? KodexManagedAdmissionOutcome.Ready ?: return null
+    val receipt = ready.receipt
+    val active = receipt.takeIf { it.phase == KodexTransactionPhase.Committed && it.pending == null }?.active ?: return null
+    if (active.version != handoff.expectation.expectedVersion ||
+        active.sha256 != handoff.expectation.expectedSha256 ||
+        receipt.releaseOrigin != handoff.expectation.releaseOrigin ||
+        receipt.allowInsecureLoopback != handoff.expectation.allowInsecureLoopback
+    ) {
+        return null
+    }
+    if (receipt.schemaVersion != KodexInstallationReceiptSchemaVersionV2) return handoff
+    val tuple = ready.linuxDirTuple ?: return null
+    return handoff.copy(
+        entryExecutablePath = ready.entryExecutablePath,
+        installDir = ready.canonicalInstallDir,
+        expectation = handoff.expectation.copy(linuxHandoffDirTuple = tuple),
+    )
+}
+
+private suspend fun attachLinuxV2TupleToForegroundRun(
+    admitted: ManagedEnrollAdmission.Admitted,
+    osPlatform: OsPlatform,
+    protocolVersion: String,
+    distributionService: KodexManagedDistributionService,
+): KodexInstallationHandoffExpectation? {
+    if (osPlatform != OsPlatform.Linux || admitted.expectation.linuxHandoffDirTuple != null) return admitted.expectation
+    val admission = try {
+        distributionService.admitManagedLaunch(
+            layout = admitted.canonicalLayout,
+            compiledVersion = protocolVersion,
+            expectation = null,
+        )
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (_: Exception) {
+        return null
+    }
+    val ready = admission as? KodexManagedAdmissionOutcome.Ready ?: return null
+    val receipt = ready.receipt
+    val active = receipt.takeIf { it.phase == KodexTransactionPhase.Committed && it.pending == null }?.active ?: return null
+    if (!ready.runningMatchesInstalled ||
+        active.version != admitted.expectation.expectedVersion ||
+        active.sha256 != admitted.expectation.expectedSha256 ||
+        receipt.releaseOrigin != admitted.expectation.releaseOrigin ||
+        receipt.allowInsecureLoopback != admitted.expectation.allowInsecureLoopback
+    ) {
+        return null
+    }
+    if (receipt.schemaVersion != KodexInstallationReceiptSchemaVersionV2) return admitted.expectation
+    val tuple = ready.linuxDirTuple ?: return null
+    return admitted.expectation.copy(linuxHandoffDirTuple = tuple)
+}
 
 private sealed interface LinuxProbeDecision {
     data object Available : LinuxProbeDecision
@@ -522,9 +640,11 @@ private suspend fun installLinuxDaemonService(
 
         [Service]
         Type=simple
+        Environment=$KodexDaemonSupervisorEnvVar=linux
         ExecStart=/bin/sh -lc ${systemdArgument(execCmd)}
         Restart=always
         RestartSec=3
+        RestartPreventExitStatus=$DaemonSupervisorPermanentBlockExitCode
 
         [Install]
         WantedBy=default.target
@@ -634,10 +754,18 @@ private suspend fun installMacosDaemonService(
         appendLine("""        <string>-lc</string>""")
         appendLine("""        <string>${xmlEscape(execCmd)}</string>""")
         appendLine("""    </array>""")
+        appendLine("""    <key>EnvironmentVariables</key>""")
+        appendLine("""    <dict>""")
+        appendLine("""        <key>$KodexDaemonSupervisorEnvVar</key>""")
+        appendLine("""        <string>launchd</string>""")
+        appendLine("""    </dict>""")
         appendLine("""    <key>RunAtLoad</key>""")
         appendLine("""    <true/>""")
         appendLine("""    <key>KeepAlive</key>""")
-        appendLine("""    <true/>""")
+        appendLine("""    <dict>""")
+        appendLine("""        <key>SuccessfulExit</key>""")
+        appendLine("""        <false/>""")
+        appendLine("""    </dict>""")
         appendLine("""    <key>StandardOutPath</key>""")
         appendLine("""    <string>${xmlEscape(stdout.toString())}</string>""")
         appendLine("""    <key>StandardErrorPath</key>""")
@@ -932,7 +1060,10 @@ private suspend fun launchPosixBackgroundDaemon(
     return when (val outcome = runEnrollFallbackLauncher(command)) {
         is EnrollFallbackOutcome.Exited ->
             if (outcome.exitCode == 0) {
-                output("Submitted background Kodex daemon launch request (log=$safeLog).", false)
+                output(
+                    "Submitted background Kodex daemon launch request without restart supervision or boot autostart (log=$safeLog).",
+                    false,
+                )
                 0
             } else {
                 output(

@@ -6,6 +6,7 @@ import io.github.stream29.kodex.env.protocol.OsPlatform
 import kotlinx.cinterop.ByteVar
 import kotlinx.cinterop.alloc
 import kotlinx.cinterop.allocArray
+import kotlinx.cinterop.convert
 import kotlinx.cinterop.get
 import kotlinx.cinterop.memScoped
 import kotlinx.cinterop.ptr
@@ -38,13 +39,21 @@ import platform.posix.ACL_WRITE_ATTRIBUTES
 import platform.posix.ACL_WRITE_DATA
 import platform.posix.ACL_WRITE_EXTATTRIBUTES
 import platform.posix.ACL_WRITE_SECURITY
+import platform.posix.EAGAIN
 import platform.posix.EINTR
 import platform.posix.EINVAL
+import platform.posix.EIO
 import platform.posix.ENOENT
 import platform.posix.ENOTSUP
 import platform.posix.EOPNOTSUPP
+import platform.posix.EWOULDBLOCK
 import platform.posix.F_FULLFSYNC
 import platform.posix.F_GETPATH
+import platform.posix.LOCK_EX
+import platform.posix.LOCK_NB
+import platform.posix.LOCK_UN
+import platform.posix.O_CLOEXEC
+import platform.posix.O_NOFOLLOW
 import platform.posix.PATH_MAX
 import platform.posix.SF_APPEND
 import platform.posix.SF_IMMUTABLE
@@ -73,6 +82,7 @@ import platform.posix.getuid
 import platform.posix.issetugid
 import platform.posix.linkat
 import platform.posix.lstat
+import platform.posix.mkdir
 import platform.posix.renameat
 import platform.posix.set_posix_errno
 import platform.posix.stat
@@ -152,6 +162,45 @@ private object MacosKodexInstallationHost : PosixInstallationHost {
         }
         st.toPosixSnapshot()
     }
+
+    override fun openAtNoFollow(
+        dirFd: Int,
+        parentCanonicalPath: String,
+        name: String,
+        flags: Int,
+        mode: Int?,
+    ): Int = openRetryEintr(
+        joinPosixChild(parentCanonicalPath, name),
+        flags or O_NOFOLLOW or O_CLOEXEC,
+        mode,
+    )
+
+    override fun fstatAtNoFollow(
+        dirFd: Int,
+        parentCanonicalPath: String,
+        name: String,
+    ): PosixFstatAtResult = memScoped {
+        val targetPath = joinPosixChild(parentCanonicalPath, name)
+        val st = alloc<stat>()
+        while (true) {
+            if (lstat(targetPath, st.ptr) == 0) break
+            val code = errno
+            if (code == EINTR) continue
+            return@memScoped if (code == ENOENT) {
+                PosixFstatAtResult.Absent
+            } else {
+                PosixFstatAtResult.Failed(code)
+            }
+        }
+        PosixFstatAtResult.Found(st.toPosixSnapshot())
+    }
+
+    override fun mkdirAt(
+        dirFd: Int,
+        parentCanonicalPath: String,
+        name: String,
+        mode: Int,
+    ): Int = mkdir(joinPosixChild(parentCanonicalPath, name), mode.convert())
 
     override fun checkFilesystemFd(fd: Int): PosixFsCheckResult = memScoped {
         val fs = alloc<statfs>()
@@ -297,7 +346,26 @@ private object MacosKodexInstallationHost : PosixInstallationHost {
         }
     }
 
-    override fun flockFd(fd: Int, operation: Int): Int = flock(fd, operation)
+    override fun flockNonBlocking(fd: Int): Int {
+        while (true) {
+            val rc = flock(fd, LOCK_EX or LOCK_NB)
+            if (rc == 0) return 0
+            val code = errno
+            if (code == EINTR) continue
+            if (code == EWOULDBLOCK || code == EAGAIN) return -1
+            return if (code != 0) code else EIO
+        }
+    }
+
+    override fun funlockFd(fd: Int): Int {
+        while (true) {
+            val rc = flock(fd, LOCK_UN)
+            if (rc == 0) return 0
+            val code = errno
+            if (code == EINTR) continue
+            return if (code != 0) code else EIO
+        }
+    }
 
     override fun syncFd(fd: Int): Int {
         while (true) {
@@ -405,6 +473,18 @@ private object MacosKodexInstallationHost : PosixInstallationHost {
         val uuid = parseMachO64Arm64Uuid(full, full.size) ?: return null
         return KodexFileImageEvidence(machOUuid = uuid)
     }
+
+    override fun executeVerifiedLinuxFdHandoff(
+        dirFd: Int,
+        dirCanonicalPath: String,
+        dirStat: PosixStatSnapshot,
+        dirMountId: Long?,
+        entryFileName: String,
+        expectedTuple: KodexLinuxHandoffDirTuple,
+        expectedSha256: String,
+        arguments: List<String>,
+        environment: Map<String, String?>,
+    ): Nothing = throw UnsupportedOperationException("Linux verified fd handoff is unavailable on macOS.")
 }
 
 private fun stat.toPosixSnapshot(): PosixStatSnapshot {

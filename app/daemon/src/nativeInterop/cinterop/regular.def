@@ -187,16 +187,247 @@ static inline int agent_daemon_shutdown_requested(void) {
     return kodex_daemon_shutdown_flag != 0;
 }
 #ifdef __linux__
+#include <linux/ioctl.h>
 #include <linux/magic.h>
+#include <stdint.h>
 #include <stdio.h>
+#include <string.h>
+#include <sys/ioctl.h>
 #include <sys/sysmacros.h>
 #include <sys/vfs.h>
+
+extern char **environ;
+
+#ifndef OVERLAYFS_SUPER_MAGIC
+#define OVERLAYFS_SUPER_MAGIC 0x794c7630UL
+#endif
+
+struct kodex_linux_fsuuid2 {
+    uint8_t len;
+    uint8_t uuid[16];
+};
+
+/* Kernel fs/ext4/ext4.h defines struct fsuuid { __u32 fsu_len; __u32 fsu_flags; __u8 fsu_uuid[]; }
+ * with EXT4_IOC_GETFSUUID = _IOR('f', 44, struct fsuuid), whose encoded struct size is 8 bytes. */
+struct kodex_linux_ext4_fsuuid_hdr {
+    uint32_t fsu_len;
+    uint32_t fsu_flags;
+};
+
+struct kodex_linux_ext4_fsuuid {
+    uint32_t fsu_len;
+    uint32_t fsu_flags;
+    uint8_t fsu_uuid[16];
+};
+
+#define KODEX_FS_IOC_GETFSUUID _IOR(0x15, 0, struct kodex_linux_fsuuid2)
+#define KODEX_EXT4_IOC_GETFSUUID _IOR('f', 44, struct kodex_linux_ext4_fsuuid_hdr)
+
+static inline int agent_linux_valid_single_name(const char *name) {
+    if (!name || !name[0]) return 0;
+    if (name[0] == '.' && (!name[1] || (name[1] == '.' && !name[2]))) return 0;
+    for (const char *p = name; *p; p++) {
+        if (*p == '/') return 0;
+    }
+    return 1;
+}
+
+static inline void agent_linux_dev_major_minor(unsigned long long raw_dev, unsigned int *maj_out, unsigned int *min_out) {
+    dev_t d = (dev_t)raw_dev;
+    if (maj_out) *maj_out = (unsigned int)major(d);
+    if (min_out) *min_out = (unsigned int)minor(d);
+}
+
+/* Returns: 0 = valid non-zero 16-byte UUID written to out16;
+ *          1 = ioctl unsupported by kernel/filesystem (ENOTTY/EOPNOTSUPP/ENOSYS);
+ *         -2 = invalid kernel response (length != 16, non-zero flags, or all-zero UUID);
+ *         -1 = OS/transient error (*out_errno populated). */
+static inline int agent_linux_get_fs_uuid(int fd, void *out16, int *out_errno) {
+    if (!out16 || !out_errno) return -2;
+    *out_errno = 0;
+
+    struct kodex_linux_fsuuid2 u2;
+    memset(&u2, 0, sizeof u2);
+    int rc;
+    do { rc = ioctl(fd, KODEX_FS_IOC_GETFSUUID, &u2); } while (rc < 0 && errno == EINTR);
+    if (rc == 0) {
+        if (u2.len != 16) return -2;
+        unsigned int nonzero = 0;
+        for (int i = 0; i < 16; i++) nonzero |= u2.uuid[i];
+        if (!nonzero) return -2;
+        memcpy(out16, u2.uuid, 16);
+        return 0;
+    }
+    int err = errno;
+    if (err != ENOTTY && err != EOPNOTSUPP && err != ENOSYS) {
+        *out_errno = err ? err : EIO;
+        return -1;
+    }
+
+    struct kodex_linux_ext4_fsuuid e4;
+    memset(&e4, 0, sizeof e4);
+    e4.fsu_len = 16;
+    e4.fsu_flags = 0;
+    do { rc = ioctl(fd, KODEX_EXT4_IOC_GETFSUUID, &e4); } while (rc < 0 && errno == EINTR);
+    if (rc == 0) {
+        if (e4.fsu_len != 16 || e4.fsu_flags != 0) return -2;
+        unsigned int nonzero = 0;
+        for (int i = 0; i < 16; i++) nonzero |= e4.fsu_uuid[i];
+        if (!nonzero) return -2;
+        memcpy(out16, e4.fsu_uuid, 16);
+        return 0;
+    }
+    err = errno;
+    if (err == ENOTTY || err == EOPNOTSUPP || err == ENOSYS) {
+        *out_errno = err;
+        return 1;
+    }
+    *out_errno = err ? err : EIO;
+    return -1;
+}
+
+static inline int agent_linux_openat_nofollow(int dirfd, const char *name, int flags, int mode) {
+    if (!agent_linux_valid_single_name(name)) {
+        errno = EINVAL;
+        return -1;
+    }
+    int effective_flags = flags | O_NOFOLLOW | O_CLOEXEC;
+    int fd;
+    do {
+        if (effective_flags & O_CREAT) {
+            fd = openat(dirfd, name, effective_flags, (mode_t)mode);
+        } else {
+            fd = openat(dirfd, name, effective_flags);
+        }
+    } while (fd < 0 && errno == EINTR);
+    return fd;
+}
+
+static inline int agent_linux_fstatat_nofollow(
+    int dirfd,
+    const char *name,
+    unsigned long long *dev_out,
+    unsigned long long *ino_out,
+    int *mode_out,
+    long long *nlink_out,
+    unsigned int *uid_out,
+    unsigned int *gid_out,
+    long long *size_out,
+    long long *mtime_ms_out
+) {
+    if (!agent_linux_valid_single_name(name)) {
+        errno = EINVAL;
+        return -1;
+    }
+    struct stat st;
+    int rc;
+    do { rc = fstatat(dirfd, name, &st, AT_SYMLINK_NOFOLLOW); } while (rc < 0 && errno == EINTR);
+    if (rc < 0) return -1;
+    if (dev_out) *dev_out = (unsigned long long)st.st_dev;
+    if (ino_out) *ino_out = (unsigned long long)st.st_ino;
+    if (mode_out) *mode_out = (int)st.st_mode;
+    if (nlink_out) *nlink_out = (long long)st.st_nlink;
+    if (uid_out) *uid_out = (unsigned int)st.st_uid;
+    if (gid_out) *gid_out = (unsigned int)st.st_gid;
+    if (size_out) *size_out = (long long)st.st_size;
+    if (mtime_ms_out) *mtime_ms_out = (long long)st.st_mtim.tv_sec * 1000LL + (long long)(st.st_mtim.tv_nsec / 1000000L);
+    return 0;
+}
+
+static inline int agent_linux_renameat(int dirfd, const char *old_name, const char *new_name) {
+    if (!agent_linux_valid_single_name(old_name) || !agent_linux_valid_single_name(new_name)) {
+        errno = EINVAL;
+        return -1;
+    }
+    int rc;
+    do { rc = renameat(dirfd, old_name, dirfd, new_name); } while (rc < 0 && errno == EINTR);
+    return rc;
+}
+
+static inline int agent_linux_linkat_nofollow(int dirfd, const char *old_name, const char *new_name) {
+    if (!agent_linux_valid_single_name(old_name) || !agent_linux_valid_single_name(new_name)) {
+        errno = EINVAL;
+        return -1;
+    }
+    int rc;
+    do { rc = linkat(dirfd, old_name, dirfd, new_name, 0); } while (rc < 0 && errno == EINTR);
+    return rc;
+}
+
+static inline int agent_linux_unlinkat(int dirfd, const char *name) {
+    if (!agent_linux_valid_single_name(name)) {
+        errno = EINVAL;
+        return -1;
+    }
+    int rc;
+    do { rc = unlinkat(dirfd, name, 0); } while (rc < 0 && errno == EINTR);
+    return rc;
+}
+
+static inline int agent_linux_mkdirat(int dirfd, const char *name, int mode) {
+    if (!agent_linux_valid_single_name(name)) {
+        errno = EINVAL;
+        return -1;
+    }
+    int rc;
+    do { rc = mkdirat(dirfd, name, (mode_t)mode); } while (rc < 0 && errno == EINTR);
+    return rc;
+}
+
+static inline int agent_linux_fsync(int fd) {
+    int rc;
+    do { rc = fsync(fd); } while (rc < 0 && errno == EINTR);
+    return rc;
+}
+
+/* Non-blocking exclusive flock: 0 acquired, -1 contention, >0 OS errno. */
+static inline int agent_linux_flock_nb(int fd) {
+    int rc;
+    do { rc = flock(fd, LOCK_EX | LOCK_NB); } while (rc < 0 && errno == EINTR);
+    if (rc == 0) return 0;
+    int err = errno;
+    if (err == EWOULDBLOCK || err == EAGAIN) return -1;
+    return err ? err : EIO;
+}
+
+static inline int agent_linux_funlock(int fd) {
+    int rc;
+    do { rc = flock(fd, LOCK_UN); } while (rc < 0 && errno == EINTR);
+    if (rc == 0) return 0;
+    return errno ? errno : EIO;
+}
+
+static inline int agent_linux_clear_nonblock(int fd) {
+    int fl;
+    do { fl = fcntl(fd, F_GETFL); } while (fl < 0 && errno == EINTR);
+    if (fl < 0) return -1;
+    if (!(fl & O_NONBLOCK)) return 0;
+    int rc;
+    do { rc = fcntl(fd, F_SETFL, fl & ~O_NONBLOCK); } while (rc < 0 && errno == EINTR);
+    return rc;
+}
+
+static inline char **agent_linux_environ(void) {
+    return environ;
+}
+
+/* Same-PID fexecve on an already-verified read-only CLOEXEC ELF fd. Returns OS errno only on failure. */
+static inline int agent_linux_fexecve(int fd, char *const argv[], char *const envp[]) {
+    (void)lseek(fd, 0, SEEK_SET);
+    fexecve(fd, argv, envp);
+    return errno ? errno : EIO;
+}
+
 /* Linux flock and POSIX record locks are independent. /proc/locks is PID-namespace scoped. */
 static inline int agent_linux_flock(int fd, const struct stat *st) {
     struct statfs fs;
-    /* Network filesystems can translate flock. Our Linux 4.9 headers lack the CIFS/SMB2 constants. */
-    if (fstatfs(fd, &fs) || fs.f_type == NFS_SUPER_MAGIC ||
-        fs.f_type == 0xff534d42UL /* CIFS */ || fs.f_type == 0xfe534d42UL /* SMB2 */) return -3;
+    /* Network filesystems can translate flock, and overlayfs may decouple upper/lower /proc/locks
+     * dev:ino pairs. Report -3 (incomplete visibility) without probing or altering real flock. */
+    if (fstatfs(fd, &fs) ||
+        (unsigned long)fs.f_type == (unsigned long)NFS_SUPER_MAGIC ||
+        (unsigned long)fs.f_type == 0xff534d42UL /* CIFS */ ||
+        (unsigned long)fs.f_type == 0xfe534d42UL /* SMB2 */ ||
+        (unsigned long)fs.f_type == (unsigned long)OVERLAYFS_SUPER_MAGIC) return -3;
     FILE *locks = fopen("/proc/locks", "re");
     if (!locks) return -3;
     if (fstatfs(fileno(locks), &fs) || fs.f_type != PROC_SUPER_MAGIC) {

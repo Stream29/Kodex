@@ -10,11 +10,17 @@ import io.github.stream29.kodex.clientagent.ClientAgentEnrollPreRedeemHandoffPay
 import io.github.stream29.kodex.clientagent.ClientAgentEnrollPreRedeemHandoffTarget
 import io.github.stream29.kodex.clientagent.ClientAgentRunHandoffPayload
 import io.github.stream29.kodex.clientagent.ClientAgentRunHandoffTarget
+import io.github.stream29.kodex.clientagent.KodexDaemonSupervisorEnvVar
+import io.github.stream29.kodex.clientagent.KodexDaemonSupervisorMode
+import io.github.stream29.kodex.clientagent.KodexInstallationHandoffExpectation
+import io.github.stream29.kodex.clientagent.KodexLinuxHandoffDirTuple
 import io.github.stream29.kodex.clientagent.decodeClientAgentEnrollPreRedeemHandoffPayload
 import io.github.stream29.kodex.clientagent.decodeClientAgentRunHandoffPayload
 import io.github.stream29.kodex.clientagent.defaultKodexAuthFile
 import io.github.stream29.kodex.clientagent.encodeClientAgentEnrollPreRedeemHandoffPayload
 import io.github.stream29.kodex.clientagent.encodeClientAgentRunHandoffPayload
+import io.github.stream29.kodex.clientagent.executeLinuxVerifiedFdHandoff
+import io.github.stream29.kodex.clientagent.isValidKodexSha256
 import io.github.stream29.kodex.env.protocol.BackendInstanceId
 import io.github.stream29.kodex.env.protocol.DaemonLaunchTarget
 import io.github.stream29.kodex.env.protocol.EnvironmentId
@@ -32,6 +38,9 @@ import kotlinx.cinterop.ptr
 import kotlinx.cinterop.toKString
 import kotlinx.cinterop.value
 import kotlinx.io.files.Path
+import kotlin.experimental.ExperimentalNativeApi
+import kotlin.native.OsFamily
+import kotlin.native.Platform
 import kotlin.system.exitProcess
 
 /**
@@ -54,6 +63,7 @@ internal sealed interface CliLocalExecutionOutcome {
     data class PosixRunExec(
         val handoff: ClientAgentRunHandoffTarget,
         val arguments: List<String>,
+        val supervisorMode: KodexDaemonSupervisorMode = KodexDaemonSupervisorMode.None,
     ) : CliLocalExecutionOutcome
 
     data class EnrollPreRedeemHandoff(
@@ -64,6 +74,120 @@ internal sealed interface CliLocalExecutionOutcome {
     data class PosixEnrollForegroundRunExec(
         val handoff: ClientAgentEnrollForegroundRunTarget,
     ) : CliLocalExecutionOutcome
+}
+
+internal fun KodexDaemonSupervisorMode.wireValueOrNull(): String? = when (this) {
+    KodexDaemonSupervisorMode.None -> null
+    KodexDaemonSupervisorMode.Linux -> "linux"
+    KodexDaemonSupervisorMode.Launchd -> "launchd"
+}
+
+@OptIn(ExperimentalNativeApi::class)
+internal fun parseCliDaemonSupervisorMode(
+    rawValue: String?,
+    osFamily: OsFamily = Platform.osFamily,
+): KodexDaemonSupervisorMode = when {
+    rawValue == "linux" && osFamily == OsFamily.LINUX -> KodexDaemonSupervisorMode.Linux
+    rawValue == "launchd" && osFamily == OsFamily.MACOSX -> KodexDaemonSupervisorMode.Launchd
+    else -> KodexDaemonSupervisorMode.None
+}
+
+/**
+ * Captures and immediately clears [KodexDaemonSupervisorEnvVar] at earliest CLI entry before any
+ * subcommand, fallback submitter, or child process can inherit it. Only platform-matched
+ * `daemon run` consumes this mode and forwards it across same-PID POSIX `run` upgrade handoffs.
+ */
+@OptIn(ExperimentalForeignApi::class, ExperimentalNativeApi::class)
+internal fun captureAndClearCliDaemonSupervisorMode(
+    osFamily: OsFamily = Platform.osFamily,
+): KodexDaemonSupervisorMode = memScoped {
+    val ok = alloc<IntVar>()
+    val rawPtr = kodex_cli_launch_value(KodexDaemonSupervisorEnvVar, ok.ptr)
+    check(ok.value != 0) { "Unable to capture $KodexDaemonSupervisorEnvVar." }
+    val rawValue = try {
+        rawPtr?.toKString()
+    } finally {
+        if (rawPtr != null) kodex_cli_free(rawPtr)
+    }
+    check(kodex_cli_clear_launch_value(KodexDaemonSupervisorEnvVar) != 0) {
+        "Unable to clear $KodexDaemonSupervisorEnvVar."
+    }
+    parseCliDaemonSupervisorMode(rawValue = rawValue, osFamily = osFamily)
+}
+
+internal data class CliLinuxV2HandoffTarget(
+    val installDir: Path,
+    val entryFileName: String,
+    val expectedTuple: KodexLinuxHandoffDirTuple,
+    val expectedSha256: String,
+)
+
+internal fun buildCliLinuxV2HandoffTarget(
+    installDir: Path,
+    entryExecutablePath: Path,
+    expectation: KodexInstallationHandoffExpectation,
+): CliLinuxV2HandoffTarget? {
+    val tuple = expectation.linuxHandoffDirTuple ?: return null
+    require(validatedAbsoluteHandoffPath(installDir) != null) {
+        "Linux v2 handoff installDir must be an absolute path without NUL, CR, or LF."
+    }
+    require(validatedAbsoluteHandoffPath(entryExecutablePath) != null) {
+        "Linux v2 handoff entry path must be an absolute path without NUL, CR, or LF."
+    }
+    require(entryExecutablePath.parent == installDir) {
+        "Linux v2 handoff entry path must be a direct child of installDir."
+    }
+    val entryName = entryExecutablePath.name
+    require(
+        entryName.isNotBlank() &&
+            '/' !in entryName &&
+            '\\' !in entryName &&
+            entryName.none { it == '\u0000' || it == '\r' || it == '\n' },
+    ) { "Linux v2 handoff entry filename is invalid." }
+    require(isValidKodexSha256(expectation.expectedSha256)) {
+        "Linux v2 handoff expectedSha256 must be 64 lowercase hex characters."
+    }
+    return CliLinuxV2HandoffTarget(
+        installDir = installDir,
+        entryFileName = entryName,
+        expectedTuple = tuple,
+        expectedSha256 = expectation.expectedSha256,
+    )
+}
+
+/**
+ * Shared process handoff adapter for `daemon run`, `daemon enroll` pre-redeem / foreground run,
+ * and CLI/TUI single re-entry:
+ * - When [linuxV2Target] is present, executes verified Linux same-PID `fexecve` via
+ *   [executeLinuxVerifiedFdHandoff] and NEVER retries by path if fd handoff fails.
+ * - Otherwise preserves v1 / non-Linux [handoffProcess].
+ */
+internal fun executeVerifiedCliProcessHandoff(
+    executable: String,
+    arguments: List<String>,
+    environment: Map<String, String?>,
+    linuxV2Target: CliLinuxV2HandoffTarget?,
+    pathHandoff: (String, List<String>, Map<String, String?>) -> Int = ::handoffProcess,
+    linuxFdHandoff: (
+        installDir: Path,
+        entryFileName: String,
+        expectedTuple: KodexLinuxHandoffDirTuple,
+        expectedSha256: String,
+        arguments: List<String>,
+        environment: Map<String, String?>,
+    ) -> Nothing = ::executeLinuxVerifiedFdHandoff,
+): Int {
+    if (linuxV2Target != null) {
+        linuxFdHandoff(
+            linuxV2Target.installDir,
+            linuxV2Target.entryFileName,
+            linuxV2Target.expectedTuple,
+            linuxV2Target.expectedSha256,
+            arguments,
+            environment,
+        )
+    }
+    return pathHandoff(executable, arguments, environment)
 }
 
 @OptIn(ExperimentalForeignApi::class)
@@ -195,12 +319,23 @@ internal suspend fun resolveSavedDaemonRunTarget(
 internal fun performPosixDaemonRunExec(
     handoff: ClientAgentRunHandoffTarget,
     arguments: List<String>,
+    supervisorMode: KodexDaemonSupervisorMode = KodexDaemonSupervisorMode.None,
     writeStderr: (String) -> Unit = { writeCliText(it, error = true) },
     terminate: (Int) -> Nothing = ::exitProcess,
 ): Nothing {
     val executable = validatedAbsoluteHandoffPath(handoff.entryExecutablePath)
     if (executable == null || !handoff.installDir.isAbsolute) {
         writeStderr("Unable to hand off Kodex daemon after auto-update: invalid installation path.\n")
+        terminate(1)
+    }
+    val linuxV2Target = try {
+        buildCliLinuxV2HandoffTarget(
+            installDir = handoff.installDir,
+            entryExecutablePath = handoff.entryExecutablePath,
+            expectation = handoff.expectation,
+        )
+    } catch (failure: Exception) {
+        writeStderr("Unable to hand off Kodex daemon after auto-update: ${failure.cliDiagnostic()}\n")
         terminate(1)
     }
     val encoded = try {
@@ -216,7 +351,9 @@ internal fun performPosixDaemonRunExec(
             KodexDaemonRunHandoffEnvVar to encoded,
             KodexDaemonEnrollHandoffEnvVar to null,
             KodexCliReentryHandoffEnvVar to null,
+            KodexDaemonSupervisorEnvVar to supervisorMode.wireValueOrNull(),
         ),
+        linuxV2Target = linuxV2Target,
         startFailureMessage = "Unable to restart Kodex daemon after auto-update",
         unknownStatusMessage = "Kodex daemon restart status is unknown; refusing automatic retry",
         writeStderr = writeStderr,
@@ -235,6 +372,16 @@ internal fun performDaemonEnrollPreRedeemHandoff(
         writeStderr("Unable to re-enter Kodex enroll after update: invalid installation path; enrollment token was not redeemed.\n")
         terminate(1)
     }
+    val linuxV2Target = try {
+        buildCliLinuxV2HandoffTarget(
+            installDir = handoff.installDir,
+            entryExecutablePath = handoff.entryExecutablePath,
+            expectation = handoff.expectation,
+        )
+    } catch (failure: Exception) {
+        writeStderr("Unable to re-enter Kodex enroll after update: ${failure.cliDiagnostic()}\n")
+        terminate(1)
+    }
     val encoded = try {
         encodeClientAgentEnrollPreRedeemHandoffPayload(handoff.toWirePayload())
     } catch (failure: Exception) {
@@ -248,7 +395,9 @@ internal fun performDaemonEnrollPreRedeemHandoff(
             KodexDaemonEnrollHandoffEnvVar to encoded,
             KodexDaemonRunHandoffEnvVar to null,
             KodexCliReentryHandoffEnvVar to null,
+            KodexDaemonSupervisorEnvVar to null,
         ),
+        linuxV2Target = linuxV2Target,
         startFailureMessage = "Unable to start upgraded Kodex binary for enroll; enrollment token was not redeemed",
         unknownStatusMessage = "Upgraded Kodex enroll launch status is unknown; refusing second launch",
         writeStderr = writeStderr,
@@ -266,6 +415,16 @@ internal fun performPosixEnrollForegroundRunExec(
         writeStderr("Enrollment saved, but the verified daemon entry or config path is invalid. Use 'kodex daemon run' with the saved configuration.\n")
         terminate(1)
     }
+    val linuxV2Target = try {
+        buildCliLinuxV2HandoffTarget(
+            installDir = handoff.installDir,
+            entryExecutablePath = handoff.entryExecutablePath,
+            expectation = handoff.expectation,
+        )
+    } catch (failure: Exception) {
+        writeStderr("Enrollment saved, but Linux v2 daemon handoff parameters are invalid: ${failure.cliDiagnostic()}\n")
+        terminate(1)
+    }
     val encoded = try {
         encodeClientAgentRunHandoffPayload(handoff.toRunHandoffTarget().toWirePayload())
     } catch (failure: Exception) {
@@ -279,7 +438,9 @@ internal fun performPosixEnrollForegroundRunExec(
             KodexDaemonRunHandoffEnvVar to encoded,
             KodexDaemonEnrollHandoffEnvVar to null,
             KodexCliReentryHandoffEnvVar to null,
+            KodexDaemonSupervisorEnvVar to null,
         ),
+        linuxV2Target = linuxV2Target,
         startFailureMessage = "Enrollment saved, but Kodex daemon could not start. Use 'kodex daemon run' with the saved configuration",
         unknownStatusMessage = "Enrollment saved and Kodex daemon started, but its status is unknown. Check 'kodex daemon status'; do not re-enroll",
         writeStderr = writeStderr,
@@ -299,13 +460,19 @@ private fun executeSingleProcessHandoff(
     executable: String,
     arguments: List<String>,
     environment: Map<String, String?>,
+    linuxV2Target: CliLinuxV2HandoffTarget?,
     startFailureMessage: String,
     unknownStatusMessage: String,
     writeStderr: (String) -> Unit,
     terminate: (Int) -> Nothing,
 ): Nothing {
     val status = try {
-        handoffProcess(executable, arguments, environment)
+        executeVerifiedCliProcessHandoff(
+            executable = executable,
+            arguments = arguments,
+            environment = environment,
+            linuxV2Target = linuxV2Target,
+        )
     } catch (failure: ProcessHandoffException) {
         writeStderr("$startFailureMessage: ${failure.cliDiagnostic()}\n")
         terminate(1)

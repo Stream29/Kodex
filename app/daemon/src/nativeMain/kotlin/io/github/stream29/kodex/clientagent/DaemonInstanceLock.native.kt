@@ -12,6 +12,7 @@ import kotlinx.cinterop.ptr
 import kotlinx.cinterop.value
 import kotlinx.io.files.Path
 
+// Read-only flock observation; -3 reports incomplete visibility (including Linux overlayfs and network filesystems).
 internal actual fun probeDaemonInstance(path: Path): DaemonProcessStatus =
     when (agent_daemon_probe(path.toString())) {
         0 -> DaemonProcessStatus.NotRunning

@@ -330,6 +330,20 @@ public interface KodexManagedDistributionService {
     public suspend fun commitInstallOnly(
         request: KodexManagedInstallOnlyRequest,
     ): KodexManagedInstallOnlyOutcome
+
+    /** Single-lock unified managed admission reused by `daemon run` and post-handoff verification. */
+    public suspend fun admitManagedLaunch(
+        layout: KodexInstallationLayout,
+        compiledVersion: String,
+        expectation: KodexInstallationHandoffExpectation? = null,
+    ): KodexManagedAdmissionOutcome
+
+    /** Explicitly migrates a healthy Linux v1 receipt to schema 2 (`linux-ext4:<uuid>`). */
+    public suspend fun bindVolume(
+        layout: KodexInstallationLayout,
+        expectedReceiptSha256: String,
+        compiledVersion: String,
+    ): KodexBindVolumeOutcome
 }
 
 /** Creates a [KodexInstallationService] backed by the host platform's single [KodexInstallationPlatformPort]. */

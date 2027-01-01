@@ -32,7 +32,11 @@ internal const val KodexDistributionGzipOverheadAllowanceBytes: Long = 1024L * 1
 internal const val KodexDistributionBinaryHeaderCaptureBytes: Int = 64 * 1024
 
 internal val KodexDistributionSha256Pattern: Regex = Regex("[0-9a-f]{64}")
+internal const val KodexDistributionMaxEtagLength: Int = 256
 internal val KodexDistributionEtagPattern: Regex = Regex("""(?:W/)?"[!#-~]*"""")
+
+internal fun isValidKodexDistributionEtag(raw: String): Boolean =
+    raw.length <= KodexDistributionMaxEtagLength && KodexDistributionEtagPattern.matches(raw)
 
 private val KodexDistributionSemVerPattern: Regex = Regex("""(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)""")
 private val KodexDistributionProtocolPattern: Regex = Regex("[0-9A-Za-z][0-9A-Za-z._-]{0,63}")
@@ -272,6 +276,15 @@ internal data class KodexDistributionManifest(
 ) {
     fun target(target: KodexDistributionTarget): EnvironmentCliTarget = targets.getValue(target)
 
+    fun matchesCommitCandidate(
+        other: KodexDistributionManifest,
+        target: KodexDistributionTarget,
+    ): Boolean =
+        source == other.source &&
+            version == other.version &&
+            businessProtocol == other.businessProtocol &&
+            target(target) == other.target(target)
+
     fun candidate(target: KodexDistributionTarget): KodexDistributionCandidate = KodexDistributionCandidate(
         source = source,
         target = target,
@@ -436,7 +449,7 @@ internal fun validateKodexDistributionManifest(
         orderedTargets[target] = entry
         normalizedRawTargets[target.label] = entry
     }
-    val normalizedEtag = etag?.takeIf(KodexDistributionEtagPattern::matches)
+    val normalizedEtag = etag?.takeIf(::isValidKodexDistributionEtag)
     return KodexDistributionManifestParseResult.Valid(
         KodexDistributionManifest(
             source = source,

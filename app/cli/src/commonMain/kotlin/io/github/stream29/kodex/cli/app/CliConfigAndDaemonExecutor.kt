@@ -11,6 +11,7 @@ import io.github.stream29.kodex.clientagent.ClientAgentRunOutcome
 import io.github.stream29.kodex.clientagent.ClientAuthClearResult
 import io.github.stream29.kodex.clientagent.CloudDeviceLoginRole
 import io.github.stream29.kodex.clientagent.CloudDeviceLoginTarget
+import io.github.stream29.kodex.clientagent.KodexDaemonSupervisorMode
 import io.github.stream29.kodex.clientagent.defaultKodexAuthFile
 import io.github.stream29.kodex.clientagent.executeClientAgentEnrollWithOutcome
 import io.github.stream29.kodex.clientagent.executeClientAgentRegister
@@ -301,6 +302,7 @@ internal suspend fun executeCliDaemonStatus(command: LocalCliCommand): Int = wit
 internal fun buildCliDaemonOptions(
     command: LocalCliCommand,
     managedLaunch: ClientAgentManagedLaunchContext? = null,
+    supervisorMode: KodexDaemonSupervisorMode = KodexDaemonSupervisorMode.None,
 ): ClientAgentDaemonOptions {
     val args = command.arguments
     return ClientAgentDaemonOptions(
@@ -315,6 +317,7 @@ internal fun buildCliDaemonOptions(
         reconnectDelayMillis = args.option("--reconnect-delay-ms")?.toLong(),
         autoUpdateHandoff = args.flag(DaemonAutoUpdateHandoffFlag),
         managedLaunch = managedLaunch,
+        supervisorMode = supervisorMode,
     )
 }
 
@@ -373,10 +376,15 @@ internal suspend fun executeCliDaemonRunWithOutcome(
     managedLaunch: ClientAgentManagedLaunchContext?,
     output: (message: String, error: Boolean) -> Unit,
     env: ((String) -> String?)? = null,
+    supervisorMode: KodexDaemonSupervisorMode = KodexDaemonSupervisorMode.None,
 ): ClientAgentRunOutcome {
     require(command.id == LocalCliCommandId.DaemonRun) { "Not a daemon run command: ${command.id}" }
     return executeClientAgentRunWithOutcome(
-        options = buildCliDaemonOptions(command, managedLaunch = managedLaunch),
+        options = buildCliDaemonOptions(
+            command = command,
+            managedLaunch = managedLaunch,
+            supervisorMode = supervisorMode,
+        ),
         protocolVersion = GeneratedKodexApplicationVersion,
         output = output,
         env = env,

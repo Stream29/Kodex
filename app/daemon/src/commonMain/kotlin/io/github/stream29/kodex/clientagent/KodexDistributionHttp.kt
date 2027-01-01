@@ -140,7 +140,7 @@ internal class KodexDistributionClient(
         val timeoutMillis = budget?.nextManifestTimeoutMillis() ?: budgets.manifestTimeoutMillis
         if (timeoutMillis <= 0L) return KodexDistributionManifestResult.TimedOut
 
-        val sentEtag = if (!bypassCache) ifNoneMatch?.takeIf(KodexDistributionEtagPattern::matches) else null
+        val sentEtag = if (!bypassCache) ifNoneMatch?.takeIf(::isValidKodexDistributionEtag) else null
         val url = source.manifestUrl
         val expectedUrl = Url(url)
 
@@ -151,9 +151,8 @@ internal class KodexDistributionClient(
                     applyRequestTimeouts(timeoutMillis)
                     header(HttpHeaders.Accept, "application/json")
                     header(HttpHeaders.AcceptEncoding, "identity")
-                    if (bypassCache) {
-                        header(HttpHeaders.CacheControl, "no-cache")
-                    } else if (sentEtag != null) {
+                    header(HttpHeaders.CacheControl, "no-cache")
+                    if (sentEtag != null) {
                         header(HttpHeaders.IfNoneMatch, sentEtag)
                     }
                 }.execute { response ->
@@ -169,8 +168,7 @@ internal class KodexDistributionClient(
                                     retryable = false,
                                 )
                             } else {
-                                val responseEtag = response.headers[HttpHeaders.ETag]
-                                    ?.takeIf(KodexDistributionEtagPattern::matches)
+                                val responseEtag = singleValidResponseEtag(response)
                                 KodexDistributionManifestResult.NotModified(responseEtag ?: sentEtag)
                             }
                         }
@@ -196,8 +194,7 @@ internal class KodexDistributionClient(
                             if (bytes.size > KodexDistributionMaxManifestBytes) {
                                 return@execute KodexDistributionManifestResult.TooLarge
                             }
-                            val responseEtag = response.headers[HttpHeaders.ETag]
-                                ?.takeIf(KodexDistributionEtagPattern::matches)
+                            val responseEtag = singleValidResponseEtag(response)
                             when (val parsed = parseAndValidateKodexDistributionManifest(source, bytes, responseEtag)) {
                                 is KodexDistributionManifestParseResult.Valid ->
                                     KodexDistributionManifestResult.Available(parsed.manifest)
@@ -678,6 +675,11 @@ private fun responseMatchesRequestedUrl(response: HttpResponse, expected: Url): 
         actual.fragment == expected.fragment &&
         '@' !in actual.toString()
 }
+
+private fun singleValidResponseEtag(response: HttpResponse): String? =
+    response.headers.getAll(HttpHeaders.ETag)
+        ?.singleOrNull()
+        ?.takeIf(::isValidKodexDistributionEtag)
 
 private fun normalizedContentEncodings(response: HttpResponse): List<String> =
     response.headers.getAll(HttpHeaders.ContentEncoding)

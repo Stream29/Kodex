@@ -27,17 +27,18 @@ import platform.posix.EAGAIN
 import platform.posix.EBUSY
 import platform.posix.EEXIST
 import platform.posix.EINTR
+import platform.posix.EIO
 import platform.posix.ELOOP
+import platform.posix.EMFILE
+import platform.posix.ENFILE
 import platform.posix.ENOENT
+import platform.posix.ENOMEM
 import platform.posix.ENOTDIR
 import platform.posix.ENXIO
 import platform.posix.EOPNOTSUPP
 import platform.posix.EPERM
 import platform.posix.ETXTBSY
 import platform.posix.EWOULDBLOCK
-import platform.posix.LOCK_EX
-import platform.posix.LOCK_NB
-import platform.posix.LOCK_UN
 import platform.posix.O_CLOEXEC
 import platform.posix.O_CREAT
 import platform.posix.O_DIRECTORY
@@ -67,26 +68,31 @@ import platform.posix.X_OK
 import platform.posix.access
 import platform.posix.close
 import platform.posix.closedir
+import platform.posix.dup
 import platform.posix.errno
 import platform.posix.fchmod
 import platform.posix.fdopendir
 import platform.posix.getenv
 import platform.posix.getpid
 import platform.posix.getuid
-import platform.posix.mkdir
 import platform.posix.open
 import platform.posix.read
 import platform.posix.readdir
+import platform.posix.rewinddir
 import platform.posix.set_posix_errno
 import platform.posix.strerror
 import platform.posix.write
+import kotlin.concurrent.atomics.AtomicReference
+import kotlin.concurrent.atomics.ExperimentalAtomicApi
 import kotlin.random.Random
+import kotlin.time.TimeSource
 
 private const val PosixIoBufferBytes: Int = 64 * 1024
 private const val PosixPrivateFileMode: Int = 0x180 // 0600
 private const val PosixPrivateDirMode: Int = 0x1C0 // 0700
 private const val PosixExecutableFileMode: Int = 0x1ED // 0755
 private const val PosixLockPollDelayMillis: Long = 20L
+private const val PosixLockBusyBudgetMillis: Long = 2_000L
 private const val PosixMaxLockAcquireAttempts: Int = 8
 private const val PosixMaxTempCreateAttempts: Int = 16
 private const val PosixMaxPathDepth: Int = 128
@@ -153,18 +159,33 @@ internal sealed interface PosixFdPathResult {
     data object Unavailable : PosixFdPathResult
 }
 
+internal sealed interface PosixFstatAtResult {
+    data class Found(val stat: PosixStatSnapshot) : PosixFstatAtResult
+    data object Absent : PosixFstatAtResult
+    data class Failed(val errnoCode: Int) : PosixFstatAtResult
+}
+
 internal interface PosixImageEvidenceCollector {
     fun onChunk(buffer: ByteArray, length: Int)
     fun finish(): KodexFileImageEvidence?
 }
 
+internal data class PosixLinuxDirVolumeInfo(
+    val mountId: Long?,
+    val evidence: KodexLinuxVolumeEvidence,
+)
+
 internal interface PosixInstallationHost {
     val osPlatform: OsPlatform
     val caseInsensitivePathMatch: Boolean
+    val supportsStagingSlotLock: Boolean get() = false
 
     fun isElevatedProcess(): Boolean
     fun statFd(fd: Int): PosixStatSnapshot?
     fun lstatPath(path: String): PosixStatSnapshot?
+    fun openAtNoFollow(dirFd: Int, parentCanonicalPath: String, name: String, flags: Int, mode: Int? = null): Int
+    fun fstatAtNoFollow(dirFd: Int, parentCanonicalPath: String, name: String): PosixFstatAtResult
+    fun mkdirAt(dirFd: Int, parentCanonicalPath: String, name: String, mode: Int): Int
     fun checkFilesystemFd(fd: Int): PosixFsCheckResult
     fun isExecutableMount(fd: Int): Boolean
     fun checkAclFd(
@@ -174,7 +195,8 @@ internal interface PosixInstallationHost {
         isDirectory: Boolean,
     ): PosixAclCheckResult
 
-    fun flockFd(fd: Int, operation: Int): Int
+    fun flockNonBlocking(fd: Int): Int
+    fun funlockFd(fd: Int): Int
     fun syncFd(fd: Int): Int
     fun linkNoFollow(
         parentDirFd: Int,
@@ -199,10 +221,32 @@ internal interface PosixInstallationHost {
     ): Int
 
     fun canonicalPathOfFd(fd: Int): PosixFdPathResult
+    fun mountIdOfFd(fd: Int): Long? = null
+    fun inspectLinuxVolumeEvidence(
+        dirFd: Int,
+        dirStat: PosixStatSnapshot,
+        canonicalInstallDir: String,
+    ): PosixLinuxDirVolumeInfo? = null
+
     fun inspectRunningImage(compiledVersion: String): KodexRunningImageIdentity
     fun createImageEvidenceCollector(): PosixImageEvidenceCollector?
     fun readImageEvidenceFromFd(fd: Int, fileSize: Long): KodexFileImageEvidence?
+
+    fun executeVerifiedLinuxFdHandoff(
+        dirFd: Int,
+        dirCanonicalPath: String,
+        dirStat: PosixStatSnapshot,
+        dirMountId: Long?,
+        entryFileName: String,
+        expectedTuple: KodexLinuxHandoffDirTuple,
+        expectedSha256: String,
+        arguments: List<String>,
+        environment: Map<String, String?>,
+    ): Nothing = throw UnsupportedOperationException("Linux verified fd handoff is unavailable on this platform.")
 }
+
+internal fun isTransientPosixErrno(code: Int): Boolean =
+    code == EIO || code == EAGAIN || code == EWOULDBLOCK || code == ENOMEM || code == EMFILE || code == ENFILE
 
 internal fun formatPosixVolumeId(dev: ULong): String = "posix-dev:${dev.toString(16)}"
 
@@ -351,144 +395,287 @@ internal class PosixKodexInstallationPlatformPort(
         }
 
         try {
-            val filePath = joinPosixChild(parent.canonicalPath, parsed.fileName)
-            val fd = openRetryEintr(filePath, O_RDONLY or O_NOFOLLOW or O_CLOEXEC or O_NONBLOCK)
-            if (fd < 0) {
-                val code = errno
-                return@withContext when (code) {
-                    ENOENT -> KodexRegularFileInspection.Absent
-                    ELOOP -> KodexRegularFileInspection.Invalid(
-                        reason = KodexEligibilityRejectionReason.SymlinkOrReparsePoint,
-                        detail = "Symbolic link is forbidden at $filePath.",
-                    )
-                    ENOTDIR, ENXIO, EOPNOTSUPP -> KodexRegularFileInspection.Invalid(
-                        reason = KodexEligibilityRejectionReason.NonRegularEntry,
-                        detail = "Non-regular file at $filePath (${formatPosixErrno(code)}).",
-                    )
-                    EACCES, EPERM -> KodexRegularFileInspection.Invalid(
-                        reason = KodexEligibilityRejectionReason.OwnerOrAclViolation,
-                        detail = "Access denied opening $filePath (${formatPosixErrno(code)}).",
-                    )
-                    else -> KodexRegularFileInspection.Invalid(
-                        reason = KodexEligibilityRejectionReason.PathResolutionFailed,
-                        detail = "Failed to open $filePath (${formatPosixErrno(code)}).",
-                    )
-                }
-            }
-
-            try {
-                val before = host.statFd(fd)
-                    ?: return@withContext KodexRegularFileInspection.Invalid(
-                        reason = KodexEligibilityRejectionReason.PathResolutionFailed,
-                        detail = "fstat failed for $filePath (${formatPosixErrno(errno)}).",
-                    )
-                if (!before.isRegularFile) {
-                    return@withContext KodexRegularFileInspection.Invalid(
-                        reason = KodexEligibilityRejectionReason.NonRegularEntry,
-                        detail = "Expected a regular file at $filePath.",
-                    )
-                }
-                if (before.size < 0L || (computeSha256 && before.size > MaxKodexInstallationBinaryBytes)) {
-                    return@withContext KodexRegularFileInspection.Invalid(
-                        reason = KodexEligibilityRejectionReason.NonRegularEntry,
-                        detail = "Regular file size (${before.size}) is outside valid bounds at $filePath.",
-                    )
-                }
-
-                val currentUid = getuid()
-                val aclResult = host.checkAclFd(
-                    fd = fd,
-                    currentUid = currentUid,
-                    requirePrivate = false,
-                    isDirectory = false,
-                )
-                val ownerVerified = !host.isElevatedProcess() &&
-                    before.uid == currentUid &&
-                    (before.mode and (S_ISUID or S_ISGID or S_IWGRP or S_IWOTH)) == 0 &&
-                    (before.mode and S_IRUSR) != 0 &&
-                    !before.hasImmutableOrAppendFlag &&
-                    aclResult is PosixAclCheckResult.Ok
-
-                val isExecutable = (before.mode and S_IXUSR) != 0 && host.isExecutableMount(fd)
-
-                val sha256: String?
-                val imageEvidence: KodexFileImageEvidence?
-                if (computeSha256) {
-                    val digest = SHA256()
-                    val collector = host.createImageEvidenceCollector()
-                    val buffer = ByteArray(PosixIoBufferBytes)
-                    var totalRead = 0L
-                    while (true) {
-                        val remainingAllowance = MaxKodexInstallationBinaryBytes - totalRead
-                        val toRead = minOf(buffer.size.toLong(), remainingAllowance + 1L).toInt()
-                        val got = readChunkRetryEintr(fd, buffer, 0, toRead)
-                        if (got < 0L) {
-                            return@withContext KodexRegularFileInspection.Invalid(
-                                reason = KodexEligibilityRejectionReason.PathResolutionFailed,
-                                detail = "Read failed for $filePath (${formatPosixErrno(errno)}).",
-                            )
-                        }
-                        if (got == 0L) break
-                        totalRead += got
-                        if (totalRead > MaxKodexInstallationBinaryBytes) {
-                            return@withContext KodexRegularFileInspection.Invalid(
-                                reason = KodexEligibilityRejectionReason.NonRegularEntry,
-                                detail = "File exceeded maximum allowed binary size ($MaxKodexInstallationBinaryBytes bytes) during read.",
-                            )
-                        }
-                        val count = got.toInt()
-                        digest.update(buffer, 0, count)
-                        collector?.onChunk(buffer, count)
-                    }
-                    val after = host.statFd(fd)
-                        ?: return@withContext KodexRegularFileInspection.Invalid(
-                            reason = KodexEligibilityRejectionReason.PathResolutionFailed,
-                            detail = "Post-read fstat failed for $filePath (${formatPosixErrno(errno)}).",
-                        )
-                    if (!after.isRegularFile || after.dev != before.dev || after.ino != before.ino ||
-                        after.size != before.size || totalRead != after.size
-                    ) {
-                        return@withContext KodexRegularFileInspection.Invalid(
-                            reason = KodexEligibilityRejectionReason.NonRegularEntry,
-                            detail = "File changed while being inspected: $filePath.",
-                        )
-                    }
-                    sha256 = digest.digest().toHexString()
-                    imageEvidence = collector?.finish()
-                } else {
-                    sha256 = null
-                    imageEvidence = host.readImageEvidenceFromFd(fd, before.size)
-                    val after = host.statFd(fd)
-                        ?: return@withContext KodexRegularFileInspection.Invalid(
-                            reason = KodexEligibilityRejectionReason.PathResolutionFailed,
-                            detail = "Post-inspect fstat failed for $filePath (${formatPosixErrno(errno)}).",
-                        )
-                    if (!after.isRegularFile || after.dev != before.dev || after.ino != before.ino || after.size != before.size) {
-                        return@withContext KodexRegularFileInspection.Invalid(
-                            reason = KodexEligibilityRejectionReason.NonRegularEntry,
-                            detail = "File changed during metadata inspection: $filePath.",
-                        )
-                    }
-                }
-
-                KodexRegularFileInspection.Regular(
-                    size = before.size,
-                    sha256 = sha256,
-                    fileIdentity = KodexFileIdentity(
-                        volumeId = formatPosixVolumeId(before.dev),
-                        fileId = formatPosixNodeId(before.ino),
-                        hardLinkCount = before.nlink,
-                    ),
-                    isExecutable = isExecutable,
-                    ownerVerified = ownerVerified,
-                    lastModifiedEpochMs = before.mtimeEpochMs,
-                    imageEvidence = imageEvidence,
-                )
-            } finally {
-                closeRetryEintr(fd)
-            }
+            inspectRegularFileInOpenedParent(
+                parent = parent,
+                fileName = parsed.fileName,
+                expectedMountId = null,
+                forbidCrossMount = false,
+                computeSha256 = computeSha256,
+            )
         } finally {
             closeRetryEintr(parent.fd)
+        }
+    }
+
+    override suspend fun inspectRegularFileInDirectory(
+        installDir: Path,
+        fileName: String,
+        expectedDirIdentity: KodexDirectoryIdentity?,
+        expectedMountId: Long?,
+        computeSha256: Boolean,
+    ): KodexRegularFileInspection = withContext(Dispatchers.IO) {
+        if (!isValidSingleFileName(fileName)) {
+            return@withContext KodexRegularFileInspection.Invalid(
+                reason = KodexEligibilityRejectionReason.PathResolutionFailed,
+                detail = "File name must be a single path segment without separators: $fileName",
+            )
+        }
+        if (hostProcessPath(installDir)) {
+            return@withContext KodexRegularFileInspection.Invalid(
+                reason = KodexEligibilityRejectionReason.NonRegularEntry,
+                detail = "Process file descriptor paths are unsupported: $installDir",
+            )
+        }
+        val normalizedDir = normalizeAbsolutePosixPath(installDir.toString())
+            ?: return@withContext KodexRegularFileInspection.Invalid(
+                reason = KodexEligibilityRejectionReason.PathResolutionFailed,
+                detail = "Installation directory must be an absolute path without '..': $installDir",
+            )
+        val parentResult = openVerifiedParentChainReadOnly(normalizedDir)
+        val parent = when (parentResult) {
+            is ParentChainOpenResult.Absent -> return@withContext KodexRegularFileInspection.Absent
+            is ParentChainOpenResult.Rejected -> return@withContext KodexRegularFileInspection.Invalid(
+                reason = parentResult.reason,
+                detail = parentResult.detail,
+            )
+            is ParentChainOpenResult.Opened -> parentResult
+        }
+        try {
+            if (expectedDirIdentity != null) {
+                val dirMatchFailure = verifyDirectoryMatchesExpectedIdentity(
+                    dirFd = parent.fd,
+                    dirStat = parent.stat,
+                    dirCanonicalPath = parent.canonicalPath,
+                    dirMountId = parent.mountId,
+                    expectedDirIdentity = expectedDirIdentity,
+                    expectedMountId = expectedMountId,
+                )
+                if (dirMatchFailure != null) {
+                    return@withContext KodexRegularFileInspection.Invalid(
+                        reason = KodexEligibilityRejectionReason.PathResolutionFailed,
+                        detail = dirMatchFailure,
+                    )
+                }
+            }
+            if (expectedMountId != null && parent.mountId != expectedMountId) {
+                return@withContext KodexRegularFileInspection.Invalid(
+                    reason = KodexEligibilityRejectionReason.PathResolutionFailed,
+                    detail = "Installation directory mount ID changed before inspecting '$fileName'.",
+                )
+            }
+            inspectRegularFileInOpenedParent(
+                parent = parent,
+                fileName = fileName,
+                expectedMountId = expectedMountId ?: parent.mountId,
+                forbidCrossMount = true,
+                computeSha256 = computeSha256,
+            )
+        } finally {
+            closeRetryEintr(parent.fd)
+        }
+    }
+
+    private fun inspectRegularFileInOpenedParent(
+        parent: ParentChainOpenResult.Opened,
+        fileName: String,
+        expectedMountId: Long?,
+        forbidCrossMount: Boolean,
+        computeSha256: Boolean,
+    ): KodexRegularFileInspection {
+        val filePath = joinPosixChild(parent.canonicalPath, fileName)
+        val fd = host.openAtNoFollow(parent.fd, parent.canonicalPath, fileName, O_RDONLY or O_NONBLOCK)
+        if (fd < 0) {
+            val code = errno
+            return when {
+                code == ENOENT -> KodexRegularFileInspection.Absent
+                code == ELOOP -> KodexRegularFileInspection.Invalid(
+                    reason = KodexEligibilityRejectionReason.SymlinkOrReparsePoint,
+                    detail = "Symbolic link is forbidden at $filePath.",
+                )
+                code == ENOTDIR || code == ENXIO || code == EOPNOTSUPP -> KodexRegularFileInspection.Invalid(
+                    reason = KodexEligibilityRejectionReason.NonRegularEntry,
+                    detail = "Non-regular file at $filePath (${formatPosixErrno(code)}).",
+                )
+                code == EACCES || code == EPERM -> KodexRegularFileInspection.Invalid(
+                    reason = KodexEligibilityRejectionReason.OwnerOrAclViolation,
+                    detail = "Access denied opening $filePath (${formatPosixErrno(code)}).",
+                )
+                isTransientPosixErrno(code) -> KodexRegularFileInspection.Invalid(
+                    reason = KodexEligibilityRejectionReason.TransientIoFailure,
+                    detail = "Transient I/O failure opening $filePath (${formatPosixErrno(code)}).",
+                )
+                else -> KodexRegularFileInspection.Invalid(
+                    reason = KodexEligibilityRejectionReason.PathResolutionFailed,
+                    detail = "Failed to open $filePath (${formatPosixErrno(code)}).",
+                )
+            }
+        }
+
+        try {
+            val before = host.statFd(fd)
+                ?: return KodexRegularFileInspection.Invalid(
+                    reason = if (isTransientPosixErrno(errno)) {
+                        KodexEligibilityRejectionReason.TransientIoFailure
+                    } else {
+                        KodexEligibilityRejectionReason.PathResolutionFailed
+                    },
+                    detail = "fstat failed for $filePath (${formatPosixErrno(errno)}).",
+                )
+            if (!before.isRegularFile) {
+                return KodexRegularFileInspection.Invalid(
+                    reason = KodexEligibilityRejectionReason.NonRegularEntry,
+                    detail = "Expected a regular file at $filePath.",
+                )
+            }
+            val childMountId = host.mountIdOfFd(fd)
+            if (forbidCrossMount) {
+                if (before.dev != parent.stat.dev) {
+                    return KodexRegularFileInspection.Invalid(
+                        reason = KodexEligibilityRejectionReason.RemoteOrUnsupportedFilesystem,
+                        detail = "File crosses a filesystem device boundary inside installation directory: $filePath.",
+                    )
+                }
+                if (parent.mountId != null && (childMountId == null || childMountId != parent.mountId)) {
+                    return KodexRegularFileInspection.Invalid(
+                        reason = KodexEligibilityRejectionReason.RemoteOrUnsupportedFilesystem,
+                        detail = "File crosses a mount boundary inside installation directory: $filePath.",
+                    )
+                }
+                if (expectedMountId != null && childMountId != expectedMountId) {
+                    return KodexRegularFileInspection.Invalid(
+                        reason = KodexEligibilityRejectionReason.RemoteOrUnsupportedFilesystem,
+                        detail = "File mount ID does not match expected installation mount: $filePath.",
+                    )
+                }
+            }
+            if (before.size < 0L || (computeSha256 && before.size > MaxKodexInstallationBinaryBytes)) {
+                return KodexRegularFileInspection.Invalid(
+                    reason = KodexEligibilityRejectionReason.NonRegularEntry,
+                    detail = "Regular file size (${before.size}) is outside valid bounds at $filePath.",
+                )
+            }
+
+            val currentUid = getuid()
+            val aclResult = host.checkAclFd(
+                fd = fd,
+                currentUid = currentUid,
+                requirePrivate = false,
+                isDirectory = false,
+            )
+            val ownerVerified = !host.isElevatedProcess() &&
+                before.uid == currentUid &&
+                (before.mode and (S_ISUID or S_ISGID or S_IWGRP or S_IWOTH)) == 0 &&
+                (before.mode and S_IRUSR) != 0 &&
+                !before.hasImmutableOrAppendFlag &&
+                aclResult is PosixAclCheckResult.Ok
+
+            val isExecutable = (before.mode and S_IXUSR) != 0 && host.isExecutableMount(fd)
+
+            val sha256: String?
+            val imageEvidence: KodexFileImageEvidence?
+            if (computeSha256) {
+                val digest = SHA256()
+                val collector = host.createImageEvidenceCollector()
+                val buffer = ByteArray(PosixIoBufferBytes)
+                var totalRead = 0L
+                while (true) {
+                    val remainingAllowance = MaxKodexInstallationBinaryBytes - totalRead
+                    val toRead = minOf(buffer.size.toLong(), remainingAllowance + 1L).toInt()
+                    val got = readChunkRetryEintr(fd, buffer, 0, toRead)
+                    if (got < 0L) {
+                        val code = errno
+                        return KodexRegularFileInspection.Invalid(
+                            reason = if (isTransientPosixErrno(code)) {
+                                KodexEligibilityRejectionReason.TransientIoFailure
+                            } else {
+                                KodexEligibilityRejectionReason.PathResolutionFailed
+                            },
+                            detail = "Read failed for $filePath (${formatPosixErrno(code)}).",
+                        )
+                    }
+                    if (got == 0L) break
+                    totalRead += got
+                    if (totalRead > MaxKodexInstallationBinaryBytes) {
+                        return KodexRegularFileInspection.Invalid(
+                            reason = KodexEligibilityRejectionReason.NonRegularEntry,
+                            detail = "File exceeded maximum allowed binary size ($MaxKodexInstallationBinaryBytes bytes) during read.",
+                        )
+                    }
+                    val count = got.toInt()
+                    digest.update(buffer, 0, count)
+                    collector?.onChunk(buffer, count)
+                }
+                val after = host.statFd(fd)
+                    ?: return KodexRegularFileInspection.Invalid(
+                        reason = KodexEligibilityRejectionReason.PathResolutionFailed,
+                        detail = "Post-read fstat failed for $filePath (${formatPosixErrno(errno)}).",
+                    )
+                if (!after.isRegularFile || after.dev != before.dev || after.ino != before.ino ||
+                    after.size != before.size || totalRead != after.size
+                ) {
+                    return KodexRegularFileInspection.Invalid(
+                        reason = KodexEligibilityRejectionReason.NonRegularEntry,
+                        detail = "File changed while being inspected: $filePath.",
+                    )
+                }
+                sha256 = digest.digest().toHexString()
+                imageEvidence = collector?.finish()
+            } else {
+                sha256 = null
+                imageEvidence = host.readImageEvidenceFromFd(fd, before.size)
+                val after = host.statFd(fd)
+                    ?: return KodexRegularFileInspection.Invalid(
+                        reason = KodexEligibilityRejectionReason.PathResolutionFailed,
+                        detail = "Post-inspect fstat failed for $filePath (${formatPosixErrno(errno)}).",
+                    )
+                if (!after.isRegularFile || after.dev != before.dev || after.ino != before.ino || after.size != before.size) {
+                    return KodexRegularFileInspection.Invalid(
+                        reason = KodexEligibilityRejectionReason.NonRegularEntry,
+                        detail = "File changed during metadata inspection: $filePath.",
+                    )
+                }
+            }
+
+            if (forbidCrossMount) {
+                val parentNow = host.statFd(parent.fd)
+                if (parentNow == null || parentNow.dev != parent.stat.dev || parentNow.ino != parent.stat.ino) {
+                    return KodexRegularFileInspection.Invalid(
+                        reason = KodexEligibilityRejectionReason.PathResolutionFailed,
+                        detail = "Installation directory changed while inspecting '$fileName'.",
+                    )
+                }
+                if (parent.mountId != null && host.mountIdOfFd(parent.fd) != parent.mountId) {
+                    return KodexRegularFileInspection.Invalid(
+                        reason = KodexEligibilityRejectionReason.PathResolutionFailed,
+                        detail = "Installation directory mount changed while inspecting '$fileName'.",
+                    )
+                }
+                if (childMountId != null && host.mountIdOfFd(fd) != childMountId) {
+                    return KodexRegularFileInspection.Invalid(
+                        reason = KodexEligibilityRejectionReason.RemoteOrUnsupportedFilesystem,
+                        detail = "File mount changed while inspecting '$fileName'.",
+                    )
+                }
+            }
+
+            val liveDevId = if (host.osPlatform == OsPlatform.Linux) formatPosixVolumeId(before.dev) else null
+            return KodexRegularFileInspection.Regular(
+                size = before.size,
+                sha256 = sha256,
+                fileIdentity = KodexFileIdentity(
+                    volumeId = formatPosixVolumeId(before.dev),
+                    fileId = formatPosixNodeId(before.ino),
+                    hardLinkCount = before.nlink,
+                ),
+                isExecutable = isExecutable,
+                ownerVerified = ownerVerified,
+                lastModifiedEpochMs = before.mtimeEpochMs,
+                imageEvidence = imageEvidence,
+                liveMountId = childMountId,
+                liveDeviceId = liveDevId,
+            )
+        } finally {
+            closeRetryEintr(fd)
         }
     }
 
@@ -524,61 +711,63 @@ internal class PosixKodexInstallationPlatformPort(
             )
         }
         try {
-            var builtPath = ""
+            var builtPath = "/"
             for (segment in segments) {
-                builtPath = "$builtPath/$segment"
-                val opened = openRetryEintr(builtPath, O_RDONLY or O_DIRECTORY or O_NOFOLLOW or O_CLOEXEC)
+                val parentPath = builtPath
+                val nextPath = joinPosixChild(parentPath, segment)
+                val opened = host.openAtNoFollow(currentFd, parentPath, segment, O_RDONLY or O_DIRECTORY)
                 if (opened >= 0) {
                     val st = host.statFd(opened)
                     if (st == null || !st.isDirectory) {
                         closeRetryEintr(opened)
                         return@withContext KodexInstallationEligibility.ReadOnlyOrUnsupported(
                             reason = KodexEligibilityRejectionReason.NonRegularEntry,
-                            detail = "Existing path component is not a directory: $builtPath",
+                            detail = "Existing path component is not a directory: $nextPath",
                         )
                     }
                     closeRetryEintr(currentFd)
                     currentFd = opened
+                    builtPath = nextPath
                     continue
                 }
                 val openErr = errno
                 if (openErr != ENOENT) {
-                    return@withContext mapDirectoryOpenFailure(builtPath, openErr)
+                    return@withContext mapDirectoryOpenFailure(nextPath, openErr)
                 }
 
                 val parentStat = host.statFd(currentFd)
                 if (parentStat == null || !parentStat.isDirectory || parentStat.uid != currentUid) {
                     return@withContext KodexInstallationEligibility.ReadOnlyOrUnsupported(
                         reason = KodexEligibilityRejectionReason.OwnerOrAclViolation,
-                        detail = "Parent directory is not owned by the current user for creating $builtPath.",
+                        detail = "Parent directory is not owned by the current user for creating $nextPath.",
                     )
                 }
-                val createdHere = mkdir(builtPath, PosixPrivateDirMode.convert()) == 0
+                val createdHere = host.mkdirAt(currentFd, parentPath, segment, PosixPrivateDirMode) == 0
                 if (!createdHere) {
                     val mkErr = errno
                     if (mkErr != EEXIST) {
                         return@withContext KodexInstallationEligibility.ReadOnlyOrUnsupported(
                             reason = KodexEligibilityRejectionReason.ReadOnlyOrUnwritable,
-                            detail = "Failed to create installation directory '$builtPath' (${formatPosixErrno(mkErr)}).",
+                            detail = "Failed to create installation directory '$nextPath' (${formatPosixErrno(mkErr)}).",
                         )
                     }
                 }
                 if (host.syncFd(currentFd) != 0) {
                     return@withContext KodexInstallationEligibility.ReadOnlyOrUnsupported(
                         reason = KodexEligibilityRejectionReason.ReadOnlyOrUnwritable,
-                        detail = "Failed to sync parent directory after creating '$builtPath' (${formatPosixErrno(errno)}).",
+                        detail = "Failed to sync parent directory after creating '$nextPath' (${formatPosixErrno(errno)}).",
                     )
                 }
-                val childFd = openRetryEintr(builtPath, O_RDONLY or O_DIRECTORY or O_NOFOLLOW or O_CLOEXEC)
+                val childFd = host.openAtNoFollow(currentFd, parentPath, segment, O_RDONLY or O_DIRECTORY)
                 if (childFd < 0) {
-                    return@withContext mapDirectoryOpenFailure(builtPath, errno)
+                    return@withContext mapDirectoryOpenFailure(nextPath, errno)
                 }
                 val childStat = host.statFd(childFd)
                 if (childStat == null || !childStat.isDirectory || childStat.uid != currentUid) {
                     closeRetryEintr(childFd)
                     return@withContext KodexInstallationEligibility.ReadOnlyOrUnsupported(
                         reason = KodexEligibilityRejectionReason.OwnerOrAclViolation,
-                        detail = "Created directory '$builtPath' failed ownership verification.",
+                        detail = "Created directory '$nextPath' failed ownership verification.",
                     )
                 }
                 if (createdHere && fchmod(childFd, PosixPrivateDirMode.convert()) != 0) {
@@ -586,11 +775,12 @@ internal class PosixKodexInstallationPlatformPort(
                     closeRetryEintr(childFd)
                     return@withContext KodexInstallationEligibility.ReadOnlyOrUnsupported(
                         reason = KodexEligibilityRejectionReason.ReadOnlyOrUnwritable,
-                        detail = "Failed to set private permissions on '$builtPath' (${formatPosixErrno(chmodErr)}).",
+                        detail = "Failed to set private permissions on '$nextPath' (${formatPosixErrno(chmodErr)}).",
                     )
                 }
                 closeRetryEintr(currentFd)
                 currentFd = childFd
+                builtPath = nextPath
             }
         } finally {
             closeRetryEintr(currentFd)
@@ -617,19 +807,28 @@ internal class PosixKodexInstallationPlatformPort(
         val processMutex = posixProcessLockRegistryMutex.withLock {
             posixProcessLocks.getOrPut(lockKey) { Mutex() }
         }
-        return processMutex.withLock {
-            val lockedFd = acquireInterProcessLockFd(parsed.parentPath, parsed.fileName)
+        val acquireClock = TimeSource.Monotonic.markNow()
+        while (!processMutex.tryLock()) {
+            currentCoroutineContext().ensureActive()
+            if (acquireClock.elapsedNow().inWholeMilliseconds >= PosixLockBusyBudgetMillis) {
+                throw KodexInstallationLockBusyException(
+                    "Installation lock '$lockPath' is busy within this process.",
+                )
+            }
+            delay(PosixLockPollDelayMillis)
+        }
+        return try {
+            val lockedFd = acquireInterProcessLockFd(parsed.parentPath, parsed.fileName, acquireClock)
             try {
                 block()
             } finally {
                 withContext(NonCancellable + Dispatchers.IO) {
-                    var unlockRc: Int
-                    do {
-                        unlockRc = host.flockFd(lockedFd, LOCK_UN)
-                    } while (unlockRc != 0 && errno == EINTR)
+                    host.funlockFd(lockedFd)
                     closeRetryEintr(lockedFd)
                 }
             }
+        } finally {
+            processMutex.unlock()
         }
     }
 
@@ -644,9 +843,11 @@ internal class PosixKodexInstallationPlatformPort(
         val dir = openVerifiedInstallDirForMutation(installDir.toString())
         try {
             val targetPath = joinPosixChild(dir.canonicalPath, fileName)
-            val fd = openRetryEintr(
-                targetPath,
-                O_CREAT or O_EXCL or O_WRONLY or O_NOFOLLOW or O_CLOEXEC,
+            val fd = host.openAtNoFollow(
+                dir.fd,
+                dir.canonicalPath,
+                fileName,
+                O_CREAT or O_EXCL or O_WRONLY,
                 PosixPrivateFileMode,
             )
             if (fd < 0) {
@@ -657,7 +858,10 @@ internal class PosixKodexInstallationPlatformPort(
                 val st = host.statFd(fd)
                     ?: throw IOException("fstat failed on newly created staging file '$targetPath' (${formatPosixErrno(errno)}).")
                 val currentUid = getuid()
-                if (!st.isRegularFile || st.uid != currentUid || st.dev != dir.stat.dev || st.size != 0L) {
+                val childMountId = host.mountIdOfFd(fd)
+                if (!st.isRegularFile || st.uid != currentUid || st.dev != dir.stat.dev || st.size != 0L ||
+                    (dir.mountId != null && childMountId != dir.mountId)
+                ) {
                     throw IOException("Newly created staging file failed regular/owner/volume check: $targetPath.")
                 }
                 if (fchmod(fd, PosixPrivateFileMode.convert()) != 0) {
@@ -688,9 +892,9 @@ internal class PosixKodexInstallationPlatformPort(
             val dir = openVerifiedInstallDirForMutation(parsed.parentPath)
             try {
                 val filePath = joinPosixChild(dir.canonicalPath, parsed.fileName)
-                var fd = openRetryEintr(filePath, O_RDWR or O_NOFOLLOW or O_CLOEXEC or O_NONBLOCK)
+                var fd = host.openAtNoFollow(dir.fd, dir.canonicalPath, parsed.fileName, O_RDWR or O_NONBLOCK)
                 if (fd < 0 && errno == EACCES) {
-                    fd = openRetryEintr(filePath, O_RDONLY or O_NOFOLLOW or O_CLOEXEC or O_NONBLOCK)
+                    fd = host.openAtNoFollow(dir.fd, dir.canonicalPath, parsed.fileName, O_RDONLY or O_NONBLOCK)
                 }
                 if (fd < 0) {
                     throw IOException("Could not open '$filePath' to mark executable (${formatPosixErrno(errno)}).")
@@ -700,7 +904,10 @@ internal class PosixKodexInstallationPlatformPort(
                     val st = host.statFd(fd)
                         ?: throw IOException("fstat failed for '$filePath' (${formatPosixErrno(errno)}).")
                     val currentUid = getuid()
-                    if (!st.isRegularFile || st.uid != currentUid || st.dev != dir.stat.dev) {
+                    val childMountId = host.mountIdOfFd(fd)
+                    if (!st.isRegularFile || st.uid != currentUid || st.dev != dir.stat.dev ||
+                        (dir.mountId != null && childMountId != dir.mountId)
+                    ) {
                         throw IOException("Refusing to mark non-owned or cross-volume file executable: $filePath.")
                     }
                     if ((st.mode and (S_ISUID or S_ISGID or S_IWGRP or S_IWOTH)) != 0 || st.hasImmutableOrAppendFlag) {
@@ -763,7 +970,7 @@ internal class PosixKodexInstallationPlatformPort(
 
         try {
             val filePath = joinPosixChild(parent.canonicalPath, parsed.fileName)
-            val fd = openRetryEintr(filePath, O_RDONLY or O_NOFOLLOW or O_CLOEXEC or O_NONBLOCK)
+            val fd = host.openAtNoFollow(parent.fd, parent.canonicalPath, parsed.fileName, O_RDONLY or O_NONBLOCK)
             if (fd < 0) {
                 val code = errno
                 return@withContext when (code) {
@@ -793,6 +1000,13 @@ internal class PosixKodexInstallationPlatformPort(
                     return@withContext KodexPrivateTextRead.Invalid(
                         reason = KodexEligibilityRejectionReason.NonRegularEntry,
                         detail = "Private file is not a regular file: $filePath",
+                    )
+                }
+                val childMountId = host.mountIdOfFd(fd)
+                if (before.dev != parent.stat.dev || (parent.mountId != null && (childMountId == null || childMountId != parent.mountId))) {
+                    return@withContext KodexPrivateTextRead.Invalid(
+                        reason = KodexEligibilityRejectionReason.RemoteOrUnsupportedFilesystem,
+                        detail = "Private file crosses a mount or device boundary: $filePath",
                     )
                 }
                 if (host.isElevatedProcess()) {
@@ -877,9 +1091,11 @@ internal class PosixKodexInstallationPlatformPort(
                     attempt++
                     val candidateName = ".kodex-tmp.$pid.${Random.nextBytes(12).toHexString()}"
                     val candidatePath = joinPosixChild(verifiedDir.canonicalPath, candidateName)
-                    val fd = openRetryEintr(
-                        candidatePath,
-                        O_CREAT or O_EXCL or O_WRONLY or O_NOFOLLOW or O_CLOEXEC,
+                    val fd = host.openAtNoFollow(
+                        verifiedDir.fd,
+                        verifiedDir.canonicalPath,
+                        candidateName,
+                        O_CREAT or O_EXCL or O_WRONLY,
                         PosixPrivateFileMode,
                     )
                     if (fd >= 0) {
@@ -901,7 +1117,10 @@ internal class PosixKodexInstallationPlatformPort(
                 try {
                     val st = host.statFd(tempFd)
                         ?: throw IOException("fstat failed on private temp file '$tempPath' (${formatPosixErrno(errno)}).")
-                    if (!st.isRegularFile || st.uid != currentUid || st.dev != verifiedDir.stat.dev) {
+                    val tempMountId = host.mountIdOfFd(tempFd)
+                    if (!st.isRegularFile || st.uid != currentUid || st.dev != verifiedDir.stat.dev ||
+                        (verifiedDir.mountId != null && tempMountId != verifiedDir.mountId)
+                    ) {
                         throw IOException("Private temp file failed regular/owner/volume verification: $tempPath.")
                     }
                     if (fchmod(tempFd, PosixPrivateFileMode.convert()) != 0) {
@@ -920,13 +1139,21 @@ internal class PosixKodexInstallationPlatformPort(
                     }
 
                     val targetPath = joinPosixChild(verifiedDir.canonicalPath, targetFileName)
-                    val existingTarget = host.lstatPath(targetPath)
-                    if (existingTarget != null) {
-                        if (!existingTarget.isRegularFile) {
-                            throw IOException("Refusing to atomically overwrite non-regular target: $targetPath.")
+                    when (val existingTargetRes = host.fstatAtNoFollow(verifiedDir.fd, verifiedDir.canonicalPath, targetFileName)) {
+                        PosixFstatAtResult.Absent -> Unit
+                        is PosixFstatAtResult.Failed -> {
+                            throw IOException(
+                                "Could not inspect existing target '$targetPath' (${formatPosixErrno(existingTargetRes.errnoCode)}).",
+                            )
                         }
-                        if (existingTarget.uid != currentUid || existingTarget.dev != verifiedDir.stat.dev) {
-                            throw IOException("Refusing to overwrite target with mismatched owner or volume: $targetPath.")
+                        is PosixFstatAtResult.Found -> {
+                            val existingTarget = existingTargetRes.stat
+                            if (!existingTarget.isRegularFile) {
+                                throw IOException("Refusing to atomically overwrite non-regular target: $targetPath.")
+                            }
+                            if (existingTarget.uid != currentUid || existingTarget.dev != verifiedDir.stat.dev) {
+                                throw IOException("Refusing to overwrite target with mismatched owner or volume: $targetPath.")
+                            }
                         }
                     }
                     verifyOpenDirectoryStillPinned(verifiedDir)
@@ -974,7 +1201,7 @@ internal class PosixKodexInstallationPlatformPort(
             val canonicalBackupPath = joinPosixChild(dir.canonicalPath, backup.fileName)
             val currentUid = getuid()
 
-            val entryFd = openRetryEintr(canonicalEntryPath, O_RDONLY or O_NOFOLLOW or O_CLOEXEC or O_NONBLOCK)
+            val entryFd = host.openAtNoFollow(dir.fd, dir.canonicalPath, entry.fileName, O_RDONLY or O_NONBLOCK)
             if (entryFd < 0) {
                 return@withContext KodexBackupLinkResult.Failed(
                     "Could not open live entry '$canonicalEntryPath' for backup hardlink (${formatPosixErrno(errno)}).",
@@ -983,7 +1210,10 @@ internal class PosixKodexInstallationPlatformPort(
             val entryStat = try {
                 val st = host.statFd(entryFd)
                     ?: return@withContext KodexBackupLinkResult.Failed("fstat failed on '$canonicalEntryPath' (${formatPosixErrno(errno)}).")
-                if (!st.isRegularFile || st.uid != currentUid || st.dev != dir.stat.dev) {
+                val entryMountId = host.mountIdOfFd(entryFd)
+                if (!st.isRegularFile || st.uid != currentUid || st.dev != dir.stat.dev ||
+                    (dir.mountId != null && entryMountId != dir.mountId)
+                ) {
                     return@withContext KodexBackupLinkResult.Failed("Live entry failed regular/owner/volume verification before hardlink.")
                 }
                 if ((st.mode and (S_ISUID or S_ISGID or S_IWGRP or S_IWOTH)) != 0) {
@@ -1010,7 +1240,7 @@ internal class PosixKodexInstallationPlatformPort(
                 )
             }
 
-            val backupFd = openRetryEintr(canonicalBackupPath, O_RDONLY or O_NOFOLLOW or O_CLOEXEC or O_NONBLOCK)
+            val backupFd = host.openAtNoFollow(dir.fd, dir.canonicalPath, backup.fileName, O_RDONLY or O_NONBLOCK)
             if (backupFd < 0) {
                 return@withContext KodexBackupLinkResult.Failed(
                     "Could not verify newly created backup hardlink '$canonicalBackupPath' (${formatPosixErrno(errno)}).",
@@ -1019,11 +1249,13 @@ internal class PosixKodexInstallationPlatformPort(
             try {
                 val backupStat = host.statFd(backupFd)
                     ?: return@withContext KodexBackupLinkResult.Failed("fstat failed on backup hardlink '${canonicalBackupPath}'.")
+                val backupMountId = host.mountIdOfFd(backupFd)
                 if (!backupStat.isRegularFile ||
                     backupStat.dev != entryStat.dev ||
                     backupStat.ino != entryStat.ino ||
                     backupStat.size != entryStat.size ||
-                    backupStat.uid != currentUid
+                    backupStat.uid != currentUid ||
+                    (dir.mountId != null && backupMountId != dir.mountId)
                 ) {
                     return@withContext KodexBackupLinkResult.Failed("Backup hardlink inode identity does not match live entry.")
                 }
@@ -1071,7 +1303,7 @@ internal class PosixKodexInstallationPlatformPort(
             val canonicalTargetPath = joinPosixChild(dir.canonicalPath, target.fileName)
             val currentUid = getuid()
 
-            val srcFd = openRetryEintr(canonicalSourcePath, O_RDONLY or O_NOFOLLOW or O_CLOEXEC or O_NONBLOCK)
+            val srcFd = host.openAtNoFollow(dir.fd, dir.canonicalPath, source.fileName, O_RDONLY or O_NONBLOCK)
             if (srcFd < 0) {
                 return@withContext KodexAtomicReplaceResult.Failed(
                     "Could not open staged source '$canonicalSourcePath' (${formatPosixErrno(errno)}).",
@@ -1080,7 +1312,10 @@ internal class PosixKodexInstallationPlatformPort(
             try {
                 val srcStat = host.statFd(srcFd)
                     ?: return@withContext KodexAtomicReplaceResult.Failed("fstat failed on '$canonicalSourcePath' (${formatPosixErrno(errno)}).")
-                if (!srcStat.isRegularFile || srcStat.uid != currentUid || srcStat.dev != dir.stat.dev) {
+                val srcMountId = host.mountIdOfFd(srcFd)
+                if (!srcStat.isRegularFile || srcStat.uid != currentUid || srcStat.dev != dir.stat.dev ||
+                    (dir.mountId != null && srcMountId != dir.mountId)
+                ) {
                     return@withContext KodexAtomicReplaceResult.Failed("Staged source failed regular/owner/volume check.")
                 }
                 if ((srcStat.mode and S_IXUSR) == 0 ||
@@ -1102,13 +1337,21 @@ internal class PosixKodexInstallationPlatformPort(
                 closeRetryEintr(srcFd)
             }
 
-            val existingTarget = host.lstatPath(canonicalTargetPath)
-            if (existingTarget != null) {
-                if (!existingTarget.isRegularFile) {
-                    return@withContext KodexAtomicReplaceResult.Failed("Refusing to replace non-regular entry at '$canonicalTargetPath'.")
+            when (val existingTargetRes = host.fstatAtNoFollow(dir.fd, dir.canonicalPath, target.fileName)) {
+                PosixFstatAtResult.Absent -> Unit
+                is PosixFstatAtResult.Failed -> {
+                    return@withContext KodexAtomicReplaceResult.Failed(
+                        "fstatat failed on target '$canonicalTargetPath' before replace (${formatPosixErrno(existingTargetRes.errnoCode)}).",
+                    )
                 }
-                if (existingTarget.dev != dir.stat.dev || existingTarget.uid != currentUid) {
-                    return@withContext KodexAtomicReplaceResult.Failed("Existing entry failed owner/volume verification before replace.")
+                is PosixFstatAtResult.Found -> {
+                    val existingTarget = existingTargetRes.stat
+                    if (!existingTarget.isRegularFile) {
+                        return@withContext KodexAtomicReplaceResult.Failed("Refusing to replace non-regular entry at '$canonicalTargetPath'.")
+                    }
+                    if (existingTarget.dev != dir.stat.dev || existingTarget.uid != currentUid) {
+                        return@withContext KodexAtomicReplaceResult.Failed("Existing entry failed owner/volume verification before replace.")
+                    }
                 }
             }
 
@@ -1149,7 +1392,7 @@ internal class PosixKodexInstallationPlatformPort(
         try {
             val filePath = joinPosixChild(dir.canonicalPath, parsed.fileName)
             val currentUid = getuid()
-            val fd = openRetryEintr(filePath, O_RDONLY or O_NOFOLLOW or O_CLOEXEC or O_NONBLOCK)
+            val fd = host.openAtNoFollow(dir.fd, dir.canonicalPath, parsed.fileName, O_RDONLY or O_NONBLOCK)
             if (fd < 0) {
                 val code = errno
                 return@withContext when (code) {
@@ -1161,7 +1404,10 @@ internal class PosixKodexInstallationPlatformPort(
             val expectedStat = try {
                 val st = host.statFd(fd)
                     ?: return@withContext KodexDeleteResult.Failed("fstat failed on '$filePath' (${formatPosixErrno(errno)}).")
-                if (!st.isRegularFile || st.uid != currentUid || st.dev != dir.stat.dev) {
+                val childMountId = host.mountIdOfFd(fd)
+                if (!st.isRegularFile || st.uid != currentUid || st.dev != dir.stat.dev ||
+                    (dir.mountId != null && childMountId != dir.mountId)
+                ) {
                     return@withContext KodexDeleteResult.Failed("Refusing to delete non-regular, non-owned, or cross-volume file: $filePath.")
                 }
                 st
@@ -1169,12 +1415,13 @@ internal class PosixKodexInstallationPlatformPort(
                 closeRetryEintr(fd)
             }
 
-            val currentLstat = host.lstatPath(filePath)
-                ?: return@withContext if (errno == ENOENT) {
-                    KodexDeleteResult.AlreadyAbsent
-                } else {
-                    KodexDeleteResult.Failed("lstat failed before deleting '$filePath' (${formatPosixErrno(errno)}).")
-                }
+            val currentLstat = when (val statRes = host.fstatAtNoFollow(dir.fd, dir.canonicalPath, parsed.fileName)) {
+                PosixFstatAtResult.Absent -> return@withContext KodexDeleteResult.AlreadyAbsent
+                is PosixFstatAtResult.Failed -> return@withContext KodexDeleteResult.Failed(
+                    "fstatat failed before deleting '$filePath' (${formatPosixErrno(statRes.errnoCode)}).",
+                )
+                is PosixFstatAtResult.Found -> statRes.stat
+            }
             if (!currentLstat.isRegularFile || currentLstat.dev != expectedStat.dev || currentLstat.ino != expectedStat.ino) {
                 return@withContext KodexDeleteResult.Failed("Target file identity changed before deletion: $filePath.")
             }
@@ -1195,6 +1442,215 @@ internal class PosixKodexInstallationPlatformPort(
             }
             host.syncFd(dir.fd)
             KodexDeleteResult.Deleted
+        } finally {
+            closeRetryEintr(dir.fd)
+        }
+    }
+
+    @OptIn(ExperimentalAtomicApi::class)
+    override suspend fun holdStagingSlotLock(slot: KodexStagingSlot): AutoCloseable? {
+        if (!host.supportsStagingSlotLock) return null
+        return withContext(Dispatchers.IO) {
+            if (!isOwnedKodexStagingFileName(slot.fileName)) {
+                throw IOException("Refusing to hold slot lock on non-staging filename: ${slot.fileName}")
+            }
+            val parsed = splitAbsoluteFilePath(slot.path)
+                ?: throw IOException("Invalid staging slot path: ${slot.path}")
+            if (parsed.fileName != slot.fileName) {
+                throw IOException("Staging slot path '${slot.path}' does not match slot filename '${slot.fileName}'.")
+            }
+            val dir = openVerifiedInstallDirForMutation(parsed.parentPath)
+            var slotFd = -1
+            var locked = false
+            try {
+                val mismatch = verifyDirectoryMatchesExpectedIdentity(
+                    dirFd = dir.fd,
+                    dirStat = dir.stat,
+                    dirCanonicalPath = dir.canonicalPath,
+                    dirMountId = dir.mountId,
+                    expectedDirIdentity = slot.directoryIdentity,
+                    expectedMountId = dir.mountId,
+                )
+                if (mismatch != null) {
+                    throw IOException(mismatch)
+                }
+                val filePath = joinPosixChild(dir.canonicalPath, slot.fileName)
+                slotFd = host.openAtNoFollow(dir.fd, dir.canonicalPath, slot.fileName, O_RDWR or O_NONBLOCK)
+                if (slotFd < 0) {
+                    throw IOException("Could not open staging slot '$filePath' for slot lock (${formatPosixErrno(errno)}).")
+                }
+                val currentUid = getuid()
+                val st = host.statFd(slotFd)
+                    ?: throw IOException("fstat failed on staging slot '$filePath' (${formatPosixErrno(errno)}).")
+                val childMountId = host.mountIdOfFd(slotFd)
+                if (!st.isRegularFile || st.uid != currentUid || st.dev != dir.stat.dev ||
+                    (dir.mountId != null && childMountId != dir.mountId)
+                ) {
+                    throw IOException("Staging slot failed regular/owner/volume verification: $filePath.")
+                }
+                if ((st.mode and (S_ISUID or S_ISGID or S_IWGRP or S_IWOTH)) != 0 || st.hasImmutableOrAppendFlag) {
+                    throw IOException("Staging slot has unsafe permissions or flags: $filePath.")
+                }
+                val acl = host.checkAclFd(slotFd, currentUid, requirePrivate = true, isDirectory = false)
+                if (acl is PosixAclCheckResult.Violation) {
+                    throw IOException("Staging slot ACL violation: ${acl.detail}")
+                }
+                when (val flockRc = host.flockNonBlocking(slotFd)) {
+                    0 -> locked = true
+                    -1 -> throw KodexInstallationLockBusyException(
+                        "Staging slot '${slot.fileName}' is currently locked by another active download.",
+                    )
+                    else -> throw IOException("Failed acquiring staging slot lock on '$filePath' (${formatPosixErrno(flockRc)}).")
+                }
+                val live = (host.fstatAtNoFollow(dir.fd, dir.canonicalPath, slot.fileName) as? PosixFstatAtResult.Found)?.stat
+                if (live == null || !live.isRegularFile || live.dev != st.dev || live.ino != st.ino) {
+                    throw IOException("Staging slot disappeared or changed while acquiring slot lock: $filePath.")
+                }
+                verifyOpenDirectoryStillPinned(dir)
+                val heldFd = AtomicReference<Int?>(slotFd)
+                slotFd = -1
+                object : AutoCloseable {
+                    override fun close() {
+                        val fdToClose = heldFd.exchange(null) ?: return
+                        host.funlockFd(fdToClose)
+                        closeRetryEintr(fdToClose)
+                    }
+                }
+            } catch (failure: Throwable) {
+                if (slotFd >= 0) {
+                    if (locked) host.funlockFd(slotFd)
+                    closeRetryEintr(slotFd)
+                }
+                throw failure
+            } finally {
+                closeRetryEintr(dir.fd)
+            }
+        }
+    }
+
+    override suspend fun trySweepUnreferencedStagingFile(
+        installDir: Path,
+        fileName: String,
+    ): KodexDeleteResult {
+        if (!isValidSingleFileName(fileName) || !isOwnedKodexStagingFileName(fileName)) {
+            return KodexDeleteResult.Failed("Refusing to sweep non-staging filename: $fileName")
+        }
+        if (!host.supportsStagingSlotLock) {
+            return deleteOwnedFile(Path(installDir, fileName))
+        }
+        return withContext(Dispatchers.IO) {
+            val dir = when (val parentRes = openVerifiedInstallDirIfPresent(installDir.toString())) {
+                is OptionalDirOpenResult.Absent -> return@withContext KodexDeleteResult.AlreadyAbsent
+                is OptionalDirOpenResult.Rejected -> return@withContext KodexDeleteResult.Failed(parentRes.detail)
+                is OptionalDirOpenResult.Opened -> parentRes.dir
+            }
+            var slotFd = -1
+            var locked = false
+            try {
+                val filePath = joinPosixChild(dir.canonicalPath, fileName)
+                slotFd = host.openAtNoFollow(dir.fd, dir.canonicalPath, fileName, O_RDONLY or O_NONBLOCK)
+                if (slotFd < 0) {
+                    val code = errno
+                    return@withContext when (code) {
+                        ENOENT -> KodexDeleteResult.AlreadyAbsent
+                        ELOOP -> KodexDeleteResult.Failed("Refusing to sweep symbolic link at '$filePath'.")
+                        else -> KodexDeleteResult.Failed("Could not open staging file '$filePath' (${formatPosixErrno(code)}).")
+                    }
+                }
+                val currentUid = getuid()
+                val st = host.statFd(slotFd)
+                    ?: return@withContext KodexDeleteResult.Failed("fstat failed on '$filePath' (${formatPosixErrno(errno)}).")
+                val childMountId = host.mountIdOfFd(slotFd)
+                if (!st.isRegularFile || st.uid != currentUid || st.dev != dir.stat.dev ||
+                    (dir.mountId != null && childMountId != dir.mountId)
+                ) {
+                    return@withContext KodexDeleteResult.Failed("Refusing to sweep non-regular, non-owned, or cross-mount staging file: $filePath.")
+                }
+                when (val flockRc = host.flockNonBlocking(slotFd)) {
+                    0 -> locked = true
+                    -1 -> return@withContext KodexDeleteResult.Busy(
+                        "Staging file '$fileName' holds an active non-blocking slot lock; skipping sweep.",
+                    )
+                    else -> return@withContext KodexDeleteResult.Failed(
+                        "Failed probing staging slot lock on '$filePath' (${formatPosixErrno(flockRc)}).",
+                    )
+                }
+                val live = when (val statRes = host.fstatAtNoFollow(dir.fd, dir.canonicalPath, fileName)) {
+                    PosixFstatAtResult.Absent -> return@withContext KodexDeleteResult.AlreadyAbsent
+                    is PosixFstatAtResult.Failed -> return@withContext KodexDeleteResult.Failed(
+                        "fstatat failed before sweeping '$filePath' (${formatPosixErrno(statRes.errnoCode)}).",
+                    )
+                    is PosixFstatAtResult.Found -> statRes.stat
+                }
+                if (!live.isRegularFile || live.dev != st.dev || live.ino != st.ino) {
+                    return@withContext KodexDeleteResult.Failed("Staging file identity changed before sweep: $filePath.")
+                }
+                try {
+                    verifyOpenDirectoryStillPinned(dir)
+                } catch (failure: IOException) {
+                    return@withContext KodexDeleteResult.Failed(failure.message ?: "Parent directory changed before sweep.")
+                }
+                if (host.unlinkInDir(dir.fd, filePath, fileName) != 0) {
+                    val code = errno
+                    return@withContext when (code) {
+                        ENOENT -> KodexDeleteResult.AlreadyAbsent
+                        EBUSY, ETXTBSY -> KodexDeleteResult.Busy("Staging file busy during sweep '$filePath' (${formatPosixErrno(code)}).")
+                        else -> KodexDeleteResult.Failed("Failed sweeping staging file '$filePath' (${formatPosixErrno(code)}).")
+                    }
+                }
+                host.syncFd(dir.fd)
+                KodexDeleteResult.Deleted
+            } finally {
+                if (slotFd >= 0) {
+                    if (locked) host.funlockFd(slotFd)
+                    closeRetryEintr(slotFd)
+                }
+                closeRetryEintr(dir.fd)
+            }
+        }
+    }
+
+    override fun executeLinuxFdHandoff(
+        installDir: Path,
+        entryFileName: String,
+        expectedTuple: KodexLinuxHandoffDirTuple,
+        expectedSha256: String,
+        arguments: List<String>,
+        environment: Map<String, String?>,
+    ): Nothing {
+        if (host.osPlatform != OsPlatform.Linux) {
+            throw UnsupportedOperationException("Linux verified fd handoff is unavailable on ${host.osPlatform}.")
+        }
+        require(installDir.isAbsolute) { "installDir must be absolute." }
+        requireValidSingleFileName(entryFileName)
+        require(isValidKodexSha256(expectedSha256)) { "expectedSha256 must be 64 lowercase hex characters." }
+        for (arg in arguments) {
+            require('\u0000' !in arg) { "Handoff argument must not contain NUL." }
+        }
+        for ((key, value) in environment) {
+            require(key.isNotEmpty() && '=' !in key && '\u0000' !in key) { "Invalid handoff environment variable name." }
+            require(value == null || '\u0000' !in value) { "Handoff environment variable value must not contain NUL." }
+        }
+        val dir = openVerifiedInstallDirForMutation(installDir.toString())
+        try {
+            val liveDev = formatPosixVolumeId(dir.stat.dev)
+            val liveIno = formatPosixNodeId(dir.stat.ino)
+            if (liveDev != expectedTuple.deviceId || liveIno != expectedTuple.directoryId ||
+                dir.mountId == null || dir.mountId != expectedTuple.mountId
+            ) {
+                throw IllegalStateException("Installation directory identity or mount ID changed before Linux fd handoff.")
+            }
+            host.executeVerifiedLinuxFdHandoff(
+                dirFd = dir.fd,
+                dirCanonicalPath = dir.canonicalPath,
+                dirStat = dir.stat,
+                dirMountId = dir.mountId,
+                entryFileName = entryFileName,
+                expectedTuple = expectedTuple,
+                expectedSha256 = expectedSha256,
+                arguments = arguments,
+                environment = environment,
+            )
         } finally {
             closeRetryEintr(dir.fd)
         }
@@ -1233,6 +1689,7 @@ internal class PosixKodexInstallationPlatformPort(
     private suspend fun acquireInterProcessLockFd(
         parentDirPath: String,
         lockFileName: String,
+        acquireClock: TimeSource.Monotonic.ValueTimeMark,
     ): Int = withContext(Dispatchers.IO) {
         val currentUid = getuid()
         var attempt = 0
@@ -1244,61 +1701,120 @@ internal class PosixKodexInstallationPlatformPort(
             val dirStat = dir.stat
             var fd = -1
             var acquired = false
+            var locked = false
             try {
-                fd = openRetryEintr(
-                    lockPathStr,
-                    O_CREAT or O_RDWR or O_NOFOLLOW or O_CLOEXEC,
-                    PosixPrivateFileMode,
-                )
+                var createdNow = false
+                fd = host.openAtNoFollow(dir.fd, dir.canonicalPath, lockFileName, O_RDWR)
                 if (fd < 0) {
-                    throw IOException("Could not open installation lock '$lockPathStr' (${formatPosixErrno(errno)}).")
+                    val openCode = errno
+                    if (openCode != ENOENT) {
+                        throw IOException("Could not open installation lock '$lockPathStr' (${formatPosixErrno(openCode)}).")
+                    }
+                    // Never fabricate a sidecar lock when a receipt or backup artifact already exists.
+                    when (host.fstatAtNoFollow(dir.fd, dir.canonicalPath, KodexInstallationReceiptFileName)) {
+                        PosixFstatAtResult.Absent -> Unit
+                        is PosixFstatAtResult.Found,
+                        is PosixFstatAtResult.Failed,
+                        -> throw IOException(
+                            "Installation lock '$lockPathStr' is missing while receipt exists or is unreadable; refusing to create a sidecar lock.",
+                        )
+                    }
+                    if (hasOwnedBackupArtifactsInOpenDir(dir.fd)) {
+                        throw IOException(
+                            "Installation lock '$lockPathStr' is missing while backup artifacts exist; refusing to create a sidecar lock.",
+                        )
+                    }
+                    fd = host.openAtNoFollow(
+                        dir.fd,
+                        dir.canonicalPath,
+                        lockFileName,
+                        O_CREAT or O_EXCL or O_RDWR,
+                        PosixPrivateFileMode,
+                    )
+                    if (fd < 0) {
+                        val createCode = errno
+                        if (createCode == EEXIST) {
+                            if (acquireClock.elapsedNow().inWholeMilliseconds >= PosixLockBusyBudgetMillis) {
+                                throw KodexInstallationLockBusyException(
+                                    "Concurrent installation lock creation contention at '$lockPathStr'.",
+                                )
+                            }
+                            delay(PosixLockPollDelayMillis)
+                            continue
+                        }
+                        throw IOException("Could not create exclusive installation lock '$lockPathStr' (${formatPosixErrno(createCode)}).")
+                    }
+                    createdNow = true
                 }
+
                 val st = host.statFd(fd)
                     ?: throw IOException("fstat failed on installation lock '$lockPathStr' (${formatPosixErrno(errno)}).")
-                if (!st.isRegularFile || st.uid != currentUid || st.dev != dirStat.dev) {
-                    throw IOException("Unsafe installation lock file (non-regular, non-owned, or cross-volume): $lockPathStr.")
+                val lockMountId = host.mountIdOfFd(fd)
+                if (!st.isRegularFile || st.uid != currentUid || st.dev != dirStat.dev ||
+                    (dir.mountId != null && lockMountId != dir.mountId)
+                ) {
+                    throw IOException("Unsafe installation lock file (non-regular, non-owned, or cross-mount): $lockPathStr.")
                 }
-                if ((st.mode and (S_ISUID or S_ISGID or S_IWGRP or S_IWOTH)) != 0 || st.hasImmutableOrAppendFlag) {
-                    throw IOException("Unsafe mode or flags on installation lock file: $lockPathStr.")
+                if (st.hasImmutableOrAppendFlag) {
+                    throw IOException("Installation lock file has immutable or append-only flags: $lockPathStr.")
+                }
+                if (createdNow) {
+                    if (fchmod(fd, PosixPrivateFileMode.convert()) != 0) {
+                        throw IOException("Could not enforce 0600 permissions on new installation lock '$lockPathStr' (${formatPosixErrno(errno)}).")
+                    }
+                } else if ((st.mode and (S_ISUID or S_ISGID or S_IRWXG or S_IRWXO)) != 0) {
+                    throw IOException("Existing installation lock file has unsafe permissions (refusing to repair): $lockPathStr.")
                 }
                 val acl = host.checkAclFd(fd, currentUid, requirePrivate = true, isDirectory = false)
                 if (acl is PosixAclCheckResult.Violation) {
                     throw IOException("ACL violation on installation lock file '$lockPathStr': ${acl.detail}")
                 }
-                if ((st.mode and 0x0FFF) != PosixPrivateFileMode && fchmod(fd, PosixPrivateFileMode.convert()) != 0) {
-                    throw IOException("Could not enforce 0600 permissions on installation lock '$lockPathStr' (${formatPosixErrno(errno)}).")
+                if (createdNow) {
+                    if (host.syncFd(fd) != 0 || host.syncFd(dir.fd) != 0) {
+                        throw IOException("Could not sync newly created installation lock '$lockPathStr' (${formatPosixErrno(errno)}).")
+                    }
                 }
 
                 while (true) {
                     currentCoroutineContext().ensureActive()
-                    val rc = host.flockFd(fd, LOCK_EX or LOCK_NB)
-                    if (rc == 0) break
-                    val code = errno
-                    if (code == EINTR) continue
-                    if (code == EWOULDBLOCK || code == EAGAIN) {
-                        delay(PosixLockPollDelayMillis)
-                        continue
+                    when (val rc = host.flockNonBlocking(fd)) {
+                        0 -> {
+                            locked = true
+                            break
+                        }
+                        -1 -> {
+                            if (acquireClock.elapsedNow().inWholeMilliseconds >= PosixLockBusyBudgetMillis) {
+                                throw KodexInstallationLockBusyException(
+                                    "Installation lock '$lockPathStr' is currently held by another process.",
+                                )
+                            }
+                            delay(PosixLockPollDelayMillis)
+                        }
+                        else -> throw IOException(
+                            "Could not acquire flock on installation lock '$lockPathStr' (${formatPosixErrno(rc)}).",
+                        )
                     }
-                    throw IOException("Could not acquire flock on installation lock '$lockPathStr' (${formatPosixErrno(code)}).")
                 }
 
-                // Re-verify under lock that the sidecar lock file was not externally unlinked/swapped while waiting.
-                val live = host.lstatPath(lockPathStr)
+                // Re-verify under lock that neither lock file nor directory/mount changed while waiting.
+                val live = (host.fstatAtNoFollow(dir.fd, dir.canonicalPath, lockFileName) as? PosixFstatAtResult.Found)?.stat
                 val dirNow = host.statFd(dir.fd)
+                val dirMountNow = if (dir.mountId != null) host.mountIdOfFd(dir.fd) else null
+                val lockMountNow = if (dir.mountId != null) host.mountIdOfFd(fd) else null
                 if (live != null && live.isRegularFile && live.dev == st.dev && live.ino == st.ino &&
-                    dirNow != null && dirNow.dev == dirStat.dev && dirNow.ino == dirStat.ino
+                    dirNow != null && dirNow.dev == dirStat.dev && dirNow.ino == dirStat.ino &&
+                    (dir.mountId == null || (dirMountNow == dir.mountId && lockMountNow == dir.mountId))
                 ) {
                     acquired = true
                     return@withContext fd
                 }
-                var unlockRc: Int
-                do {
-                    unlockRc = host.flockFd(fd, LOCK_UN)
-                } while (unlockRc != 0 && errno == EINTR)
+                host.funlockFd(fd)
+                locked = false
                 closeRetryEintr(fd)
                 fd = -1
             } catch (failure: Throwable) {
                 if (fd >= 0 && !acquired) {
+                    if (locked) host.funlockFd(fd)
                     closeRetryEintr(fd)
                 }
                 throw failure
@@ -1306,7 +1822,34 @@ internal class PosixKodexInstallationPlatformPort(
                 closeRetryEintr(dir.fd)
             }
         }
-        throw IOException("Installation lock file '$parentDirPath/$lockFileName' changed repeatedly during acquisition.")
+        throw KodexInstallationLockBusyException(
+            "Installation lock file '$parentDirPath/$lockFileName' changed repeatedly during acquisition.",
+        )
+    }
+
+    private fun hasOwnedBackupArtifactsInOpenDir(dirFd: Int): Boolean {
+        val dupFd = dup(dirFd)
+        if (dupFd < 0) return true
+        val stream: CPointer<DIR> = fdopendir(dupFd) ?: run {
+            closeRetryEintr(dupFd)
+            return true
+        }
+        try {
+            rewinddir(stream)
+            while (true) {
+                set_posix_errno(0)
+                val entry = readdir(stream)
+                if (entry == null) {
+                    return errno != 0
+                }
+                val name = entry.pointed.d_name.toKString()
+                if (isOwnedKodexBackupFileName(name)) {
+                    return true
+                }
+            }
+        } finally {
+            closedir(stream)
+        }
     }
 
     private fun inspectDirectoryEligibilityBlocking(installDir: Path): KodexInstallationEligibility {
@@ -1376,32 +1919,36 @@ internal class PosixKodexInstallationPlatformPort(
             deepestStat = rootStat
 
             var firstMissingIndex = -1
-            var builtPath = ""
             for (index in segments.indices) {
-                builtPath = "$builtPath/${segments[index]}"
+                val segment = segments[index]
+                val nextPath = joinPosixChild(deepestPath, segment)
                 val isLeaf = index == segments.lastIndex
-                val fd = openRetryEintr(builtPath, O_RDONLY or O_DIRECTORY or O_NOFOLLOW or O_CLOEXEC)
+                val fd = host.openAtNoFollow(deepestFd, deepestPath, segment, O_RDONLY or O_DIRECTORY)
                 if (fd < 0) {
                     val code = errno
                     if (code == ENOENT) {
                         firstMissingIndex = index
                         break
                     }
-                    return mapDirectoryOpenFailure(builtPath, code)
+                    return mapDirectoryOpenFailure(nextPath, code)
                 }
                 val st = host.statFd(fd)
                 if (st == null) {
                     val code = errno
                     closeRetryEintr(fd)
                     return KodexInstallationEligibility.ReadOnlyOrUnsupported(
-                        reason = KodexEligibilityRejectionReason.PathResolutionFailed,
-                        detail = "fstat failed on '$builtPath' (${formatPosixErrno(code)}).",
+                        reason = if (isTransientPosixErrno(code)) {
+                            KodexEligibilityRejectionReason.TransientIoFailure
+                        } else {
+                            KodexEligibilityRejectionReason.PathResolutionFailed
+                        },
+                        detail = "fstat failed on '$nextPath' (${formatPosixErrno(code)}).",
                     )
                 }
                 val nodeError = validateDirectoryNode(
                     fd = fd,
                     stat = st,
-                    path = builtPath,
+                    path = nextPath,
                     currentUid = currentUid,
                     isLeafInstallDir = isLeaf,
                 )
@@ -1412,7 +1959,7 @@ internal class PosixKodexInstallationPlatformPort(
                 closeRetryEintr(deepestFd)
                 deepestFd = fd
                 deepestStat = st
-                deepestPath = builtPath
+                deepestPath = nextPath
             }
 
             val resolvedDeepestPath = resolveAndVerifyOpenDirPath(deepestFd, deepestPath, requireKernelPath = true)
@@ -1452,12 +1999,25 @@ internal class PosixKodexInstallationPlatformPort(
                 )
                 val isOfficial = isOfficialDefaultDirectoryMatch(
                     canonicalInstallDir = resolvedDeepestPath,
-                    existingDirIdentity = dirIdentity,
+                    existingDirStat = deepestStat,
                 )
+                val linuxVolumeInfo = host.inspectLinuxVolumeEvidence(
+                    dirFd = deepestFd,
+                    dirStat = deepestStat,
+                    canonicalInstallDir = resolvedDeepestPath,
+                )
+                val liveDeviceId = if (host.osPlatform == OsPlatform.Linux) {
+                    formatPosixVolumeId(deepestStat.dev)
+                } else {
+                    null
+                }
                 return KodexInstallationEligibility.Ready(
                     directoryIdentity = dirIdentity,
                     canonicalInstallDir = Path(resolvedDeepestPath),
                     isOfficialDefaultDirectory = isOfficial,
+                    linuxVolumeEvidence = linuxVolumeInfo?.evidence,
+                    liveMountId = linuxVolumeInfo?.mountId,
+                    liveDeviceId = liveDeviceId,
                 )
             }
 
@@ -1500,7 +2060,7 @@ internal class PosixKodexInstallationPlatformPort(
             }
             val isOfficial = isOfficialDefaultDirectoryMatch(
                 canonicalInstallDir = canonicalCreatable,
-                existingDirIdentity = null,
+                existingDirStat = null,
             )
             return KodexInstallationEligibility.Creatable(
                 canonicalInstallDir = Path(canonicalCreatable),
@@ -1553,23 +2113,23 @@ internal class PosixKodexInstallationPlatformPort(
             }
             currentStat = rootStat
 
-            var builtPath = ""
             for (index in segments.indices) {
-                builtPath = "$builtPath/${segments[index]}"
+                val segment = segments[index]
+                val nextPath = joinPosixChild(currentPath, segment)
                 val isLeaf = index == segments.lastIndex
-                val fd = openRetryEintr(builtPath, O_RDONLY or O_DIRECTORY or O_NOFOLLOW or O_CLOEXEC)
+                val fd = host.openAtNoFollow(currentFd, currentPath, segment, O_RDONLY or O_DIRECTORY)
                 if (fd < 0) {
                     val code = errno
                     if (code == ENOENT) return OptionalDirOpenResult.Absent
-                    return OptionalDirOpenResult.Rejected(mapDirectoryOpenFailure(builtPath, code).detail)
+                    return OptionalDirOpenResult.Rejected(mapDirectoryOpenFailure(nextPath, code).detail)
                 }
                 val st = host.statFd(fd)
                 if (st == null) {
                     val code = errno
                     closeRetryEintr(fd)
-                    return OptionalDirOpenResult.Rejected("fstat failed on '$builtPath' (${formatPosixErrno(code)}).")
+                    return OptionalDirOpenResult.Rejected("fstat failed on '$nextPath' (${formatPosixErrno(code)}).")
                 }
-                val err = validateDirectoryNode(fd, st, builtPath, currentUid, isLeafInstallDir = isLeaf)
+                val err = validateDirectoryNode(fd, st, nextPath, currentUid, isLeafInstallDir = isLeaf)
                 if (err != null) {
                     closeRetryEintr(fd)
                     return OptionalDirOpenResult.Rejected(err.detail)
@@ -1577,7 +2137,7 @@ internal class PosixKodexInstallationPlatformPort(
                 closeRetryEintr(currentFd)
                 currentFd = fd
                 currentStat = st
-                currentPath = builtPath
+                currentPath = nextPath
             }
 
             val canonical = resolveAndVerifyOpenDirPath(currentFd, currentPath, requireKernelPath = true)
@@ -1595,12 +2155,17 @@ internal class PosixKodexInstallationPlatformPort(
                 PosixFsCheckResult.LocalSupported -> Unit
                 is PosixFsCheckResult.Rejected -> return OptionalDirOpenResult.Rejected(fs.detail)
             }
+            val dirMountId = host.mountIdOfFd(currentFd)
+            if (host.osPlatform == OsPlatform.Linux && dirMountId == null) {
+                return OptionalDirOpenResult.Rejected("Unable to read verified mount ID for open installation directory: $canonical")
+            }
             handedOff = true
             return OptionalDirOpenResult.Opened(
                 VerifiedOpenDirectory(
                     fd = currentFd,
                     stat = currentStat,
                     canonicalPath = canonical,
+                    mountId = dirMountId,
                 ),
             )
         } finally {
@@ -1623,23 +2188,39 @@ internal class PosixKodexInstallationPlatformPort(
         }
         val rootFd = openRetryEintr("/", O_RDONLY or O_DIRECTORY or O_NOFOLLOW or O_CLOEXEC)
         if (rootFd < 0) {
+            val code = errno
             return ParentChainOpenResult.Rejected(
-                reason = KodexEligibilityRejectionReason.PathResolutionFailed,
-                detail = "Cannot open '/' (${formatPosixErrno(errno)}).",
+                reason = if (isTransientPosixErrno(code)) {
+                    KodexEligibilityRejectionReason.TransientIoFailure
+                } else {
+                    KodexEligibilityRejectionReason.PathResolutionFailed
+                },
+                detail = "Cannot open '/' (${formatPosixErrno(code)}).",
             )
         }
         var currentFd = rootFd
+        var currentStat = host.statFd(rootFd) ?: run {
+            val code = errno
+            closeRetryEintr(rootFd)
+            return ParentChainOpenResult.Rejected(
+                reason = if (isTransientPosixErrno(code)) {
+                    KodexEligibilityRejectionReason.TransientIoFailure
+                } else {
+                    KodexEligibilityRejectionReason.PathResolutionFailed
+                },
+                detail = "fstat failed on '/' (${formatPosixErrno(code)}).",
+            )
+        }
         var currentPath = "/"
         var handedOff = false
         try {
-            var builtPath = ""
             for (segment in segments) {
-                builtPath = "$builtPath/$segment"
-                val fd = openRetryEintr(builtPath, O_RDONLY or O_DIRECTORY or O_NOFOLLOW or O_CLOEXEC)
+                val nextPath = joinPosixChild(currentPath, segment)
+                val fd = host.openAtNoFollow(currentFd, currentPath, segment, O_RDONLY or O_DIRECTORY)
                 if (fd < 0) {
                     val code = errno
                     if (code == ENOENT) return ParentChainOpenResult.Absent
-                    val mapped = mapDirectoryOpenFailure(builtPath, code)
+                    val mapped = mapDirectoryOpenFailure(nextPath, code)
                     return ParentChainOpenResult.Rejected(mapped.reason, mapped.detail)
                 }
                 val st = host.statFd(fd)
@@ -1647,22 +2228,64 @@ internal class PosixKodexInstallationPlatformPort(
                     closeRetryEintr(fd)
                     return ParentChainOpenResult.Rejected(
                         reason = KodexEligibilityRejectionReason.NonRegularEntry,
-                        detail = "Parent path component is not a directory: $builtPath",
+                        detail = "Parent path component is not a directory: $nextPath",
                     )
                 }
                 closeRetryEintr(currentFd)
                 currentFd = fd
-                currentPath = builtPath
+                currentStat = st
+                currentPath = nextPath
             }
             val canonical = resolveAndVerifyOpenDirPath(currentFd, currentPath, requireKernelPath = false)
                 ?: return ParentChainOpenResult.Rejected(
                     reason = KodexEligibilityRejectionReason.PathResolutionFailed,
                     detail = "Could not verify open parent directory path: $currentPath",
                 )
+            val mountId = host.mountIdOfFd(currentFd)
             handedOff = true
-            return ParentChainOpenResult.Opened(fd = currentFd, canonicalPath = canonical)
+            return ParentChainOpenResult.Opened(
+                fd = currentFd,
+                stat = currentStat,
+                canonicalPath = canonical,
+                mountId = mountId,
+            )
         } finally {
             if (!handedOff) closeRetryEintr(currentFd)
+        }
+    }
+
+    private fun verifyDirectoryMatchesExpectedIdentity(
+        dirFd: Int,
+        dirStat: PosixStatSnapshot,
+        dirCanonicalPath: String,
+        dirMountId: Long?,
+        expectedDirIdentity: KodexDirectoryIdentity,
+        expectedMountId: Long?,
+    ): String? {
+        if (formatPosixNodeId(dirStat.ino) != expectedDirIdentity.directoryId) {
+            return "Installation directory inode no longer matches expected directory identity."
+        }
+        if (expectedMountId != null && dirMountId != expectedMountId) {
+            return "Installation directory mount ID changed from expected mount."
+        }
+        return if (expectedDirIdentity.volumeId.startsWith(LinuxExt4VolumeIdPrefix)) {
+            if (host.osPlatform != OsPlatform.Linux) {
+                return "Linux ext4 volume identity is unsupported on ${host.osPlatform}."
+            }
+            val volInfo = host.inspectLinuxVolumeEvidence(dirFd, dirStat, dirCanonicalPath)
+            val ext4 = volInfo?.evidence as? KodexLinuxVolumeEvidence.Ext4Uuid
+                ?: return "Unable to re-verify Linux ext4 filesystem UUID on installation directory."
+            if (ext4.volumeId != expectedDirIdentity.volumeId) {
+                "Installation directory ext4 filesystem UUID does not match expected volume."
+            } else if (expectedMountId != null && ext4.mountId != expectedMountId) {
+                "Installation directory mount ID changed during ext4 volume verification."
+            } else {
+                null
+            }
+        } else if (formatPosixVolumeId(dirStat.dev) != expectedDirIdentity.volumeId) {
+            "Installation directory device ID no longer matches expected volume identity."
+        } else {
+            null
         }
     }
 
@@ -1759,6 +2382,9 @@ internal class PosixKodexInstallationPlatformPort(
         if (!now.isDirectory || now.dev != dir.stat.dev || now.ino != dir.stat.ino) {
             throw IOException("Verified directory descriptor identity changed: ${dir.canonicalPath}")
         }
+        if (dir.mountId != null && host.mountIdOfFd(dir.fd) != dir.mountId) {
+            throw IOException("Verified directory mount ID changed concurrently: ${dir.canonicalPath}")
+        }
         val fdPath = when (val resolved = host.canonicalPathOfFd(dir.fd)) {
             is PosixFdPathResult.Resolved -> resolved.path
             PosixFdPathResult.DeletedOrInvalid,
@@ -1803,7 +2429,11 @@ internal class PosixKodexInstallationPlatformPort(
             detail = "Permission denied traversing installation path '$path' (${formatPosixErrno(code)}).",
         )
         else -> KodexInstallationEligibility.ReadOnlyOrUnsupported(
-            reason = KodexEligibilityRejectionReason.PathResolutionFailed,
+            reason = if (isTransientPosixErrno(code)) {
+                KodexEligibilityRejectionReason.TransientIoFailure
+            } else {
+                KodexEligibilityRejectionReason.PathResolutionFailed
+            },
             detail = "Failed to inspect path component '$path' (${formatPosixErrno(code)}).",
         )
     }
@@ -1839,23 +2469,20 @@ internal class PosixKodexInstallationPlatformPort(
 
     private fun isOfficialDefaultDirectoryMatch(
         canonicalInstallDir: String,
-        existingDirIdentity: KodexDirectoryIdentity?,
+        existingDirStat: PosixStatSnapshot?,
     ): Boolean {
         val officialPath = resolveOfficialDefaultDir { name -> getenv(name)?.toKString() } ?: return false
         val normalizedOfficial = normalizeAbsolutePosixPath(officialPath.toString()) ?: return false
 
-        // When both directories exist, prefer kernel inode identity (immune to case/firmlink spelling).
+        // Always compare live kernel (st_dev, st_ino) directly without mount ID or receipt keys so
+        // bind-mount aliases of the official directory cannot bypass official-path exclusivity.
         val officialFd = openRetryEintr(normalizedOfficial, O_RDONLY or O_DIRECTORY or O_NOFOLLOW or O_CLOEXEC)
         if (officialFd >= 0) {
             try {
                 val st = host.statFd(officialFd)
                 if (st != null && st.isDirectory) {
-                    val officialIdentity = KodexDirectoryIdentity(
-                        volumeId = formatPosixVolumeId(st.dev),
-                        directoryId = formatPosixNodeId(st.ino),
-                    )
-                    if (existingDirIdentity != null) {
-                        return existingDirIdentity == officialIdentity
+                    if (existingDirStat != null) {
+                        return existingDirStat.dev == st.dev && existingDirStat.ino == st.ino
                     }
                     val officialCanonical = (host.canonicalPathOfFd(officialFd) as? PosixFdPathResult.Resolved)
                         ?.path
@@ -1930,6 +2557,7 @@ private data class VerifiedOpenDirectory(
     val fd: Int,
     val stat: PosixStatSnapshot,
     val canonicalPath: String,
+    val mountId: Long?,
 )
 
 private sealed interface OptionalDirOpenResult {
@@ -1940,20 +2568,28 @@ private sealed interface OptionalDirOpenResult {
 
 private sealed interface ParentChainOpenResult {
     data object Absent : ParentChainOpenResult
-    data class Opened(val fd: Int, val canonicalPath: String) : ParentChainOpenResult
+    data class Opened(
+        val fd: Int,
+        val stat: PosixStatSnapshot,
+        val canonicalPath: String,
+        val mountId: Long?,
+    ) : ParentChainOpenResult
     data class Rejected(
         val reason: KodexEligibilityRejectionReason,
         val detail: String,
     ) : ParentChainOpenResult
 }
 
+private fun isValidSingleFileName(fileName: String): Boolean =
+    fileName.isNotEmpty() && fileName != "." && fileName != ".." && '/' !in fileName && '\u0000' !in fileName
+
 private fun requireValidSingleFileName(fileName: String) {
-    require(fileName.isNotEmpty() && fileName != "." && fileName != ".." && '/' !in fileName && '\u0000' !in fileName) {
+    require(isValidSingleFileName(fileName)) {
         "Invalid single-segment POSIX filename: $fileName"
     }
 }
 
-private fun normalizeAbsolutePosixPath(raw: String): String? {
+internal fun normalizeAbsolutePosixPath(raw: String): String? {
     if (raw.isEmpty() || '\u0000' in raw || !raw.startsWith('/')) return null
     val parts = raw.split('/')
     val clean = mutableListOf<String>()
@@ -1979,5 +2615,5 @@ private fun splitAbsoluteFilePath(path: Path): SplitAbsoluteFilePath? {
     return SplitAbsoluteFilePath(parentPath = parent, fileName = fileName)
 }
 
-private fun joinPosixChild(parentCanonical: String, childName: String): String =
+internal fun joinPosixChild(parentCanonical: String, childName: String): String =
     if (parentCanonical == "/") "/$childName" else "$parentCanonical/$childName"

@@ -61,6 +61,7 @@ private const val DirEntryNameBufferBytes: Int = 4096
 private const val HashReadChunkBytes: Int = 64 * 1024
 
 private const val LockContentionDelayMs: Long = 25L
+private const val LockBusyBudgetMs: Long = 2_000L
 private const val ReplaceInitialBackoffMs: Long = 25L
 private const val ReplaceMaxBackoffMs: Long = 250L
 private const val PrivateTextReplaceBudgetMs: Long = 1_000L
@@ -358,7 +359,17 @@ internal object WindowsKodexInstallationPlatform : KodexInstallationPlatformPort
             }
         }
         val inProcessMutex = WindowsInstallationLockTable.mutexFor(lockKey)
-        return inProcessMutex.withLock {
+        val acquireClock = TimeSource.Monotonic.markNow()
+        while (!inProcessMutex.tryLock()) {
+            currentCoroutineContext().ensureActive()
+            if (acquireClock.elapsedNow().inWholeMilliseconds >= LockBusyBudgetMs) {
+                throw KodexInstallationLockBusyException(
+                    "Installation lock $lockPath is busy within this process.",
+                )
+            }
+            delay(LockContentionDelayMs)
+        }
+        return try {
             val handle = withContext(Dispatchers.IO) {
                 memScoped {
                     val handleOut = alloc<LongVar>()
@@ -390,6 +401,11 @@ internal object WindowsKodexInstallationPlatform : KodexInstallationPlatformPort
                         lockAcquired = true
                         break
                     }
+                    if (acquireClock.elapsedNow().inWholeMilliseconds >= LockBusyBudgetMs) {
+                        throw KodexInstallationLockBusyException(
+                            "Installation lock $lockPath is currently held by another process.",
+                        )
+                    }
                     delay(LockContentionDelayMs)
                 }
                 block()
@@ -405,6 +421,8 @@ internal object WindowsKodexInstallationPlatform : KodexInstallationPlatformPort
                     }
                 }
             }
+        } finally {
+            inProcessMutex.unlock()
         }
     }
 
@@ -750,6 +768,15 @@ internal object WindowsKodexInstallationPlatform : KodexInstallationPlatformPort
             }
         }
     }
+
+    override fun executeLinuxFdHandoff(
+        installDir: Path,
+        entryFileName: String,
+        expectedTuple: KodexLinuxHandoffDirTuple,
+        expectedSha256: String,
+        arguments: List<String>,
+        environment: Map<String, String?>,
+    ): Nothing = throw UnsupportedOperationException("Linux verified fd handoff is unavailable on Windows.")
 }
 
 private fun invokeEligibilityCall(

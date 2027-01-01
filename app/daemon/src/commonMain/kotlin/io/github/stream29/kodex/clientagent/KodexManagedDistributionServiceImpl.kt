@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.clientagent
 
+import io.github.stream29.kodex.env.protocol.EnvironmentCliTarget
 import io.github.stream29.kodex.env.protocol.OfficialKodexBackendOrigin
 import io.github.stream29.kodex.env.protocol.OsPlatform
 import io.github.stream29.kodex.env.protocol.validateBackendEndpoint
@@ -25,13 +26,13 @@ private const val SelfCopyChunkBytes: Int = 64 * 1024
 public actual fun defaultKodexInstallationService(): KodexInstallationService =
     createKodexInstallationService(platform = kodexInstallationPlatform())
 
-public actual fun createKodexManagedDistributionService(
-    platform: KodexInstallationPlatformPort?,
-    budgets: KodexManagedDistributionBudgets,
-    httpClient: HttpClient?,
-    nowEpochMillis: (() -> Long)?,
-    randomTransactionId: (() -> String)?,
-): KodexManagedDistributionService {
+internal fun createDefaultKodexManagedDistributionService(
+    platform: KodexInstallationPlatformPort? = null,
+    budgets: KodexManagedDistributionBudgets = KodexManagedDistributionBudgets(),
+    httpClient: HttpClient? = null,
+    nowEpochMillis: (() -> Long)? = null,
+    randomTransactionId: (() -> String)? = null,
+): DefaultKodexManagedDistributionService {
     val resolvedPlatform = platform ?: kodexInstallationPlatform()
     val installation = createKodexInstallationService(
         platform = resolvedPlatform,
@@ -44,6 +45,61 @@ public actual fun createKodexManagedDistributionService(
         budgets = budgets.toInternalBudgets(),
         externalHttpClient = httpClient,
     )
+}
+
+public actual fun createKodexManagedDistributionService(
+    platform: KodexInstallationPlatformPort?,
+    budgets: KodexManagedDistributionBudgets,
+    httpClient: HttpClient?,
+    nowEpochMillis: (() -> Long)?,
+    randomTransactionId: (() -> String)?,
+): KodexManagedDistributionService = createDefaultKodexManagedDistributionService(
+    platform = platform,
+    budgets = budgets,
+    httpClient = httpClient,
+    nowEpochMillis = nowEpochMillis,
+    randomTransactionId = randomTransactionId,
+)
+
+/**
+ * Single-round daemon manifest discovery outcome produced by
+ * [DefaultKodexManagedDistributionService.discoverUpdateCandidate] without acquiring the
+ * installation lock or hashing on-disk files.
+ */
+internal sealed interface KodexDaemonManifestDiscovery {
+    data class UpgradeCandidate(
+        val manifest: KodexDistributionManifest,
+        val target: KodexDistributionTarget,
+        val targetArtifact: EnvironmentCliTarget,
+        val budget: KodexDistributionBudgetWindow,
+    ) : KodexDaemonManifestDiscovery
+
+    data class UpToDate(
+        val httpStatus: Int,
+        val etag: String?,
+        val notModified: Boolean,
+    ) : KodexDaemonManifestDiscovery
+
+    data class DowngradeForbidden(
+        val manifestVersion: String,
+    ) : KodexDaemonManifestDiscovery
+
+    data class SameVersionContentMismatch(
+        val version: String,
+        val detail: String,
+    ) : KodexDaemonManifestDiscovery
+
+    data class UnsupportedTarget(
+        val targetPlatform: String,
+    ) : KodexDaemonManifestDiscovery
+
+    data class InvalidStartupArtifact(
+        val detail: String,
+    ) : KodexDaemonManifestDiscovery
+
+    data class Unavailable(
+        val result: KodexManagedManifestCheckResult,
+    ) : KodexDaemonManifestDiscovery
 }
 
 internal class DefaultKodexManagedDistributionService(
@@ -88,25 +144,164 @@ internal class DefaultKodexManagedDistributionService(
         orphanStagingMinAgeMillis: Long,
     ): KodexCleanOutcome = installation.clean(layout, orphanStagingMinAgeMillis)
 
+    override suspend fun admitManagedLaunch(
+        layout: KodexInstallationLayout,
+        compiledVersion: String,
+        expectation: KodexInstallationHandoffExpectation?,
+    ): KodexManagedAdmissionOutcome = installation.admitManagedLaunch(
+        layout = layout,
+        compiledVersion = compiledVersion,
+        expectation = expectation,
+    )
+
+    override suspend fun bindVolume(
+        layout: KodexInstallationLayout,
+        expectedReceiptSha256: String,
+        compiledVersion: String,
+    ): KodexBindVolumeOutcome = installation.bindVolume(
+        layout = layout,
+        expectedReceiptSha256 = expectedReceiptSha256,
+        compiledVersion = compiledVersion,
+    )
+
     override suspend fun checkManifest(
         binding: KodexInstallationBinding,
         ifNoneMatch: String?,
         bypassCache: Boolean,
-    ): KodexManagedManifestCheckResult {
+    ): KodexManagedManifestCheckResult = fetchBoundManifest(
+        binding = binding,
+        ifNoneMatch = ifNoneMatch,
+        bypassCache = bypassCache,
+        budget = null,
+    ).toPublicManifestResult()
+
+    internal suspend fun fetchBoundManifest(
+        binding: KodexInstallationBinding,
+        ifNoneMatch: String? = null,
+        bypassCache: Boolean = false,
+        budget: KodexDistributionBudgetWindow? = null,
+    ): KodexDistributionManifestResult {
         val source = binding.toDistributionSource()
-        val result = withDistributionClient { client ->
+        return withDistributionClient { client ->
             client.fetchManifest(
                 source = source,
-                ifNoneMatch = ifNoneMatch,
+                ifNoneMatch = if (bypassCache) null else ifNoneMatch,
                 bypassCache = bypassCache,
-                budget = null,
+                budget = budget,
             )
         }
-        return result.toPublicManifestResult()
+    }
+
+    /**
+     * Performs the bound daemon's single initial manifest fetch outside the installation lock and
+     * compares the target metadata directly against the startup-verified [startupArtifact]
+     * `(version, sha256, size)` so up-to-date polls and `304 Not Modified` responses neither
+     * acquire the installation lock nor hash on-disk files.
+     */
+    internal suspend fun discoverUpdateCandidate(
+        layout: KodexInstallationLayout,
+        binding: KodexInstallationBinding,
+        compiledVersion: String,
+        startupArtifact: KodexInstalledArtifact,
+        ifNoneMatch: String? = null,
+        bypassCache: Boolean = false,
+    ): KodexDaemonManifestDiscovery {
+        val runningSemVer = KodexSemVer.parseOrNull(compiledVersion)
+            ?: return KodexDaemonManifestDiscovery.InvalidStartupArtifact(
+                "compiledVersion '$compiledVersion' is not a strict X.Y.Z tuple.",
+            )
+        val startupSemVer = KodexSemVer.parseOrNull(startupArtifact.version)
+        if (startupSemVer == null || startupArtifact.version != compiledVersion) {
+            return KodexDaemonManifestDiscovery.InvalidStartupArtifact(
+                "Startup-verified artifact version '${startupArtifact.version}' does not match compiledVersion '$compiledVersion'.",
+            )
+        }
+        if (!isValidKodexSha256(startupArtifact.sha256) || startupArtifact.size !in 1L..MaxKodexInstallationBinaryBytes) {
+            return KodexDaemonManifestDiscovery.InvalidStartupArtifact(
+                "Startup-verified artifact digest or byte length is invalid.",
+            )
+        }
+        val distTarget = KodexDistributionTarget.fromLabel(layout.targetPlatform)
+            ?: return KodexDaemonManifestDiscovery.UnsupportedTarget(layout.targetPlatform)
+
+        val budget = KodexDistributionBudgetWindow(budgets)
+        return when (
+            val check = fetchBoundManifest(
+                binding = binding,
+                ifNoneMatch = ifNoneMatch,
+                bypassCache = bypassCache,
+                budget = budget,
+            )
+        ) {
+            is KodexDistributionManifestResult.NotModified -> KodexDaemonManifestDiscovery.UpToDate(
+                httpStatus = 304,
+                etag = check.etag,
+                notModified = true,
+            )
+            is KodexDistributionManifestResult.Available -> {
+                val manifest = check.manifest
+                val targetSemVer = KodexSemVer.parse(manifest.version.raw)
+                val targetArtifact = manifest.target(distTarget)
+                when {
+                    targetSemVer < runningSemVer -> KodexDaemonManifestDiscovery.DowngradeForbidden(
+                        manifestVersion = manifest.version.raw,
+                    )
+                    targetSemVer == runningSemVer -> {
+                        if (targetArtifact.sha256 == startupArtifact.sha256 &&
+                            targetArtifact.size == startupArtifact.size
+                        ) {
+                            KodexDaemonManifestDiscovery.UpToDate(
+                                httpStatus = 200,
+                                etag = manifest.etag,
+                                notModified = false,
+                            )
+                        } else {
+                            KodexDaemonManifestDiscovery.SameVersionContentMismatch(
+                                version = manifest.version.raw,
+                                detail = "Manifest version ${manifest.version.raw} matches startup-verified version " +
+                                    "but SHA-256 or byte length differs.",
+                            )
+                        }
+                    }
+                    else -> KodexDaemonManifestDiscovery.UpgradeCandidate(
+                        manifest = manifest,
+                        target = distTarget,
+                        targetArtifact = targetArtifact,
+                        budget = budget,
+                    )
+                }
+            }
+            else -> KodexDaemonManifestDiscovery.Unavailable(result = check.toPublicManifestResult())
+        }
     }
 
     override suspend fun updateBoundInstallation(
         request: KodexManagedUpdateRequest,
+    ): KodexManagedUpdateOutcome = executeBoundUpdate(
+        request = request,
+        discoveredManifest = null,
+        existingBudget = null,
+    )
+
+    /**
+     * Single-round serial entry for bound daemon auto-update consuming the already-fetched,
+     * source-bound [discoveredManifest] from [discoverUpdateCandidate] without performing a
+     * second initial manifest read or switching candidates.
+     */
+    internal suspend fun updateBoundInstallationWithDiscoveredManifest(
+        request: KodexManagedUpdateRequest,
+        discoveredManifest: KodexDistributionManifest,
+        budget: KodexDistributionBudgetWindow? = null,
+    ): KodexManagedUpdateOutcome = executeBoundUpdate(
+        request = request,
+        discoveredManifest = discoveredManifest,
+        existingBudget = budget,
+    )
+
+    private suspend fun executeBoundUpdate(
+        request: KodexManagedUpdateRequest,
+        discoveredManifest: KodexDistributionManifest?,
+        existingBudget: KodexDistributionBudgetWindow?,
     ): KodexManagedUpdateOutcome {
         if (request.sharingRetryBudgetMs < 0L) {
             return KodexManagedUpdateOutcome.Rejected(
@@ -120,21 +315,29 @@ internal class DefaultKodexManagedDistributionService(
                 detail = "Unsupported distribution target platform: ${request.layout.targetPlatform}",
             )
 
-        val budget = KodexDistributionBudgetWindow(budgets)
+        val budget = existingBudget ?: KodexDistributionBudgetWindow(budgets)
 
         // Phase 1 (short lock, zero network): reconcile existing installation state.
-        val (receipt, liveEntry) = when (val reconciled = installation.reconcile(request.layout)) {
-            is KodexReconcileOutcome.Healthy -> reconciled.receipt to reconciled.entry
-            is KodexReconcileOutcome.RecoveredCommitted -> reconciled.receipt to reconciled.entry
-            is KodexReconcileOutcome.RecoveredRolledBack -> reconciled.receipt to reconciled.entry
+        val reconciledOutcome = try {
+            installation.reconcile(request.layout)
+        } catch (busy: KodexInstallationLockBusyException) {
+            return KodexManagedUpdateOutcome.Busy(
+                detail = busy.message ?: "Installation lock is busy.",
+                active = null,
+            )
+        }
+        val (receipt, liveEntry) = when (reconciledOutcome) {
+            is KodexReconcileOutcome.Healthy -> reconciledOutcome.receipt to reconciledOutcome.entry
+            is KodexReconcileOutcome.RecoveredCommitted -> reconciledOutcome.receipt to reconciledOutcome.entry
+            is KodexReconcileOutcome.RecoveredRolledBack -> reconciledOutcome.receipt to reconciledOutcome.entry
             is KodexReconcileOutcome.Ineligible -> {
-                return KodexManagedUpdateOutcome.Ineligible(reconciled.reason, reconciled.detail)
+                return KodexManagedUpdateOutcome.Ineligible(reconciledOutcome.reason, reconciledOutcome.detail)
             }
             is KodexReconcileOutcome.RescueRequired -> {
                 return KodexManagedUpdateOutcome.RescueRequired(
-                    reason = reconciled.reason,
-                    detail = reconciled.detail,
-                    receipt = reconciled.receipt,
+                    reason = reconciledOutcome.reason,
+                    detail = reconciledOutcome.detail,
+                    receipt = reconciledOutcome.receipt,
                 )
             }
             KodexReconcileOutcome.Uninstalled,
@@ -191,7 +394,13 @@ internal class DefaultKodexManagedDistributionService(
                 detail = "Running version ${running.compiledVersion} is newer than installed ${active.version}.",
             )
         }
-        if (!runningMatchesInstalledArtifact(running, active, liveEntry)) {
+        val preCheckEligibility = platform.inspectInstallation(request.layout).effectiveEligibility(request.layout.targetPlatform)
+        val runningMatches = if (preCheckEligibility is KodexInstallationEligibility.Ready) {
+            runningMatchesInstalledArtifact(running, active, liveEntry, preCheckEligibility, receipt.schemaVersion)
+        } else {
+            false
+        }
+        if (!runningMatches) {
             return KodexManagedUpdateOutcome.Rejected(
                 reason = KodexInstallationFailureReason.RunningImageMismatch,
                 detail = "Running executable startup image does not match verified installed entry.",
@@ -201,84 +410,104 @@ internal class DefaultKodexManagedDistributionService(
         val distSource = binding.toDistributionSource()
         val baselineGeneration = receipt.generation
 
-        // Phases 2-4 (strictly OUTSIDE installation lock): initial manifest -> staging + download -> manifest re-fetch.
-        return withDistributionClient { client ->
-            val initialManifest = when (
-                val check = client.fetchManifest(
-                    source = distSource,
-                    ifNoneMatch = request.ifNoneMatch,
-                    bypassCache = request.bypassCache,
-                    budget = budget,
+        if (discoveredManifest != null) {
+            if (discoveredManifest.source != distSource) {
+                return KodexManagedUpdateOutcome.Rejected(
+                    reason = KodexInstallationFailureReason.OriginBindingMismatch,
+                    detail = "Discovered manifest source (${discoveredManifest.source.httpBaseUrl}) does not match installation binding (${distSource.httpBaseUrl}).",
                 )
-            ) {
-                is KodexDistributionManifestResult.Available -> check.manifest
-                is KodexDistributionManifestResult.NotModified -> {
-                    return@withDistributionClient KodexManagedUpdateOutcome.AlreadyUpToDate(
-                        installed = active,
-                        receiptGeneration = baselineGeneration,
-                        etag = check.etag,
-                        claimedOfficialUnbound = false,
-                    )
-                }
-                else -> {
-                    return@withDistributionClient KodexManagedUpdateOutcome.ManifestUnavailable(
-                        result = check.toPublicManifestResult(),
-                    )
-                }
             }
+            if (!binding.validateManifestStaticBaseUrl(discoveredManifest.raw.staticBaseUrl)) {
+                return KodexManagedUpdateOutcome.Rejected(
+                    reason = KodexInstallationFailureReason.InvalidManifest,
+                    detail = "Discovered manifest static_base_url is not allowed for ${binding.kind} binding.",
+                )
+            }
+            compareCandidateAgainstActive(
+                initialManifest = discoveredManifest,
+                distTarget = distTarget,
+                active = active,
+                activeSemVer = activeSemVer,
+                baselineGeneration = baselineGeneration,
+            )?.let { return it }
+        }
 
-            val targetSemVer = KodexSemVer.parse(initialManifest.version.raw)
-            val initialTargetArtifact = initialManifest.target(distTarget)
-            if (targetSemVer < activeSemVer) {
-                return@withDistributionClient KodexManagedUpdateOutcome.Rejected(
-                    reason = KodexInstallationFailureReason.DowngradeForbidden,
-                    detail = "Refusing downgrade from ${active.version} to ${initialManifest.version.raw}.",
-                )
-            }
-            if (targetSemVer == activeSemVer) {
-                return@withDistributionClient if (
-                    initialTargetArtifact.sha256 == active.sha256 &&
-                    initialTargetArtifact.size == active.size
-                ) {
-                    KodexManagedUpdateOutcome.AlreadyUpToDate(
-                        installed = active,
-                        receiptGeneration = baselineGeneration,
-                        etag = initialManifest.etag,
-                        claimedOfficialUnbound = false,
-                    )
+        // Phases 2-4 (strictly OUTSIDE installation lock): initial manifest (when not pre-fetched) ->
+        // locked staging + download -> unconditional post-download manifest re-fetch.
+        var heldSlot: HeldKodexStagingSlot? = null
+        var releaseSlotOnExit = true
+        try {
+            val stagedOutcome = withDistributionClient { client ->
+                val initialManifest = if (discoveredManifest != null) {
+                    discoveredManifest
                 } else {
-                    KodexManagedUpdateOutcome.Rejected(
-                        reason = KodexInstallationFailureReason.SameVersionContentMismatch,
-                        detail = "Manifest version ${active.version} matches installed version but digest or size differs.",
-                    )
+                    when (
+                        val check = client.fetchManifest(
+                            source = distSource,
+                            ifNoneMatch = if (request.bypassCache) null else request.ifNoneMatch,
+                            bypassCache = request.bypassCache,
+                            budget = budget,
+                        )
+                    ) {
+                        is KodexDistributionManifestResult.Available -> check.manifest
+                        is KodexDistributionManifestResult.NotModified -> {
+                            return@withDistributionClient StagedUpdateOutcome.Done(
+                                KodexManagedUpdateOutcome.AlreadyUpToDate(
+                                    installed = active,
+                                    receiptGeneration = baselineGeneration,
+                                    etag = check.etag,
+                                    claimedOfficialUnbound = false,
+                                ),
+                            )
+                        }
+                        else -> {
+                            return@withDistributionClient StagedUpdateOutcome.Done(
+                                KodexManagedUpdateOutcome.ManifestUnavailable(
+                                    result = check.toPublicManifestResult(),
+                                ),
+                            )
+                        }
+                    }
                 }
-            }
 
-            val writePort = InstallationStagingWritePort(
-                installation = installation,
-                platform = platform,
-                layout = request.layout,
-                allowCreateDirectory = false,
-            )
-            val downloaded = when (
-                val downloadResult = client.downloadAndVerify(
-                    candidate = initialManifest.candidate(distTarget),
-                    writePort = writePort,
-                    budget = budget,
+                if (discoveredManifest == null) {
+                    compareCandidateAgainstActive(
+                        initialManifest = initialManifest,
+                        distTarget = distTarget,
+                        active = active,
+                        activeSemVer = activeSemVer,
+                        baselineGeneration = baselineGeneration,
+                    )?.let { return@withDistributionClient StagedUpdateOutcome.Done(it) }
+                }
+
+                val writePort = InstallationStagingWritePort(
+                    installation = installation,
+                    platform = platform,
+                    layout = request.layout,
+                    allowCreateDirectory = false,
                 )
-            ) {
-                is KodexDistributionDownloadResult.Verified -> downloadResult
-                is KodexDistributionDownloadResult.Failed -> {
-                    return@withDistributionClient KodexManagedUpdateOutcome.DownloadFailed(
-                        failure = downloadResult.failure.toPublicAttemptFailure(),
-                        staticAttemptFailure = downloadResult.staticAttemptFailure?.toPublicAttemptFailure(),
+                val downloaded = when (
+                    val downloadResult = client.downloadAndVerify(
+                        candidate = initialManifest.candidate(distTarget),
+                        writePort = writePort,
+                        budget = budget,
                     )
+                ) {
+                    is KodexDistributionDownloadResult.Verified -> downloadResult
+                    is KodexDistributionDownloadResult.Failed -> {
+                        return@withDistributionClient StagedUpdateOutcome.Done(
+                            KodexManagedUpdateOutcome.DownloadFailed(
+                                failure = downloadResult.failure.toPublicAttemptFailure(),
+                                staticAttemptFailure = downloadResult.staticAttemptFailure?.toPublicAttemptFailure(),
+                            ),
+                        )
+                    }
                 }
-            }
+                // Ownership of the staging slot and its held lock transfers immediately on success.
+                heldSlot = downloaded.staged
 
-            val slot = downloaded.staged
-            val refreshedManifest = try {
-                when (
+                // Unconditional post-download manifest re-read (strictly no If-None-Match).
+                val refreshedManifest = when (
                     val recheck = client.fetchManifest(
                         source = distSource,
                         ifNoneMatch = null,
@@ -288,36 +517,50 @@ internal class DefaultKodexManagedDistributionService(
                 ) {
                     is KodexDistributionManifestResult.Available -> recheck.manifest
                     else -> {
-                        discardSlotQuietly(slot)
-                        return@withDistributionClient KodexManagedUpdateOutcome.ManifestUnavailable(
-                            result = recheck.toPublicManifestResult(),
+                        return@withDistributionClient StagedUpdateOutcome.Done(
+                            KodexManagedUpdateOutcome.ManifestUnavailable(
+                                result = recheck.toPublicManifestResult(),
+                            ),
                         )
                     }
                 }
-            } catch (cancelled: CancellationException) {
-                withContext(NonCancellable) { discardSlotQuietly(slot) }
-                throw cancelled
-            }
 
-            val refreshedTarget = refreshedManifest.target(distTarget)
-            if (refreshedManifest.version != initialManifest.version || refreshedTarget != initialTargetArtifact) {
-                discardSlotQuietly(slot)
-                return@withDistributionClient KodexManagedUpdateOutcome.ManifestChangedDuringDownload(
-                    initialVersion = initialManifest.version.raw,
-                    refreshedVersion = refreshedManifest.version.raw,
+                if (!initialManifest.matchesCommitCandidate(refreshedManifest, distTarget)) {
+                    return@withDistributionClient StagedUpdateOutcome.Done(
+                        KodexManagedUpdateOutcome.ManifestChangedDuringDownload(
+                            initialVersion = initialManifest.version.raw,
+                            refreshedVersion = refreshedManifest.version.raw,
+                        ),
+                    )
+                }
+
+                StagedUpdateOutcome.ReadyToCommit(
+                    heldSlot = downloaded.staged,
+                    refreshedManifest = refreshedManifest,
+                    refreshedTarget = refreshedManifest.target(distTarget),
+                    transport = downloaded.transport,
+                    staticAttemptFailure = downloaded.staticAttemptFailure,
                 )
             }
 
+            val readyToCommit = when (stagedOutcome) {
+                is StagedUpdateOutcome.Done -> return stagedOutcome.outcome
+                is StagedUpdateOutcome.ReadyToCommit -> stagedOutcome
+            }
+
+            val slot = readyToCommit.heldSlot.slot
             val candidate = KodexVerifiedCandidate(
                 transactionId = slot.transactionId,
                 stagedFileName = slot.fileName,
-                manifest = refreshedManifest.raw,
-                target = refreshedTarget,
+                manifest = readyToCommit.refreshedManifest.raw,
+                target = readyToCommit.refreshedTarget,
                 sourceReleaseOrigin = binding.releaseOrigin,
                 allowInsecureLoopback = binding.allowInsecureLoopback,
             )
 
             // Phase 5 (short lock, zero network): authoritative lock-held re-verification and atomic replace.
+            // Do not unlink a slot that an interrupted commit may already have recorded in a pending receipt.
+            releaseSlotOnExit = false
             val commitOutcome = try {
                 installation.commitUpdate(
                     layout = request.layout,
@@ -326,52 +569,55 @@ internal class DefaultKodexManagedDistributionService(
                     expectedGeneration = baselineGeneration,
                     sharingRetryBudgetMs = request.sharingRetryBudgetMs,
                 )
-            } catch (cancelled: CancellationException) {
-                withContext(NonCancellable) { discardSlotQuietly(slot) }
-                throw cancelled
+            } catch (busy: KodexInstallationLockBusyException) {
+                releaseSlotOnExit = true
+                return KodexManagedUpdateOutcome.Busy(
+                    detail = busy.message ?: "Installation lock is busy.",
+                    active = active,
+                )
             }
 
-            when (commitOutcome) {
+            return when (commitOutcome) {
                 is KodexInstallOutcome.Installed -> {
                     val previous = commitOutcome.previous ?: active
                     KodexManagedUpdateOutcome.Updated(
                         receipt = commitOutcome.receipt,
                         previous = previous,
-                        transport = downloaded.transport.toPublicTransport(),
-                        etag = refreshedManifest.etag,
-                        staticAttemptFailure = downloaded.staticAttemptFailure?.toPublicAttemptFailure(),
+                        transport = readyToCommit.transport.toPublicTransport(),
+                        etag = readyToCommit.refreshedManifest.etag,
+                        staticAttemptFailure = readyToCommit.staticAttemptFailure?.toPublicAttemptFailure(),
                     )
                 }
                 is KodexInstallOutcome.AlreadyInstalled -> {
-                    discardSlotQuietly(slot)
+                    releaseSlotOnExit = true
                     KodexManagedUpdateOutcome.AlreadyUpToDate(
                         installed = commitOutcome.installed,
                         receiptGeneration = commitOutcome.receiptGeneration,
-                        etag = refreshedManifest.etag,
+                        etag = readyToCommit.refreshedManifest.etag,
                         claimedOfficialUnbound = false,
                     )
                 }
                 is KodexInstallOutcome.ConsumeNewerInstalled -> {
-                    discardSlotQuietly(slot)
+                    releaseSlotOnExit = true
                     KodexManagedUpdateOutcome.ConsumeNewerInstalled(
                         installed = commitOutcome.installed,
                         receiptGeneration = commitOutcome.receiptGeneration,
                     )
                 }
                 is KodexInstallOutcome.Busy -> {
-                    discardSlotQuietly(slot)
+                    releaseSlotOnExit = true
                     KodexManagedUpdateOutcome.Busy(commitOutcome.detail, commitOutcome.active)
                 }
                 is KodexInstallOutcome.Ineligible -> {
-                    discardSlotQuietly(slot)
+                    releaseSlotOnExit = true
                     KodexManagedUpdateOutcome.Ineligible(commitOutcome.reason, commitOutcome.detail)
                 }
                 is KodexInstallOutcome.Rejected -> {
-                    discardSlotQuietly(slot)
+                    releaseSlotOnExit = true
                     KodexManagedUpdateOutcome.Rejected(commitOutcome.reason, commitOutcome.detail)
                 }
                 is KodexInstallOutcome.Failed -> {
-                    discardSlotQuietly(slot)
+                    releaseSlotOnExit = true
                     KodexManagedUpdateOutcome.Failed(commitOutcome.reason, commitOutcome.detail)
                 }
                 is KodexInstallOutcome.RescueRequired -> {
@@ -383,7 +629,52 @@ internal class DefaultKodexManagedDistributionService(
                     )
                 }
             }
+        } finally {
+            val tracked = heldSlot
+            if (tracked != null) {
+                withContext(NonCancellable) {
+                    tracked.releaseLockQuietly()
+                    if (releaseSlotOnExit) {
+                        discardSlotQuietly(tracked.slot)
+                    }
+                }
+            }
         }
+    }
+
+    private fun compareCandidateAgainstActive(
+        initialManifest: KodexDistributionManifest,
+        distTarget: KodexDistributionTarget,
+        active: KodexInstalledArtifact,
+        activeSemVer: KodexSemVer,
+        baselineGeneration: Long,
+    ): KodexManagedUpdateOutcome? {
+        val targetSemVer = KodexSemVer.parse(initialManifest.version.raw)
+        val initialTargetArtifact = initialManifest.target(distTarget)
+        if (targetSemVer < activeSemVer) {
+            return KodexManagedUpdateOutcome.Rejected(
+                reason = KodexInstallationFailureReason.DowngradeForbidden,
+                detail = "Refusing downgrade from ${active.version} to ${initialManifest.version.raw}.",
+            )
+        }
+        if (targetSemVer == activeSemVer) {
+            return if (initialTargetArtifact.sha256 == active.sha256 &&
+                initialTargetArtifact.size == active.size
+            ) {
+                KodexManagedUpdateOutcome.AlreadyUpToDate(
+                    installed = active,
+                    receiptGeneration = baselineGeneration,
+                    etag = initialManifest.etag,
+                    claimedOfficialUnbound = false,
+                )
+            } else {
+                KodexManagedUpdateOutcome.Rejected(
+                    reason = KodexInstallationFailureReason.SameVersionContentMismatch,
+                    detail = "Manifest version ${active.version} matches installed version but digest or size differs.",
+                )
+            }
+        }
+        return null
     }
 
     override suspend fun commitInstallOnly(
@@ -491,7 +782,12 @@ internal class DefaultKodexManagedDistributionService(
         }
 
         // Step 2 (short lock): inspect current installation state.
-        when (val reconciled = installation.reconcile(layout)) {
+        val reconciled = try {
+            installation.reconcile(layout)
+        } catch (busy: KodexInstallationLockBusyException) {
+            return KodexManagedInstallOnlyOutcome.Busy(busy.message ?: "Installation lock is busy.")
+        }
+        when (reconciled) {
             is KodexReconcileOutcome.Ineligible -> {
                 return KodexManagedInstallOnlyOutcome.Ineligible(reconciled.reason, reconciled.detail)
             }
@@ -528,7 +824,8 @@ internal class DefaultKodexManagedDistributionService(
             -> Unit
         }
 
-        // Step 3 (OUTSIDE lock): stage a verified self-copy into the exclusive installation staging slot.
+        // Step 3 (OUTSIDE lock): stage a verified self-copy into the exclusive installation staging slot
+        // while holding platform.holdStagingSlotLock(slot) across staging, manifest re-read, and commit.
         val runningEvidence = running.evidence
         if (runningEvidence is KodexRunningImageEvidence.Unavailable) {
             return KodexManagedInstallOnlyOutcome.Rejected(
@@ -568,133 +865,157 @@ internal class DefaultKodexManagedDistributionService(
         } catch (cancelled: CancellationException) {
             withContext(NonCancellable) { selfSource.closeQuietly() }
             throw cancelled
+        } catch (failure: Exception) {
+            withContext(NonCancellable) { selfSource.closeQuietly() }
+            return KodexManagedInstallOnlyOutcome.Failed(
+                reason = KodexInstallationFailureReason.StagingAllocationFailed,
+                detail = "Failed to allocate staging slot: ${failure.safeClientAgentCause()}",
+            )
         }
 
-        val stageError = copyAndVerifySelfToSlot(
-            source = selfSource,
-            slot = slot,
-            target = distTarget,
-            expectedSize = manifestTarget.size,
-            expectedSha256 = request.binarySha256,
-        )
-        if (stageError != null) {
-            discardSlotQuietly(slot)
-            return stageError
+        val slotLock = try {
+            platform.holdStagingSlotLock(slot)
+        } catch (cancelled: CancellationException) {
+            withContext(NonCancellable) {
+                selfSource.closeQuietly()
+                discardSlotQuietly(slot)
+            }
+            throw cancelled
+        } catch (failure: Exception) {
+            withContext(NonCancellable) {
+                selfSource.closeQuietly()
+                discardSlotQuietly(slot)
+            }
+            return KodexManagedInstallOnlyOutcome.Failed(
+                reason = KodexInstallationFailureReason.StagingAllocationFailed,
+                detail = "Failed to hold staging slot lock: ${failure.safeClientAgentCause()}",
+            )
         }
 
-        // Step 4 (OUTSIDE lock): re-fetch manifest from bound origin before entering the installation lock.
-        val refreshedManifestPair: Pair<KodexDistributionManifest?, KodexManagedManifestCheckResult?> = try {
-            withDistributionClient { client ->
-                when (
-                    val recheck = client.fetchManifest(
-                        source = distSource,
-                        ifNoneMatch = null,
-                        bypassCache = true,
-                        budget = budget,
+        val heldSlot = HeldKodexStagingSlot(slot = slot, slotLock = slotLock)
+        var releaseSlotOnExit = true
+        val attestDisposition: Pair<KodexManagedInstallOnlyDisposition, Long> = try {
+            val stageError = copyAndVerifySelfToSlot(
+                source = selfSource,
+                layout = layout,
+                slot = slot,
+                target = distTarget,
+                expectedSize = manifestTarget.size,
+                expectedSha256 = request.binarySha256,
+            )
+            if (stageError != null) {
+                return stageError
+            }
+
+            // Step 4 (OUTSIDE lock): unconditional manifest re-fetch before entering the installation lock.
+            val refreshedManifestPair: Pair<KodexDistributionManifest?, KodexManagedManifestCheckResult?> =
+                withDistributionClient { client ->
+                    when (
+                        val recheck = client.fetchManifest(
+                            source = distSource,
+                            ifNoneMatch = null,
+                            bypassCache = true,
+                            budget = budget,
+                        )
+                    ) {
+                        is KodexDistributionManifestResult.Available -> recheck.manifest to null
+                        else -> null to recheck.toPublicManifestResult()
+                    }
+                }
+            val refreshedManifest = refreshedManifestPair.first
+            if (refreshedManifest == null) {
+                return KodexManagedInstallOnlyOutcome.ManifestUnavailable(
+                    result = refreshedManifestPair.second ?: KodexManagedManifestCheckResult.TransportError("Manifest unavailable."),
+                )
+            }
+            val refreshedTarget = refreshedManifest.target(distTarget)
+            if (!verifiedManifest.matchesCommitCandidate(refreshedManifest, distTarget)) {
+                return KodexManagedInstallOnlyOutcome.SelfOriginMismatch(
+                    detail = "Bound release origin manifest changed before commit (${refreshedManifest.version.raw}).",
+                )
+            }
+
+            // Step 5 (short lock): commit fresh install through single installation transaction.
+            val candidate = KodexVerifiedCandidate(
+                transactionId = slot.transactionId,
+                stagedFileName = slot.fileName,
+                manifest = refreshedManifest.raw,
+                target = refreshedTarget,
+                sourceReleaseOrigin = binding.releaseOrigin,
+                allowInsecureLoopback = binding.allowInsecureLoopback,
+            )
+            releaseSlotOnExit = false
+            val freshOutcome = try {
+                installation.commitFreshInstall(
+                    layout = layout,
+                    binding = binding,
+                    candidate = candidate,
+                    compiledVersion = request.compiledVersion,
+                    requireRunningMatchesCandidate = true,
+                    sharingRetryBudgetMs = request.sharingRetryBudgetMs,
+                )
+            } catch (busy: KodexInstallationLockBusyException) {
+                releaseSlotOnExit = true
+                return KodexManagedInstallOnlyOutcome.Busy(busy.message ?: "Installation lock is busy.")
+            }
+
+            when (freshOutcome) {
+                is KodexInstallOutcome.Installed -> {
+                    KodexManagedInstallOnlyDisposition.Installed to refreshedTarget.size
+                }
+                is KodexInstallOutcome.AlreadyInstalled -> {
+                    releaseSlotOnExit = true
+                    KodexManagedInstallOnlyDisposition.AlreadyInstalledVerified to refreshedTarget.size
+                }
+                is KodexInstallOutcome.ConsumeNewerInstalled -> {
+                    releaseSlotOnExit = true
+                    return KodexManagedInstallOnlyOutcome.Rejected(
+                        reason = KodexInstallationFailureReason.FreshInstallTargetAlreadyExists,
+                        detail = "Install directory already contains a newer installed version (${freshOutcome.installed.version}).",
                     )
-                ) {
-                    is KodexDistributionManifestResult.Available -> recheck.manifest to null
-                    else -> null to recheck.toPublicManifestResult()
+                }
+                is KodexInstallOutcome.Busy -> {
+                    releaseSlotOnExit = true
+                    return KodexManagedInstallOnlyOutcome.Busy(freshOutcome.detail)
+                }
+                is KodexInstallOutcome.Ineligible -> {
+                    releaseSlotOnExit = true
+                    return KodexManagedInstallOnlyOutcome.Ineligible(freshOutcome.reason, freshOutcome.detail)
+                }
+                is KodexInstallOutcome.Rejected -> {
+                    releaseSlotOnExit = true
+                    return KodexManagedInstallOnlyOutcome.Rejected(freshOutcome.reason, freshOutcome.detail)
+                }
+                is KodexInstallOutcome.Failed -> {
+                    releaseSlotOnExit = true
+                    return KodexManagedInstallOnlyOutcome.Failed(freshOutcome.reason, freshOutcome.detail)
+                }
+                is KodexInstallOutcome.RescueRequired -> {
+                    return KodexManagedInstallOnlyOutcome.RescueRequired(
+                        reason = freshOutcome.reason,
+                        detail = freshOutcome.detail,
+                        receipt = freshOutcome.receipt,
+                    )
                 }
             }
-        } catch (cancelled: CancellationException) {
-            withContext(NonCancellable) { discardSlotQuietly(slot) }
-            throw cancelled
-        }
-        val refreshedManifest = refreshedManifestPair.first
-        if (refreshedManifest == null) {
-            discardSlotQuietly(slot)
-            return KodexManagedInstallOnlyOutcome.ManifestUnavailable(
-                result = refreshedManifestPair.second ?: KodexManagedManifestCheckResult.TransportError("Manifest unavailable."),
-            )
-        }
-        val refreshedTarget = refreshedManifest.target(distTarget)
-        if (refreshedManifest.version.raw != request.applicationVersion ||
-            refreshedTarget != manifestTarget
-        ) {
-            discardSlotQuietly(slot)
-            return KodexManagedInstallOnlyOutcome.SelfOriginMismatch(
-                detail = "Bound release origin manifest changed before commit (${refreshedManifest.version.raw}).",
-            )
+        } finally {
+            withContext(NonCancellable) {
+                heldSlot.releaseLockQuietly()
+                if (releaseSlotOnExit) {
+                    discardSlotQuietly(slot)
+                }
+            }
         }
 
-        // Step 5 (short lock): commit fresh install through single installation transaction.
-        val candidate = KodexVerifiedCandidate(
-            transactionId = slot.transactionId,
-            stagedFileName = slot.fileName,
-            manifest = refreshedManifest.raw,
-            target = refreshedTarget,
-            sourceReleaseOrigin = binding.releaseOrigin,
-            allowInsecureLoopback = binding.allowInsecureLoopback,
+        // Step 6 (short lock): reread both persisted receipt and official entry before emitting confirmation.
+        return attestCommittedInstallOnlyInLock(
+            layout = layout,
+            request = request,
+            binding = binding,
+            expectedSize = attestDisposition.second,
+            running = running,
+            disposition = attestDisposition.first,
         )
-        val freshOutcome = try {
-            installation.commitFreshInstall(
-                layout = layout,
-                binding = binding,
-                candidate = candidate,
-                compiledVersion = request.compiledVersion,
-                requireRunningMatchesCandidate = true,
-                sharingRetryBudgetMs = request.sharingRetryBudgetMs,
-            )
-        } catch (cancelled: CancellationException) {
-            withContext(NonCancellable) { discardSlotQuietly(slot) }
-            throw cancelled
-        }
-
-        when (freshOutcome) {
-            is KodexInstallOutcome.Installed -> {
-                // Step 6 (short lock): reread both persisted receipt and official entry before emitting confirmation.
-                return attestCommittedInstallOnlyInLock(
-                    layout = layout,
-                    request = request,
-                    binding = binding,
-                    expectedSize = refreshedTarget.size,
-                    running = running,
-                    disposition = KodexManagedInstallOnlyDisposition.Installed,
-                )
-            }
-            is KodexInstallOutcome.AlreadyInstalled -> {
-                discardSlotQuietly(slot)
-                return attestCommittedInstallOnlyInLock(
-                    layout = layout,
-                    request = request,
-                    binding = binding,
-                    expectedSize = refreshedTarget.size,
-                    running = running,
-                    disposition = KodexManagedInstallOnlyDisposition.AlreadyInstalledVerified,
-                )
-            }
-            is KodexInstallOutcome.ConsumeNewerInstalled -> {
-                discardSlotQuietly(slot)
-                return KodexManagedInstallOnlyOutcome.Rejected(
-                    reason = KodexInstallationFailureReason.FreshInstallTargetAlreadyExists,
-                    detail = "Install directory already contains a newer installed version (${freshOutcome.installed.version}).",
-                )
-            }
-            is KodexInstallOutcome.Busy -> {
-                discardSlotQuietly(slot)
-                return KodexManagedInstallOnlyOutcome.Busy(freshOutcome.detail)
-            }
-            is KodexInstallOutcome.Ineligible -> {
-                discardSlotQuietly(slot)
-                return KodexManagedInstallOnlyOutcome.Ineligible(freshOutcome.reason, freshOutcome.detail)
-            }
-            is KodexInstallOutcome.Rejected -> {
-                discardSlotQuietly(slot)
-                return KodexManagedInstallOnlyOutcome.Rejected(freshOutcome.reason, freshOutcome.detail)
-            }
-            is KodexInstallOutcome.Failed -> {
-                discardSlotQuietly(slot)
-                return KodexManagedInstallOnlyOutcome.Failed(freshOutcome.reason, freshOutcome.detail)
-            }
-            is KodexInstallOutcome.RescueRequired -> {
-                return KodexManagedInstallOnlyOutcome.RescueRequired(
-                    reason = freshOutcome.reason,
-                    detail = freshOutcome.detail,
-                    receipt = freshOutcome.receipt,
-                )
-            }
-        }
     }
 
     private suspend fun claimOfficialUnboundDuringUpdate(
@@ -728,14 +1049,20 @@ internal class DefaultKodexManagedDistributionService(
             ?: return KodexManagedUpdateOutcome.ManifestUnavailable(
                 result = manifest.second ?: KodexManagedManifestCheckResult.TransportError("Official manifest unavailable."),
             )
-        return when (
-            val claim = installation.claimOfficialUnboundEntry(
+        val claim = try {
+            installation.claimOfficialUnboundEntry(
                 layout = request.layout,
                 manifest = verifiedManifest.raw,
                 target = verifiedManifest.target(distTarget),
                 compiledVersion = request.compiledVersion,
             )
-        ) {
+        } catch (busy: KodexInstallationLockBusyException) {
+            return KodexManagedUpdateOutcome.Busy(
+                detail = busy.message ?: "Installation lock is busy.",
+                active = null,
+            )
+        }
+        return when (claim) {
             is KodexClaimOutcome.Claimed -> {
                 val active = claim.receipt.active
                     ?: return KodexManagedUpdateOutcome.RescueRequired(
@@ -778,6 +1105,7 @@ internal class DefaultKodexManagedDistributionService(
 
     private suspend fun copyAndVerifySelfToSlot(
         source: CoroutineRawSource,
+        layout: KodexInstallationLayout,
         slot: KodexStagingSlot,
         target: KodexDistributionTarget,
         expectedSize: Long,
@@ -785,7 +1113,12 @@ internal class DefaultKodexManagedDistributionService(
     ): KodexManagedInstallOnlyOutcome? {
         var sink: RawSink? = null
         try {
-            val inspectedSlot = platform.inspectRegularFile(slot.path, computeSha256 = false)
+            val inspectedSlot = platform.inspectRegularFileInDirectory(
+                installDir = slot.path.parent ?: layout.installDir,
+                fileName = slot.fileName,
+                expectedDirIdentity = slot.directoryIdentity,
+                computeSha256 = false,
+            )
             if (inspectedSlot !is KodexRegularFileInspection.Regular ||
                 !inspectedSlot.ownerVerified ||
                 inspectedSlot.fileIdentity.volumeId != slot.directoryIdentity.volumeId
@@ -872,98 +1205,113 @@ internal class DefaultKodexManagedDistributionService(
             }
         }
         val canonicalLayout = layout.withCanonicalInstallDir(preReady.canonicalInstallDir)
-        return platform.withInstallationLock(canonicalLayout.lockPath) {
-            val rechecked = platform.inspectInstallation(canonicalLayout)
-                .effectiveEligibility(canonicalLayout.targetPlatform) as? KodexInstallationEligibility.Ready
-            if (rechecked == null ||
-                rechecked.canonicalInstallDir != preReady.canonicalInstallDir ||
-                rechecked.directoryIdentity != preReady.directoryIdentity ||
-                rechecked.isOfficialDefaultDirectory != preReady.isOfficialDefaultDirectory
-            ) {
-                return@withInstallationLock KodexManagedInstallOnlyOutcome.Rejected(
-                    reason = KodexInstallationFailureReason.InstallationDirectoryChanged,
-                    detail = "Installation directory identity changed during reread attestation.",
-                )
-            }
+        return try {
+            platform.withInstallationLock(canonicalLayout.lockPath) {
+                val rechecked = platform.inspectInstallation(canonicalLayout)
+                    .effectiveEligibility(canonicalLayout.targetPlatform) as? KodexInstallationEligibility.Ready
+                if (rechecked == null ||
+                    rechecked.canonicalInstallDir != preReady.canonicalInstallDir ||
+                    rechecked.directoryIdentity != preReady.directoryIdentity ||
+                    rechecked.isOfficialDefaultDirectory != preReady.isOfficialDefaultDirectory ||
+                    rechecked.liveMountId != preReady.liveMountId ||
+                    rechecked.liveDeviceId != preReady.liveDeviceId
+                ) {
+                    return@withInstallationLock KodexManagedInstallOnlyOutcome.Rejected(
+                        reason = KodexInstallationFailureReason.InstallationDirectoryChanged,
+                        detail = "Installation directory identity changed during reread attestation.",
+                    )
+                }
 
-            // Reread persisted receipt from disk under lock.
-            val receiptRead = platform.readPrivateText(canonicalLayout.receiptPath, MaxKodexInstallationReceiptBytes)
-            val receipt = when (receiptRead) {
-                is KodexPrivateTextRead.Content -> decodeKodexInstallationReceipt(receiptRead.text)
-                else -> null
-            } ?: return@withInstallationLock KodexManagedInstallOnlyOutcome.RescueRequired(
-                reason = KodexRescueReason.CorruptOrInvalidReceipt,
-                detail = "Persisted installation receipt could not be reread and decoded under lock.",
-                receipt = null,
-            )
-
-            val structureError = validateReceiptStructure(
-                receipt = receipt,
-                layout = canonicalLayout,
-                directoryIdentity = rechecked.directoryIdentity,
-                isOfficialDefaultDirectory = rechecked.isOfficialDefaultDirectory,
-            )
-            if (structureError != null) {
-                return@withInstallationLock KodexManagedInstallOnlyOutcome.RescueRequired(
-                    reason = structureError.reason,
-                    detail = structureError.detail,
-                    receipt = receipt,
-                )
-            }
-            if (receipt.phase != KodexTransactionPhase.Committed || receipt.active == null) {
-                return@withInstallationLock KodexManagedInstallOnlyOutcome.RescueRequired(
+                // Reread persisted receipt from disk under lock.
+                val receiptRead = platform.readPrivateText(canonicalLayout.receiptPath, MaxKodexInstallationReceiptBytes)
+                val receipt = when (receiptRead) {
+                    is KodexPrivateTextRead.Content -> decodeKodexInstallationReceipt(receiptRead.text)
+                    else -> null
+                } ?: return@withInstallationLock KodexManagedInstallOnlyOutcome.RescueRequired(
                     reason = KodexRescueReason.CorruptOrInvalidReceipt,
-                    detail = "Reread installation receipt is not in Committed phase.",
-                    receipt = receipt,
+                    detail = "Persisted installation receipt could not be reread and decoded under lock.",
+                    receipt = null,
                 )
-            }
-            if (receipt.binding() != binding) {
-                return@withInstallationLock KodexManagedInstallOnlyOutcome.Rejected(
-                    reason = KodexInstallationFailureReason.OriginBindingMismatch,
-                    detail = "Existing installation binding (${receipt.releaseOrigin}) differs from requested (${binding.releaseOrigin}).",
-                )
-            }
-            val active = receipt.active
-            if (active.version != request.applicationVersion ||
-                active.sha256 != request.binarySha256 ||
-                active.size != expectedSize
-            ) {
-                return@withInstallationLock KodexManagedInstallOnlyOutcome.Rejected(
-                    reason = KodexInstallationFailureReason.FreshInstallTargetAlreadyExists,
-                    detail = "Installed entry (${active.version}, ${active.sha256}) does not match requested target (${request.applicationVersion}, ${request.binarySha256}).",
-                )
-            }
-            if (!runningMatchesCandidateContent(running, active)) {
-                return@withInstallationLock KodexManagedInstallOnlyOutcome.Rejected(
-                    reason = KodexInstallationFailureReason.RunningImageMismatch,
-                    detail = "Running installer image identity does not match installed entry.",
-                )
-            }
 
-            // Reread official installed entry from disk with full SHA-256 under lock.
-            val entry = platform.inspectRegularFile(canonicalLayout.entryPath, computeSha256 = true)
-            if (entry !is KodexRegularFileInspection.Regular || !entryMatchesArtifact(entry, active)) {
-                return@withInstallationLock KodexManagedInstallOnlyOutcome.RescueRequired(
-                    reason = KodexRescueReason.PostReplaceReadBackFailed,
-                    detail = "Official entry reread verification failed under lock.",
+                val structureError = validateReceiptStructure(
                     receipt = receipt,
+                    layout = canonicalLayout,
+                    directoryIdentity = rechecked.directoryIdentity,
+                    isOfficialDefaultDirectory = rechecked.isOfficialDefaultDirectory,
+                    linuxVolumeEvidence = rechecked.linuxVolumeEvidence,
+                )
+                if (structureError != null) {
+                    return@withInstallationLock KodexManagedInstallOnlyOutcome.RescueRequired(
+                        reason = structureError.reason,
+                        detail = structureError.detail,
+                        receipt = receipt,
+                    )
+                }
+                if (receipt.phase != KodexTransactionPhase.Committed || receipt.active == null) {
+                    return@withInstallationLock KodexManagedInstallOnlyOutcome.RescueRequired(
+                        reason = KodexRescueReason.CorruptOrInvalidReceipt,
+                        detail = "Reread installation receipt is not in Committed phase.",
+                        receipt = receipt,
+                    )
+                }
+                if (receipt.binding() != binding) {
+                    return@withInstallationLock KodexManagedInstallOnlyOutcome.Rejected(
+                        reason = KodexInstallationFailureReason.OriginBindingMismatch,
+                        detail = "Existing installation binding (${receipt.releaseOrigin}) differs from requested (${binding.releaseOrigin}).",
+                    )
+                }
+                val active = receipt.active
+                if (active.version != request.applicationVersion ||
+                    active.sha256 != request.binarySha256 ||
+                    active.size != expectedSize
+                ) {
+                    return@withInstallationLock KodexManagedInstallOnlyOutcome.Rejected(
+                        reason = KodexInstallationFailureReason.FreshInstallTargetAlreadyExists,
+                        detail = "Installed entry (${active.version}, ${active.sha256}) does not match requested target (${request.applicationVersion}, ${request.binarySha256}).",
+                    )
+                }
+                if (!runningMatchesCandidateContent(running, active)) {
+                    return@withInstallationLock KodexManagedInstallOnlyOutcome.Rejected(
+                        reason = KodexInstallationFailureReason.RunningImageMismatch,
+                        detail = "Running installer image identity does not match installed entry.",
+                    )
+                }
+
+                // Reread official installed entry from disk with full SHA-256 under lock.
+                val entry = platform.inspectRegularFileInDirectory(
+                    installDir = canonicalLayout.installDir,
+                    fileName = canonicalLayout.entryFileName,
+                    expectedDirIdentity = rechecked.directoryIdentity,
+                    expectedMountId = rechecked.liveMountId,
+                    computeSha256 = true,
+                )
+                if (entry !is KodexRegularFileInspection.Regular ||
+                    !entryMatchesArtifact(entry, active, rechecked, receipt.schemaVersion)
+                ) {
+                    return@withInstallationLock KodexManagedInstallOnlyOutcome.RescueRequired(
+                        reason = KodexRescueReason.PostReplaceReadBackFailed,
+                        detail = "Official entry reread verification failed under lock.",
+                        receipt = receipt,
+                    )
+                }
+
+                KodexManagedInstallOnlyOutcome.Verified(
+                    KodexManagedInstallOnlyAttestation(
+                        disposition = disposition,
+                        installDirectory = request.installDirectory,
+                        releaseOrigin = request.releaseOrigin,
+                        applicationVersion = request.applicationVersion,
+                        binarySha256 = request.binarySha256,
+                        allowInsecureLoopback = request.allowInsecureLoopback,
+                        receipt = receipt,
+                        lockHeldAtVerification = true,
+                        officialEntryRereadVerified = true,
+                        receiptRereadVerified = true,
+                    ),
                 )
             }
-
-            KodexManagedInstallOnlyOutcome.Verified(
-                KodexManagedInstallOnlyAttestation(
-                    disposition = disposition,
-                    installDirectory = request.installDirectory,
-                    releaseOrigin = request.releaseOrigin,
-                    applicationVersion = request.applicationVersion,
-                    binarySha256 = request.binarySha256,
-                    allowInsecureLoopback = request.allowInsecureLoopback,
-                    receipt = receipt,
-                    lockHeldAtVerification = true,
-                    officialEntryRereadVerified = true,
-                    receiptRereadVerified = true,
-                ),
-            )
+        } catch (busy: KodexInstallationLockBusyException) {
+            KodexManagedInstallOnlyOutcome.Busy(busy.message ?: "Installation lock is busy.")
         }
     }
 
@@ -980,13 +1328,37 @@ internal class DefaultKodexManagedDistributionService(
     }
 }
 
+private sealed interface StagedUpdateOutcome {
+    data class Done(val outcome: KodexManagedUpdateOutcome) : StagedUpdateOutcome
+    data class ReadyToCommit(
+        val heldSlot: HeldKodexStagingSlot,
+        val refreshedManifest: KodexDistributionManifest,
+        val refreshedTarget: EnvironmentCliTarget,
+        val transport: KodexDistributionTransport,
+        val staticAttemptFailure: KodexDistributionAttemptFailure?,
+    ) : StagedUpdateOutcome
+}
+
+private class HeldKodexStagingSlot(
+    val slot: KodexStagingSlot,
+    private var slotLock: AutoCloseable?,
+) {
+    suspend fun releaseLockQuietly() {
+        val lock = slotLock ?: return
+        slotLock = null
+        withContext(NonCancellable + Dispatchers.IO) {
+            runCatching { lock.close() }
+        }
+    }
+}
+
 private class InstallationStagingWritePort(
     private val installation: KodexInstallationService,
     private val platform: KodexInstallationPlatformPort,
     private val layout: KodexInstallationLayout,
     private val allowCreateDirectory: Boolean,
-) : KodexDistributionWritePort<KodexStagingSlot> {
-    override suspend fun openExclusiveStage(expectedSize: Long): KodexDistributionWriteSession<KodexStagingSlot> {
+) : KodexDistributionWritePort<HeldKodexStagingSlot> {
+    override suspend fun openExclusiveStage(expectedSize: Long): KodexDistributionWriteSession<HeldKodexStagingSlot> {
         val slot = when (val result = installation.prepareStagingSlot(layout, allowCreateDirectory)) {
             is KodexStagingSlotResult.Allocated -> result.slot
             is KodexStagingSlotResult.Ineligible -> {
@@ -996,11 +1368,39 @@ private class InstallationStagingWritePort(
                 throw IOException("Failed to allocate staging slot (${result.reason}): ${result.detail}")
             }
         }
-        val inspected = platform.inspectRegularFile(slot.path, computeSha256 = false)
+        val slotLock = try {
+            platform.holdStagingSlotLock(slot)
+        } catch (cancelled: CancellationException) {
+            withContext(NonCancellable) { runCatching { installation.releaseStagingSlot(slot) } }
+            throw cancelled
+        } catch (failure: Exception) {
+            runCatching { installation.releaseStagingSlot(slot) }
+            throw failure
+        }
+        val heldSlot = HeldKodexStagingSlot(slot = slot, slotLock = slotLock)
+        val inspected = try {
+            platform.inspectRegularFileInDirectory(
+                installDir = slot.path.parent ?: layout.installDir,
+                fileName = slot.fileName,
+                expectedDirIdentity = slot.directoryIdentity,
+                computeSha256 = false,
+            )
+        } catch (cancelled: CancellationException) {
+            withContext(NonCancellable) {
+                heldSlot.releaseLockQuietly()
+                runCatching { installation.releaseStagingSlot(slot) }
+            }
+            throw cancelled
+        } catch (failure: Exception) {
+            heldSlot.releaseLockQuietly()
+            runCatching { installation.releaseStagingSlot(slot) }
+            throw failure
+        }
         if (inspected !is KodexRegularFileInspection.Regular ||
             !inspected.ownerVerified ||
             inspected.fileIdentity.volumeId != slot.directoryIdentity.volumeId
         ) {
+            heldSlot.releaseLockQuietly()
             runCatching { installation.releaseStagingSlot(slot) }
             throw IOException("Allocated staging slot failed regular-file or volume verification.")
         }
@@ -1009,14 +1409,18 @@ private class InstallationStagingWritePort(
                 SystemFileSystem.sink(slot.path, append = false)
             }
         } catch (cancelled: CancellationException) {
-            withContext(NonCancellable) { runCatching { installation.releaseStagingSlot(slot) } }
+            withContext(NonCancellable) {
+                heldSlot.releaseLockQuietly()
+                runCatching { installation.releaseStagingSlot(slot) }
+            }
             throw cancelled
         } catch (failure: Exception) {
+            heldSlot.releaseLockQuietly()
             runCatching { installation.releaseStagingSlot(slot) }
             throw failure
         }
         return InstallationStagingWriteSession(
-            slot = slot,
+            heldSlot = heldSlot,
             sink = sink,
             platform = platform,
             installation = installation,
@@ -1025,11 +1429,11 @@ private class InstallationStagingWritePort(
 }
 
 private class InstallationStagingWriteSession(
-    private val slot: KodexStagingSlot,
+    private val heldSlot: HeldKodexStagingSlot,
     private val sink: RawSink,
     private val platform: KodexInstallationPlatformPort,
     private val installation: KodexInstallationService,
-) : KodexDistributionWriteSession<KodexStagingSlot> {
+) : KodexDistributionWriteSession<HeldKodexStagingSlot> {
     private var closed: Boolean = false
     private var discarded: Boolean = false
 
@@ -1046,7 +1450,7 @@ private class InstallationStagingWriteSession(
         }
     }
 
-    override suspend fun finish(): KodexStagingSlot {
+    override suspend fun finish(): HeldKodexStagingSlot {
         if (discarded) throw IOException("Cannot finalize a discarded staging session.")
         if (!closed) {
             withContext(Dispatchers.IO) {
@@ -1055,8 +1459,8 @@ private class InstallationStagingWriteSession(
             }
             closed = true
         }
-        platform.markExecutableAndSync(slot.path)
-        return slot
+        platform.markExecutableAndSync(heldSlot.slot.path)
+        return heldSlot
     }
 
     override suspend fun discard() {
@@ -1069,8 +1473,9 @@ private class InstallationStagingWriteSession(
                 runCatching { sink.close() }.exceptionOrNull()
             }
         }
+        heldSlot.releaseLockQuietly()
         val deleteResult = withContext(NonCancellable) {
-            installation.releaseStagingSlot(slot)
+            installation.releaseStagingSlot(heldSlot.slot)
         }
         if (deleteResult is KodexDeleteResult.Failed) {
             throw IOException(deleteResult.detail)

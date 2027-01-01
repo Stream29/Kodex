@@ -195,7 +195,7 @@ private val allowInsecureLocalOption = LocalCliOption(
 )
 private val daemonAutoUpdateHandoffOption = LocalCliOption(
     DaemonAutoUpdateHandoffFlag,
-    description = "Syntax-compatibility flag retained for existing scripts and service definitions; managed single-binary daemon runs always auto-update and hand off after drain.",
+    description = "Syntax-compatibility flag retained for existing scripts and service definitions; managed single-binary daemon runs always auto-update and hand off after drain, and this flag is never treated as supervisor evidence.",
 )
 private val loginOptions = listOf(
     LocalCliOption("--password", description = "Sign in by entering a password with terminal echo disabled (mutually exclusive with --file, --stdin, and --token)."),
@@ -214,7 +214,7 @@ private val daemonOptions = listOf(
 )
 
 private val localLeaves: List<LocalCliLeaf> = listOf(
-    LocalCliLeaf(Launcher, "Inspect, manually update, or clean this single-binary Kodex installation (status, update, clean)."),
+    LocalCliLeaf(Launcher, "Inspect, manually update, clean, or migrate volume binding for this single-binary Kodex installation (status, update, clean, bind-volume)."),
     LocalCliLeaf(Tui, "Open the terminal user interface against a Kodex Cloud Backend."),
     LocalCliLeaf(
         ConfigLogin,

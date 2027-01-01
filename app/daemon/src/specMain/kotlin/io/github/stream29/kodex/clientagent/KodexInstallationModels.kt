@@ -15,6 +15,56 @@ import kotlinx.serialization.Serializable
 /** Current schema version for `.kodex-install.receipt.json`. */
 public const val KodexInstallationReceiptSchemaVersion: Int = 1
 
+/** Schema version 2 for Linux ext4 filesystem-UUID volume binding (`linux-ext4:<32-hex>`). */
+public const val KodexInstallationReceiptSchemaVersionV2: Int = 2
+
+/** Volume ID prefix for Linux ext4 filesystem UUID evidence (`linux-ext4:` + 32 lowercase hex). */
+public const val LinuxExt4VolumeIdPrefix: String = "linux-ext4:"
+
+/** Returns `true` iff [value] is `linux-ext4:` followed by 32 lowercase hex chars and not all zeros. */
+public fun isValidLinuxExt4VolumeId(value: String): Boolean {
+    if (!value.startsWith(LinuxExt4VolumeIdPrefix)) return false
+    val hex = value.substring(LinuxExt4VolumeIdPrefix.length)
+    return hex.length == 32 && hex.all { it in '0'..'9' || it in 'a'..'f' } && hex.any { it != '0' }
+}
+
+/** Non-persistent Linux mount/filesystem volume evidence captured once per verification segment. */
+public sealed interface KodexLinuxVolumeEvidence {
+    public data class Ext4Uuid(
+        public val volumeId: String,
+        public val mountId: Long,
+        public val liveDeviceId: String,
+    ) : KodexLinuxVolumeEvidence {
+        init {
+            require(isValidLinuxExt4VolumeId(volumeId)) { "Invalid Linux ext4 volumeId format." }
+            require(mountId >= 0L) { "mountId must be non-negative: $mountId" }
+            require(liveDeviceId.isNotBlank()) { "liveDeviceId must not be blank." }
+        }
+    }
+
+    /** Confirmed other supported filesystem, subdir bind layout, or kernel lacks UUID ioctl; v1 strict applies on fresh/claim only. */
+    public data class UnsupportedFilesystemOrLayout(public val detail: String) : KodexLinuxVolumeEvidence
+
+    /** Transient I/O or temporary inability to read procfs/ioctl; must never downgrade to v1. */
+    public data class TransientUnavailable(public val detail: String) : KodexLinuxVolumeEvidence
+
+    /** Ambiguous mountinfo, path shadowing, or invalid kernel output; must never downgrade to v1. */
+    public data class ConflictOrInvalid(public val detail: String) : KodexLinuxVolumeEvidence
+}
+
+/** Non-persistent Linux v2 installation directory tuple passed in one-shot same-process handoff env only. */
+@Serializable
+public data class KodexLinuxHandoffDirTuple(
+    @SerialName("dev") public val deviceId: String,
+    @SerialName("ino") public val directoryId: String,
+    @SerialName("mnt_id") public val mountId: Long,
+) {
+    init {
+        require(deviceId.isNotBlank() && directoryId.isNotBlank()) { "Linux handoff dir tuple IDs must not be blank." }
+        require(mountId >= 0L) { "Linux handoff mountId must be non-negative: $mountId" }
+    }
+}
+
 /** Stable sidecar lock file inside the installation directory; never unlinked after creation. */
 public const val KodexInstallationLockFileName: String = ".kodex-install.lock"
 
@@ -362,6 +412,7 @@ public sealed interface KodexRunningImageEvidence {
         public val fileIdentity: KodexFileIdentity,
         public val sha256: String,
         public val size: Long,
+        public val liveMountId: Long? = null,
     ) : KodexRunningImageEvidence {
         init {
             require(isValidKodexSha256(sha256)) { "LinuxProcSelfExe.sha256 must be 64 lowercase hex chars" }
@@ -479,6 +530,7 @@ public data class KodexInstallationReceipt(
 public enum class KodexEligibilityRejectionReason {
     UnsupportedPlatform,
     ReadOnlyOrUnwritable,
+    TransientIoFailure,
     ElevatedProcess,
     TemporaryOrSharedLocation,
     RemoteOrUnsupportedFilesystem,
@@ -495,6 +547,9 @@ public sealed interface KodexInstallationEligibility {
         public val directoryIdentity: KodexDirectoryIdentity,
         public val canonicalInstallDir: Path,
         public val isOfficialDefaultDirectory: Boolean,
+        public val linuxVolumeEvidence: KodexLinuxVolumeEvidence? = null,
+        public val liveMountId: Long? = null,
+        public val liveDeviceId: String? = null,
     ) : KodexInstallationEligibility
 
     /** Directory does not exist yet, while its existing ancestor chain satisfies every eligibility requirement. */
@@ -529,6 +584,8 @@ public sealed interface KodexRegularFileInspection {
         public val ownerVerified: Boolean,
         public val lastModifiedEpochMs: Long? = null,
         public val imageEvidence: KodexFileImageEvidence? = null,
+        public val liveMountId: Long? = null,
+        public val liveDeviceId: String? = null,
     ) : KodexRegularFileInspection {
         init {
             require(size >= 0L) { "Regular file size must be non-negative: $size" }
@@ -608,6 +665,7 @@ public data class KodexInstallationHandoffExpectation(
     public val expectedSha256: String,
     public val releaseOrigin: String,
     public val allowInsecureLoopback: Boolean = false,
+    public val linuxHandoffDirTuple: KodexLinuxHandoffDirTuple? = null,
 ) {
     init {
         KodexSemVer.parse(expectedVersion)
@@ -689,6 +747,9 @@ public sealed interface KodexReceiptStatus {
     public data object Absent : KodexReceiptStatus
     public data class Valid(public val receipt: KodexInstallationReceipt) : KodexReceiptStatus
     public data class CorruptOrInvalid(public val detail: String) : KodexReceiptStatus
+    public data class UnsupportedSchemaVersion(public val schemaVersion: Int) : KodexReceiptStatus
+    public data class VolumeEvidenceUnavailable(public val detail: String, public val transient: Boolean) : KodexReceiptStatus
+    public data class VolumeEvidenceMismatch(public val detail: String) : KodexReceiptStatus
 }
 
 /** Read-only diagnostic snapshot for a single installation (`launcher status`, `daemon status`, offline checks). */
@@ -704,7 +765,67 @@ public data class KodexInstallationStatusSnapshot(
     public val rescueDetail: String?,
     public val lastRescueBackup: KodexRetainedArtifact?,
     public val retiredBackupCount: Int,
+    public val volumeDomain: String? = null,
+    public val crossDeviceChangeGuaranteed: Boolean? = null,
 )
+
+/** Outcome of explicit Linux local `launcher bind-volume --receipt-sha256 <sha256>` migration from v1 to v2. */
+public sealed interface KodexBindVolumeOutcome {
+    public data class Bound(public val receipt: KodexInstallationReceipt) : KodexBindVolumeOutcome
+    public data class AlreadyBoundV2(public val receipt: KodexInstallationReceipt) : KodexBindVolumeOutcome
+    public data class UnsupportedFilesystemOrCapability(public val detail: String) : KodexBindVolumeOutcome
+    public data class ReceiptSha256Mismatch(public val detail: String) : KodexBindVolumeOutcome
+    public data class Busy(public val detail: String) : KodexBindVolumeOutcome
+    public data class Ineligible(public val reason: KodexEligibilityRejectionReason, public val detail: String) : KodexBindVolumeOutcome
+    public data class RescueRequired(
+        public val reason: KodexRescueReason,
+        public val detail: String,
+        public val receipt: KodexInstallationReceipt?,
+    ) : KodexBindVolumeOutcome
+    public data class Rejected(public val reason: KodexInstallationFailureReason, public val detail: String) : KodexBindVolumeOutcome
+    public data class Failed(public val reason: KodexInstallationFailureReason, public val detail: String) : KodexBindVolumeOutcome
+}
+
+/** Typed exit classification for supervised `daemon run` without string matching. */
+public enum class KodexManagedExitCategory {
+    CleanStop,
+    PermanentInstallationBlock,
+    RetryableStartupFailure,
+    GeneralFailure,
+}
+
+/** Unified single-lock managed admission result reused by `daemon run` and post-handoff verification. */
+public sealed interface KodexManagedAdmissionOutcome {
+    public data class Ready(
+        public val receipt: KodexInstallationReceipt,
+        public val canonicalInstallDir: Path,
+        public val entryExecutablePath: Path,
+        public val runningMatchesInstalled: Boolean,
+        public val installedNewerThanRunning: Boolean,
+        public val linuxDirTuple: KodexLinuxHandoffDirTuple? = null,
+    ) : KodexManagedAdmissionOutcome
+
+    public data class UnboundOfficial(
+        public val canonicalInstallDir: Path,
+        public val entryExecutablePath: Path,
+        public val linuxDirTuple: KodexLinuxHandoffDirTuple? = null,
+    ) : KodexManagedAdmissionOutcome
+
+    public data class PermanentBlock(
+        public val reason: String,
+        public val detail: String,
+    ) : KodexManagedAdmissionOutcome
+
+    public data class Retryable(
+        public val reason: String,
+        public val detail: String,
+    ) : KodexManagedAdmissionOutcome
+
+    public data class Failed(
+        public val reason: String,
+        public val detail: String,
+    ) : KodexManagedAdmissionOutcome
+}
 
 /** Result of lock-held two-sided state reconciliation. */
 public sealed interface KodexReconcileOutcome {

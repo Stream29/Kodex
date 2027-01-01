@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.cli.app
 
 import io.github.stream29.kodex.clientagent.DefaultWindowsSharingRetryBudgetMs
+import io.github.stream29.kodex.clientagent.KodexBindVolumeOutcome
 import io.github.stream29.kodex.clientagent.KodexClaimRejectionReason
 import io.github.stream29.kodex.clientagent.KodexCleanOutcome
 import io.github.stream29.kodex.clientagent.KodexEligibilityRejectionReason
@@ -11,7 +12,10 @@ import io.github.stream29.kodex.clientagent.KodexInstallationHandoffExpectation
 import io.github.stream29.kodex.clientagent.KodexInstallationKind
 import io.github.stream29.kodex.clientagent.KodexInstallationLayout
 import io.github.stream29.kodex.clientagent.KodexInstallationReceipt
+import io.github.stream29.kodex.clientagent.KodexInstallationReceiptSchemaVersionV2
 import io.github.stream29.kodex.clientagent.KodexInstallationStatusSnapshot
+import io.github.stream29.kodex.clientagent.KodexLinuxVolumeEvidence
+import io.github.stream29.kodex.clientagent.KodexManagedAdmissionOutcome
 import io.github.stream29.kodex.clientagent.KodexManagedAttemptFailure
 import io.github.stream29.kodex.clientagent.KodexManagedDistributionService
 import io.github.stream29.kodex.clientagent.KodexManagedManifestCheckResult
@@ -25,6 +29,7 @@ import io.github.stream29.kodex.clientagent.KodexSemVer
 import io.github.stream29.kodex.clientagent.KodexTransactionPhase
 import io.github.stream29.kodex.clientagent.createKodexManagedDistributionService
 import io.github.stream29.kodex.clientagent.isValidKodexSha256
+import io.github.stream29.kodex.clientagent.isValidLinuxExt4VolumeId
 import io.github.stream29.kodex.env.protocol.AllowInsecureLoopbackEnvironmentVariable
 import io.github.stream29.kodex.env.protocol.OfficialKodexBackendOrigin
 import io.github.stream29.kodex.env.protocol.validateBackendEndpoint
@@ -37,7 +42,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.io.files.Path
 
 internal const val LauncherMaintenanceUsage: String =
-    "Usage: kodex launcher status | update [--backend-url <url>] | clean"
+    "Usage: kodex launcher status | update [--backend-url <url>] | clean | bind-volume --receipt-sha256 <64-hex>"
 
 /**
  * Explicit opt-out for ordinary CLI/TUI automatic update recovery only.
@@ -72,6 +77,7 @@ internal sealed interface LauncherMaintenanceSubcommand {
     data object Status : LauncherMaintenanceSubcommand
     data object Clean : LauncherMaintenanceSubcommand
     data class Update(val backendUrl: String?) : LauncherMaintenanceSubcommand
+    data class BindVolume(val receiptSha256: String) : LauncherMaintenanceSubcommand
     data class Help(val text: String) : LauncherMaintenanceSubcommand
     data class UsageError(val message: String, val exitCode: Int = 2) : LauncherMaintenanceSubcommand
 }
@@ -179,6 +185,55 @@ internal fun parseLauncherMaintenanceSubcommand(arguments: List<String>): Launch
             }
             LauncherMaintenanceSubcommand.Update(backendUrl)
         }
+        "bind-volume" -> {
+            val bindUsage = "Usage: kodex launcher bind-volume --receipt-sha256 <64-hex>"
+            if (arguments.size == 3 && (arguments[2] == "-h" || arguments[2] == "--help")) {
+                return LauncherMaintenanceSubcommand.Help(bindUsage)
+            }
+            var receiptSha256: String? = null
+            var index = 2
+            while (index < arguments.size) {
+                val arg = arguments[index++]
+                when {
+                    arg == "--receipt-sha256" -> {
+                        if (receiptSha256 != null) {
+                            return LauncherMaintenanceSubcommand.UsageError(
+                                "--receipt-sha256 cannot be repeated.\n$bindUsage",
+                            )
+                        }
+                        val next = arguments.getOrNull(index++)
+                        val value = next?.trim()?.takeIf { it.isNotEmpty() && !it.startsWith('-') }
+                            ?: return LauncherMaintenanceSubcommand.UsageError(
+                                "Missing value for --receipt-sha256.\n$bindUsage",
+                            )
+                        receiptSha256 = value
+                    }
+                    arg.startsWith("--receipt-sha256=") -> {
+                        if (receiptSha256 != null) {
+                            return LauncherMaintenanceSubcommand.UsageError(
+                                "--receipt-sha256 cannot be repeated.\n$bindUsage",
+                            )
+                        }
+                        val value = arg.substringAfter('=').trim().takeIf(String::isNotEmpty)
+                            ?: return LauncherMaintenanceSubcommand.UsageError(
+                                "Missing value for --receipt-sha256.\n$bindUsage",
+                            )
+                        receiptSha256 = value
+                    }
+                    else -> return LauncherMaintenanceSubcommand.UsageError(
+                        "Unexpected argument '${sanitizeMaintenanceOptionToken(arg)}' for 'kodex launcher bind-volume'.\n$bindUsage",
+                    )
+                }
+            }
+            val requiredSha = receiptSha256
+                ?: return LauncherMaintenanceSubcommand.UsageError("Missing required --receipt-sha256.\n$bindUsage")
+            if (!isValidKodexSha256(requiredSha)) {
+                return LauncherMaintenanceSubcommand.UsageError(
+                    "Invalid --receipt-sha256: expected 64 lowercase hexadecimal characters.\n$bindUsage",
+                )
+            }
+            LauncherMaintenanceSubcommand.BindVolume(requiredSha)
+        }
         else -> LauncherMaintenanceSubcommand.UsageError(
             "Unknown launcher subcommand '${sanitizeMaintenanceOptionToken(action)}'.\n$LauncherMaintenanceUsage",
         )
@@ -234,6 +289,7 @@ internal class CliInstallationMaintenance(
             LauncherMaintenanceSubcommand.Status -> executeStatus(output)
             is LauncherMaintenanceSubcommand.Update -> executeUpdate(subcommand.backendUrl, output)
             LauncherMaintenanceSubcommand.Clean -> executeClean(output)
+            is LauncherMaintenanceSubcommand.BindVolume -> executeBindVolume(subcommand.receiptSha256, output)
             null -> {
                 output("Missing launcher subcommand.\n$LauncherMaintenanceUsage", true)
                 2
@@ -418,6 +474,120 @@ internal class CliInstallationMaintenance(
             output(
                 "Kodex clean failed with an unconfirmed result: ${failure.cliDiagnostic()}. " +
                     "Run 'kodex launcher status' to inspect the installation.",
+                true,
+            )
+            1
+        }
+    }
+
+    /**
+     * Explicit Linux local migration from a healthy v1 receipt to schema 2 (`linux-ext4:<uuid>`)
+     * guarded by the exact raw byte SHA-256 of the existing receipt. Never prints raw UUIDs.
+     */
+    suspend fun executeBindVolume(
+        expectedReceiptSha256: String,
+        output: (message: String, error: Boolean) -> Unit,
+    ): Int = withInterrupt {
+        if (!isValidKodexSha256(expectedReceiptSha256)) {
+            output("Invalid --receipt-sha256: expected 64 lowercase hexadecimal characters.", true)
+            return@withInterrupt 2
+        }
+        try {
+            val resolved = when (val layoutResult = resolveMaintenanceLayout()) {
+                is ResolvedMaintenanceLayout.Resolved -> layoutResult.layout
+                is ResolvedMaintenanceLayout.Unavailable -> {
+                    output("Cannot bind Kodex installation volume: ${layoutResult.reason}", true)
+                    return@withInterrupt 1
+                }
+            }
+            if (!resolved.targetPlatform.startsWith("linux-")) {
+                output(
+                    "'kodex launcher bind-volume' is only supported on Linux installations (current target: ${resolved.targetPlatform}).",
+                    true,
+                )
+                return@withInterrupt 1
+            }
+            when (val outcome = service.bindVolume(resolved, expectedReceiptSha256, compiledVersion)) {
+                is KodexBindVolumeOutcome.Bound -> {
+                    val receipt = outcome.receipt
+                    output(
+                        "Bound Linux ext4 volume receipt for ${resolved.installDir} " +
+                            "(schema=${receipt.schemaVersion}, generation=${receipt.generation}).",
+                        false,
+                    )
+                    0
+                }
+                is KodexBindVolumeOutcome.AlreadyBoundV2 -> {
+                    val receipt = outcome.receipt
+                    output(
+                        "Installation at ${resolved.installDir} is already bound to Linux ext4 volume schema " +
+                            "(schema=${receipt.schemaVersion}, generation=${receipt.generation}); no changes made.",
+                        false,
+                    )
+                    0
+                }
+                is KodexBindVolumeOutcome.UnsupportedFilesystemOrCapability -> {
+                    output(
+                        "Cannot bind Linux volume: filesystem, mount layout, or kernel UUID capability is unsupported: " +
+                            "${sanitizeVolumeDiagnostic(outcome.detail)}. Existing v1 receipt was preserved.",
+                        true,
+                    )
+                    1
+                }
+                is KodexBindVolumeOutcome.ReceiptSha256Mismatch -> {
+                    output(
+                        "Refusing to bind volume: --receipt-sha256 does not match the current receipt bytes: " +
+                            "${sanitizeVolumeDiagnostic(outcome.detail)}. Re-inspect the installation before retrying.",
+                        true,
+                    )
+                    1
+                }
+                is KodexBindVolumeOutcome.Busy -> {
+                    output(
+                        "Installation is currently busy; stop active writers and retry 'kodex launcher bind-volume': " +
+                            sanitizeVolumeDiagnostic(outcome.detail),
+                        true,
+                    )
+                    1
+                }
+                is KodexBindVolumeOutcome.Ineligible -> {
+                    output(
+                        "Installation is ineligible for volume binding (${outcome.reason}): " +
+                            sanitizeVolumeDiagnostic(outcome.detail),
+                        true,
+                    )
+                    1
+                }
+                is KodexBindVolumeOutcome.RescueRequired -> {
+                    output(
+                        "Installation requires independent rescue (${outcome.reason}); volume binding refused: " +
+                            "${sanitizeVolumeDiagnostic(outcome.detail)}. Run 'kodex launcher status'.",
+                        true,
+                    )
+                    1
+                }
+                is KodexBindVolumeOutcome.Rejected -> {
+                    output(
+                        "Volume binding rejected (${outcome.reason}): ${sanitizeVolumeDiagnostic(outcome.detail)}",
+                        true,
+                    )
+                    1
+                }
+                is KodexBindVolumeOutcome.Failed -> {
+                    output(
+                        "Volume binding failed (${outcome.reason}): ${sanitizeVolumeDiagnostic(outcome.detail)}. " +
+                            "Run 'kodex launcher status' to inspect the current installation state before retrying.",
+                        true,
+                    )
+                    1
+                }
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            output(
+                "Kodex volume binding did not complete with a confirmed result: ${sanitizeVolumeDiagnostic(failure.cliDiagnostic())}. " +
+                    "Run 'kodex launcher status' to inspect the installation before retrying.",
                 true,
             )
             1
@@ -680,6 +850,14 @@ internal class CliInstallationMaintenance(
                 KodexSemVer.parseOrNull(active.version) == null
             ) {
                 CliAutoUpdatePreparation.Failed("Committed update receipt is missing a valid active artifact.")
+            } else if (receipt.schemaVersion == KodexInstallationReceiptSchemaVersionV2) {
+                verifyReadyForOrdinaryCliReentry(
+                    layout = layout,
+                    expectedBinding = expectedBinding,
+                    expectedVersion = active.version,
+                    expectedSha256 = active.sha256,
+                    alreadyInstalledNewer = false,
+                )
             } else {
                 try {
                     CliAutoUpdatePreparation.ReadyToReenter(
@@ -700,52 +878,13 @@ internal class CliInstallationMaintenance(
                 }
             }
         }
-        is KodexManagedUpdateOutcome.ConsumeNewerInstalled -> {
-            val verifiedSnapshot = try {
-                service.inspectStatus(layout, compiledVersion)
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (failure: Exception) {
-                return CliAutoUpdatePreparation.Failed(
-                    "Unable to verify newer installed binary before handoff: ${failure.cliDiagnostic()}",
-                )
-            }
-            val receipt = (verifiedSnapshot.receiptStatus as? KodexReceiptStatus.Valid)?.receipt
-            val active = receipt?.takeIf { it.phase == KodexTransactionPhase.Committed }?.active
-            if (verifiedSnapshot.eligibility !is KodexInstallationEligibility.Ready ||
-                verifiedSnapshot.entry !is KodexRegularFileInspection.Regular ||
-                verifiedSnapshot.requiresRescue ||
-                verifiedSnapshot.requiresReconciliation ||
-                receipt == null ||
-                receipt.pending != null ||
-                receipt.binding() != expectedBinding ||
-                active == null ||
-                active.version != outcome.installed.version ||
-                active.sha256 != outcome.installed.sha256
-            ) {
-                CliAutoUpdatePreparation.Failed(
-                    "Newer installed binary could not be re-verified from the committed receipt.",
-                )
-            } else {
-                try {
-                    CliAutoUpdatePreparation.ReadyToReenter(
-                        entryExecutablePath = verifiedSnapshot.layout.entryPath,
-                        installDir = verifiedSnapshot.layout.installDir,
-                        expectation = KodexInstallationHandoffExpectation(
-                            expectedVersion = active.version,
-                            expectedSha256 = active.sha256,
-                            releaseOrigin = receipt.releaseOrigin,
-                            allowInsecureLoopback = receipt.allowInsecureLoopback,
-                        ),
-                        alreadyInstalledNewer = true,
-                    )
-                } catch (failure: IllegalArgumentException) {
-                    CliAutoUpdatePreparation.Failed(
-                        "Committed receipt failed handoff expectation validation: ${failure.cliDiagnostic()}",
-                    )
-                }
-            }
-        }
+        is KodexManagedUpdateOutcome.ConsumeNewerInstalled -> verifyReadyForOrdinaryCliReentry(
+            layout = layout,
+            expectedBinding = expectedBinding,
+            expectedVersion = outcome.installed.version,
+            expectedSha256 = outcome.installed.sha256,
+            alreadyInstalledNewer = true,
+        )
         is KodexManagedUpdateOutcome.AlreadyUpToDate -> CliAutoUpdatePreparation.AlreadyUpToDate(
             version = outcome.installed.version,
             sha256 = outcome.installed.sha256,
@@ -781,6 +920,79 @@ internal class CliInstallationMaintenance(
         is KodexManagedUpdateOutcome.Failed -> CliAutoUpdatePreparation.Failed(
             "Update failed (${outcome.reason}): ${outcome.detail.redactCliDiagnostic()}",
         )
+    }
+
+    private suspend fun verifyReadyForOrdinaryCliReentry(
+        layout: KodexInstallationLayout,
+        expectedBinding: KodexInstallationBinding,
+        expectedVersion: String,
+        expectedSha256: String,
+        alreadyInstalledNewer: Boolean,
+    ): CliAutoUpdatePreparation {
+        val admission = try {
+            service.admitManagedLaunch(
+                layout = layout,
+                compiledVersion = compiledVersion,
+                expectation = null,
+            )
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            return CliAutoUpdatePreparation.Failed(
+                "Unable to verify updated installation under lock before CLI re-entry: ${failure.cliDiagnostic()}",
+            )
+        }
+        val ready = when (admission) {
+            is KodexManagedAdmissionOutcome.Ready -> admission
+            is KodexManagedAdmissionOutcome.PermanentBlock -> return CliAutoUpdatePreparation.Failed(
+                "Installation blocked before CLI re-entry (${admission.reason}): ${sanitizeVolumeDiagnostic(admission.detail)}",
+            )
+            is KodexManagedAdmissionOutcome.Retryable -> return CliAutoUpdatePreparation.Busy(
+                detail = sanitizeVolumeDiagnostic(admission.detail),
+            )
+            is KodexManagedAdmissionOutcome.Failed -> return CliAutoUpdatePreparation.Failed(
+                "Unable to verify installation before CLI re-entry (${admission.reason}): ${sanitizeVolumeDiagnostic(admission.detail)}",
+            )
+            is KodexManagedAdmissionOutcome.UnboundOfficial -> return CliAutoUpdatePreparation.Failed(
+                "Installation became unbound before CLI re-entry.",
+            )
+        }
+        val receipt = ready.receipt
+        val active = receipt.takeIf { it.phase == KodexTransactionPhase.Committed && it.pending == null }?.active
+        if (receipt.binding() != expectedBinding ||
+            active == null ||
+            active.version != expectedVersion ||
+            active.sha256 != expectedSha256
+        ) {
+            return CliAutoUpdatePreparation.Failed(
+                "Updated binary could not be re-verified from the committed receipt before CLI re-entry.",
+            )
+        }
+        val linuxTuple = if (receipt.schemaVersion == KodexInstallationReceiptSchemaVersionV2) {
+            ready.linuxDirTuple ?: return CliAutoUpdatePreparation.Failed(
+                "Linux v2 installation is missing handoff directory evidence; refusing CLI re-entry.",
+            )
+        } else {
+            null
+        }
+        return try {
+            CliAutoUpdatePreparation.ReadyToReenter(
+                entryExecutablePath = ready.entryExecutablePath,
+                installDir = ready.canonicalInstallDir,
+                expectation = KodexInstallationHandoffExpectation(
+                    expectedVersion = active.version,
+                    expectedSha256 = active.sha256,
+                    releaseOrigin = receipt.releaseOrigin,
+                    allowInsecureLoopback = receipt.allowInsecureLoopback,
+                    linuxHandoffDirTuple = linuxTuple,
+                ),
+                alreadyInstalledNewer = alreadyInstalledNewer,
+            )
+        } catch (failure: IllegalArgumentException) {
+            CliAutoUpdatePreparation.Failed(
+                "Committed receipt failed handoff expectation validation: ${failure.cliDiagnostic()}",
+            )
+        }
     }
 }
 
@@ -882,6 +1094,17 @@ private fun renderInstallationStatusSnapshot(
     appendLine("eligibility: ${formatEligibility(snapshot.eligibility)}")
     appendLine("entry_status: ${formatEntryInspection(snapshot.entry)}")
     appendLine("receipt: ${formatReceiptStatus(snapshot.receiptStatus)}")
+    appendLine("volume_domain: ${formatVolumeDomain(snapshot)}")
+    appendLine("volume_evidence: ${formatVolumeEvidence(snapshot)}")
+    appendLine(
+        "cross_device_change_guaranteed: ${
+            when (snapshot.crossDeviceChangeGuaranteed) {
+                true -> "true"
+                false -> "false"
+                null -> "unknown"
+            }
+        }",
+    )
     appendLine(
         "installation_kind: ${
             when (validReceipt?.installationKind) {
@@ -920,7 +1143,7 @@ private fun renderInstallationStatusSnapshot(
     }
     appendLine("rescue_required: ${snapshot.requiresRescue}")
     snapshot.rescueDetail?.let { detail ->
-        appendLine("rescue_detail: ${detail.redactCliDiagnostic()}")
+        appendLine("rescue_detail: ${sanitizeVolumeDiagnostic(detail)}")
     }
     appendLine(
         "rescue_backup: ${
@@ -977,7 +1200,7 @@ private fun formatEligibility(eligibility: KodexInstallationEligibility): String
     is KodexInstallationEligibility.Creatable ->
         if (eligibility.isOfficialDefaultDirectory) "creatable (official_default)" else "creatable (custom)"
     is KodexInstallationEligibility.ReadOnlyOrUnsupported ->
-        "read_only_or_unsupported (${eligibility.reason}: ${eligibility.detail.redactCliDiagnostic()})"
+        "read_only_or_unsupported (${eligibility.reason}: ${sanitizeVolumeDiagnostic(eligibility.detail)})"
 }
 
 private fun formatEntryInspection(entry: KodexRegularFileInspection): String = when (entry) {
@@ -986,15 +1209,82 @@ private fun formatEntryInspection(entry: KodexRegularFileInspection): String = w
         "regular (size=${entry.size}, sha256=${entry.sha256 ?: "(unavailable)"}, " +
             "executable=${entry.isExecutable}, owner_verified=${entry.ownerVerified})"
     is KodexRegularFileInspection.Invalid ->
-        "invalid (${entry.reason}: ${entry.detail.redactCliDiagnostic()})"
+        "invalid (${entry.reason}: ${sanitizeVolumeDiagnostic(entry.detail)})"
+}
+
+private val LinuxExt4VolumeIdPattern = Regex("""linux-ext4:[0-9a-fA-F]{32}""")
+
+private fun sanitizeVolumeDiagnostic(raw: String): String =
+    LinuxExt4VolumeIdPattern.replace(raw.redactCliDiagnostic(), "linux-ext4:<redacted>")
+
+private fun formatVolumeDomain(snapshot: KodexInstallationStatusSnapshot): String {
+    val reported = snapshot.volumeDomain?.trim()?.takeIf(String::isNotEmpty)
+    if (reported != null) {
+        return if (isValidLinuxExt4VolumeId(reported)) "linux_ext4_uuid" else sanitizeVolumeDiagnostic(reported)
+    }
+    return when (val receiptStatus = snapshot.receiptStatus) {
+        is KodexReceiptStatus.Valid -> {
+            val receipt = receiptStatus.receipt
+            if (receipt.schemaVersion == KodexInstallationReceiptSchemaVersionV2 ||
+                isValidLinuxExt4VolumeId(receipt.directoryIdentity.volumeId)
+            ) {
+                "linux_ext4_uuid"
+            } else {
+                "legacy_v1"
+            }
+        }
+        is KodexReceiptStatus.UnsupportedSchemaVersion -> "unsupported_schema"
+        is KodexReceiptStatus.VolumeEvidenceUnavailable -> "unavailable"
+        is KodexReceiptStatus.VolumeEvidenceMismatch -> "mismatch"
+        is KodexReceiptStatus.CorruptOrInvalid -> "corrupt_or_invalid"
+        KodexReceiptStatus.Absent -> "(unbound)"
+    }
+}
+
+private fun formatVolumeEvidence(snapshot: KodexInstallationStatusSnapshot): String {
+    val linuxEvidence = (snapshot.eligibility as? KodexInstallationEligibility.Ready)?.linuxVolumeEvidence
+    if (linuxEvidence != null) {
+        return when (linuxEvidence) {
+            is KodexLinuxVolumeEvidence.Ext4Uuid -> "ext4_uuid_verified"
+            is KodexLinuxVolumeEvidence.UnsupportedFilesystemOrLayout ->
+                "unsupported_filesystem_or_layout (${sanitizeVolumeDiagnostic(linuxEvidence.detail)})"
+            is KodexLinuxVolumeEvidence.TransientUnavailable ->
+                "transient_unavailable (${sanitizeVolumeDiagnostic(linuxEvidence.detail)})"
+            is KodexLinuxVolumeEvidence.ConflictOrInvalid ->
+                "conflict_or_invalid (${sanitizeVolumeDiagnostic(linuxEvidence.detail)})"
+        }
+    }
+    return when (val receipt = snapshot.receiptStatus) {
+        is KodexReceiptStatus.VolumeEvidenceUnavailable -> {
+            val kind = if (receipt.transient) "transient_unavailable" else "capability_unavailable"
+            "$kind (${sanitizeVolumeDiagnostic(receipt.detail)})"
+        }
+        is KodexReceiptStatus.VolumeEvidenceMismatch ->
+            "mismatch (${sanitizeVolumeDiagnostic(receipt.detail)})"
+        is KodexReceiptStatus.UnsupportedSchemaVersion ->
+            "unsupported_schema_version (schema=${receipt.schemaVersion})"
+        is KodexReceiptStatus.Valid ->
+            if (receipt.receipt.schemaVersion == KodexInstallationReceiptSchemaVersionV2) "v2_bound" else "legacy_v1_no_uuid_binding"
+        KodexReceiptStatus.Absent,
+        is KodexReceiptStatus.CorruptOrInvalid,
+        -> "not_applicable"
+    }
 }
 
 private fun formatReceiptStatus(status: KodexReceiptStatus): String = when (status) {
     KodexReceiptStatus.Absent -> "absent"
     is KodexReceiptStatus.Valid ->
-        "valid (generation=${status.receipt.generation}, phase=${formatPhase(status.receipt.phase)})"
+        "valid (schema=${status.receipt.schemaVersion}, generation=${status.receipt.generation}, phase=${formatPhase(status.receipt.phase)})"
     is KodexReceiptStatus.CorruptOrInvalid ->
-        "corrupt_or_invalid (${status.detail.redactCliDiagnostic()})"
+        "corrupt_or_invalid (${sanitizeVolumeDiagnostic(status.detail)})"
+    is KodexReceiptStatus.UnsupportedSchemaVersion ->
+        "unsupported_schema_version (schema=${status.schemaVersion})"
+    is KodexReceiptStatus.VolumeEvidenceUnavailable -> {
+        val kind = if (status.transient) "transient_unavailable" else "capability_unavailable"
+        "volume_evidence_unavailable ($kind: ${sanitizeVolumeDiagnostic(status.detail)})"
+    }
+    is KodexReceiptStatus.VolumeEvidenceMismatch ->
+        "volume_evidence_mismatch (${sanitizeVolumeDiagnostic(status.detail)})"
 }
 
 private fun formatPhase(phase: KodexTransactionPhase): String = when (phase) {

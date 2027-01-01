@@ -12,6 +12,7 @@ import io.github.stream29.kodex.clientagent.ClientAgentEnrollOutcome
 import io.github.stream29.kodex.clientagent.ClientAgentManagedLaunchContext
 import io.github.stream29.kodex.clientagent.ClientAgentRunOutcome
 import io.github.stream29.kodex.clientagent.ClientAuthClearResult
+import io.github.stream29.kodex.clientagent.KodexDaemonSupervisorMode
 import io.github.stream29.kodex.clientagent.WindowsDaemonChildIntake
 import io.github.stream29.kodex.clientagent.WindowsDaemonChildMode
 import io.github.stream29.kodex.clientagent.WindowsDaemonChildSession
@@ -39,6 +40,14 @@ import kotlin.system.exitProcess
 
 @OptIn(ExperimentalNativeApi::class)
 public actual fun main(args: Array<String>) {
+    // Capture and immediately clear KODEX_DAEMON_SUPERVISOR at earliest entry before any dispatch or child spawn.
+    val daemonSupervisorMode = try {
+        captureAndClearCliDaemonSupervisorMode()
+    } catch (failure: Exception) {
+        writeCliText("Unable to capture and clear Kodex daemon supervisor environment: ${failure.cliDiagnostic()}\n", true)
+        exitProcess(1)
+    }
+
     // Private temporary install-only entry (#11315:513, #11505:2035) runs strictly first.
     runEarlyInstallOnlyIfRequested(args)?.let { installOnlyExit ->
         if (installOnlyExit != 0) exitProcess(installOnlyExit)
@@ -169,6 +178,7 @@ public actual fun main(args: Array<String>) {
                             isWindows = isWindows,
                             cliReentryState = cliReentryState,
                             daemonHandoffState = daemonHandoffState,
+                            daemonSupervisorMode = daemonSupervisorMode,
                             windowsChildSession = windowsChildSession,
                             writeResult = ::writeResult,
                         )
@@ -191,6 +201,7 @@ public actual fun main(args: Array<String>) {
                 performPosixDaemonRunExec(
                     handoff = handoff.handoff,
                     arguments = handoff.arguments,
+                    supervisorMode = handoff.supervisorMode,
                     terminate = ::terminateProcess,
                 )
             }
@@ -243,6 +254,7 @@ private suspend fun runLocalCommand(
     isWindows: Boolean,
     cliReentryState: CliReentryStartupState,
     daemonHandoffState: CliDaemonStartupHandoffState,
+    daemonSupervisorMode: KodexDaemonSupervisorMode,
     windowsChildSession: WindowsDaemonChildSession?,
     writeResult: (String, Boolean) -> Boolean,
 ): CliLocalExecutionOutcome {
@@ -285,6 +297,7 @@ private suspend fun runLocalCommand(
             effectiveArgs = effectiveArgs,
             isWindows = isWindows,
             daemonHandoffState = daemonHandoffState,
+            daemonSupervisorMode = daemonSupervisorMode,
             windowsChildSession = windowsChildSession,
         )
         LocalCliCommandId.DaemonEnroll -> runLocalDaemonEnroll(
@@ -304,6 +317,7 @@ private suspend fun runLocalDaemonRun(
     effectiveArgs: List<String>,
     isWindows: Boolean,
     daemonHandoffState: CliDaemonStartupHandoffState,
+    daemonSupervisorMode: KodexDaemonSupervisorMode,
     windowsChildSession: WindowsDaemonChildSession?,
 ): CliLocalExecutionOutcome {
     if (isWindows) {
@@ -373,12 +387,14 @@ private suspend fun runLocalDaemonRun(
             managedLaunch = managedLaunch,
             output = ::printCliMessage,
             env = ::environmentVariable,
+            supervisorMode = daemonSupervisorMode,
         )
     ) {
         is ClientAgentRunOutcome.Exited -> CliLocalExecutionOutcome.Exited(outcome.exitCode)
         is ClientAgentRunOutcome.Handoff -> CliLocalExecutionOutcome.PosixRunExec(
             handoff = outcome.handoff,
             arguments = effectiveArgs,
+            supervisorMode = daemonSupervisorMode,
         )
     }
 }
