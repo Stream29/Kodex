@@ -43,6 +43,7 @@ import io.github.stream29.kodex.app.backend.persistence.AdminOperationException
 import io.github.stream29.kodex.app.backend.persistence.AdminSystemCounts
 import io.github.stream29.kodex.app.backend.persistence.PostgresAdminStore
 import io.github.stream29.kodex.app.backend.persistence.RedisEnvironmentOwnerDirectory
+import io.github.stream29.kodex.utils.coroutines.StorageHandoff
 import io.github.stream29.kodex.app.backend.persistence.RedisIpAttemptLimiter
 import io.github.stream29.kodex.app.backend.persistence.readClusterInstanceHeartbeats
 import io.github.stream29.kodex.auth.AdminPasswordHash
@@ -445,7 +446,9 @@ internal fun Application.installAdminRoutes(deps: AdminBackendDependencies) {
 
                 // --- Runtime & Environments ---
                 get("/runtime/overview") {
-                    val pgHealthy = runCatchingCancellable { deps.checkPostgresReady() }.getOrDefault(false)
+                    val pgHealthy = runCatchingCancellable { deps.checkPostgresReady() }
+                        .onFailure { if (it is StorageHandoff) throw it }
+                        .getOrDefault(false)
                     val redisHealthy = runCatching { deps.checkRedisReady() }.getOrDefault(false)
                     val instances = if (redisHealthy) runCatching { readClusterInstanceHeartbeats(deps.redis) }.getOrDefault(emptyList()) else emptyList()
                     val activeTurnCount = if (redisHealthy) runCatching { deps.turnStore.listActiveAgents(null).size.toLong() }.getOrDefault(0L) else 0L
@@ -454,7 +457,7 @@ internal fun Application.installAdminRoutes(deps: AdminBackendDependencies) {
                         val sampleLimit = if (redisHealthy) 500 else 1
                         runCatching {
                             deps.adminStore.listEnvironments(null, null, includeRevoked = false, limit = sampleLimit, offset = 0)
-                        }.onFailure { if (it is CancellationException) throw it }.getOrNull()
+                        }.onFailure { if (it is CancellationException || it is StorageHandoff) throw it }.getOrNull()
                     } else null
                     val onlineEnvs = if (activeEnvs != null && redisHealthy) {
                         val activeEnvIds = activeEnvs.items.map { it.environmentId }
@@ -605,7 +608,9 @@ internal fun Application.installAdminRoutes(deps: AdminBackendDependencies) {
 
                 // --- System Config & Audit ---
                 get("/system/status") {
-                    val pgHealthy = runCatchingCancellable { deps.checkPostgresReady() }.getOrDefault(false)
+                    val pgHealthy = runCatchingCancellable { deps.checkPostgresReady() }
+                        .onFailure { if (it is StorageHandoff) throw it }
+                        .getOrDefault(false)
                     val redisHealthy = runCatching { deps.checkRedisReady() }.getOrDefault(false)
                     val counts = deps.readSystemCountsIfReady(pgHealthy)
                     call.respondNoStore(
@@ -685,9 +690,13 @@ private suspend fun recordAuditSafe(
     outcome: AdminAuditOutcome,
     detail: Map<String, String> = emptyMap(),
 ) {
-    runCatching {
+    try {
         deps.adminStore.recordAudit(AdminAuditContext(sourceIp, action, targetType, targetId), outcome, detail)
-    }.onFailure { failure ->
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (handoff: StorageHandoff) {
+        throw handoff
+    } catch (failure: Throwable) {
         routesLogger.warn(failure) { "Failed to persist admin audit log for action=$action outcome=$outcome" }
     }
 }
@@ -793,7 +802,11 @@ private fun auditSourceIp(call: ApplicationCall, proxies: TrustedProxyAllowlist)
 private suspend fun AdminBackendDependencies.readSystemCountsIfReady(
     pgHealthy: Boolean,
 ): AdminSystemCounts? =
-    if (pgHealthy) runCatchingCancellable { adminStore.readSystemCounts() }.getOrNull() else null
+    if (pgHealthy) {
+        runCatchingCancellable { adminStore.readSystemCounts() }
+            .onFailure { if (it is StorageHandoff) throw it }
+            .getOrNull()
+    } else null
 
 private suspend fun <F> ApplicationCall.parsePageQuery(
     parser: (Map<String, List<String>>) -> AdminQueryParseResult<AdminPageQuery<F>>,

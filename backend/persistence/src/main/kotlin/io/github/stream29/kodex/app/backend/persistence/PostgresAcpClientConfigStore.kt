@@ -38,6 +38,10 @@ private fun clientConfigIdOrNew(id: String?): String =
 
 private const val VisibleConfig = "c.tenant_id = ? AND (c.owner_kind = 'tenant' OR c.user_id = ?)"
 private const val OwnedConfig = "owner_kind = ? AND tenant_id = ? AND user_id IS NOT DISTINCT FROM ?"
+private const val ClientConfigColumns =
+    "owner_kind, tenant_id, user_id, config_id, name, environment_id, command, args_json, defaults_json, cached_config_options_json, updated_at"
+private const val AliasedClientConfigColumns =
+    "c.owner_kind, c.tenant_id, c.user_id, c.config_id, c.name, c.environment_id, c.command, c.args_json, c.defaults_json, c.cached_config_options_json, c.updated_at"
 
 private fun PreparedStatement.bindOwner(start: Int, owner: ResourceOwner) {
     setString(start, owner.dbKind)
@@ -62,7 +66,7 @@ public class PostgresAcpClientConfigStore(
     }
 
     override suspend fun listClientConfigs(caller: UserContext): List<AcpClientConfig> = withReadOnlyConnection {
-        prepareStatement("SELECT c.* FROM acp_client_configs c WHERE $VisibleConfig ORDER BY name, config_id").use { ps ->
+        prepareStatement("SELECT $AliasedClientConfigColumns FROM acp_client_configs c WHERE $VisibleConfig ORDER BY name, config_id").use { ps ->
             ps.setString(1, caller.tenantId.value)
             ps.setString(2, caller.userId.value)
             ps.executeQuery().use { rs ->
@@ -74,7 +78,7 @@ public class PostgresAcpClientConfigStore(
     override suspend fun bindClientConfig(caller: UserContext, id: String): AcpClientConfig? = withReadOnlyConnection {
         prepareStatement(
             """
-            SELECT c.* FROM acp_client_configs c
+            SELECT $AliasedClientConfigColumns FROM acp_client_configs c
             JOIN cloud_environments e ON e.environment_id = c.environment_id AND e.tenant_id = c.tenant_id
             WHERE c.config_id = ? AND $VisibleConfig AND e.revoked_at IS NULL
               AND (e.owner_kind = 'tenant' OR e.user_id = c.user_id)
@@ -138,7 +142,7 @@ public class PostgresAcpClientConfigStore(
     ): AcpClientConfig {
         repeat(2) {
             val existing = conn.prepareStatement(
-                "SELECT * FROM acp_client_configs WHERE config_id = ? FOR UPDATE",
+                "SELECT $ClientConfigColumns FROM acp_client_configs WHERE config_id = ? FOR UPDATE",
             ).use { ps ->
                 ps.setString(1, resolvedId)
                 ps.executeQuery().use { rs -> if (rs.next()) readClientConfig(rs) else null }
@@ -162,7 +166,7 @@ public class PostgresAcpClientConfigStore(
                         cached_config_options_json = CASE WHEN ? THEN cached_config_options_json ELSE '[]' END,
                         updated_at = ?
                     WHERE config_id = ? AND environment_id = ? AND $OwnedConfig
-                    RETURNING *
+                    RETURNING $ClientConfigColumns
                     """.trimIndent(),
                 ).use { ps ->
                     ps.setString(1, trimmedName)
@@ -187,7 +191,7 @@ public class PostgresAcpClientConfigStore(
                                                owner_kind, tenant_id, user_id)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT (config_id) DO NOTHING
-                RETURNING *
+                RETURNING $ClientConfigColumns
                 """.trimIndent(),
             ).use { ps ->
                 ps.setString(1, resolvedId)
@@ -234,7 +238,7 @@ public class PostgresAcpClientConfigStore(
             UPDATE acp_client_configs SET cached_config_options_json = ?, updated_at = ?
             WHERE config_id = ? AND environment_id = ? AND command = ? AND args_json::jsonb = ?::jsonb
               AND $OwnedConfig
-            RETURNING *
+            RETURNING $ClientConfigColumns
             """.trimIndent(),
         ).use { ps ->
             ps.setString(1, AcpContractJson.encodeToString(configListSerializer, options))

@@ -12,6 +12,7 @@ import io.github.stream29.kodex.backend.http.BusinessJson
 import io.github.stream29.kodex.eventing.router.TurnFact
 import io.github.stream29.kodex.identity.UserContext
 import io.github.stream29.kodex.identity.userContextElement
+import io.github.stream29.kodex.utils.coroutines.StorageHandoff
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -125,6 +126,8 @@ internal class CloudWebPushService(
             block()
         } catch (cancelled: CancellationException) {
             throw cancelled
+        } catch (_: StorageHandoff) {
+            // Primary storage version fence: exit this item cleanly without recording a push error.
         } catch (_: InterruptedException) {
             Thread.currentThread().interrupt()
             currentCoroutineContext().ensureActive()
@@ -325,6 +328,8 @@ private suspend fun readPushSessionName(sessions: SessionApplicationService, roo
         sessions.getSessionName(rootAgentId)
     } catch (cancelled: CancellationException) {
         throw cancelled
+    } catch (handoff: StorageHandoff) {
+        throw handoff
     } catch (interrupted: InterruptedException) {
         throw interrupted
     } catch (_: Exception) {

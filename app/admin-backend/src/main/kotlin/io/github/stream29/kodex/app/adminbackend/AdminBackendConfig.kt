@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.app.adminbackend
 
 import io.github.stream29.kodex.admin.contract.AdminRoutes
+import io.github.stream29.kodex.agentstorage.postgres.requireCanonicalPostgresAppVersion
 import io.github.stream29.kodex.auth.CloudTlsConfig
 import io.github.stream29.kodex.auth.TrustedProxyAllowlist
 import io.github.stream29.kodex.auth.isLoopbackHost
@@ -13,7 +14,9 @@ internal object AdminBackendBuildInfo {
             ?.getResourceAsStream("kodex-admin-version.txt")
             ?.bufferedReader(Charsets.UTF_8)
             ?.use { it.readText().trim() }
-        fromResource?.takeIf(String::isNotEmpty) ?: "dev"
+            ?.takeIf(String::isNotEmpty)
+            ?: error("Missing compiled version resource 'kodex-admin-version.txt'.")
+        requireCanonicalPostgresAppVersion(fromResource, "kodex-admin-version.txt")
     }
 }
 

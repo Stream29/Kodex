@@ -5,6 +5,7 @@ import io.github.stream29.kodex.agentsession.BackendStopping
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentstorage.postgres.PostgresErrorKind
 import io.github.stream29.kodex.agentstorage.postgres.PostgresFailure
+import io.github.stream29.kodex.utils.coroutines.StorageHandoff
 import io.github.stream29.kodex.app.backend.persistence.BusinessCommandAdmission
 import io.github.stream29.kodex.app.backend.persistence.CloudCommandAdmission
 import io.github.stream29.kodex.app.backend.persistence.CloudMcpOAuthCallbackPath
@@ -256,6 +257,12 @@ internal fun <C, B, R> Route.authEndpoint(
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
+            } catch (_: StorageHandoff) {
+                val effect = if (spec.recovery == BusinessRecovery.RetrySameQuery) null else BusinessEffect.Unknown
+                call.respondAuthErrorSafe(
+                    spec.id, requestId, BusinessError(BusinessErrorCode.UPGRADE_REQUIRED, requestId, effect),
+                )
+                return@handle
             } catch (failure: BusinessRejected) {
                 call.respondAuthRejection(spec.id, requestId, failure)
                 return@handle
@@ -287,6 +294,12 @@ internal fun <C, B, R> Route.authEndpoint(
                 if (spec.successStatus == HttpStatusCode.NoContent.value) null else spec.encodeValue(result)
             } catch (cancelled: CancellationException) {
                 throw cancelled
+            } catch (_: StorageHandoff) {
+                val effect = if (spec.recovery == BusinessRecovery.RetrySameQuery) null else BusinessEffect.Unknown
+                call.respondAuthErrorSafe(
+                    spec.id, requestId, BusinessError(BusinessErrorCode.UPGRADE_REQUIRED, requestId, effect),
+                )
+                return@handle
             } catch (failure: BusinessRejected) {
                 call.respondAuthRejection(spec.id, requestId, failure)
                 return@handle
@@ -425,6 +438,8 @@ internal class CloudAuthFacade(
         buildSession(origin, verified.user, verified.token?.label)
     } catch (cancelled: CancellationException) {
         throw cancelled
+    } catch (handoff: StorageHandoff) {
+        throw handoff
     } catch (failure: Exception) {
         throw BusinessRejected(BusinessErrorCode.INTERNAL, BusinessEffect.Unknown, cause = failure)
     }
@@ -716,7 +731,16 @@ internal fun Routing.installCloudHttpRoutes(
             install(NoStoreHeadersPlugin)
             get {
                 call.response.header("Referrer-Policy", "no-referrer")
-                val accepted = oauthAttempts.handleCallback(call.request.queryParameters.toMap())
+                val accepted = try {
+                    oauthAttempts.handleCallback(call.request.queryParameters.toMap())
+                } catch (_: StorageHandoff) {
+                    call.respondText(
+                        text = OAuthCallbackUpgradeRequiredHtml,
+                        contentType = ContentType.Text.Html.withParameter("charset", "utf-8"),
+                        status = HttpStatusCode.UpgradeRequired,
+                    )
+                    return@get
+                }
                 val html = if (accepted) OAuthCallbackSuccessHtml else OAuthCallbackRejectedHtml
                 val status = if (accepted) HttpStatusCode.OK else HttpStatusCode.BadRequest
                 call.respondText(
@@ -752,6 +776,17 @@ internal fun Routing.installCloudStaticWebRoutes(
     }
     installCloudWebAssetsRoutes(webAssets, config.publicStaticBaseUrl)
 }
+
+private val OAuthCallbackUpgradeRequiredHtml: String = """
+    <!doctype html>
+    <html lang="en">
+    <head><meta charset="utf-8"><title>Upgrade Required</title></head>
+    <body>
+    <h1>Upgrade required</h1>
+    <p>This backend instance is upgrading. Please retry shortly.</p>
+    </body>
+    </html>
+""".trimIndent()
 
 private val OAuthCallbackSuccessHtml: String = """
     <!doctype html>

@@ -67,7 +67,7 @@ internal class JobStore(private val transaction: JdbcTransaction) : JobScheduler
     }
 
     override fun <P : Any> inspect(ref: JobRef<P>): JobSnapshot? =
-        query("SELECT * FROM scheduled_jobs WHERE kind = ? AND job_key = ?", ref.kind.value, ref.key.value) {
+        query("SELECT $JobSnapshotColumns FROM scheduled_jobs WHERE kind = ? AND job_key = ?", ref.kind.value, ref.key.value) {
             jobSnapshot()
         }.singleOrNull()
 
@@ -77,7 +77,7 @@ internal class JobStore(private val transaction: JdbcTransaction) : JobScheduler
         val connection = jdbc
         val array = connection.createArrayOf("text", keys.map(JobKey::value).toTypedArray())
         try {
-            return query("SELECT * FROM scheduled_jobs WHERE kind = ? AND job_key = ANY (?)", def.kind.value, array) {
+            return query("SELECT $JobSnapshotColumns FROM scheduled_jobs WHERE kind = ? AND job_key = ANY (?)", def.kind.value, array) {
                 JobKey(getString("job_key")) to jobSnapshot()
             }.toMap()
         } finally {
@@ -365,7 +365,7 @@ internal class JobStore(private val transaction: JdbcTransaction) : JobScheduler
         }.single()
 
     private fun lock(kind: JobKind, key: JobKey): LockedJob? =
-        query("SELECT * FROM scheduled_jobs WHERE kind = ? AND job_key = ? FOR UPDATE", kind.value, key.value) {
+        query("SELECT $JobLockColumns FROM scheduled_jobs WHERE kind = ? AND job_key = ? FOR UPDATE", kind.value, key.value) {
             LockedJob(
                 fireId(), instant("scheduled_at"), getString("status"), getLong("lease_owner"),
                 nullableInstant("lease_until"), getInt("attempt"), getInt("max_attempts"), storedSpec(),
@@ -461,6 +461,12 @@ private fun ScheduleSpec.toStoredPlan(): StoredPlan = when (this) {
 private val JobRef<*>.kind: JobKind get() = definition.kind
 
 private const val ScheduleFireJobKind: String = "schedule.fire"
+
+private const val JobSnapshotColumns: String =
+    "job_key, revision, fire_seq, spec_type, cron, zone_id, interval_us, scheduled_at, status, attempt, last_error"
+
+private const val JobLockColumns: String =
+    "kind, job_key, revision, fire_seq, scheduled_at, status, lease_owner, lease_until, attempt, max_attempts, spec_type, cron, zone_id, interval_us"
 
 private fun JdbcTransaction.hintScheduleCatalogIfApplicable(kind: JobKind, key: JobKey) {
     if (kind.value == ScheduleFireJobKind) {

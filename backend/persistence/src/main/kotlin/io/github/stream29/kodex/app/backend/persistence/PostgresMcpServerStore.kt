@@ -106,6 +106,12 @@ internal data class McpRow(val ref: McpServerRef, val config: McpServerConfigura
     }
 }
 
+private const val McpRowColumns: String =
+    "owner_kind, tenant_id, user_id, server_id, name, generation, config_json, oauth_state_json, http_epoch"
+
+private const val AliasedMcpRowColumns: String =
+    "m.owner_kind, m.tenant_id, m.user_id, m.server_id, m.name, m.generation, m.config_json, m.oauth_state_json, m.http_epoch"
+
 private fun ResultSet.mcpRow(): McpRow {
     val owner = resourceOwner(getString("owner_kind"), getString("tenant_id"), getString("user_id"))
     val ref = McpServerRef(getString("server_id"), owner, getString("name"), getLong("generation"))
@@ -117,7 +123,7 @@ private fun ResultSet.mcpRow(): McpRow {
 }
 
 internal fun JdbcTransaction.requireMcpServer(owner: ResourceOwner, name: String): McpRow = statement(
-    "SELECT * FROM cloud_mcp_servers WHERE $oauthOwnerSql AND name=? FOR UPDATE", *owner.oauthArgs, name,
+    "SELECT $McpRowColumns FROM cloud_mcp_servers WHERE $oauthOwnerSql AND name=? FOR UPDATE", *owner.oauthArgs, name,
 ) { stmt ->
     stmt.executeQuery().use { rows ->
         if (!rows.next()) rejectBusiness(BusinessErrorCode.MCP_SERVER_NOT_FOUND)
@@ -135,7 +141,7 @@ internal fun JdbcTransaction.mcpById(
         " AND EXISTS (SELECT 1 FROM tenants t WHERE t.tenant_id = cloud_mcp_servers.tenant_id AND t.deleting_at IS NULL)"
     } else ""
     return statement(
-        "SELECT * FROM cloud_mcp_servers WHERE $oauthOwnerSql AND server_id=?$activeTenantClause" + if (lock) " FOR UPDATE" else "",
+        "SELECT $McpRowColumns FROM cloud_mcp_servers WHERE $oauthOwnerSql AND server_id=?$activeTenantClause" + if (lock) " FOR UPDATE" else "",
         *owner.oauthArgs, id,
     ) { stmt -> stmt.executeQuery().use { if (it.next()) it.mcpRow() else null } }
 }
@@ -224,7 +230,7 @@ private class McpManagement(
 /** Invalid legacy or subsequently revoked bindings remain editable but must not reach a daemon. */
 private suspend fun PostgresDatabase.readMcpSnapshot(): McpSnapshot = suspendTransaction {
     statement(
-        """SELECT m.*, e.owner_kind AS env_kind, e.user_id AS env_user, e.tenant_id AS env_tenant
+        """SELECT $AliasedMcpRowColumns, e.owner_kind AS env_kind, e.user_id AS env_user, e.tenant_id AS env_tenant
            FROM cloud_mcp_servers m LEFT JOIN cloud_environments e
              ON e.environment_id=m.config_json->>'environment_id' AND e.revoked_at IS NULL
            WHERE EXISTS (SELECT 1 FROM tenants t WHERE t.tenant_id=m.tenant_id AND t.deleting_at IS NULL)
@@ -523,8 +529,8 @@ public class PostgresMcpServerStore private constructor(
         targetScope: ResourceScope,
     ): ResourceOwner {
         val sql = when (column) {
-            "name" -> "SELECT * FROM cloud_mcp_servers WHERE tenant_id=? AND name=? FOR UPDATE"
-            "server_id" -> "SELECT * FROM cloud_mcp_servers WHERE tenant_id=? AND server_id=? FOR UPDATE"
+            "name" -> "SELECT $McpRowColumns FROM cloud_mcp_servers WHERE tenant_id=? AND name=? FOR UPDATE"
+            "server_id" -> "SELECT $McpRowColumns FROM cloud_mcp_servers WHERE tenant_id=? AND server_id=? FOR UPDATE"
             else -> error("Unsupported MCP transfer lookup column.")
         }
         val (owner, changed) = database.suspendTransaction {

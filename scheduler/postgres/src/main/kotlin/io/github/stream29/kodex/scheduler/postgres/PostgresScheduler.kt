@@ -9,6 +9,7 @@ import io.github.stream29.kodex.scheduler.contract.JobDefinition
 import io.github.stream29.kodex.scheduler.contract.JobKey
 import io.github.stream29.kodex.scheduler.contract.JobScheduler
 import io.github.stream29.kodex.scheduler.contract.SchedulerEngine
+import io.github.stream29.kodex.utils.coroutines.StorageHandoff
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
 import org.jetbrains.exposed.v1.jdbc.JdbcTransaction
@@ -38,6 +39,12 @@ public fun JdbcTransaction.cancelScheduleFireJobs(keys: Collection<JobKey>): Uni
 public interface PgTransactionRunner {
     /** Runs a top-level transaction and returns only after commit. An error from [block] rolls it back. */
     public suspend fun <R> write(block: JdbcTransaction.() -> R): R
+
+    /**
+     * Identifies a primary-storage version fence (`KD426` / [StorageHandoff]) before
+     * effect-boundary wrappers erase the underlying database error.
+     */
+    public fun isStorageHandoff(error: Throwable): Boolean = error is StorageHandoff
 }
 
 /** A rollback-safe JDBC effect. Do not publish external effects or manipulate the transaction lifecycle. */
@@ -77,6 +84,7 @@ public fun postgresScheduler(
     options: EngineOptions,
     diagnostics: (SchedulerDiagnostic) -> Unit = {},
     externalWakeups: Flow<Unit>? = null,
+    onStorageHandoff: () -> Unit = {},
     configure: PgHandlers.() -> Unit,
 ): SchedulerEngine = PostgresEngine(
     transactions = transactions,
@@ -84,6 +92,7 @@ public fun postgresScheduler(
     diagnostics = diagnostics,
     externalWakeups = externalWakeups,
     handlers = HandlerRegistry().apply(configure),
+    onStorageHandoff = onStorageHandoff,
 )
 
 /** Statements in dependency order, for an empty target schema selected by `search_path`. */

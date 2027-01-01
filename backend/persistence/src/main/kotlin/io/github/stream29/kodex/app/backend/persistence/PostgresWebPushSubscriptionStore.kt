@@ -40,6 +40,8 @@ private const val OwnsRoot = """
     EXISTS (SELECT FROM agents a WHERE a.agent_id = ? AND a.parent_agent_id IS NULL
             AND (a.owner_user_id, a.tenant_id) = (p.user_id, e.tenant_id))
 """
+private const val PushSubscriptionColumns =
+    "p.binding_id, p.version, p.scope_url, p.enabled, p.endpoint, p.p256dh, p.auth_secret"
 private const val ClearBinding = """
     UPDATE user_web_push_subscriptions p SET enabled = false, endpoint = NULL, p256dh = NULL, auth_secret = NULL,
         version = version + 1, updated_at = statement_timestamp()
@@ -62,7 +64,7 @@ public class PostgresWebPushSubscriptionStore(private val database: PostgresData
         user: UserContext, sessionHash: String, scopeUrl: String, root: Int?,
     ): PushSubscription? = transaction {
         fun readSubscription(): PushSubscription? = prepareStatement(
-            "SELECT p.* $Subscriptions WHERE $CallerBinding AND (?::int IS NULL OR $OwnsRoot)",
+            "SELECT $PushSubscriptionColumns $Subscriptions WHERE $CallerBinding AND (?::int IS NULL OR $OwnsRoot)",
         ).use {
             it.caller(1, user, sessionHash, scopeUrl)
             it.setObject(5, root)
@@ -101,7 +103,7 @@ public class PostgresWebPushSubscriptionStore(private val database: PostgresData
         }
 
         if (material == null) {
-            return@transaction prepareStatement("$ClearBinding $updateTarget RETURNING p.*").use {
+            return@transaction prepareStatement("$ClearBinding $updateTarget RETURNING $PushSubscriptionColumns").use {
                 it.bindTarget(1)
                 it.executeQuery().use { rows -> rows.subscription() }
             }
@@ -127,7 +129,7 @@ public class PostgresWebPushSubscriptionStore(private val database: PostgresData
                $updateTarget
                AND NOT EXISTS (SELECT FROM user_web_push_subscriptions other
                                WHERE other.enabled AND other.endpoint = ? AND other.binding_id <> p.binding_id)
-               RETURNING p.*""",
+               RETURNING $PushSubscriptionColumns""",
         ).use {
             it.setString(1, material.endpoint)
             it.setString(2, material.p256dh)
@@ -147,7 +149,7 @@ public class PostgresWebPushSubscriptionStore(private val database: PostgresData
 
     public suspend fun eligible(root: AgentId, binding: PushBinding): PushSubscription? = transaction {
         prepareStatement(
-            "SELECT p.* $Subscriptions WHERE p.binding_id = ? AND p.version = ? AND p.enabled AND $OwnsRoot",
+            "SELECT $PushSubscriptionColumns $Subscriptions WHERE p.binding_id = ? AND p.version = ? AND p.enabled AND $OwnsRoot",
         ).use {
             it.setString(1, binding.id)
             it.setLong(2, binding.version)

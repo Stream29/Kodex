@@ -10,6 +10,8 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.TurnAbortReason
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Completed.Failure
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Snapshot
 import io.github.stream29.kodex.agentstate.contract.isProviderWriteOwnershipLost
+import io.github.stream29.kodex.utils.coroutines.StorageHandoff
+import io.github.stream29.kodex.utils.coroutines.StorageHandoffObserver
 
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.agentcontext.contract.AgentContextSourceSettings
@@ -313,9 +315,10 @@ internal class TurnRunner(
             recoveryOperation { store.getTurnState(agentId) } as? TurnState.Active
         }?.takeIf { it.leaseId == leaseId } ?: throw TurnOwnershipLost()
         val authority = AcpTurn(agentId, leaseId)
-        if (inherited.phase is TurnPhase.Cancelling) return@supervisorScope withContext(authority) { machine.advance(inherited) }
+        val handoffObserver = StorageHandoffObserver()
+        if (inherited.phase is TurnPhase.Cancelling) return@supervisorScope withContext(authority + handoffObserver) { machine.advance(inherited) }
         val release = machine.release
-        val worker = async(authority, start = CoroutineStart.LAZY) { machine.advance(inherited) }
+        val worker = async(authority + handoffObserver, start = CoroutineStart.LAZY) { machine.advance(inherited) }
         val controlsObserver = launch(start = CoroutineStart.UNDISPATCHED) {
             try {
                 machine.controls.observe()
@@ -402,12 +405,12 @@ internal class TurnRunner(
             failure = e
             outcome = when (e) {
                 is TurnStopRequested, is TurnCancellingException -> TurnExecutionObservation.Outcome.Cancelled
-                is TurnOwnershipLost, is TurnInvalidException, is RecoverableTurnInterruptionException ->
+                is StorageHandoff, is TurnOwnershipLost, is TurnInvalidException, is RecoverableTurnInterruptionException ->
                     TurnExecutionObservation.Outcome.Interrupted
                 is CancellationException -> TurnExecutionObservation.Outcome.Cancelled
                 else -> TurnExecutionObservation.Outcome.Failure
             }
-            if (e !is CancellationException || e.cause != null) {
+            if (e !is StorageHandoff && (e !is CancellationException || e.cause != null)) {
                 logger.warn(e) {
                     val summary = e.responsesExitSummary()?.let { "$it " }.orEmpty()
                     "Turn $leaseId for agent $agentId ended: $summary${e.failureMessage()}"
@@ -416,23 +419,37 @@ internal class TurnRunner(
             }
             throw e
         } finally {
-            withContext(NonCancellable + authority) {
+            withContext(NonCancellable + authority + handoffObserver) {
+                var fenced = failure is StorageHandoff || handoffObserver.observed
                 try {
                     worker.cancelAndJoin()
                     controlsObserver.cancelAndJoin()
                     leaseObserver.cancelAndJoin()
                     heartbeats.cancelAndJoin()
-                    if (!release.released) machine.advance(failure)
+                    // Re-read fence observation AFTER worker and sibling tasks finish unwinding,
+                    // because a concurrent outer cancel can interrupt worker.await() before the
+                    // worker's JDBC cancel lease records KD426.
+                    fenced = fenced || handoffObserver.observed
+                    // On primary storage version fence (or cancel race after fence arrival), stop local renewal
+                    // and exit BEFORE writing Completed.Failure, settling cancellation, or releasing/waking the lease.
+                    if (!release.released && !fenced) machine.advance(failure)
                 } catch (cleanup: Throwable) {
+                    if (cleanup is StorageHandoff || handoffObserver.observed) {
+                        fenced = true
+                    }
                     val primary = failure ?: throw cleanup
-                    if (primary !== cleanup) {
+                    if (cleanup is StorageHandoff && primary !is CancellationException && primary !is StorageHandoff) {
+                        throw cleanup
+                    }
+                    if (primary !== cleanup && primary !is StorageHandoff && cleanup !is StorageHandoff) {
                         primary.addSuppressed(cleanup)
                         if (cleanup !is CancellationException || cleanup.cause != null) {
                             logger.warn(cleanup) { "Turn $leaseId cleanup for agent $agentId failed." }
                         }
                     }
                 } finally {
-                    if (!release.completedNotified && !release.silentIdleExit) {
+                    fenced = fenced || handoffObserver.observed
+                    if (!release.completedNotified && !release.silentIdleExit && !fenced) {
                         notifyTurnTerminatedBestEffort(leaseId)
                     }
                     machine.observation?.finish(outcome, machine.ranTurn)
@@ -785,6 +802,8 @@ internal class TurnRunner(
                             if (clock == live.turnClock) release.boundTurnClock = clock
                         } catch (cancelled: CancellationException) {
                             throw cancelled
+                        } catch (handoff: StorageHandoff) {
+                            throw handoff
                         } catch (readFailure: Exception) {
                             logger.warn(readFailure) { "Could not confirm issued clock for agent $agentId lease $leaseId." }
                         }
@@ -815,7 +834,9 @@ internal class TurnRunner(
                                 cleanupFailure = e
                                 throw e
                             } finally {
-                                if (cleanupFailure == null) {
+                                if (cleanupFailure == null &&
+                                    currentCoroutineContext()[StorageHandoffObserver]?.observed != true
+                                ) {
                                     try {
                                         stopRenewal()
                                         store.releaseAndWake(agentId, leaseId, stopSettled = true)
@@ -892,9 +913,14 @@ internal class TurnRunner(
                             pendingCleanupFailure = e
                             throw e
                         } finally {
-                            // A normal release disarms Watchdog when the queue is empty.
-                            if (pendingCleanupFailure == null || !recoverInterruptedTurns ||
-                                pendingCleanupFailure is InvalidTerminalHistory
+                            // A normal release disarms Watchdog when the queue is empty; never release/wake or
+                            // notify after primary storage version fence arrival.
+                            val cleanupFenced = pendingCleanupFailure is StorageHandoff ||
+                                currentCoroutineContext()[StorageHandoffObserver]?.observed == true
+                            if (!cleanupFenced && (
+                                    pendingCleanupFailure == null || !recoverInterruptedTurns ||
+                                        pendingCleanupFailure is InvalidTerminalHistory
+                                )
                             ) try {
                                 stopRenewal()
                                 val releasePhase = store.releaseAndWake(
@@ -936,6 +962,8 @@ internal class TurnRunner(
                                         closePgTurnBestEffort(release.boundTurnClock, leaseId)
                                     } catch (_: TurnInvalidException) {
                                         // Watchdog owns eviction.
+                                    } catch (stopHandoff: StorageHandoff) {
+                                        throw stopHandoff
                                     } catch (stopErr: Throwable) {
                                         logger.warn(stopErr) { "Failed to settle concurrent cancel during release for agent $agentId." }
                                         throw stopErr
@@ -944,6 +972,7 @@ internal class TurnRunner(
                             } catch (_: TurnInvalidException) {
                                 // Watchdog owns eviction.
                             } catch (releaseFailure: Throwable) {
+                                if (releaseFailure is StorageHandoff) throw releaseFailure
                                 val primary = pendingCleanupFailure
                                 if (primary == null) throw releaseFailure
                                 if (primary !== releaseFailure) primary.addSuppressed(releaseFailure)
@@ -1423,7 +1452,8 @@ internal class TurnRunner(
                                 failure is RevertClockMismatchException ||
                                 failure is PendingRecordMismatchException ||
                                 failure is TurnInvalidException ||
-                                failure is TurnCancellingException
+                                failure is TurnCancellingException ||
+                                failure is StorageHandoff
                             ) {
                                 throw failure
                             }
@@ -1451,6 +1481,7 @@ internal class TurnRunner(
                                 }
                             } catch (readFailure: Throwable) {
                                 if (readFailure !is Exception ||
+                                    readFailure is StorageHandoff ||
                                     readFailure is TurnInvalidException ||
                                     readFailure is TurnCancellingException ||
                                     readFailure.isProviderWriteOwnershipLost()
@@ -1505,7 +1536,8 @@ internal class TurnRunner(
                     } catch (cancelled: CancellationException) {
                         throw cancelled
                     } catch (failure: Exception) {
-                        if (failure is TurnInvalidException ||
+                        if (failure is StorageHandoff ||
+                            failure is TurnInvalidException ||
                             failure is TurnCancellingException ||
                             failure.isProviderWriteOwnershipLost()
                         ) {
@@ -1523,7 +1555,8 @@ internal class TurnRunner(
                             } catch (cancelled: CancellationException) {
                                 throw cancelled
                             } catch (failure: Exception) {
-                                if (failure is TurnInvalidException ||
+                                if (failure is StorageHandoff ||
+                                    failure is TurnInvalidException ||
                                     failure is TurnCancellingException ||
                                     failure.isProviderWriteOwnershipLost()
                                 ) {
@@ -2241,7 +2274,8 @@ internal class TurnRunner(
                 } catch (conflict: DuplicateSourceEventException) {
                     return rejectCompactionConflict(conflict.message ?: "Command ID conflict.")
                 } catch (failure: Exception) {
-                    if (failure is CancellationException || failure is RecoverableTurnInterruptionException ||
+                    if (failure is CancellationException || failure is StorageHandoff ||
+                        failure is RecoverableTurnInterruptionException ||
                         failure.isProviderWriteOwnershipLost() || failure is TurnInvalidException ||
                         failure is TurnCancellingException || failure is TurnErrorAlreadyCommittedException ||
                         failure is MainTrackFrontierMismatchException || failure is RevertClockMismatchException ||
@@ -2353,6 +2387,7 @@ internal class TurnRunner(
                     } catch (failure: Exception) {
                         if (commitAttempted ||
                             failure is CancellationException ||
+                            failure is StorageHandoff ||
                             failure is RecoverableTurnInterruptionException ||
                             failure.isProviderWriteOwnershipLost() ||
                             failure is TurnInvalidException ||
@@ -2442,7 +2477,8 @@ internal class TurnRunner(
             } catch (conflict: DuplicateSourceEventException) {
                 return rejectCompactionConflict(conflict.message ?: "Command ID conflict.")
             } catch (failure: Exception) {
-                if (failure is CancellationException || failure is RecoverableTurnInterruptionException ||
+                if (failure is CancellationException || failure is StorageHandoff ||
+                    failure is RecoverableTurnInterruptionException ||
                     failure.isProviderWriteOwnershipLost() || failure is TurnInvalidException ||
                     failure is TurnCancellingException || failure is TurnErrorAlreadyCommittedException ||
                     failure is MainTrackFrontierMismatchException || failure is RevertClockMismatchException ||
@@ -2537,7 +2573,8 @@ internal class TurnRunner(
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
-                if (failure.isProviderWriteOwnershipLost() ||
+                if (failure is StorageHandoff ||
+                    failure.isProviderWriteOwnershipLost() ||
                     failure is TurnInvalidException ||
                     failure is TurnCancellingException ||
                     failure is RecoverableTurnInterruptionException ||
@@ -2826,7 +2863,8 @@ internal class TurnRunner(
                         }
                         null
                     } catch (e: Exception) {
-                        if (e is CancellationException || e is RecoverableTurnInterruptionException ||
+                        if (e is CancellationException || e is StorageHandoff ||
+                            e is RecoverableTurnInterruptionException ||
                             e is TurnInvalidException || e is TurnCancellingException || e.isProviderWriteOwnershipLost()
                         ) throw e
                         if (e is ProviderUnavailableException) {
@@ -3013,7 +3051,7 @@ internal class TurnRunner(
                         continue
                     } catch (e: Exception) {
                         acknowledge = false
-                        if (e is TurnInvalidException || e is TurnCancellingException ||
+                        if (e is StorageHandoff || e is TurnInvalidException || e is TurnCancellingException ||
                             e is RecoverableTurnInterruptionException || e.isProviderWriteOwnershipLost()
                         ) throw e
                         throw RecoverableTurnInterruptionException(
@@ -3537,6 +3575,8 @@ internal class TurnRunner(
                 throw e
             } catch (e: RecoverableTurnInterruptionException) {
                 throw e
+            } catch (e: StorageHandoff) {
+                throw e
             } catch (e: Exception) {
                 if (e.isProviderWriteOwnershipLost()) throw e
                 logger.warn(e) {
@@ -3591,6 +3631,8 @@ internal class TurnRunner(
                 store.publishHead(agentId, storage.currentHead())
             } catch (cancelled: CancellationException) {
                 throw cancelled
+            } catch (handoff: StorageHandoff) {
+                throw handoff
             } catch (failure: Exception) {
                 logger.warn(failure) { "Could not republish recovered head for Agent $agentId." }
             }
@@ -4027,6 +4069,8 @@ internal class TurnRunner(
             }
         } catch (cancelled: CancellationException) {
             throw cancelled
+        } catch (handoff: StorageHandoff) {
+            throw handoff
         } catch (failure: Exception) {
             logger.warn(failure) {
                 "Failed to settle stop for agent $agentId turnClock=${turnClock.value} lease=$leaseId; deferred to scanner."

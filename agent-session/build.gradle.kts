@@ -11,6 +11,7 @@ dependencies {
     api(project(":agent-core-turn"))
     api(project(":agent-core-runtime-contract"))
     api(project(":acp-contract"))
+    implementation(project(":utils-coroutines"))
     implementation(project(":utils-diagnostics"))
     api(project(":agent-session-models"))
     api(project(":provider-catalog"))

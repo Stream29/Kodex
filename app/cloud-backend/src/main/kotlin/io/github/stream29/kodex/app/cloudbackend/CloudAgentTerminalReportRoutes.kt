@@ -12,6 +12,7 @@ import io.github.stream29.kodex.env.protocol.TerminalReportOffsetHeader
 import io.github.stream29.kodex.terminal.TerminalHttpReportResult
 import io.github.stream29.kodex.terminal.ScriptRunService
 import io.github.stream29.kodex.tool.spawnterminal.ScriptRunRef
+import io.github.stream29.kodex.utils.coroutines.StorageHandoff
 import io.ktor.http.BadContentTypeFormatException
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
@@ -111,6 +112,8 @@ private suspend fun RoutingCall.acceptTerminalMetadata(terminals: ScriptRunServi
     } catch (_: CancellationException) {
         currentCoroutineContext().ensureActive()
         throw CancellationException("Terminal metadata delivery cancelled")
+    } catch (_: StorageHandoff) {
+        return HttpStatusCode.UpgradeRequired
     } catch (_: Exception) {
         // Downstream diagnostics may contain the dispatch ticket. Never echo or log them.
         currentCoroutineContext().ensureActive()

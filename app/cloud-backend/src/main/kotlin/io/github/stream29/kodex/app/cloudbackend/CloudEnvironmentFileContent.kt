@@ -5,6 +5,7 @@ import io.github.stream29.kodex.environment.host.RemoteExecutionResult
 import io.github.stream29.kodex.environment.host.requireConditionalWrite
 import io.github.stream29.kodex.environment.host.requireValue
 import io.github.stream29.kodex.identity.UserContext
+import io.github.stream29.kodex.utils.coroutines.StorageHandoff
 import io.github.stream29.kodex.backend.http.rejectBusiness
 import io.github.stream29.kodex.backend.http.boundDiagnostic
 import io.github.stream29.kodex.backend.http.protectDiagnosticCredentials
@@ -340,7 +341,9 @@ private suspend fun RoutingCall.streamEnvironmentFile(
                 try {
                     finishBody()
                 } catch (cause: Throwable) {
-                    runCatching { call.abortBusinessTransport(cause) }.onFailure(cause::addSuppressed)
+                    runCatching { call.abortBusinessTransport(cause) }.onFailure { abortFailure ->
+                        if (cause !is StorageHandoff) cause.addSuppressed(abortFailure)
+                    }
                     cancel(cause)
                     throw cause
                 }

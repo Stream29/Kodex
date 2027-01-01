@@ -1436,9 +1436,6 @@ internal object SchemaWriterPrivileges {
             .mapNotNull(projection.relationsByName::get)
         val allSequences = projection.sequencesByName.values.sortedBy(RelationAcl::name)
         val resolvedFunctions = resolveManagedFunctionPolicies(projection, hasSubagentDirectory)
-        val readerForbiddenFunctions = resolvedFunctions.values
-            .filter { (fn, _) -> fn.regSignature !in SchemaReaderPrivileges.ReaderAllowedFunctionSignatures }
-            .map { (fn, _) -> fn }
         val agentsRelation = projection.relationsByName["agents"]
 
         // 1. Schema CREATE closure: only superusers or schema owners via pg_has_role(..., 'USAGE').
@@ -1478,15 +1475,18 @@ internal object SchemaWriterPrivileges {
         fun isSafeThirdPartyReader(role: RoleProjection): Boolean = safeReaderCache.getOrPut(role.oid) {
             if (SchemaReaderPrivileges.collectUnsafeReaderAttributes(role).isNotEmpty()) return@getOrPut false
             if (projection.isSchemaOwner(role.oid)) return@getOrPut false
-            if (privateRelations.any { projection.isRelationOwner(role.oid, it.oid) }) return@getOrPut false
-            if (publicRelations.any { projection.isRelationOwner(role.oid, it.oid) }) return@getOrPut false
+            val allNonSequenceRelations = projection.relationsByOid.values.filter { it.kind != "S" }
+            val allNonPublicRelations = allNonSequenceRelations.filter {
+                it.name !in SchemaReaderPrivileges.PublicReadOnlyRelations
+            }
+            if (allNonSequenceRelations.any { projection.isRelationOwner(role.oid, it.oid) }) return@getOrPut false
             if (allSequences.any { projection.isSequenceOwner(role.oid, it.oid) }) return@getOrPut false
-            if (resolvedFunctions.values.any { (fn, _) -> projection.isFunctionOwner(role.oid, fn.oid) }) {
+            if (projection.functionsByOid.values.any { projection.isFunctionOwner(role.oid, it.oid) }) {
                 return@getOrPut false
             }
             val eff = projection.rolePrivilegesByOid[role.oid] ?: return@getOrPut false
             if (SchemaPrivilege.CREATE in eff.schemaPrivileges) return@getOrPut false
-            for (privRel in privateRelations) {
+            for (privRel in allNonPublicRelations) {
                 val relEff = eff.relationPrivileges[privRel.oid] ?: continue
                 if (relEff.tablePrivileges.intersect(allowedTablePrivs).isNotEmpty()) return@getOrPut false
                 if (relEff.anyColumnPrivileges.isNotEmpty() || relEff.columnPrivileges.isNotEmpty()) return@getOrPut false
@@ -1494,7 +1494,11 @@ internal object SchemaWriterPrivileges {
             for (seq in allSequences) {
                 if (eff.sequencePrivileges[seq.oid].orEmpty().isNotEmpty()) return@getOrPut false
             }
-            for (fn in readerForbiddenFunctions) {
+            val allowedReaderFnOids = resolvedFunctions.values
+                .filter { (fn, _) -> fn.regSignature in SchemaReaderPrivileges.ReaderAllowedFunctionSignatures }
+                .mapTo(HashSet()) { (fn, _) -> fn.oid }
+            for (fn in projection.functionsByOid.values) {
+                if (fn.oid in allowedReaderFnOids) continue
                 if (FunctionPrivilege.EXECUTE in eff.functionPrivileges[fn.oid].orEmpty()) return@getOrPut false
             }
             for (pubRel in publicRelations) {
@@ -1813,6 +1817,284 @@ internal object SchemaWriterPrivileges {
                         field = "function_grantee",
                         expected = expected,
                         actual = formatAclEntry(projection, entry),
+                    )
+                }
+            }
+        }
+
+        return diffs
+    }
+
+    /**
+     * Verifies BOTH raw ACL entries and effective privileges for every runtime-subset extra object
+     * accepted under RMF38 §1 Rules #1, #3, and #4:
+     * - Extra columns (Rule #1): zero `PUBLIC`, zero `is_grantable`, zero newly granted reader
+     *   privileges (and zero column privileges on private tables or non-SELECT on public tables).
+     * - Extra private tables (Rule #3): zero `PUBLIC`, zero `is_grantable`, zero reader privileges
+     *   (default, custom, or third-party), and non-owner access limited strictly to the actual
+     *   runtime writer within CRUD (`SELECT/INSERT/UPDATE/DELETE` table, `SELECT/INSERT/UPDATE` col).
+     * - Extra `kodex_expand_` trigger functions (Rule #4): zero `PUBLIC` `EXECUTE`, zero
+     *   `is_grantable`, zero non-owner `EXECUTE` (raw ACL AND effective across all probed roles,
+     *   including readers and non-owner runtime writer).
+     */
+    fun verifyExtraObjectPrivileges(
+        projection: SchemaAclProjection,
+        acceptedExtras: AcceptedRuntimeSubsetExtras,
+        writerRoleName: String,
+        customReadOnlyRole: String? = null,
+    ): List<SchemaDifference> {
+        if (
+            acceptedExtras.extraColumns.isEmpty() &&
+            acceptedExtras.extraPrivateTables.isEmpty() &&
+            acceptedExtras.extraExpandFunctions.isEmpty()
+        ) {
+            return emptyList()
+        }
+        val diffs = mutableListOf<SchemaDifference>()
+        val writerRole = projection.rolesByName[writerRoleName]
+        if (writerRole == null) {
+            diffs.diff(
+                objectType = "extra_object_acl",
+                objectName = writerRoleName,
+                field = "writer_role",
+                expected = "present in ACL projection",
+                actual = "missing",
+            )
+            return diffs
+        }
+
+        val allowedTablePrivs = relevantTablePrivileges(projection.supportsMaintainPrivilege)
+        val crudTableNames = setOf(
+            TablePrivilege.SELECT.name,
+            TablePrivilege.INSERT.name,
+            TablePrivilege.UPDATE.name,
+            TablePrivilege.DELETE.name,
+        )
+        val crudTablePrivs = setOf(
+            TablePrivilege.SELECT,
+            TablePrivilege.INSERT,
+            TablePrivilege.UPDATE,
+            TablePrivilege.DELETE,
+        )
+        val crudColNames = setOf(
+            ColumnPrivilege.SELECT.name,
+            ColumnPrivilege.INSERT.name,
+            ColumnPrivilege.UPDATE.name,
+        )
+        val crudColPrivs = setOf(
+            ColumnPrivilege.SELECT,
+            ColumnPrivilege.INSERT,
+            ColumnPrivilege.UPDATE,
+        )
+
+        // 1. Rule #1 extra columns on managed tables: no newly added reader column ACLs, no PUBLIC, no grantable.
+        for (col in acceptedExtras.extraColumns) {
+            val relAcl = projection.relationsByOid[col.relationOid] ?: continue
+            val isPublicRel = relAcl.name in SchemaReaderPrivileges.PublicReadOnlyRelations
+            val colEntries = relAcl.columnAclEntries.filter { it.columnName == col.name }
+            val label = "${relAcl.name}.${col.name}"
+            for (colEntry in colEntries) {
+                if (colEntry.grant.isPublic) {
+                    diffs.diff("extra_column_acl", label, "acl_entry[PUBLIC]", "absent", formatAclEntry(projection, colEntry.grant))
+                }
+                if (colEntry.grant.isGrantable) {
+                    diffs.diff("extra_column_acl", label, "is_grantable", "false", formatAclEntry(projection, colEntry.grant))
+                }
+                if (!colEntry.grant.isPublic) {
+                    val grantee = projection.rolesByOid[colEntry.grant.granteeOid]
+                    if (grantee == null) {
+                        diffs.diff(
+                            "extra_column_acl",
+                            label,
+                            "column_acl_grantee",
+                            "existing owner or authorized writer only",
+                            formatAclEntry(projection, colEntry.grant),
+                        )
+                    } else if (isNamedReaderRole(grantee, customReadOnlyRole)) {
+                        diffs.diff(
+                            "extra_column_acl",
+                            label,
+                            "reader_column_acl",
+                            "no newly granted column privilege for reader",
+                            formatAclEntry(projection, colEntry.grant),
+                        )
+                    } else if (!projection.isRelationOwner(grantee.oid, relAcl.oid) &&
+                        !isAuthorizedWriterGrantee(projection, writerRole, grantee, customReadOnlyRole)
+                    ) {
+                        diffs.diff(
+                            "extra_column_acl",
+                            label,
+                            "column_acl_grantee",
+                            "no newly granted non-owner/non-writer column privilege",
+                            formatAclEntry(projection, colEntry.grant),
+                        )
+                    }
+                }
+            }
+            val pubEff = projection.publicPrivileges.relationPrivileges[relAcl.oid]?.columnPrivileges?.get(col.name).orEmpty()
+            if (pubEff.isNotEmpty()) {
+                diffs.diff("extra_column_acl", label, "effective_privileges[PUBLIC]", "none", formatPrivileges(pubEff))
+            }
+            for ((roleOid, eff) in projection.rolePrivilegesByOid) {
+                val role = projection.rolesByOid[roleOid] ?: continue
+                val effCols = eff.relationPrivileges[relAcl.oid]?.columnPrivileges?.get(col.name).orEmpty()
+                if (effCols.isEmpty()) continue
+                val isReader = isNamedReaderRole(role, customReadOnlyRole)
+                if (!isReader && (
+                    projection.isRelationOwner(role.oid, relAcl.oid) ||
+                        isAuthorizedWriterGrantee(projection, writerRole, role, customReadOnlyRole)
+                    )
+                ) {
+                    continue
+                }
+                val forbidden = if (isPublicRel) effCols - ColumnPrivilege.SELECT else effCols
+                if (forbidden.isNotEmpty()) {
+                    diffs.diff(
+                        "extra_column_acl",
+                        "${role.name}:$label",
+                        "reader_effective_column_privileges",
+                        if (isPublicRel) "at most inherited table SELECT" else "none",
+                        formatPrivileges(forbidden),
+                    )
+                }
+            }
+        }
+
+        // 2. Rule #3 extra private tables: raw & effective ACLs strictly private (owner or actual writer <= CRUD).
+        for (extraTable in acceptedExtras.extraPrivateTables) {
+            val relAcl = projection.relationsByOid[extraTable.oid]
+            if (relAcl == null) {
+                diffs.diff("extra_table_acl", extraTable.name, "projection", "present in ACL projection", "missing")
+                continue
+            }
+            val pubEff = projection.publicPrivileges.relationPrivileges[relAcl.oid]
+            val pubTablePrivs = pubEff?.tablePrivileges.orEmpty().intersect(allowedTablePrivs)
+            if (pubTablePrivs.isNotEmpty()) {
+                diffs.diff("extra_table_acl", relAcl.name, "effective_table_privileges[PUBLIC]", "none", formatPrivileges(pubTablePrivs))
+            }
+            val pubAnyCols = pubEff?.anyColumnPrivileges.orEmpty()
+            if (pubAnyCols.isNotEmpty()) {
+                diffs.diff("extra_table_acl", relAcl.name, "effective_column_privileges[PUBLIC]", "none", formatPrivileges(pubAnyCols))
+            }
+            for (entry in relAcl.aclEntries) {
+                if (entry.isPublic) {
+                    diffs.diff("extra_table_acl", relAcl.name, "acl_entry[PUBLIC]", "absent", formatAclEntry(projection, entry))
+                    continue
+                }
+                if (entry.isGrantable) {
+                    diffs.diff("extra_table_acl", relAcl.name, "is_grantable", "false", formatAclEntry(projection, entry))
+                }
+                val grantee = projection.rolesByOid[entry.granteeOid]
+                if (grantee == null) {
+                    diffs.diff("extra_table_acl", relAcl.name, "grantee", "owner or actual writer '$writerRoleName' only", formatAclEntry(projection, entry))
+                    continue
+                }
+                val isReader = isNamedReaderRole(grantee, customReadOnlyRole)
+                if (!isReader && projection.isRelationOwner(grantee.oid, relAcl.oid)) continue
+                if (!isReader && grantee.oid == writerRole.oid) {
+                    if (entry.privilegeType !in crudTableNames) {
+                        diffs.diff("extra_table_acl", relAcl.name, "writer_table_bound", "at most CRUD", formatAclEntry(projection, entry))
+                    }
+                } else {
+                    diffs.diff("extra_table_acl", relAcl.name, "grantee", "owner or actual writer '$writerRoleName' only", formatAclEntry(projection, entry))
+                }
+            }
+            for (colEntry in relAcl.columnAclEntries) {
+                val targetName = "${relAcl.name}.${colEntry.columnName}"
+                if (colEntry.grant.isPublic) {
+                    diffs.diff("extra_table_acl", targetName, "column_acl[PUBLIC]", "absent", formatAclEntry(projection, colEntry.grant))
+                    continue
+                }
+                if (colEntry.grant.isGrantable) {
+                    diffs.diff("extra_table_acl", targetName, "is_grantable", "false", formatAclEntry(projection, colEntry.grant))
+                }
+                val grantee = projection.rolesByOid[colEntry.grant.granteeOid]
+                if (grantee == null) {
+                    diffs.diff("extra_table_acl", targetName, "column_grantee", "owner or actual writer '$writerRoleName' only", formatAclEntry(projection, colEntry.grant))
+                    continue
+                }
+                val isReader = isNamedReaderRole(grantee, customReadOnlyRole)
+                if (!isReader && projection.isRelationOwner(grantee.oid, relAcl.oid)) continue
+                if (!isReader && grantee.oid == writerRole.oid) {
+                    if (colEntry.grant.privilegeType !in crudColNames) {
+                        diffs.diff("extra_table_acl", targetName, "writer_column_bound", "at most SELECT,INSERT,UPDATE", formatAclEntry(projection, colEntry.grant))
+                    }
+                } else {
+                    diffs.diff("extra_table_acl", targetName, "column_grantee", "owner or actual writer '$writerRoleName' only", formatAclEntry(projection, colEntry.grant))
+                }
+            }
+            // Effective privileges across all probed non-owner roles (including readers and writer).
+            for ((roleOid, eff) in projection.rolePrivilegesByOid) {
+                val role = projection.rolesByOid[roleOid] ?: continue
+                val relEff = eff.relationPrivileges[relAcl.oid] ?: continue
+                val tablePrivs = relEff.tablePrivileges.intersect(allowedTablePrivs)
+                val anyColPrivs = relEff.anyColumnPrivileges
+                val isReader = isNamedReaderRole(role, customReadOnlyRole)
+                if (!isReader && projection.isRelationOwner(role.oid, relAcl.oid)) continue
+                if (!isReader && role.oid == writerRole.oid) {
+                    val badTable = tablePrivs - crudTablePrivs
+                    if (badTable.isNotEmpty()) {
+                        diffs.diff("extra_table_acl", "${role.name}:${relAcl.name}", "effective_writer_table_bound", "at most CRUD", formatPrivileges(badTable))
+                    }
+                    val badCol = anyColPrivs - crudColPrivs
+                    if (badCol.isNotEmpty()) {
+                        diffs.diff("extra_table_acl", "${role.name}:${relAcl.name}", "effective_writer_column_bound", "at most SELECT,INSERT,UPDATE", formatPrivileges(badCol))
+                    }
+                } else if (tablePrivs.isNotEmpty() || anyColPrivs.isNotEmpty()) {
+                    diffs.diff(
+                        "extra_table_acl",
+                        "${role.name}:${relAcl.name}",
+                        "effective_non_writer_privileges",
+                        "none",
+                        "table=${formatPrivileges(tablePrivs)},cols=${formatPrivileges(anyColPrivs)}",
+                    )
+                }
+            }
+        }
+
+        // 3. Rule #4 extra kodex_expand_ trigger functions: zero PUBLIC, zero grantable, zero non-owner EXECUTE (raw + effective).
+        for (extraFn in acceptedExtras.extraExpandFunctions) {
+            val fnAcl = projection.functionsByOid[extraFn.oid]
+            val fnLabel = "${extraFn.name}(${extraFn.identityArguments})"
+            if (fnAcl == null) {
+                diffs.diff("extra_function_acl", fnLabel, "projection", "present in ACL projection", "missing")
+                continue
+            }
+            val pubExec = projection.publicPrivileges.functionPrivileges[fnAcl.oid].orEmpty()
+            if (pubExec.isNotEmpty()) {
+                diffs.diff("extra_function_acl", fnLabel, "effective_privileges[PUBLIC]", "none", formatPrivileges(pubExec))
+            }
+            for (entry in fnAcl.aclEntries) {
+                if (entry.isPublic) {
+                    diffs.diff("extra_function_acl", fnLabel, "acl_entry[PUBLIC]", "absent", formatAclEntry(projection, entry))
+                    continue
+                }
+                if (entry.isGrantable) {
+                    diffs.diff("extra_function_acl", fnLabel, "is_grantable", "false", formatAclEntry(projection, entry))
+                }
+                val grantee = projection.rolesByOid[entry.granteeOid]
+                val isReader = grantee != null && isNamedReaderRole(grantee, customReadOnlyRole)
+                if (grantee == null || isReader || !projection.isFunctionOwner(grantee.oid, fnAcl.oid)) {
+                    diffs.diff(
+                        "extra_function_acl",
+                        fnLabel,
+                        "non_owner_execute_acl",
+                        "function owner only (no non-owner EXECUTE)",
+                        formatAclEntry(projection, entry),
+                    )
+                }
+            }
+            for ((roleOid, eff) in projection.rolePrivilegesByOid) {
+                val role = projection.rolesByOid[roleOid] ?: continue
+                if (FunctionPrivilege.EXECUTE !in eff.functionPrivileges[fnAcl.oid].orEmpty()) continue
+                val isReader = isNamedReaderRole(role, customReadOnlyRole)
+                if (isReader || !projection.isFunctionOwner(role.oid, fnAcl.oid)) {
+                    diffs.diff(
+                        "extra_function_acl",
+                        "${role.name}:$fnLabel",
+                        "effective_non_owner_execute",
+                        "none",
+                        "EXECUTE",
                     )
                 }
             }

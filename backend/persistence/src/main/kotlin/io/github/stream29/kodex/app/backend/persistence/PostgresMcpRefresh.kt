@@ -3,6 +3,8 @@ package io.github.stream29.kodex.app.backend.persistence
 import io.github.stream29.kodex.mcp.cloud.McpServerRef
 import io.github.stream29.kodex.mcp.contract.McpOAuthConfiguration.Initialized
 import io.github.stream29.kodex.mcp.contract.McpRefreshCoordinator
+import io.github.stream29.kodex.utils.coroutines.StorageHandoff
+import io.github.stream29.kodex.utils.coroutines.StorageHandoffObserver
 import java.security.MessageDigest
 import java.util.HexFormat
 import java.util.UUID
@@ -11,6 +13,7 @@ import kotlin.coroutines.CoroutineContext
 import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.jetbrains.exposed.v1.jdbc.JdbcTransaction
@@ -80,22 +83,30 @@ public class PostgresMcpRefresh internal constructor(private val settings: Postg
 
         val channel = "${settings.channel}:$id"
         val claim = claim(server, old, id) ?: return awaitResult(server, old, id, channel)
+        val parentHandoffObserver = currentCoroutineContext()[StorageHandoffObserver]
+        val handoffObserver = StorageHandoffObserver()
         var enteredExchange = false
         var settled = false
         try {
             // A late request can carry a credential whose previous claim has already aged out.
-            val latest = credential(server)
-            val result = if (latest != old) {
-                latest
-            } else {
-                enteredExchange = true
-                withContext(claim) { exchangeAndSave() }
+            val result = withContext(handoffObserver) {
+                val latest = credential(server)
+                if (latest != old) {
+                    latest
+                } else {
+                    enteredExchange = true
+                    withContext(claim) { exchangeAndSave() }
+                }
+            }
+            if (handoffObserver.observed) {
+                settled = true
+                throw StorageHandoff()
             }
             if (claim.persisted) {
                 settled = true
                 return result
             }
-            return when (val outcome = reconcileUnpersisted(old, claim, enteredExchange)) {
+            return when (val outcome = withContext(handoffObserver) { reconcileUnpersisted(old, claim, enteredExchange) }) {
                 is ReconciledOutcome.Reuse -> {
                     settled = true
                     outcome.credentials
@@ -117,12 +128,27 @@ public class PostgresMcpRefresh internal constructor(private val settings: Postg
             }
         } catch (cancelled: CancellationException) {
             throw cancelled
+        } catch (handoff: StorageHandoff) {
+            settled = true
+            parentHandoffObserver?.markObserved()
+            throw handoff
         } catch (failure: Throwable) {
-            if (settled) throw failure
+            if (handoffObserver.observed) {
+                settled = true
+                parentHandoffObserver?.markObserved()
+                throw StorageHandoff()
+            }
+            if (settled) {
+                throw failure
+            }
             val outcome = try {
-                reconcileUnpersisted(old, claim, enteredExchange)
+                withContext(handoffObserver) { reconcileUnpersisted(old, claim, enteredExchange) }
             } catch (reconcileCancelled: CancellationException) {
                 throw reconcileCancelled
+            } catch (reconcileHandoff: StorageHandoff) {
+                settled = true
+                parentHandoffObserver?.markObserved()
+                throw reconcileHandoff
             } catch (reconcileFailure: Throwable) {
                 failure.addSuppressed(reconcileFailure)
                 throw failure
@@ -134,8 +160,11 @@ public class PostgresMcpRefresh internal constructor(private val settings: Postg
                 ReconciledOutcome.StillOld -> throw failure
             }
         } finally {
+            if (handoffObserver.observed) {
+                parentHandoffObserver?.markObserved()
+            }
             withContext(NonCancellable) {
-                if (!claim.persisted && !settled) {
+                if (!claim.persisted && !settled && !handoffObserver.observed) {
                     runCatching { reconcileUnpersisted(old, claim, enteredExchange) }
                 }
                 settings.signal(channel, "changed")

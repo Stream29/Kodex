@@ -117,6 +117,7 @@ import io.github.stream29.kodex.provider.llm.listModels
 import io.github.stream29.kodex.terminal.ScriptRunService
 import io.github.stream29.kodex.terminal.TerminalShellPort
 import io.github.stream29.kodex.utils.coroutines.CoroutineCloseable
+import io.github.stream29.kodex.utils.coroutines.StorageHandoff
 import io.github.stream29.kodex.utils.coroutines.cancelAndJoin
 import io.github.stream29.kodex.utils.coroutines.supervisorChildScope
 import io.github.stream29.kodex.app.backend.persistence.RedisIpAttemptLimiter
@@ -205,6 +206,10 @@ internal class CloudBackendAssembly(
     private val owner = scope.supervisorChildScope()
     private val fatal = AtomicReference<Throwable?>(null)
     private val criticalFailure = CoroutineExceptionHandler { context, failure ->
+        if (failure is StorageHandoff) {
+            if (role.runsWorker) closeWorkerAdmission()
+            return@CoroutineExceptionHandler
+        }
         fatal.compareAndSet(null, failure)
         serverLogger.error(failure.forDiagnosticLog()) { "${context[CoroutineName]?.name ?: "Cloud background task"} stopped unexpectedly." }
     }
@@ -214,7 +219,10 @@ internal class CloudBackendAssembly(
     private val executions = if (role.runsWorker) SupervisorJob() else null
     private val drainLock = Any()
     @Volatile private var draining = false
+    @Volatile private var workerAdmissionClosed = false
     private val drainSignal = MutableStateFlow(false)
+    private val workerDrainSignal = MutableStateFlow(false)
+    private var detachStorageHandoff: AutoCloseable? = null
     @Volatile private var workersStarted = false
     private var memberRemovalRecoveryJob: Job? = null
     private var wakeupOutboxWorker: WakeupOutboxWorker? = null
@@ -247,31 +255,56 @@ internal class CloudBackendAssembly(
 
     private val rootTurnLauncher = CloudTurnLauncher { turnScope, context, block ->
         synchronized(drainLock) {
-            ensureAdmission()
+            ensureWorkerAdmission()
             turnScope.async(context = context, start = CoroutineStart.LAZY, block = block)
         }.also { deferred ->
             deferred.start()
         }
     }
 
-    fun beginDrain() {
-        val (shouldDrain, currentStorage, currentProviders) = synchronized(drainLock) {
-            if (draining) {
+    /**
+     * Idempotent, zero-I/O worker admission gate split out from [beginDrain].
+     * Closes new worker claims, schedules, OAuth refresh sweeps, and consumer loops without
+     * shutting down the API in `All` mode or cancelling unrelated in-flight turns.
+     */
+    fun closeWorkerAdmission() {
+        val (shouldClose, currentStorage, currentProviders) = synchronized(drainLock) {
+            if (workerAdmissionClosed) {
                 Triple(false, null, null)
             } else {
-                draining = true
+                workerAdmissionClosed = true
                 Triple(true, storage, providerManager)
             }
         }
-        if (!shouldDrain) return
-        drainSignal.value = true
+        if (!shouldClose) return
+        workerDrainSignal.value = true
         currentStorage?.beginScheduleDrain()
         currentProviders?.beginOAuthRefreshDrain()
         consumers?.cancel()
     }
 
+    fun beginDrain() {
+        val shouldDrain = synchronized(drainLock) {
+            if (draining) {
+                false
+            } else {
+                draining = true
+                true
+            }
+        }
+        if (shouldDrain) {
+            drainSignal.value = true
+        }
+        closeWorkerAdmission()
+    }
+
     private fun ensureAdmission() {
         if (draining) throw BackendStopping()
+        checkAdmission()
+    }
+
+    private fun ensureWorkerAdmission() {
+        if (draining || workerAdmissionClosed) throw BackendStopping()
         checkAdmission()
     }
 
@@ -319,6 +352,7 @@ internal class CloudBackendAssembly(
     suspend fun close(failure: Throwable?) {
         beginDrain()
         closeBackendResources(failure,
+            { detachStorageHandoff?.close() },
             { drainBeforeShutdown() },
             { executions?.cancel() }, { executions?.join() },
             { storage?.shutdownSessions() },
@@ -336,6 +370,9 @@ internal class CloudBackendAssembly(
 
     suspend fun <R> assemble(block: suspend CoroutineScope.(CloudBackendHandle) -> R): R {
         ensureAdmission()
+        if (role.runsWorker) {
+            detachStorageHandoff = database.registerStorageHandoffListener(::closeWorkerAdmission)
+        }
         val namespace = config.commandAdmissionNamespace
         val hints = bindCloudCommitHints(
             database, sharedRedis, namespace, runsWorker = role.runsWorker, runsApi = role.runsApi,
@@ -358,10 +395,11 @@ internal class CloudBackendAssembly(
                 listModels(id, protocol, extras, snapshot, ::ProviderCatalogSnapshot)
             },
             enableOAuthRefreshLoop = role.runsWorker,
+            onStorageHandoff = { if (role.runsWorker) closeWorkerAdmission() },
         ).also {
             val alreadyDraining = synchronized(drainLock) {
                 providerManager = it
-                draining
+                draining || workerAdmissionClosed
             }
             if (alreadyDraining) it.beginOAuthRefreshDrain()
             it.start()
@@ -453,7 +491,7 @@ internal class CloudBackendAssembly(
             val writer = checkNotNull(turnStreaming)
             val executionHooks = CloudExecutionReconfigureHooks(database::terminalAuthFloor, environmentBridge, acpBridges)
             ownerBoundAgentRuntimeFactory(database::activeAgentOwner) { user, storage, isSubagent, loadAgentPath, readAgentState, verifyBeforeStart ->
-                ensureAdmission()
+                ensureWorkerAdmission()
                 val contextSources = unified.read(user).contextSources()
                 buildMasterAgentRuntime(
                     storage = storage,
@@ -479,8 +517,9 @@ internal class CloudBackendAssembly(
                     isSubagent = isSubagent,
                     wakeupConditionalStart = config.turnManagedRetention,
                     verifyBeforeStart = {
+                        ensureWorkerAdmission()
                         verifyBeforeStart()
-                        ensureAdmission()
+                        ensureWorkerAdmission()
                     },
                 )
             }
@@ -493,10 +532,11 @@ internal class CloudBackendAssembly(
             environmentChanges = environmentBridge.getEnvironmentsFlow(),
             acpClientConfigService = acpClientConfigService, acpUsage = acpUsage, acpBridges = acpBridges,
             sharedHints = hints,
+            onStorageHandoff = { if (role.runsWorker) closeWorkerAdmission() },
         ).also {
             val alreadyDraining = synchronized(drainLock) {
                 storage = it
-                draining
+                draining || workerAdmissionClosed
             }
             if (alreadyDraining) it.beginScheduleDrain()
         }
@@ -507,7 +547,7 @@ internal class CloudBackendAssembly(
         val adminStore = PostgresAdminStore(database, clock)
         val membership = TenantMembershipService(users, removal)
         if (role.runsWorker) synchronized(drainLock) {
-            if (!draining) {
+            if (!draining && !workerAdmissionClosed) {
                 memberRemovalRecoveryJob = backgroundScope.launch(CoroutineName("cloud-member-removal-recovery")) {
                     /**
                      * Runs one recovery scan stage and logs only recoverable [PostgresFailure] errors.
@@ -518,6 +558,8 @@ internal class CloudBackendAssembly(
                         currentCoroutineContext().ensureActive()
                         return try {
                             scan()
+                        } catch (handoff: StorageHandoff) {
+                            throw handoff
                         } catch (failure: PostgresFailure) {
                             val recoverable = when (failure.kind) {
                                 PostgresErrorKind.LockNotAvailable,
@@ -546,42 +588,48 @@ internal class CloudBackendAssembly(
                         }
                     }
                     suspend fun awaitDelayOrDrain(duration: Duration) {
-                        if (draining || !duration.isPositive()) return
-                        withTimeoutOrNull(duration) { drainSignal.first { it } }
+                        if (draining || workerAdmissionClosed || !duration.isPositive()) return
+                        withTimeoutOrNull(duration) { workerDrainSignal.first { it } }
                     }
                     val wakeups = Channel<Unit>(Channel.CONFLATED)
                     val collector = launch(start = CoroutineStart.UNDISPATCHED) {
                         hints.memberRemovalWakeups.collect { wakeups.trySend(Unit) }
                     }
                     val drainWatcher = launch(start = CoroutineStart.UNDISPATCHED) {
-                        drainSignal.first { it }
+                        workerDrainSignal.first { it }
                         collector.cancel()
                         wakeups.trySend(Unit)
                     }
                     try {
-                        while (!draining) {
+                        while (!draining && !workerAdmissionClosed) {
                             currentCoroutineContext().ensureActive()
                             wakeups.tryReceive()
                             val started = TimeSource.Monotonic.markNow()
-                            val memberResult = scanOrWarn("member removal") { membership.resumeRemovals { draining } }
-                            if (draining) break
-                            val finishedTenants = scanOrWarn("tenant deletion") { adminStore.finishPendingTenantDeletions { draining } }
+                            val memberResult = scanOrWarn("member removal") {
+                                membership.resumeRemovals(shouldStop = { draining || workerAdmissionClosed })
+                            }
+                            if (draining || workerAdmissionClosed) break
+                            val finishedTenants = scanOrWarn("tenant deletion") {
+                                adminStore.finishPendingTenantDeletions(shouldStop = { draining || workerAdmissionClosed })
+                            }
                             if (finishedTenants != null) {
                                 for (finished in finishedTenants) {
                                     broadcastTenantDeletionInvalidation(sharedRedis, namespace, finished, activeHub.owners)
                                 }
                             }
-                            if (draining) break
+                            if (draining || workerAdmissionClosed) break
                             val sweepFailed = memberResult == null || finishedTenants == null
                             if (sweepFailed) {
                                 // Preserve the full failure backoff interval when either scan hit a recoverable failure.
                                 awaitDelayOrDrain(1.minutes)
                             } else {
                                 withTimeoutOrNull(1.minutes) { wakeups.receive() }
-                                if (draining) break
+                                if (draining || workerAdmissionClosed) break
                                 awaitDelayOrDrain(5.seconds - started.elapsedNow())
                             }
                         }
+                    } catch (_: StorageHandoff) {
+                        closeWorkerAdmission()
                     } finally {
                         withContext(NonCancellable) {
                             drainWatcher.cancel()
@@ -627,6 +675,7 @@ internal class CloudBackendAssembly(
         val unavailable = { isDraining() || fatal.get() != null || runCatching { persistence.ensureAdmission() }.isFailure }
         val isWorkerReadyNow: () -> Boolean = {
             !unavailable() &&
+                !workerAdmissionClosed &&
                 turnWakeupSource?.isReady == true &&
                 persistence.isSchedulerReady &&
                 areCriticalConsumersAlive()
@@ -635,7 +684,7 @@ internal class CloudBackendAssembly(
             { isWorkerReadyNow() }
         } else null
         fun startWorkers(): TurnWatchdog {
-            synchronized(drainLock) { ensureAdmission() }
+            synchronized(drainLock) { ensureWorkerAdmission() }
             return startCloudTurnWorkers(persistence, tokenStore, activeHub, environmentTerminalStore, terminalEvents)
         }
         CloudTelemetry.active()?.startActiveAgentsSampling(backgroundScope) { turnStore.listActiveAgents(null).size }
@@ -1121,7 +1170,7 @@ internal class CloudBackendAssembly(
             owner.coroutineContext + checkNotNull(executions) + CoroutineName("cloud-turn-execution") +
                 (CloudTelemetry.active()?.turnObserver ?: EmptyCoroutineContext),
         )
-        synchronized(drainLock) { ensureAdmission() }
+        synchronized(drainLock) { ensureWorkerAdmission() }
         persistence.startScheduleRunner()
         val authPrune = workerScope.launch(CoroutineName("cloud-auth-prune")) { tokenStore.runExpiryCleanup() }
         val outboxWorker = WakeupOutboxWorker(
@@ -1133,14 +1182,25 @@ internal class CloudBackendAssembly(
             onDeadLetterAlert = { agentId, commandId, reason ->
                 serverLogger.error { "Wakeup outbox dead-lettered for agent=${agentId.value} commandId=$commandId reason=$reason" }
             },
+            onStorageHandoff = ::closeWorkerAdmission,
         )
-        val terminalReaper = environmentTerminalStore.startLeaseReaper(workerScope, terminalEvents) { env, ref ->
+        val terminalReaper = environmentTerminalStore.startLeaseReaper(
+            scope = workerScope,
+            events = terminalEvents,
+            onStorageHandoff = ::closeWorkerAdmission,
+        ) { env, ref ->
             activeHub.dispatchTerminalKill(env, ref)
         }
         val onTurnSettled: suspend (AgentId, AgentTurnSettlement) -> Unit = { agentId, settlement ->
             settlement.updatedHead?.let { head -> persistence.notifyTurnAskWithdrawn(agentId, head) }
         }
-        val unclosedScanner = startUnclosedTurnFallbackScanner(workerScope, database, turnStore, onTurnSettled = onTurnSettled)
+        val unclosedScanner = startUnclosedTurnFallbackScanner(
+            workerScope,
+            database,
+            turnStore,
+            onTurnSettled = onTurnSettled,
+            onStorageHandoff = ::closeWorkerAdmission,
+        )
         val managedRetention = if (config.turnManagedRetention) {
             check(turnStore.managedRetention) {
                 "Managed turn retention requires a managed RedisTurnStoreHandle."
@@ -1149,6 +1209,7 @@ internal class CloudBackendAssembly(
                 scope = workerScope,
                 database = database,
                 turnStore = turnStore,
+                onStorageHandoff = ::closeWorkerAdmission,
             )
         } else {
             null
@@ -1161,32 +1222,41 @@ internal class CloudBackendAssembly(
                     runCatching {
                         activeHub.acp.reconcileWatchdogSettled(entry.agentId, entry.expiredTurn?.leaseId?.value)
                     }.onFailure { failure ->
-                        if (failure is CancellationException) throw failure
+                        if (failure is CancellationException || failure is StorageHandoff) throw failure
                         serverLogger.warn(failure.forDiagnosticLog()) {
                             "Failed to reconcile settled ACP call record for agent=${entry.agentId.value}."
                         }
                     }
                 }
             },
+            onStorageHandoff = ::closeWorkerAdmission,
         )
         val worker = TurnWakeupWorker(
             source = checkNotNull(turnWakeupSource),
             prefetch = config.turnWakeupPrefetch,
             activeOwner = { agentId ->
-                ensureAdmission()
+                ensureWorkerAdmission()
                 database.activeAgentOwner(agentId)
             },
+            onStorageHandoff = ::closeWorkerAdmission,
         ) { agentId ->
-            ensureAdmission()
-            handleCloudTurnWakeup(agentId, turnStore, persistence.sessions, turnScope, turnLauncher = rootTurnLauncher)
+            ensureWorkerAdmission()
+            handleCloudTurnWakeup(
+                agentId = agentId,
+                turnStore = turnStore,
+                sessionRepository = persistence.sessions,
+                turnScope = turnScope,
+                turnLauncher = rootTurnLauncher,
+                onStorageHandoff = ::closeWorkerAdmission,
+            )
         }
         val wakeupJob = workerScope.launch(CoroutineName("cloud-turn-wakeup-worker")) {
             worker.run()
-            if (!draining) error("Turn wakeup consumer exited unexpectedly.")
+            if (!draining && !workerAdmissionClosed) error("Turn wakeup consumer exited unexpectedly.")
         }
         val watchdogLoopJob = workerScope.launch(CoroutineName("cloud-turn-watchdog")) {
             watchdog.runLoop(config.turnWatchdogIntervalMs)
-            if (!draining) error("Turn watchdog exited unexpectedly.")
+            if (!draining && !workerAdmissionClosed) error("Turn watchdog exited unexpectedly.")
         }
         val drainedConcurrently = synchronized(drainLock) {
             authPruneJob = authPrune
@@ -1196,7 +1266,7 @@ internal class CloudBackendAssembly(
             managedRetentionJob = managedRetention
             wakeupWorkerJob = wakeupJob
             watchdogJob = watchdogLoopJob
-            if (draining) {
+            if (draining || workerAdmissionClosed) {
                 true
             } else {
                 workersStarted = true
@@ -1225,6 +1295,8 @@ private inline fun submitNotification(channel: String, fact: TurnFact, submit: (
         submit()
     } catch (cancelled: CancellationException) {
         throw cancelled
+    } catch (_: StorageHandoff) {
+        // Primary storage version fence: skip logging or retrying notification submission.
     } catch (failure: Exception) {
         serverLogger.warn(failure.forDiagnosticLog()) { "Could not enqueue $channel notification for agent=${fact.agentId}." }
     }

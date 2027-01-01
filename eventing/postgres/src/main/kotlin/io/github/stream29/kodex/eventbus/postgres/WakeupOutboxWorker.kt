@@ -11,6 +11,7 @@ import io.github.stream29.kodex.identity.TenantRole
 import io.github.stream29.kodex.identity.UserContext
 import io.github.stream29.kodex.identity.UserId
 import io.github.stream29.kodex.identity.userContextElement
+import io.github.stream29.kodex.utils.coroutines.StorageHandoff
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -142,6 +143,7 @@ public class WakeupOutboxWorker(
     private val outboxSweepInterval: Duration = 2.seconds,
     private val deliveryTimeout: Duration = 3.seconds,
     private val onDeadLetterAlert: ((AgentId, String, String) -> Unit)? = null,
+    private val onStorageHandoff: () -> Unit = {},
 ) : AutoCloseable {
     private val deduplicationTtlMs: Long = turnStore.deduplicationTtlMs
 
@@ -176,6 +178,9 @@ public class WakeupOutboxWorker(
                         database.suspendTransaction { recheckListeners() }
                     } catch (cancelled: CancellationException) {
                         throw cancelled
+                    } catch (_: StorageHandoff) {
+                        runCatching { onStorageHandoff() }
+                        break
                     } catch (error: Exception) {
                         logger.warn(error) { "Listener access review failed; retrying on the next sweep." }
                     }
@@ -185,6 +190,9 @@ public class WakeupOutboxWorker(
                     if (processed >= batchSize) continue
                 } catch (cancelled: CancellationException) {
                     throw cancelled
+                } catch (_: StorageHandoff) {
+                    runCatching { onStorageHandoff() }
+                    break
                 } catch (error: Exception) {
                     logger.warn(error) { "WakeupOutboxWorker sweep failed; retrying." }
                     delay(minOf(outboxSweepInterval, 500.milliseconds))
@@ -279,6 +287,8 @@ public class WakeupOutboxWorker(
                         processClaimedEntry(entry)
                     } catch (cancelled: CancellationException) {
                         throw cancelled
+                    } catch (_: StorageHandoff) {
+                        runCatching { onStorageHandoff() }
                     } catch (error: Exception) {
                         logger.warn(error) {
                             "Wakeup outbox row ${entry.id} (${entry.commandId}) for agent ${entry.agentId} failed during settlement; leaving for claim expiry retry."
@@ -320,6 +330,8 @@ public class WakeupOutboxWorker(
             }
         } catch (cancelled: CancellationException) {
             throw cancelled
+        } catch (handoff: StorageHandoff) {
+            throw handoff
         } catch (_: TurnAgentDeletedException) {
             logger.info { "Wakeup ${entry.commandId} target agent ${entry.agentId} deleted; acknowledging outbox row." }
             ackOutboxRow(entry)

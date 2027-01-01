@@ -5,6 +5,7 @@ import io.github.stream29.kodex.admin.contract.AdminErrorCode
 import io.github.stream29.kodex.admin.contract.AdminErrorResponse
 import io.github.stream29.kodex.app.backend.persistence.AdminOperationException
 import io.github.stream29.kodex.auth.loadPemKeyStore
+import io.github.stream29.kodex.utils.coroutines.StorageHandoff
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
@@ -97,6 +98,14 @@ internal fun Application.configureAdminApplication(deps: AdminBackendDependencie
     }
     install(ContentNegotiation) { json(AdminWireJson) }
     install(StatusPages) {
+        exception<StorageHandoff> { call, _ ->
+            if (!call.response.isCommitted) {
+                call.respondNoStore(
+                    HttpStatusCode.UpgradeRequired,
+                    AdminErrorResponse(AdminErrorCode.InternalError, "Upgrade required", call.callId),
+                )
+            }
+        }
         exception<AdminOperationException> { call, cause ->
             call.respondNoStore(
                 cause.httpStatus(),

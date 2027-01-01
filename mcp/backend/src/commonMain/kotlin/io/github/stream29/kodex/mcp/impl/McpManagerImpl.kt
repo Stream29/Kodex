@@ -17,6 +17,8 @@ import io.github.stream29.kodex.mcp.contract.PreparedMcpOAuthLogin
 import io.github.stream29.kodex.mcp.contract.loginIdentity
 import io.github.stream29.kodex.mcp.contract.matchesPreparationTarget
 import io.github.stream29.kodex.mcp.contract.projectMcpServers
+import io.github.stream29.kodex.utils.coroutines.StorageHandoff
+import io.github.stream29.kodex.utils.coroutines.StorageHandoffObserver
 import io.github.stream29.kodex.utils.coroutines.supervisorChildScope
 import kotlin.concurrent.atomics.AtomicBoolean
 import kotlin.concurrent.atomics.ExperimentalAtomicApi
@@ -128,6 +130,8 @@ internal class McpManagerImpl(
                     Result.success(loginPreparer.prepare(snapshot.loginConfiguration))
                 } catch (cancellation: CancellationException) {
                     throw cancellation
+                } catch (handoff: StorageHandoff) {
+                    throw handoff
                 } catch (failure: Throwable) {
                     Result.failure(failure)
                 }
@@ -145,11 +149,17 @@ internal class McpManagerImpl(
 
                     val failure = preparedResult.exceptionOrNull()
                     if (failure != null) {
+                        if (failure is StorageHandoff) throw failure
                         val latestConfigurations = try {
                             store.update { it }
                         } catch (cancellation: CancellationException) {
                             throw cancellation
+                        } catch (handoff: StorageHandoff) {
+                            throw handoff
                         } catch (_: Throwable) {
+                            if (currentCoroutineContext()[StorageHandoffObserver]?.observed == true) {
+                                throw StorageHandoff()
+                            }
                             store.management.value.configurations
                         }
                         if (!matchesPreparationSnapshot(latestConfigurations[serverName], snapshot.configuration, expectedRedirectUri)) {
@@ -168,6 +178,7 @@ internal class McpManagerImpl(
 
                     val preparedLogin = preparedResult.getOrThrow()
                     val prepared = preparedLogin.preparedConfiguration
+                    val saveHandoff = currentCoroutineContext()[StorageHandoffObserver]
                     try {
                         store.update { current ->
                             val latest = current[serverName]
@@ -186,9 +197,12 @@ internal class McpManagerImpl(
                         }
                     } catch (cancellation: CancellationException) {
                         throw cancellation
+                    } catch (handoff: StorageHandoff) {
+                        throw handoff
                     } catch (invalidated: PreparationInvalidatedException) {
                         throw IllegalStateException(invalidated.message)
                     } catch (saveFailure: Throwable) {
+                        if (saveHandoff?.observed == true) throw StorageHandoff()
                         val diagnostic = saveFailure.asMcpDiagnosticException(
                             "Saving prepared authorization failed",
                             snapshot.configuration.diagnosticSecrets() +

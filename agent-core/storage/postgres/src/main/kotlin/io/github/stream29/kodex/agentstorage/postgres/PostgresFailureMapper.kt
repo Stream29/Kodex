@@ -1,12 +1,99 @@
 package io.github.stream29.kodex.agentstorage.postgres
 
+import io.github.stream29.kodex.utils.coroutines.StorageHandoff
+import kotlinx.coroutines.CancellationException
+import org.jetbrains.exposed.v1.exceptions.ExposedSQLException
 import org.postgresql.util.PSQLException
+import java.io.EOFException
 import java.net.ConnectException
 import java.net.SocketException
+import java.net.SocketTimeoutException
 import java.net.UnknownHostException
+import java.sql.BatchUpdateException
 import java.sql.SQLException
+import java.sql.SQLRecoverableException
+import java.sql.SQLTimeoutException
 import java.sql.SQLTransientConnectionException
+import java.util.Collections
+import java.util.IdentityHashMap
 import javax.net.ssl.SSLException
+
+/** PostgreSQL custom SQLSTATE emitted by `expand.sql` fences for outdated application versions. */
+public const val StorageHandoffSqlState: String = "KD426"
+
+private fun newIdentityVisitedSet(): MutableSet<Throwable> =
+    Collections.newSetFromMap(IdentityHashMap())
+
+private fun isLostReplyOrConnectionError(error: Throwable): Boolean =
+    error is SSLException ||
+        error is ConnectException ||
+        error is UnknownHostException ||
+        error is SocketException ||
+        error is SocketTimeoutException ||
+        error is EOFException ||
+        error is SQLTransientConnectionException ||
+        error is SQLTimeoutException ||
+        error is SQLRecoverableException
+
+/**
+ * Primary-pool-only version fence matcher.
+ *
+ * Performs a deterministic, identity-cycle-free depth-first traversal over both `cause` and
+ * `SQLException.nextException` edges (including Exposed and batch wrappers) without dropping
+ * secondary edges and without inspecting `suppressed` or message text. Wrapper `cause` has
+ * priority over `nextException` except on `BatchUpdateException`, where `nextException` (the
+ * ordered first batch statement error) precedes `cause`. Any preceding real SQL error,
+ * lost-reply/connection error, [PostgresFailure], or cancellation terminates matching with
+ * `false`; only a first substantive `PSQLException` with `serverErrorMessage.sqlState == "KD426"`
+ * matches.
+ */
+public fun isPrimaryStorageHandoff(error: Throwable): Boolean {
+    if (error is StorageHandoff) return true
+    val visited = newIdentityVisitedSet()
+    val pending = ArrayDeque<Throwable>()
+    pending.addLast(error)
+
+    fun pushOrdered(first: Throwable?, second: Throwable?) {
+        if (second != null) pending.addLast(second)
+        if (first != null) pending.addLast(first)
+    }
+
+    while (pending.isNotEmpty()) {
+        val current = pending.removeLast()
+        if (!visited.add(current)) continue
+        when {
+            current is StorageHandoff -> return true
+            current is CancellationException -> return false
+            current is PostgresFailure -> return false
+            isLostReplyOrConnectionError(current) -> return false
+            current is PSQLException -> {
+                val serverState = current.serverErrorMessage?.sqlState
+                if (serverState != null) {
+                    return serverState == StorageHandoffSqlState
+                }
+                if (!current.sqlState.isNullOrEmpty()) return false
+                pushOrdered(first = current.cause, second = current.nextException)
+            }
+            current is ExposedSQLException -> {
+                val state = current.sqlState
+                if (!state.isNullOrEmpty() && state != StorageHandoffSqlState) return false
+                pushOrdered(first = current.cause, second = current.nextException)
+            }
+            current is BatchUpdateException -> {
+                val state = current.sqlState
+                if (!state.isNullOrEmpty() && state != StorageHandoffSqlState) return false
+                pushOrdered(first = current.nextException, second = current.cause)
+            }
+            current is SQLException -> {
+                val state = current.sqlState
+                if (!state.isNullOrEmpty() && state != StorageHandoffSqlState) return false
+                pushOrdered(first = current.cause, second = current.nextException)
+            }
+            else -> current.cause?.let(pending::addLast)
+        }
+    }
+    return false
+}
 
 /** Maps a PostgreSQL 5-character `SQLSTATE` code to [PostgresErrorKind]. */
 public fun classifyPostgresSqlState(sqlState: String?): PostgresErrorKind = when {
@@ -40,7 +127,7 @@ internal fun redactSecrets(raw: String?, secrets: Collection<String>): String {
 internal fun findSqlException(error: Throwable): SQLException? {
     var current: Throwable? = error
     var fallback: SQLException? = null
-    val visited = HashSet<Throwable>()
+    val visited = newIdentityVisitedSet()
     while (current != null && visited.add(current)) {
         if (current is PSQLException) return current
         if (current is SQLException) {
@@ -58,7 +145,7 @@ internal fun findSqlException(error: Throwable): SQLException? {
 
 internal fun hasConnectionCause(error: Throwable): Boolean {
     var current: Throwable? = error
-    val visited = HashSet<Throwable>()
+    val visited = newIdentityVisitedSet()
     while (current != null && visited.add(current)) {
         if (current is SSLException ||
             current is ConnectException ||

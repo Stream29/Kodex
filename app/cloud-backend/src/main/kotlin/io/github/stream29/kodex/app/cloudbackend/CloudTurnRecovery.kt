@@ -8,6 +8,7 @@ import io.github.stream29.kodex.identity.userContextElement
 import io.github.stream29.kodex.agentstorage.postgres.scanUnclosedTurnAgents
 import io.github.stream29.kodex.agentstorage.postgres.settleAgentStopWithHead
 import io.github.stream29.kodex.agentturn.contract.TurnStore
+import io.github.stream29.kodex.utils.coroutines.StorageHandoff
 import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.*
 
@@ -16,6 +17,7 @@ internal fun startUnclosedTurnFallbackScanner(
     database: PostgresDatabase,
     turnStore: TurnStore,
     onTurnSettled: (suspend (AgentId, AgentTurnSettlement) -> Unit)? = null,
+    onStorageHandoff: () -> Unit = {},
 ): Job = scope.launch(CoroutineName("cloud-unclosed-turn-scanner")) {
     while (isActive) {
         delay(5.seconds)
@@ -23,6 +25,9 @@ internal fun startUnclosedTurnFallbackScanner(
             reconcileUnclosedTurnsOnce(database, turnStore, onTurnSettled = onTurnSettled)
         } catch (cancelled: CancellationException) {
             throw cancelled
+        } catch (_: StorageHandoff) {
+            runCatching { onStorageHandoff() }
+            break
         } catch (failure: Exception) {
             serverLogger.warn(failure) { "Periodic unclosed-turn reconciliation sweep failed." }
         }
@@ -57,6 +62,8 @@ internal suspend fun reconcileUnclosedTurnsOnce(
                         onTurnSettled(row.agentId, settlement)
                     } catch (cancelled: CancellationException) {
                         throw cancelled
+                    } catch (handoff: StorageHandoff) {
+                        throw handoff
                     } catch (failure: Exception) {
                         serverLogger.warn(failure) {
                             "Failed to publish ACP ask withdrawal after reconciling turn agent=${row.agentId.value} turn=${row.turnClock.value}."
@@ -66,6 +73,8 @@ internal suspend fun reconcileUnclosedTurnsOnce(
                 if (settlement.stopped) sealed++
             } catch (cancelled: CancellationException) {
                 throw cancelled
+            } catch (handoff: StorageHandoff) {
+                throw handoff
             } catch (failure: Exception) {
                 serverLogger.warn(failure) {
                     "Failed to reconcile unclosed turn agent=${row.agentId.value} turn=${row.turnClock.value}; will retry."

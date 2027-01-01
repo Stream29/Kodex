@@ -10,6 +10,7 @@ dependencies {
     api(project(":agent-core-storage"))
     api(project(":scheduler-contract"))
     api(project(":scheduler-postgres"))
+    api(project(":utils-coroutines"))
     api(libs.exposed.core)
     api(libs.exposed.jdbc)
     api(libs.exposed.kotlin.datetime)

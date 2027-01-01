@@ -77,16 +77,23 @@ internal fun managedSchemaContract(
 /**
  * Compares structural and code-object projections against [managedSchemaContract] and
  * `SchemaCodeContract`, returning all differences verbatim (including `Pending*` markers).
- * Note: both comparators run independently without deduplicating overlapping table existence,
- * kind/persistence, or inheritance reports.
+ *
+ * Uses the unified required-contract matcher first and applies [mode] strictly to remaining
+ * unmatched objects after comparison (never filtering error strings).
  */
 internal fun compareManagedSchema(
     projection: CatalogProjection,
     retiredRelations: Set<String>,
-): List<SchemaDifference> = compareManagedSchema(
+    mode: SchemaValidationMode = SchemaValidationMode.EXACT,
+    aclProjection: SchemaAclProjection? = null,
+    customReadOnlyRole: String? = null,
+): List<SchemaDifference> = evaluateManagedSchema(
     projection = projection,
     contract = managedSchemaContract(retiredRelations),
-)
+    mode = mode,
+    aclProjection = aclProjection,
+    customReadOnlyRole = customReadOnlyRole,
+).allDifferences
 
 /**
  * Compares structural and code-object projections against an explicit [contract] and
@@ -95,5 +102,66 @@ internal fun compareManagedSchema(
 internal fun compareManagedSchema(
     projection: CatalogProjection,
     contract: SchemaContract,
-): List<SchemaDifference> =
-    SchemaComparator.compare(projection, contract) + compareSchemaCode(projection)
+    mode: SchemaValidationMode = SchemaValidationMode.EXACT,
+    aclProjection: SchemaAclProjection? = null,
+    customReadOnlyRole: String? = null,
+): List<SchemaDifference> = evaluateManagedSchema(
+    projection = projection,
+    contract = contract,
+    mode = mode,
+    aclProjection = aclProjection,
+    customReadOnlyRole = customReadOnlyRole,
+).allDifferences
+
+/**
+ * Runs the single required structural + code matcher first and then evaluates all unmatched
+ * catalog objects under [mode], returning required differences, extra differences, and the
+ * accepted safe incremental objects (empty in [SchemaValidationMode.EXACT]).
+ */
+internal fun evaluateManagedSchema(
+    projection: CatalogProjection,
+    retiredRelations: Set<String>,
+    mode: SchemaValidationMode,
+    aclProjection: SchemaAclProjection? = null,
+    customReadOnlyRole: String? = null,
+): ManagedSchemaEvaluation = evaluateManagedSchema(
+    projection = projection,
+    contract = managedSchemaContract(retiredRelations),
+    mode = mode,
+    aclProjection = aclProjection,
+    customReadOnlyRole = customReadOnlyRole,
+)
+
+internal fun evaluateManagedSchema(
+    projection: CatalogProjection,
+    contract: SchemaContract,
+    mode: SchemaValidationMode,
+    aclProjection: SchemaAclProjection? = null,
+    customReadOnlyRole: String? = null,
+): ManagedSchemaEvaluation {
+    val baseCode = compareSchemaCodeCore(projection)
+    val structural = SchemaComparator.match(
+        projection = projection,
+        contract = contract,
+        matchedTriggerConstraintOids = baseCode.matchedTriggerConstraintOids,
+    )
+    val code = completeSchemaCodeWithForeignKeyTriggers(
+        projection = projection,
+        base = baseCode,
+        matchedConstraintOids = structural.matchedConstraintOids,
+    )
+    val (extraDifferences, acceptedExtras) = evaluateExtraCatalogObjects(
+        projection = projection,
+        contract = contract,
+        structural = structural,
+        code = code,
+        mode = mode,
+        aclProjection = aclProjection,
+        customReadOnlyRole = customReadOnlyRole,
+    )
+    return ManagedSchemaEvaluation(
+        requiredDifferences = structural.requiredDifferences + code.requiredDifferences,
+        extraDifferences = extraDifferences,
+        acceptedExtras = acceptedExtras,
+    )
+}

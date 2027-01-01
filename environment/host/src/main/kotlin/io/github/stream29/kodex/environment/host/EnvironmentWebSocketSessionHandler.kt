@@ -30,6 +30,7 @@ import io.github.stream29.kodex.env.protocol.MaxConnectionTerminalPulls
 import io.github.stream29.kodex.env.protocol.RemoteCallState
 import io.github.stream29.kodex.env.protocol.validateAgentHandshake
 import io.github.stream29.kodex.identity.ResourceOwner
+import io.github.stream29.kodex.utils.coroutines.StorageHandoff
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
@@ -646,15 +647,20 @@ public suspend fun EnvironmentChannel.runAgentWebSocketSession(
             }
 
             if (!isAcceptingConnections) return@withLock null
-            val registration = withContext(store.ioDispatcher) {
-                store.registerHandshake(
-                    environmentId = hello.environmentId,
-                    displayName = hello.displayName,
-                    osPlatform = hello.osPlatform,
-                    hostname = hello.hostname,
-                    discoveredShells = hello.discoveredShells,
-                    hostDefaultShell = hello.hostDefaultShell,
-                )
+            val registration = try {
+                withContext(store.ioDispatcher) {
+                    store.registerHandshake(
+                        environmentId = hello.environmentId,
+                        displayName = hello.displayName,
+                        osPlatform = hello.osPlatform,
+                        hostname = hello.hostname,
+                        discoveredShells = hello.discoveredShells,
+                        hostDefaultShell = hello.hostDefaultShell,
+                    )
+                }
+            } catch (_: StorageHandoff) {
+                reject(HandshakeErrorCode.UNSUPPORTED_PROTOCOL, "Upgrade required.")
+                return@withLock null
             }
             if (!isAcceptingConnections) return@withLock null
             if (registration == null) {
@@ -664,9 +670,14 @@ public suspend fun EnvironmentChannel.runAgentWebSocketSession(
 
             val previous = liveSession(hello.environmentId)
             if (previous != null) detachSession(previous, DisconnectReason.GenerationSuperseded)
-            refreshStdioForHandshake(hello.environmentId, registration.owner)
-            val authorized = withContext(store.ioDispatcher) {
-                store.isCurrentGeneration(hello.environmentId, registration.generation) && auth.isTokenActive(tokenContext.tokenId)
+            val authorized = try {
+                refreshStdioForHandshake(hello.environmentId, registration.owner)
+                withContext(store.ioDispatcher) {
+                    store.isCurrentGeneration(hello.environmentId, registration.generation) && auth.isTokenActive(tokenContext.tokenId)
+                }
+            } catch (_: StorageHandoff) {
+                reject(HandshakeErrorCode.UNSUPPORTED_PROTOCOL, "Upgrade required.")
+                return@withLock null
             }
             if (!authorized || !isAcceptingConnections) return@withLock null
             val welcome = EnvironmentControlFrame.BackendWelcome(
@@ -760,24 +771,29 @@ public suspend fun EnvironmentChannel.runAgentWebSocketSession(
                     return@withContext
                 }
                 if (!current.closed) {
-                    val details = listOfNotNull(
-                        when {
-                            !isAcceptingConnections -> DrainingMessage
-                            current.phase == SessionPhase.Live -> readWebSocketCloseDiagnostic(session)
-                            else -> null
-                        },
-                        transportFailure?.let { "Transport failure: ${diagnostics.describe(it)}" },
-                    ).joinToString(" ").ifBlank { "WebSocket ended without a close reason." }
-                    val disconnect = EnvironmentDisconnect(DisconnectReason.SocketClosed, details)
                     val failure = transportFailure
-                    if (failure == null) {
-                        wsSessionLogger.debug { disconnect.describe(current.environmentId, current.generation).singleLineDiagnostic() }
+                    if (failure is StorageHandoff) {
+                        // Post-Welcome storage version fence: stop dispatch, clean generation resources, close 1001.
+                        detachSession(current, DisconnectReason.GenerationSuperseded, "Upgrade required.", requireCurrent = true)
                     } else {
-                        wsSessionLogger.warn(diagnostics.forLog(failure)) {
-                            disconnect.describe(current.environmentId, current.generation).singleLineDiagnostic()
+                        val details = listOfNotNull(
+                            when {
+                                !isAcceptingConnections -> DrainingMessage
+                                current.phase == SessionPhase.Live -> readWebSocketCloseDiagnostic(session)
+                                else -> null
+                            },
+                            failure?.let { "Transport failure: ${diagnostics.describe(it)}" },
+                        ).joinToString(" ").ifBlank { "WebSocket ended without a close reason." }
+                        val disconnect = EnvironmentDisconnect(DisconnectReason.SocketClosed, details)
+                        if (failure == null) {
+                            wsSessionLogger.debug { disconnect.describe(current.environmentId, current.generation).singleLineDiagnostic() }
+                        } else {
+                            wsSessionLogger.warn(diagnostics.forLog(failure)) {
+                                disconnect.describe(current.environmentId, current.generation).singleLineDiagnostic()
+                            }
                         }
+                        detachSession(current, disconnect.reason, disconnect.details)
                     }
-                    detachSession(current, disconnect.reason, disconnect.details)
                 }
                 // An external detach cancels the loop before releasing the lease. Do not let
                 // the route return and send its default 1000 ahead of the detacher's 1001.
@@ -786,9 +802,11 @@ public suspend fun EnvironmentChannel.runAgentWebSocketSession(
                         current.socketCloseDone.await()
                     }
                 }
-                if (!isAcceptingConnections) return@withContext
+                if (!isAcceptingConnections || transportFailure is StorageHandoff) return@withContext
                 try {
                     inventory.refreshEnvironments()
+                } catch (_: StorageHandoff) {
+                    // Storage handoff during post-disconnect refresh requires no warning or retry.
                 } catch (failure: Exception) {
                     wsSessionLogger.warn(diagnostics.forLog(failure)) { "Could not refresh environment inventory after disconnect." }
                 }
@@ -988,6 +1006,13 @@ internal suspend fun CoroutineScope.processIncomingAgentFrames(
                                 }
                             } catch (cancelled: CancellationException) {
                                 throw cancelled
+                            } catch (_: StorageHandoff) {
+                                hub.detachSession(
+                                    receivingSession,
+                                    DisconnectReason.GenerationSuperseded,
+                                    "Upgrade required.",
+                                    requireCurrent = true,
+                                )
                             } catch (failure: Exception) {
                                 wsSessionLogger.warn(hub.diagnostics.forLog(failure)) {
                                     "Could not persist heartbeat for '${receivingSession.environmentId}' " +

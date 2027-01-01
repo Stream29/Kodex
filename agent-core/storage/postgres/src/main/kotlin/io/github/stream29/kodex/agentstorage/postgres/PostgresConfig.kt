@@ -87,11 +87,32 @@ public data class PostgresPoolConfig(
     }
 }
 
+private val CanonicalPostgresAppVersionRegex: Regex =
+    Regex("""^(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)$""")
+
+/** Validates that [raw] is a strict canonical `X.Y.Z` compiled application version with no fallback or parameters. */
+public fun requireCanonicalPostgresAppVersion(raw: String, source: String = "appVersion"): String {
+    require(CanonicalPostgresAppVersionRegex.matches(raw)) {
+        "PostgreSQL $source must be a canonical X.Y.Z version, got '$raw'."
+    }
+    return raw
+}
+
+private fun requireSafeJdbcUrlComponent(name: String, value: String) {
+    require(value.isNotBlank()) { "PostgreSQL $name must not be blank." }
+    require(value.none { ch -> ch <= ' ' || ch == '\u007F' || ch in "?&=/#%" }) {
+        "PostgreSQL $name must not contain URL parameter delimiters or control characters."
+    }
+}
+
 /**
  * Credential-free PostgreSQL connection and pool configuration.
  *
  * When [sslMode] is [PostgresSslMode.VerifyCa] or [PostgresSslMode.VerifyFull] and [sslRootCert] is `null`,
  * pgjdbc is configured to trust the JVM/system default truststore (`sslrootcert=system`).
+ *
+ * [appVersion] is mandatory and sent on every physical connection via pgjdbc startup `options`
+ * (`-c kodex.app_version=<V>`). Fallbacks and JDBC URL parameter overrides are rejected.
  *
  * Set [readOnlyPoolEnabled] to `false` (or call [withPoolSizes] with `readOnlyMaxPoolSize = 0`) for
  * worker-only roles that do not open the dedicated read-only SQL pool; callers opening
@@ -102,6 +123,7 @@ public data class PostgresConfig(
     public val port: Int = 5432,
     public val database: String,
     public val schema: String = "public",
+    public val appVersion: String,
     public val sslMode: PostgresSslMode = PostgresSslMode.VerifyFull,
     public val sslRootCert: String? = null,
     public val channelBinding: PostgresChannelBinding = PostgresChannelBinding.Prefer,
@@ -121,10 +143,11 @@ public data class PostgresConfig(
         get() = if (readOnlyPoolEnabled) readOnlyPool.maximumPoolSize else 0
 
     init {
-        require(host.isNotBlank()) { "PostgreSQL host must not be blank." }
+        requireSafeJdbcUrlComponent("host", host)
         require(port in 1..65535) { "PostgreSQL port must be in 1..65535: $port" }
-        require(database.isNotBlank()) { "PostgreSQL database name must not be blank." }
-        require(schema.isNotBlank()) { "PostgreSQL schema name must not be blank." }
+        requireSafeJdbcUrlComponent("database", database)
+        requireSafeJdbcUrlComponent("schema", schema)
+        requireCanonicalPostgresAppVersion(appVersion)
         require(connectTimeoutSeconds >= 1) { "connectTimeoutSeconds must be >= 1: $connectTimeoutSeconds" }
         require(socketTimeoutSeconds >= 0) { "socketTimeoutSeconds must be >= 0: $socketTimeoutSeconds" }
     }

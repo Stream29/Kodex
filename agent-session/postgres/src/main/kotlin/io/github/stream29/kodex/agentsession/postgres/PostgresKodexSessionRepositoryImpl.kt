@@ -111,8 +111,8 @@ import org.jetbrains.exposed.v1.core.and
 import org.jetbrains.exposed.v1.core.anyFrom
 import org.jetbrains.exposed.v1.core.max
 import org.jetbrains.exposed.v1.jdbc.JdbcTransaction
+import org.jetbrains.exposed.v1.jdbc.batchInsert
 import org.jetbrains.exposed.v1.jdbc.deleteWhere
-import org.jetbrains.exposed.v1.jdbc.insert
 import org.jetbrains.exposed.v1.jdbc.select
 import java.sql.Connection
 import kotlin.random.Random
@@ -516,13 +516,13 @@ public class PostgresKodexSessionRepository internal constructor(
             .where { AgentCommitsTable.agentId eq parentAgentId.value }.single()[maxIndex]
         checkNotNull(parentHead) { "Parent Agent $parentAgentId is not initialized." }
         fun append(id: AgentId, index: Long, commit: AgentCommit) {
-            AgentCommitsTable.insert { row ->
-                row[AgentCommitsTable.agentId] = id.value
-                row[AgentCommitsTable.commitIndex] = index
-                row[AgentCommitsTable.partIndex] = 0
-                row[AgentCommitsTable.commitType] = commit.commitType.wireName
-                row[AgentCommitsTable.payload] = commit.encodePayloadJson()
-                row[AgentCommitsTable.createdAt] = timestamp
+            AgentCommitsTable.batchInsert(listOf(commit), shouldReturnGeneratedValues = false) { item ->
+                this[AgentCommitsTable.agentId] = id.value
+                this[AgentCommitsTable.commitIndex] = index
+                this[AgentCommitsTable.partIndex] = 0
+                this[AgentCommitsTable.commitType] = item.commitType.wireName
+                this[AgentCommitsTable.payload] = item.encodePayloadJson()
+                this[AgentCommitsTable.createdAt] = timestamp
             }
             touchAgentTimestamps(id, index, timestamp)
         }

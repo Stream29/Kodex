@@ -11,6 +11,7 @@ import io.github.stream29.kodex.agentturn.contract.*
 import io.github.stream29.kodex.eventbus.contract.*
 import io.github.stream29.kodex.rpc.models.TerminalOutputIssue
 import io.github.stream29.kodex.tool.spawnterminal.*
+import io.github.stream29.kodex.utils.coroutines.StorageHandoff
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withTimeoutOrNull
@@ -27,7 +28,7 @@ internal class InvalidTerminalHistory(message: String) : IllegalStateException(m
 
 internal fun Exception.propagateRecoveryFence() {
     if (this is InvalidTerminalHistory || this is TurnInvalidException || this is TurnCancellingException ||
-        isProviderWriteOwnershipLost()
+        this is StorageHandoff || isProviderWriteOwnershipLost()
     ) throw this
 }
 

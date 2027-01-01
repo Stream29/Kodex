@@ -51,6 +51,8 @@ import io.github.stream29.kodex.rpc.models.RemoteFileRef
 import io.github.stream29.kodex.rpc.models.TurnControlRequests
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
+import io.github.stream29.kodex.utils.coroutines.StorageHandoff
+import io.github.stream29.kodex.utils.coroutines.StorageHandoffObserver
 import io.github.stream29.kodex.utils.rpcexception.AgentNotActive
 import io.github.stream29.kodex.utils.rpcexception.AgentNotFound
 import io.github.stream29.kodex.utils.rpcexception.AgentRunFailureReported
@@ -440,13 +442,25 @@ internal fun CloudBusinessRoutes.registerAgentDomains(
                 "agent_id" to target.value.toString(),
                 "ask_id" to created.askId.value.toString(),
             )
+            val waitHandoff = StorageHandoffObserver()
             val entry = try {
                 currentCoroutineContext().ensureActive()
-                asks.awaitAskUserAnswer(target, created.askId, created.revertClock)
+                withContext(waitHandoff) {
+                    asks.awaitAskUserAnswer(target, created.askId, created.revertClock)
+                }
             } catch (failure: Throwable) {
+                if (failure is StorageHandoff) throw failure
+                if (waitHandoff.observed) {
+                    if (failure is CancellationException) throw failure
+                    throw StorageHandoff()
+                }
                 try {
                     created.disconnect()
                 } catch (cleanup: Throwable) {
+                    if (cleanup is StorageHandoff) {
+                        if (failure is CancellationException) throw failure
+                        throw cleanup
+                    }
                     agentRouteLogger.warn(cleanup.forDiagnosticLog()) {
                         "Failed to withdraw synchronous ask ${target.value}:${created.askId.value} at revert clock ${created.revertClock.value}."
                     }
@@ -454,6 +468,7 @@ internal fun CloudBusinessRoutes.registerAgentDomains(
                 }
                 if (failure is CancellationException) throw failure
                 val mapped = failure.toAgentBusinessFailure(A.createAskAndWait.domainErrors, command = true, writeWait = true)
+                if (mapped is StorageHandoff) throw mapped
                 val code = ((mapped as? BusinessRejected)?.code ?: UNAVAILABLE)
                     .takeUnless { it == INPUT_REJECTED || it == TARGET_REJECTED } ?: UNAVAILABLE
                 val effect = if (code == ASK_UNAVAILABLE) BusinessEffect.Accepted else BusinessEffect.Unknown
@@ -521,6 +536,7 @@ private fun Exception.toAgentUnaryFailure(
     command: Boolean,
     writeWait: Boolean = false,
 ): Throwable {
+    if (this is StorageHandoff) return this
     val mapped = toAgentBusinessFailure(allowed, command, writeWait)
     return if (mapped === this && command &&
         this !is CancellationException &&
@@ -549,6 +565,7 @@ internal fun Throwable.toAgentBusinessFailure(
     command: Boolean = false,
     writeWait: Boolean = false,
 ): Throwable {
+    if (this is StorageHandoff) return this
     val (code, effect) = when (this) {
         is AgentNotFound, is AgentNotActive -> AGENT_NOT_FOUND to BusinessEffect.NotApplied
         is SessionNotFound -> SESSION_NOT_FOUND to BusinessEffect.NotApplied

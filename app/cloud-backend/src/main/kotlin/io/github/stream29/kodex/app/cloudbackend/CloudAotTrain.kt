@@ -703,6 +703,7 @@ private fun warmupPostgresAndExposed(): Int {
         host = "127.0.0.1",
         port = 5432,
         database = "kodex",
+        appVersion = CloudBackendBuildInfo.version,
         sslMode = PostgresSslMode.Disable,
         channelBinding = PostgresChannelBinding.Prefer,
     ).withPoolSizes(appMaxPoolSize = 8, readOnlyMaxPoolSize = 8)

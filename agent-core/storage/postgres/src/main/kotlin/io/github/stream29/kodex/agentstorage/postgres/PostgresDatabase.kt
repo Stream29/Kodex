@@ -3,6 +3,8 @@ package io.github.stream29.kodex.agentstorage.postgres
 import io.github.stream29.kodex.scheduler.postgres.CommitHints
 import io.github.stream29.kodex.eventbus.postgres.EventDatabase
 import io.github.stream29.kodex.eventbus.postgres.AgentTxLockPort
+import io.github.stream29.kodex.utils.coroutines.StorageHandoff
+import io.github.stream29.kodex.utils.coroutines.StorageHandoffObserver
 import com.zaxxer.hikari.HikariConfig
 import com.zaxxer.hikari.HikariDataSource
 import com.zaxxer.hikari.SQLExceptionOverride
@@ -24,6 +26,7 @@ import org.jetbrains.exposed.v1.jdbc.transactions.inTopLevelTransaction
 import org.postgresql.util.PSQLException
 import java.sql.Connection
 import java.sql.SQLException
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicReference
 import javax.sql.DataSource
@@ -53,6 +56,19 @@ public class PostgresDatabase internal constructor(
 
     private class Binding(val offer: (CommitHints) -> Unit)
     private val receiver = AtomicReference<Binding?>()
+    private val storageHandoffListeners = CopyOnWriteArrayList<() -> Unit>()
+
+    /** Registers a non-blocking, idempotent listener invoked when the primary pool observes `KD426`. */
+    public fun registerStorageHandoffListener(listener: () -> Unit): AutoCloseable {
+        storageHandoffListeners.add(listener)
+        return AutoCloseable { storageHandoffListeners.remove(listener) }
+    }
+
+    internal fun notifyStorageHandoff() {
+        for (listener in storageHandoffListeners) {
+            runCatching { listener() }
+        }
+    }
 
     /** Exactly one owner. Its callback must only enqueue, never perform IO. */
     public fun bindCommitHints(offer: (CommitHints) -> Unit): AutoCloseable {
@@ -124,12 +140,17 @@ public class PostgresDatabase internal constructor(
             }
         } catch (cancelled: CancellationException) {
             throw cancelled
+        } catch (handoff: StorageHandoff) {
+            notifyStorageHandoff()
+            throw handoff
         } catch (error: PostgresFailure) {
             throw error
-        } catch (error: SQLException) {
-            throw mapPostgresException(error, secrets)
         } catch (error: Throwable) {
-            if (findSqlException(error) != null || hasConnectionCause(error)) {
+            if (isPrimaryStorageHandoff(error)) {
+                notifyStorageHandoff()
+                throw StorageHandoff()
+            }
+            if (error is SQLException || findSqlException(error) != null || hasConnectionCause(error)) {
                 throw mapPostgresException(error, secrets)
             }
             throw error
@@ -170,8 +191,19 @@ public class PostgresDatabase internal constructor(
     ): T {
         currentCoroutineContext().ensureActive()
         val requestToken = currentCoroutineContext()[PostgresDiagnosticContext]?.requestToken ?: "none"
+        val handoffObserver = currentCoroutineContext()[StorageHandoffObserver]
+        val onHandoff: () -> Unit = {
+            handoffObserver?.markObserved()
+            notifyStorageHandoff()
+        }
         return withContext(dispatcher) {
-            val lease = JdbcCancelLease(appDataSource, currentCoroutineContext()[Job], requestToken, txKind = "tx")
+            val lease = JdbcCancelLease(
+                dataSource = appDataSource,
+                job = currentCoroutineContext()[Job],
+                requestToken = requestToken,
+                txKind = "tx",
+                onStorageHandoff = onHandoff,
+            )
             val attempt = try {
                 inTopLevelTransaction(db = exposedDatabase) {
                     val tx = this
@@ -188,7 +220,7 @@ public class PostgresDatabase internal constructor(
                 }
             } catch (error: Throwable) {
                 try {
-                    rethrowMappedJdbcFailure(error, secrets)
+                    rethrowMappedJdbcFailure(error, secrets, onHandoff)
                 } catch (mapped: Throwable) {
                     lease.emitSummaryIfNeeded(stage = "tx_failed", rawError = error, mappedError = mapped)
                     throw mapped
@@ -213,8 +245,19 @@ public class PostgresDatabase internal constructor(
     ): R {
         currentCoroutineContext().ensureActive()
         val requestToken = currentCoroutineContext()[PostgresDiagnosticContext]?.requestToken ?: "none"
+        val handoffObserver = currentCoroutineContext()[StorageHandoffObserver]
+        val onHandoff: () -> Unit = {
+            handoffObserver?.markObserved()
+            notifyStorageHandoff()
+        }
         return withContext(dispatcher) {
-            val lease = JdbcCancelLease(appDataSource, currentCoroutineContext()[Job], requestToken, txKind = "direct")
+            val lease = JdbcCancelLease(
+                dataSource = appDataSource,
+                job = currentCoroutineContext()[Job],
+                requestToken = requestToken,
+                txKind = "direct",
+                onStorageHandoff = onHandoff,
+            )
             var conn: Connection? = null
             var primaryError: Throwable? = null
             try {
@@ -245,7 +288,7 @@ public class PostgresDatabase internal constructor(
                 result
             } catch (error: Throwable) {
                 try {
-                    rethrowMappedJdbcFailure(error, secrets)
+                    rethrowMappedJdbcFailure(error, secrets, onHandoff)
                 } catch (mapped: Throwable) {
                     lease.emitSummaryIfNeeded(stage = "direct_failed", rawError = error, mappedError = mapped)
                     throw mapped
@@ -408,11 +451,13 @@ private fun createDataSource(
         addDataSourceProperty("connectTimeout", config.connectTimeoutSeconds.toString())
         addDataSourceProperty("socketTimeout", config.socketTimeoutSeconds.toString())
         addDataSourceProperty("currentSchema", config.schema)
+        val appVersionOption = "-c kodex.app_version=${config.appVersion}"
         if (readOnly) {
             addDataSourceProperty("preferQueryMode", "extended")
-            addDataSourceProperty("options", "-c default_transaction_read_only=on")
+            addDataSourceProperty("options", "-c default_transaction_read_only=on $appVersionOption")
             exceptionOverride = ReadOnlyExceptionOverride
         } else {
+            addDataSourceProperty("options", appVersionOption)
             addDataSourceProperty("cancelSignalTimeout", "1")
         }
     }

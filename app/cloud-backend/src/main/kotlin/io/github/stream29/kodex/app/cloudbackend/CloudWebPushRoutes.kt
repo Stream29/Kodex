@@ -10,6 +10,7 @@ import io.github.stream29.kodex.rpc.contract.http.WebPushScopeHeader
 import io.github.stream29.kodex.rpc.contract.http.WebPushStatus
 import io.github.stream29.kodex.rpc.contract.http.WebPushSubscriptionPath
 import io.github.stream29.kodex.rpc.contract.http.WebPushUpdate
+import io.github.stream29.kodex.utils.coroutines.StorageHandoff
 import io.ktor.http.ContentType
 import io.ktor.http.HttpStatusCode
 import io.ktor.server.application.install
@@ -64,6 +65,8 @@ internal fun Routing.installCloudWebPushRoutes(
             respondText(Json.encodeToString(subscription.status(push)), ContentType.Application.Json)
         } catch (cancelled: CancellationException) {
             throw cancelled
+        } catch (_: StorageHandoff) {
+            respond(HttpStatusCode.UpgradeRequired)
         } catch (failure: BusinessRejected) {
             respond(HttpStatusCode.fromValue(failure.code.status))
         } catch (_: IllegalArgumentException) {

@@ -94,7 +94,10 @@ import io.github.stream29.kodex.rpc.models.TpsObservation
 import io.github.stream29.kodex.rpc.models.estimateTpsWindow
 import io.github.stream29.kodex.rpc.models.TurnControlAccepted
 import io.github.stream29.kodex.rpc.models.TurnControlRequests
+import io.github.stream29.kodex.utils.coroutines.StorageHandoff
+import io.github.stream29.kodex.utils.coroutines.StorageHandoffObserver
 import io.github.stream29.kodex.utils.rpcexception.AgentNotFound
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
@@ -576,8 +579,10 @@ public class AgentControlOperations(
             checkLiveStore = true,
         )
         var leaseLost = false
+        var storageHandoff = false
         var settledCommitIndex: Long? = null
         var settlementError: Throwable? = null
+        val handoffObserver = StorageHandoffObserver()
         try {
             val progressEntries = snapshot.entries.map { it as QueuedControlEntry.Valid }
             val deferredNotes = progressEntries.mapNotNull { entry ->
@@ -588,24 +593,26 @@ public class AgentControlOperations(
                     null
                 }
             }
-            recheckAgentCaller()
-            val settled = storage.settleParkedAwaitStopIfAt(
-                revertClock,
-                pendingSnapshotIndex,
-                expectedTurnClock,
-                deferredNotes,
-                verifyLease = {
-                    val live = runBlocking(userContextElement(owner)) {
-                        withTimeoutOrNull(2_000) { turnStore.getTurnState(agentId) }
-                    } ?: throw AgentOperationRejected(
-                        SessionRejectionReason.UNAVAILABLE,
-                        "Timed out verifying parked stop lease for agent $agentId.",
-                    )
-                    if ((live as? TurnState.Active)?.leaseId != lease.leaseId) {
-                        throw ParkedStopLeaseLostException()
-                    }
-                },
-            )
+            val settled = withContext(handoffObserver) {
+                recheckAgentCaller()
+                storage.settleParkedAwaitStopIfAt(
+                    revertClock,
+                    pendingSnapshotIndex,
+                    expectedTurnClock,
+                    deferredNotes,
+                    verifyLease = {
+                        val live = runBlocking(userContextElement(owner)) {
+                            withTimeoutOrNull(2_000) { turnStore.getTurnState(agentId) }
+                        } ?: throw AgentOperationRejected(
+                            SessionRejectionReason.UNAVAILABLE,
+                            "Timed out verifying parked stop lease for agent $agentId.",
+                        )
+                        if ((live as? TurnState.Active)?.leaseId != lease.leaseId) {
+                            throw ParkedStopLeaseLostException()
+                        }
+                    },
+                )
+            }
             settledCommitIndex = settled
             if (settled != null) {
                 withContext(NonCancellable) {
@@ -633,14 +640,25 @@ public class AgentControlOperations(
             }
         } catch (_: ParkedStopLeaseLostException) {
             leaseLost = true
+        } catch (handoff: StorageHandoff) {
+            storageHandoff = true
+            settlementError = handoff
+            throw handoff
         } catch (failure: Throwable) {
+            if (handoffObserver.observed) {
+                storageHandoff = true
+                settlementError = failure
+                if (failure is CancellationException) throw failure
+                throw StorageHandoff()
+            }
             settlementError = failure
             throw failure
         } finally {
             val settled = settledCommitIndex
             val primaryError = settlementError
+            val fenced = storageHandoff || handoffObserver.observed
             withContext(NonCancellable) {
-                if (leaseLost) return@withContext
+                if (leaseLost || fenced) return@withContext
                 runCatching {
                     turnStore.releaseAndWake(agentId, lease.leaseId)
                 }.onFailure { releaseFailure ->

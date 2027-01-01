@@ -48,6 +48,7 @@ internal data class TableStructureContract(
     val constraints: List<ConstraintContract>,
     val closedConstraintCounts: ConstraintTypeCounts? = null,
     val indexes: List<IndexContract>,
+    val retiredColumns: Set<String> = emptySet(),
     val retiredConstraints: Set<String> = emptySet(),
     val retiredIndexes: Set<String> = emptySet(),
     /** Exact counts for specified contypes without closing the table to all other kinds. */
@@ -56,8 +57,16 @@ internal data class TableStructureContract(
     init {
         require(name.isNotBlank()) { "Table name must not be blank." }
         require(columns.isNotEmpty()) { "Table '$name' must declare at least one column." }
-        require(columns.map(ColumnContract::name).toSet().size == columns.size) {
+        val columnNames = columns.map(ColumnContract::name)
+        require(columnNames.toSet().size == columns.size) {
             "Duplicate column names in table '$name'."
+        }
+        require(retiredColumns.none(String::isBlank)) {
+            "Retired column names on table '$name' must not be blank."
+        }
+        val retiredOverlap = retiredColumns.intersect(columnNames.toSet())
+        require(retiredOverlap.isEmpty()) {
+            "Retired columns overlap active columns on table '$name': ${retiredOverlap.sorted()}."
         }
         require(indexes.all { it.binding is IndexBinding.ByName }) {
             "Standalone indexes on table '$name' must use IndexBinding.ByName; constraint backing indexes belong on the constraint."

@@ -45,7 +45,28 @@ internal data class FunctionOwnerProvenanceDiagnostic(
     val note: String,
 )
 
-internal fun compareSchemaCode(projection: CatalogProjection): List<SchemaDifference> = buildList {
+internal data class CodeMatchResult(
+    val requiredDifferences: List<SchemaDifference>,
+    val matchedFunctionOids: Set<Long>,
+    val matchedTriggerOids: Set<Long>,
+    val matchedTriggerConstraintOids: Set<Long> = emptySet(),
+    val matchedViewOids: Set<Long>,
+    val matchedPolicyOids: Set<Long>,
+    val matchedRuleOids: Set<Long>,
+)
+
+internal fun compareSchemaCode(projection: CatalogProjection): List<SchemaDifference> =
+    compareSchemaCodeWithMatches(projection).requiredDifferences
+
+internal fun compareSchemaCodeCore(projection: CatalogProjection): CodeMatchResult {
+    val diffs = mutableListOf<SchemaDifference>()
+    val matchedFunctionOids = linkedSetOf<Long>()
+    val matchedTriggerOids = linkedSetOf<Long>()
+    val matchedTriggerConstraintOids = linkedSetOf<Long>()
+    val matchedViewOids = linkedSetOf<Long>()
+    val matchedPolicyOids = linkedSetOf<Long>()
+    val matchedRuleOids = linkedSetOf<Long>()
+
     val hasSubagentDirectory = SubagentDirectoryRelation in projection.objects.relations
     val functionsToCheck = if (hasSubagentDirectory) {
         SchemaCodeContract.REQUIRED_FUNCTIONS + SchemaCodeContract.OPTIONAL_SUBAGENT_DIRECTORY_FUNCTIONS
@@ -58,16 +79,48 @@ internal fun compareSchemaCode(projection: CatalogProjection): List<SchemaDiffer
         SchemaCodeContract.REQUIRED_TRIGGERS
     }
 
-    compareFunctions(projection, functionsToCheck, this)
-    compareTriggers(projection, triggersToCheck, this)
+    compareFunctions(projection, functionsToCheck, matchedFunctionOids, diffs)
+    compareTriggers(projection, triggersToCheck, matchedTriggerOids, matchedTriggerConstraintOids, diffs)
     if (!hasSubagentDirectory) {
-        compareOptionalSubagentDirectoryOrphans(projection, this)
+        compareOptionalSubagentDirectoryOrphans(projection, diffs)
     }
-    compareForeignKeyInternalTriggers(projection, this)
-    compareViews(projection, SchemaCodeContract.REQUIRED_VIEWS, this)
-    compareTableSecurity(projection, SchemaCodeContract.TABLE_SECURITY_CONTRACTS, this)
-    compareRlsPolicies(projection, SchemaCodeContract.REQUIRED_RLS_POLICIES, this)
+    compareViews(projection, SchemaCodeContract.REQUIRED_VIEWS, matchedViewOids, matchedRuleOids, diffs)
+    compareTableSecurity(projection, SchemaCodeContract.TABLE_SECURITY_CONTRACTS, diffs)
+    compareRlsPolicies(projection, SchemaCodeContract.REQUIRED_RLS_POLICIES, matchedPolicyOids, diffs)
+
+    return CodeMatchResult(
+        requiredDifferences = diffs,
+        matchedFunctionOids = matchedFunctionOids,
+        matchedTriggerOids = matchedTriggerOids,
+        matchedTriggerConstraintOids = matchedTriggerConstraintOids,
+        matchedViewOids = matchedViewOids,
+        matchedPolicyOids = matchedPolicyOids,
+        matchedRuleOids = matchedRuleOids,
+    )
 }
+
+internal fun completeSchemaCodeWithForeignKeyTriggers(
+    projection: CatalogProjection,
+    base: CodeMatchResult,
+    matchedConstraintOids: Set<Long>,
+): CodeMatchResult {
+    val diffs = base.requiredDifferences.toMutableList()
+    val matchedTriggerOids = base.matchedTriggerOids.toMutableSet()
+    compareForeignKeyInternalTriggers(projection, matchedConstraintOids, matchedTriggerOids, diffs)
+    return base.copy(
+        requiredDifferences = diffs,
+        matchedTriggerOids = matchedTriggerOids,
+    )
+}
+
+internal fun compareSchemaCodeWithMatches(
+    projection: CatalogProjection,
+    matchedConstraintOids: Set<Long> = emptySet(),
+): CodeMatchResult = completeSchemaCodeWithForeignKeyTriggers(
+    projection = projection,
+    base = compareSchemaCodeCore(projection),
+    matchedConstraintOids = matchedConstraintOids,
+)
 
 /**
  * Pure read-only provenance diagnostic for managed function `proowner` OIDs (`#3788:37013`).
@@ -154,6 +207,7 @@ private fun functionDisplayName(name: String, identityArguments: String): String
 private fun compareFunctions(
     projection: CatalogProjection,
     contracts: List<SchemaCodeContract.FunctionContract>,
+    matchedFunctionOids: MutableSet<Long>,
     out: MutableList<SchemaDifference>,
 ) {
     val namespaceOid = projection.objects.namespaceOid
@@ -185,7 +239,9 @@ private fun compareFunctions(
                 continue
             }
         }
-        compareSingleFunction(projection, contract, matches.single(), label, out)
+        val single = matches.single()
+        matchedFunctionOids += single.oid
+        compareSingleFunction(projection, contract, single, label, out)
     }
 
     // Match the closed proname count behavior of cloud-v29-isolation.sql:74-76 and
@@ -366,6 +422,8 @@ private fun compareFunctionProconfig(
 private fun compareTriggers(
     projection: CatalogProjection,
     contracts: List<SchemaCodeContract.TriggerContract>,
+    matchedTriggerOids: MutableSet<Long>,
+    matchedTriggerConstraintOids: MutableSet<Long>,
     out: MutableList<SchemaDifference>,
 ) {
     for (contract in contracts) {
@@ -393,7 +451,8 @@ private fun compareTriggers(
                 continue
             }
         }
-        compareSingleTrigger(projection, contract, relation, actual, label, out)
+        matchedTriggerOids += actual.oid
+        compareSingleTrigger(projection, contract, relation, actual, label, matchedTriggerConstraintOids, out)
     }
 }
 
@@ -403,6 +462,7 @@ private fun compareSingleTrigger(
     relation: CatalogRelation,
     actual: CatalogTrigger,
     label: String,
+    matchedTriggerConstraintOids: MutableSet<Long>,
     out: MutableList<SchemaDifference>,
 ) {
     if (actual.internal != contract.isInternal) {
@@ -417,6 +477,64 @@ private fun compareSingleTrigger(
             contract.isConstraintTrigger.toString(),
             "$actualIsConstraint (constraintOid=${actual.constraintOid})",
         )
+    } else if (contract.isConstraintTrigger && actual.constraintOid != 0L) {
+        val backing = projection.objects.constraints[contract.table]
+            .orEmpty()
+            .singleOrNull { it.oid == actual.constraintOid }
+        if (backing == null) {
+            out.diff(
+                "trigger",
+                label,
+                "backing_constraint",
+                "contype='t' constraint oid=${actual.constraintOid} on '${contract.table}'",
+                "missing",
+            )
+        } else {
+            var backingValid = true
+            if (backing.relationOid != relation.oid) {
+                backingValid = false
+                out.diff("trigger", label, "backing_constraint.relation_oid", relation.oid.toString(), backing.relationOid.toString())
+            }
+            if (backing.name != contract.name) {
+                backingValid = false
+                out.diff("trigger", label, "backing_constraint.name", contract.name, backing.name)
+            }
+            if (backing.type != "t") {
+                backingValid = false
+                out.diff("trigger", label, "backing_constraint.type", "t", backing.type)
+            }
+            if (!backing.validated) {
+                backingValid = false
+                out.diff("trigger", label, "backing_constraint.validated", "true", "false")
+            }
+            if (backing.deferrable != contract.deferrable) {
+                backingValid = false
+                out.diff("trigger", label, "backing_constraint.deferrable", contract.deferrable.toString(), backing.deferrable.toString())
+            }
+            if (backing.initiallyDeferred != contract.initDeferred) {
+                backingValid = false
+                out.diff(
+                    "trigger",
+                    label,
+                    "backing_constraint.initially_deferred",
+                    contract.initDeferred.toString(),
+                    backing.initiallyDeferred.toString(),
+                )
+            }
+            if (backing.indexOid != 0L || backing.referencedRelationOid != 0L || backing.parentOid != 0L || !backing.key.isNullOrEmpty()) {
+                backingValid = false
+                out.diff(
+                    "trigger",
+                    label,
+                    "backing_constraint.shape",
+                    "indexOid=0,referencedRelationOid=0,parentOid=0,key=empty",
+                    "indexOid=${backing.indexOid},referencedRelationOid=${backing.referencedRelationOid},parentOid=${backing.parentOid},key=${backing.key}",
+                )
+            }
+            if (backingValid) {
+                matchedTriggerConstraintOids += backing.oid
+            }
+        }
     }
     if (actual.deferrable != contract.deferrable) {
         out.diff("trigger", label, "deferrable", contract.deferrable.toString(), actual.deferrable.toString())
@@ -516,6 +634,9 @@ private fun compareSingleTrigger(
     if (actual.newTable != contract.newTable) {
         out.diff("trigger", label, "new_table", contract.newTable ?: "null", actual.newTable ?: "null")
     }
+    if (actual.argumentsHex.isNotEmpty()) {
+        out.diff("trigger", label, "arguments_hex", "", actual.argumentsHex)
+    }
 
     val boundFunction = projection.functions[actual.functionOid]
     val expectedFnLabel = "${projection.objects.schema}.${functionDisplayName(contract.functionName, contract.functionIdentityArguments)}"
@@ -581,6 +702,8 @@ private fun compareOptionalSubagentDirectoryOrphans(
 
 private fun compareForeignKeyInternalTriggers(
     projection: CatalogProjection,
+    matchedConstraintOids: Set<Long>,
+    matchedTriggerOids: MutableSet<Long>,
     out: MutableList<SchemaDifference>,
 ) {
     val allowedModes = SchemaCodeContract.FOREIGN_KEY_INTERNAL_TRIGGER_ENABLED_MODES
@@ -604,6 +727,9 @@ private fun compareForeignKeyInternalTriggers(
             continue
         }
         for (tg in fkTriggers.sortedWith(compareBy({ it.relationOid }, { it.name }, { it.oid }))) {
+            if (fk.oid in matchedConstraintOids) {
+                matchedTriggerOids += tg.oid
+            }
             val enabledChar = tg.enabled.singleOrNull()
             if (enabledChar == null || enabledChar !in allowedModes) {
                 out.diff(
@@ -621,6 +747,8 @@ private fun compareForeignKeyInternalTriggers(
 private fun compareViews(
     projection: CatalogProjection,
     contracts: List<SchemaCodeContract.ViewContract>,
+    matchedViewOids: MutableSet<Long>,
+    matchedRuleOids: MutableSet<Long>,
     out: MutableList<SchemaDifference>,
 ) {
     for (contract in contracts) {
@@ -628,6 +756,25 @@ private fun compareViews(
         if (relation == null) {
             out.diff("view", contract.name, "exists", "present", "missing")
             continue
+        }
+        matchedViewOids += relation.oid
+        val returnRules = projection.rules.filter {
+            it.relationOid == relation.oid &&
+                it.name == "_RETURN" &&
+                it.eventType == "1" &&
+                it.instead &&
+                it.enabled == "O"
+        }
+        if (returnRules.size == 1) {
+            matchedRuleOids += returnRules.single().oid
+        } else if (projection.rules.isNotEmpty()) {
+            out.diff(
+                "view_rule",
+                "${contract.name}._RETURN",
+                "exists",
+                "1 enabled INSTEAD ON SELECT _RETURN rule",
+                "${returnRules.size} matching _RETURN rules",
+            )
         }
         if (relation.kind != contract.relKind.toString()) {
             out.diff("view", contract.name, "relkind", contract.relKind.toString(), relation.kind)
@@ -778,6 +925,7 @@ private fun compareTableSecurity(
 private fun compareRlsPolicies(
     projection: CatalogProjection,
     contracts: List<SchemaCodeContract.RlsPolicyContract>,
+    matchedPolicyOids: MutableSet<Long>,
     out: MutableList<SchemaDifference>,
 ) {
     val tableNameByOid = SchemaCodeContract.RLS_ENABLED_TABLES.mapNotNull { table ->
@@ -822,6 +970,7 @@ private fun compareRlsPolicies(
                 continue
             }
         }
+        matchedPolicyOids += actual.oid
         if (actual.command != contract.command.toString()) {
             out.diff("rls_policy", label, "polcmd", contract.command.toString(), actual.command)
         }

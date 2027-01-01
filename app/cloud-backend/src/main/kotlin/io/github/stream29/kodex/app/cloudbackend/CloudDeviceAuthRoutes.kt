@@ -19,6 +19,7 @@ import io.github.stream29.kodex.identity.ResourceScope
 import io.github.stream29.kodex.identity.UserContext
 import io.github.stream29.kodex.rpc.contract.http.AuthRoutes
 import io.github.stream29.kodex.rpc.models.StartDeviceAuthResponse
+import io.github.stream29.kodex.utils.coroutines.StorageHandoff
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
@@ -88,6 +89,8 @@ internal fun Route.installCloudDeviceApproval(facade: CloudAuthFacade) {
         response.header("Referrer-Policy", "strict-origin")
         try {
             translateAuthRejection { facade.request(this, requireOrigin = post, resolveSession = true).action() }
+        } catch (_: StorageHandoff) {
+            respondDeviceApprovalPage(HttpStatusCode.UpgradeRequired, "<p>Upgrade required.</p>")
         } catch (failure: BusinessRejected) {
             respondDeviceApprovalPage(HttpStatusCode.fromValue(failure.code.status), "<p>Device authorization rejected.</p>")
         }

@@ -2,6 +2,7 @@ package io.github.stream29.kodex.agentstorage.postgres
 
 import com.zaxxer.hikari.HikariDataSource
 import io.github.oshai.kotlinlogging.KotlinLogging
+import io.github.stream29.kodex.utils.coroutines.StorageHandoff
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.DisposableHandle
 import kotlinx.coroutines.InternalCoroutinesApi
@@ -62,10 +63,22 @@ private val LeaseBorrowSequence = AtomicLong(0L)
 private val CancelThreadFactory: ThreadFactory =
     Thread.ofVirtual().name("kodex-pg-cancel-", 0).factory()
 
-internal fun rethrowMappedJdbcFailure(error: Throwable, secrets: List<String>): Nothing {
+internal fun rethrowMappedJdbcFailure(
+    error: Throwable,
+    secrets: List<String>,
+    onStorageHandoff: () -> Unit = {},
+): Nothing {
     when {
         error is CancellationException -> throw error
+        error is StorageHandoff -> {
+            onStorageHandoff()
+            throw error
+        }
         error is PostgresFailure -> throw error
+        isPrimaryStorageHandoff(error) -> {
+            onStorageHandoff()
+            throw StorageHandoff()
+        }
         error is SQLException -> throw mapPostgresException(error, secrets)
         findSqlException(error) != null || hasConnectionCause(error) ->
             throw mapPostgresException(error, secrets)
@@ -74,7 +87,7 @@ internal fun rethrowMappedJdbcFailure(error: Throwable, secrets: List<String>): 
 }
 
 internal fun attachOrLogCleanupFailure(primary: Throwable, stage: String, error: Throwable) {
-    if (primary is CancellationException || error === primary) {
+    if (primary is CancellationException || primary is StorageHandoff || error === primary) {
         logCleanupFailure(stage, error)
     } else {
         primary.addSuppressed(error)
@@ -149,6 +162,7 @@ internal class JdbcCancelLease(
     private val job: Job?,
     private val requestToken: String = "none",
     private val txKind: String = "tx",
+    private val onStorageHandoff: () -> Unit = {},
 ) {
     private enum class Phase {
         IDLE,
@@ -429,10 +443,23 @@ internal class JdbcCancelLease(
     @OptIn(InternalCoroutinesApi::class)
     fun finishWithFailure(error: Throwable): Throwable {
         val wasClaimed = sealAndDrain()
+        // Detect an already-arrived primary version fence BEFORE replacing JDBC failures with
+        // CancellationException in a cancel race, so admission closes and finally blocks skip settlement.
+        val handoffDetected = isPrimaryStorageHandoff(error)
+        if (handoffDetected) {
+            onStorageHandoff()
+        }
         val outcome = when {
             error is CancellationException -> error
-            (wasClaimed || borrowCancelled) && isJdbcFailure(error) ->
-                if (job != null && !job.isActive) job.getCancellationException() else error
+            (wasClaimed || borrowCancelled) && (handoffDetected || isJdbcFailure(error)) ->
+                if (job != null && !job.isActive) {
+                    job.getCancellationException()
+                } else if (handoffDetected) {
+                    StorageHandoff()
+                } else {
+                    error
+                }
+            handoffDetected -> StorageHandoff()
             else -> error
         }
         drainCleanupFailures(primary = outcome)
@@ -760,8 +787,12 @@ internal class JdbcCancelLease(
         val outcome = when (mappedError) {
             null -> "ok"
             is CancellationException -> "cancelled"
+            is StorageHandoff -> "storage_handoff"
             is PostgresFailure -> "pg_${mappedError.kind.name.lowercase()}"
             else -> "error_${mappedError::class.simpleName ?: "unknown"}"
+        }
+        if (mappedError is StorageHandoff && !hasCleanupFailure) {
+            return
         }
         val jobActive = job?.isActive?.toString() ?: "none"
         val msg = "pg_jdbc_diag processGeneration=${PostgresDiagnosticContext.processGeneration} " +

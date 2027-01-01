@@ -25,6 +25,8 @@ import io.github.stream29.kodex.mcp.stdio.openMcpStdioTransport
 import io.github.stream29.kodex.mcp.streamablehttp.McpStreamableHttpClient
 import io.github.stream29.kodex.mcp.streamablehttp.openMcpStreamableHttpTransport
 import io.github.stream29.kodex.mcp.streamablehttp.withMcpAuthorization
+import io.github.stream29.kodex.utils.coroutines.StorageHandoff
+import io.github.stream29.kodex.utils.coroutines.StorageHandoffObserver
 import io.github.stream29.kodex.utils.coroutines.closeOnFailure
 import io.github.stream29.kodex.utils.coroutines.supervisorChildScope
 import io.github.stream29.kodex.utils.shellclient.HostShellClient
@@ -40,6 +42,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -461,6 +464,7 @@ internal class McpServiceImpl(
 
         updateAuthentication(serverName, McpAuthenticationState.Refreshing)
         var refreshedCredentials: McpOAuthConfiguration.Initialized? = null
+        val refreshHandoff = currentCoroutineContext()[StorageHandoffObserver] ?: StorageHandoffObserver()
         return try {
             suspend fun exchangeAndSave(): McpOAuthConfiguration.Initialized? {
                 val refreshed = refresher.refresh(initialized)
@@ -474,8 +478,14 @@ internal class McpServiceImpl(
                 val latest = persisted[serverName] as? McpServerConfiguration.StreamableHttp
                 return latest?.oauth as? McpOAuthConfiguration.Initialized
             }
-            val credentials = if (coordinateRefresh == null) exchangeAndSave()
+            val credentials = withContext(refreshHandoff) {
+                if (coordinateRefresh == null) exchangeAndSave()
                 else coordinateRefresh.coordinate(serverName, initialized, ::exchangeAndSave)
+            }
+            if (refreshHandoff.observed) {
+                updateAuthentication(serverName, McpAuthenticationState.Authorized)
+                throw StorageHandoff()
+            }
             val token = credentials?.accessToken?.value
             updateAuthentication(
                 serverName,
@@ -489,7 +499,14 @@ internal class McpServiceImpl(
         } catch (cancellation: CancellationException) {
             updateAuthentication(serverName, McpAuthenticationState.Authorized)
             throw cancellation
+        } catch (handoff: StorageHandoff) {
+            updateAuthentication(serverName, McpAuthenticationState.Authorized)
+            throw handoff
         } catch (failure: Throwable) {
+            if (refreshHandoff.observed) {
+                updateAuthentication(serverName, McpAuthenticationState.Authorized)
+                throw StorageHandoff()
+            }
             val secrets = current.diagnosticSecrets() + listOfNotNull(
                 refreshedCredentials?.accessToken?.value,
                 refreshedCredentials?.refreshToken?.value,

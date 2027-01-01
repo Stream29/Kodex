@@ -372,6 +372,7 @@ private fun cloudEnvironmentsContract(): TableStructureContract = TableStructure
             predicate = IndexPredicateExpectation.None,
         ),
     ),
+    retiredColumns = setOf("default_shell_override"),
 )
 
 // 6. cloud_environment_shells (v11 / v17)
@@ -407,6 +408,7 @@ private fun cloudEnvironmentShellsContract(): TableStructureContract = TableStru
         ),
     ),
     indexes = emptyList(),
+    retiredColumns = setOf("kind", "spec_json"),
 )
 
 // 7. cloud_device_tokens (v11 / v22 / v25)
@@ -720,6 +722,7 @@ private fun cloudProvidersContract(): TableStructureContract = TableStructureCon
             predicate = IndexPredicateExpectation.ExactOneOf(setOf("(user_id IS NOT NULL)")),
         ),
     ),
+    retiredColumns = setOf("generation"),
     retiredConstraints = setOf("uq_cloud_providers_label"),
 )
 

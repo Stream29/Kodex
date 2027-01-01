@@ -27,35 +27,19 @@ import io.github.stream29.kodex.agentstorage.postgres.initializeSessionType
 import io.github.stream29.kodex.utils.rpcexception.AgentNotFound
 import io.github.stream29.kodex.utils.rpcexception.SessionNotFound
 import org.jetbrains.exposed.v1.core.CustomFunction
-import org.jetbrains.exposed.v1.core.LongColumnType
 import org.jetbrains.exposed.v1.core.ResultRow
-import org.jetbrains.exposed.v1.core.Table
 import org.jetbrains.exposed.v1.core.TextColumnType
-import org.jetbrains.exposed.v1.core.VarCharColumnType
 import org.jetbrains.exposed.v1.core.and
 import org.jetbrains.exposed.v1.core.eq
 import org.jetbrains.exposed.v1.core.isNull
 import org.jetbrains.exposed.v1.core.or
-import org.jetbrains.exposed.v1.core.stringLiteral
 import org.jetbrains.exposed.v1.core.vendors.ForUpdateOption
 import org.jetbrains.exposed.v1.jdbc.JdbcTransaction
-import org.jetbrains.exposed.v1.jdbc.insert
 import org.jetbrains.exposed.v1.jdbc.insertReturning
 import org.jetbrains.exposed.v1.jdbc.select
 import org.jetbrains.exposed.v1.jdbc.update
 import java.sql.Connection
 import kotlin.time.Instant
-
-private val NextAgentIdExpr = CustomFunction(
-    "nextval",
-    LongColumnType(),
-    CustomFunction(
-        "pg_get_serial_sequence",
-        VarCharColumnType(),
-        stringLiteral("agents"),
-        stringLiteral("agent_id"),
-    ),
-)
 
 private val KotlinWhitespaceChars: String = buildString {
     for (ch in Char.MIN_VALUE..Char.MAX_VALUE) {
@@ -100,9 +84,7 @@ internal object PostgresAgentRecords {
         sessionName: String? = null,
         owner: UserContext,
     ): AgentId {
-        val nextId = Table.Dual.select(NextAgentIdExpr).single()[NextAgentIdExpr].toInt()
-        AgentsTable.insert {
-            it[agentId] = nextId
+        val row = AgentsTable.insertReturning(listOf(AgentsTable.agentId)) {
             it[parentAgentId] = null
             it.initializeSessionType(parentAgentId = null, owner = owner)
             it[name] = sessionName
@@ -110,8 +92,8 @@ internal object PostgresAgentRecords {
             it[cwdPath] = cwd.path
             it[AgentsTable.providerConfig] = providerConfig
             it[catalogFrontier] = "empty"
-        }
-        return AgentId(nextId).also {
+        }.single()
+        return AgentId(row[AgentsTable.agentId]).also {
             hintCatalogAfterCommit(CatalogHintKeys.rootLifecycle(it, 'd', 'a'))
         }
     }

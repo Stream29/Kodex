@@ -16,6 +16,7 @@ import io.github.stream29.kodex.agentturn.redis.ManagedRetentionScanDefaultCount
 import io.github.stream29.kodex.agentturn.redis.ManagedRetentionWakeResult
 import io.github.stream29.kodex.agentturn.redis.RedisTurnStoreHandle
 import io.github.stream29.kodex.app.backend.persistence.inspectManagedRetentionAgentSnapshot
+import io.github.stream29.kodex.utils.coroutines.StorageHandoff
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.TimeMark
 import kotlin.time.TimeSource
@@ -94,6 +95,7 @@ internal fun startManagedRetentionScanner(
     scope: CoroutineScope,
     database: PostgresDatabase,
     turnStore: RedisTurnStoreHandle,
+    onStorageHandoff: () -> Unit = {},
 ): Job = scope.launch(CoroutineName("cloud-turn-managed-retention")) {
     val diagnostics = RateLimitedRetentionDiagnostics()
     var cursor = "0"
@@ -131,6 +133,9 @@ internal fun startManagedRetentionScanner(
             }
         } catch (cancelled: CancellationException) {
             throw cancelled
+        } catch (_: StorageHandoff) {
+            runCatching { onStorageHandoff() }
+            break
         } catch (failure: Exception) {
             diagnostics.warn("scan-step-failure", failure) {
                 "Managed retention scan step failed at cursor='$cursor'; backing off for ${backoffMs}ms."
@@ -196,6 +201,8 @@ private suspend fun processManagedRetentionChunk(
             }
         } catch (cancelled: CancellationException) {
             throw cancelled
+        } catch (handoff: StorageHandoff) {
+            throw handoff
         } catch (failure: PostgresFailure) {
             if (failure.kind == PostgresErrorKind.InsufficientPrivilege ||
                 failure.kind == PostgresErrorKind.ReadOnlySqlTransaction
@@ -295,6 +302,8 @@ private suspend fun drainDeferredProgressScans(
             }
         } catch (cancelled: CancellationException) {
             throw cancelled
+        } catch (handoff: StorageHandoff) {
+            throw handoff
         } catch (failure: PostgresFailure) {
             if (failure.kind == PostgresErrorKind.InsufficientPrivilege ||
                 failure.kind == PostgresErrorKind.ReadOnlySqlTransaction

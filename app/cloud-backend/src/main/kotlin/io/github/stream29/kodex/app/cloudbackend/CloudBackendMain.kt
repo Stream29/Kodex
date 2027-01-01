@@ -182,6 +182,7 @@ internal abstract class PostgresCliCommand(name: String) : CoreCliktCommand(name
             sslMode = ssl,
             sslRootCert = pgSslRootCert,
             socketTimeoutSeconds = socketTimeoutSeconds,
+            appVersion = CloudBackendBuildInfo.version,
         ).withPoolSizes(
             appMaxPoolSize = pgPoolMaxSize,
             readOnlyMaxPoolSize = pgRoPoolMaxSize
@@ -221,10 +222,15 @@ private class MigrateCommand : PostgresCliCommand(name = "migrate") {
         envvar = "KODEX_PG_APP_ROLE",
         help = "Application writer role name (defaults to --pg-user when single-role; pass explicitly when split-role)",
     )
+    private val verifyOnly: Boolean by option(
+        "--verify-only",
+        help = "Verify an existing v$PostgresSchemaVersion schema in Exact mode without writing (rejects empty schemas; uses short AX lock then read-only parity snapshot)",
+    ).flag(default = false)
 
     override fun help(context: Context): String =
         "Initialize an empty PostgreSQL schema to v$PostgresSchemaVersion or verify an existing " +
-            "v$PostgresSchemaVersion schema idempotently (verify-only, no automatic upgrades; run with all backends stopped). " +
+            "v$PostgresSchemaVersion schema idempotently in Exact mode (pass --verify-only to reject empty schemas " +
+            "and run online two-segment Exact + parity checks without writing). " +
             "For existing older schemas, take a consistent full backup and verify an isolated restore first, " +
             "upgrade offline sequentially by source version to v29, then run scripts/maintenance/v29-to-v30.sql, " +
             "scripts/maintenance/v30-to-v31.py, scripts/maintenance/v31-to-v32.sql, and " +
@@ -242,6 +248,7 @@ private class MigrateCommand : PostgresCliCommand(name = "migrate") {
                 database = database,
                 appRole = resolvedAppRole,
                 readOnlyRole = resolvedRoRole,
+                verifyOnly = verifyOnly,
             )
         }
     }

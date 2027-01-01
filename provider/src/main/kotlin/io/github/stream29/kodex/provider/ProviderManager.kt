@@ -45,6 +45,7 @@ import io.github.stream29.kodex.openai.modelcatalog.ProviderCatalogConfig
 import io.github.stream29.kodex.openai.modelcatalog.ProviderCatalogSnapshot
 import io.github.stream29.kodex.openai.modelcatalog.ownedMultiProviderModelCatalogManager
 import io.github.stream29.kodex.rpc.models.OpenAiOAuthTarget
+import io.github.stream29.kodex.utils.coroutines.StorageHandoff
 import io.github.stream29.kodex.utils.coroutines.supervisorChildScope
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.time.Clock
@@ -101,6 +102,7 @@ public class ProviderManager(
     private val changeWakeups: Flow<Unit> = repository.changes,
     private val changeFallbackInterval: Duration = DefaultProviderChangeFallbackInterval,
     private val enableOAuthRefreshLoop: Boolean = true,
+    private val onStorageHandoff: () -> Unit = {},
 ) : AutoCloseable {
     init {
         require(changeFallbackInterval.isPositive()) {
@@ -228,6 +230,9 @@ public class ProviderManager(
                     refreshAllDueOAuth()
                 } catch (cancelled: CancellationException) {
                     throw cancelled
+                } catch (_: StorageHandoff) {
+                    handleStorageHandoff()
+                    break
                 } catch (failure: Exception) {
                     ProviderStoreLogger.warn(credentialFailure("Provider OAuth maintenance sweep failed", failure)) {
                         "Retrying provider maintenance next cycle."
@@ -247,6 +252,11 @@ public class ProviderManager(
             oauthRefreshDraining = true
         }
         oauthDrainSignal.value = true
+    }
+
+    private fun handleStorageHandoff() {
+        beginOAuthRefreshDrain()
+        runCatching { onStorageHandoff() }
     }
 
     /**
@@ -305,7 +315,7 @@ public class ProviderManager(
                 try {
                     changeWakeups
                         .retryWhen { failure, _ ->
-                            if (failure is CancellationException) return@retryWhen false
+                            if (failure is CancellationException || failure is StorageHandoff) return@retryWhen false
                             currentCoroutineContext().ensureActive()
                             ProviderStoreLogger.warn(
                                 credentialFailure("Provider change notification stream interrupted", failure),
@@ -331,7 +341,12 @@ public class ProviderManager(
                     if (received != null && received.isClosed) {
                         break
                     }
-                    syncFromRepositoryWithRetry()
+                    try {
+                        syncFromRepositoryWithRetry()
+                    } catch (_: StorageHandoff) {
+                        handleStorageHandoff()
+                        break
+                    }
                 }
             } finally {
                 forwarder.cancel()
@@ -348,6 +363,8 @@ public class ProviderManager(
                 return
             } catch (cancelled: CancellationException) {
                 throw cancelled
+            } catch (handoff: StorageHandoff) {
+                throw handoff
             } catch (failure: Exception) {
                 currentCoroutineContext().ensureActive()
                 ProviderStoreLogger.warn(
@@ -735,6 +752,8 @@ public class ProviderManager(
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
+            } catch (handoff: StorageHandoff) {
+                throw handoff
             } catch (failure: Exception) {
                 ProviderStoreLogger.warn(
                     credentialFailure("OAuth refresh maintenance failed for provider '${record.id}'", failure),
@@ -836,6 +855,8 @@ public class ProviderManager(
             repository.commitOAuthRefresh(claim, payload, refreshedAt)
         } catch (cancelled: CancellationException) {
             throw cancelled
+        } catch (handoff: StorageHandoff) {
+            throw handoff
         } catch (failure: Exception) {
             ProviderStoreLogger.warn(
                 credentialFailure("Committing OAuth refresh for provider '${claim.providerId}' had unknown DB outcome", failure),
@@ -860,6 +881,8 @@ public class ProviderManager(
             repository.inspectOAuthRefreshState(claim.providerId, claim.claimToken)
         } catch (cancelled: CancellationException) {
             throw cancelled
+        } catch (handoff: StorageHandoff) {
+            throw handoff
         } catch (failure: Exception) {
             ProviderStoreLogger.warn(
                 credentialFailure("Inspecting OAuth refresh commit state for provider '${claim.providerId}' failed", failure),
@@ -897,6 +920,8 @@ public class ProviderManager(
             repository.recordOAuthRefreshFailure(claim, outcome, error, failedAt)
         } catch (cancelled: CancellationException) {
             throw cancelled
+        } catch (handoff: StorageHandoff) {
+            throw handoff
         } catch (failure: Exception) {
             ProviderStoreLogger.warn(
                 credentialFailure("Recording OAuth refresh failure for provider '${claim.providerId}' had unknown DB outcome", failure),
@@ -922,6 +947,8 @@ public class ProviderManager(
             repository.inspectOAuthRefreshState(claim.providerId, claim.claimToken)
         } catch (cancelled: CancellationException) {
             throw cancelled
+        } catch (handoff: StorageHandoff) {
+            throw handoff
         } catch (failure: Exception) {
             ProviderStoreLogger.warn(
                 credentialFailure("Inspecting OAuth refresh failure state for provider '${claim.providerId}' failed", failure),

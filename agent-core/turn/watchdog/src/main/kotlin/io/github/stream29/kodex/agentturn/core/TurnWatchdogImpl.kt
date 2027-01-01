@@ -13,6 +13,7 @@ import io.github.stream29.kodex.agentturn.contract.WatchdogEntry
 import io.github.stream29.kodex.agentturn.contract.isParkedStopLease
 import io.github.stream29.kodex.identity.UserContext
 import io.github.stream29.kodex.identity.userContextElement
+import io.github.stream29.kodex.utils.coroutines.StorageHandoff
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
@@ -33,16 +34,19 @@ public fun TurnWatchdog(
     turnStore: TurnStore,
     activeOwner: suspend (AgentId) -> UserContext?,
     inspectEntry: suspend (WatchdogEntry) -> TurnAgentSnapshot?,
+    onStorageHandoff: () -> Unit = {},
 ): TurnWatchdog = TurnWatchdogImpl(
     turnStore = turnStore,
     activeOwner = activeOwner,
     inspectEntry = inspectEntry,
+    onStorageHandoff = onStorageHandoff,
 )
 
 private class TurnWatchdogImpl(
     private val turnStore: TurnStore,
     private val activeOwner: suspend (AgentId) -> UserContext?,
     private val inspectEntry: suspend (WatchdogEntry) -> TurnAgentSnapshot?,
+    private val onStorageHandoff: () -> Unit,
 ) : TurnWatchdog {
     override suspend fun reconcileExpired(limit: Int): Int {
         require(limit > 0) { "limit must be positive, got $limit." }
@@ -54,6 +58,9 @@ private class TurnWatchdogImpl(
                 reconcileExpiredEntry(entry)
             } catch (e: CancellationException) {
                 throw e
+            } catch (handoff: StorageHandoff) {
+                runCatching { onStorageHandoff() }
+                throw handoff
             } catch (e: Throwable) {
                 watchdogLogger.warn(e) { "Failed to reconcile expired Turn for agent=${entry.agentId.value}" }
                 false
@@ -125,6 +132,9 @@ private class TurnWatchdogImpl(
                 reconcileExpired()
             } catch (e: CancellationException) {
                 throw e
+            } catch (_: StorageHandoff) {
+                runCatching { onStorageHandoff() }
+                return
             } catch (e: Throwable) {
                 watchdogLogger.warn(e) { "Watchdog reconcileExpired sweep failed" }
             }

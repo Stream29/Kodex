@@ -57,6 +57,7 @@ import java.time.Duration as JavaDuration
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.zip.GZIPInputStream
 import kotlinx.coroutines.CancellationException
+import io.github.stream29.kodex.agentstorage.postgres.requireCanonicalPostgresAppVersion
 import kotlinx.coroutines.CoroutineName
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -84,7 +85,8 @@ internal object CloudBackendBuildInfo {
         val fromPackage = CloudBackendServerConfig::class.java.`package`?.implementationVersion
             ?.trim()
             ?.takeIf { it.isNotBlank() }
-        checkNotNull(fromResource ?: fromPackage) { "Kodex backend version metadata is missing." }
+        val resolved = checkNotNull(fromResource ?: fromPackage) { "Kodex backend version metadata is missing." }
+        requireCanonicalPostgresAppVersion(resolved, "kodex-cloud-version.txt")
     }
 }
 

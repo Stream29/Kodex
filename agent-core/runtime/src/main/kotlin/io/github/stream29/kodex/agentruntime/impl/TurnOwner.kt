@@ -21,6 +21,7 @@ import io.github.stream29.kodex.agentruntime.contract.TurnStreamWriter
 import io.github.stream29.kodex.agentstate.contract.AgentState
 import io.github.stream29.kodex.agentstate.contract.AgentStreamEvent
 import io.github.stream29.kodex.agentstate.contract.isProviderWriteOwnershipLost
+import io.github.stream29.kodex.utils.coroutines.StorageHandoff
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.EventOutcome
@@ -452,7 +453,7 @@ internal class TurnOwner(
             mutableStorage.currentMainTrackFrontier()
         } catch (failure: Throwable) {
             output.markAnchorCheckPending()
-            if (failure is CancellationException || failure !is Exception) throw failure
+            if (failure is CancellationException || failure is StorageHandoff || failure !is Exception) throw failure
             turnOwnerLogger.warn(failure) {
                 "Failed to verify main-track frontier after durable write for agent $agentId; deferring check."
             }
@@ -559,6 +560,8 @@ internal class TurnOwner(
                         hasValidPreemptingControl()
                     } catch (cancelled: CancellationException) {
                         throw cancelled
+                    } catch (handoff: StorageHandoff) {
+                        throw handoff
                     } catch (_: Exception) {
                         false
                     }
@@ -2034,6 +2037,8 @@ internal class TurnOwner(
             callbacks.block()
         } catch (cancelled: CancellationException) {
             throw cancelled
+        } catch (handoff: StorageHandoff) {
+            throw handoff
         } catch (failure: Exception) {
             turnOwnerLogger.warn(failure) { "Failed to deliver $action for agent $agentId." }
         }
@@ -2244,6 +2249,7 @@ internal class TurnOwner(
                 }
             } catch (failure: Exception) {
                 if (failure is CancellationException ||
+                    failure is StorageHandoff ||
                     failure is RecoverableTurnInterruptionException ||
                     failure is TurnInvalidException ||
                     failure is TurnCancellingException ||
@@ -2330,6 +2336,7 @@ internal class TurnOwner(
                 verifiedFrontier to verifiedHead
             } catch (failure: Exception) {
                 if (failure is CancellationException ||
+                    failure is StorageHandoff ||
                     failure is RecoverableTurnInterruptionException ||
                     failure is TurnInvalidException ||
                     failure is TurnCancellingException ||
@@ -2581,6 +2588,8 @@ internal class TurnOwner(
             store.publishHead(agentId, mutableStorage.currentHead())
         } catch (cancelled: CancellationException) {
             throw cancelled
+        } catch (handoff: StorageHandoff) {
+            throw handoff
         } catch (failure: Exception) {
             turnOwnerLogger.warn(failure) {
                 "Failed to publish durable head to turn store after commit for agent $agentId."

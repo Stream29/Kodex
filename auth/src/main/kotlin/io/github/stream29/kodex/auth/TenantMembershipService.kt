@@ -7,6 +7,7 @@ import io.github.stream29.kodex.identity.ResourceOwner
 import io.github.stream29.kodex.identity.TenantRole
 import io.github.stream29.kodex.identity.UserContext
 import io.github.stream29.kodex.identity.UserId
+import io.github.stream29.kodex.utils.coroutines.StorageHandoff
 import io.github.stream29.kodex.rpc.models.AcceptTenantInvitationRequest
 import io.github.stream29.kodex.rpc.models.CreateTenantInvitationRequest
 import io.github.stream29.kodex.rpc.models.EmailCodeResult
@@ -184,6 +185,8 @@ public class TenantMembershipService(private val store: TenantStore, private val
                             drain(fence, waitForIdle = true)
                         } catch (cancelled: CancellationException) {
                             throw cancelled
+                        } catch (handoff: StorageHandoff) {
+                            throw handoff
                         } catch (failure: Exception) {
                             logger.warn(credentialFailure("Resuming member removal", failure)) { "Member remains fenced for retry." }
                         }
@@ -200,6 +203,8 @@ public class TenantMembershipService(private val store: TenantStore, private val
             cleanup()
         } catch (cancelled: CancellationException) {
             throw cancelled
+        } catch (handoff: StorageHandoff) {
+            throw handoff
         } catch (failure: Exception) {
             logger.warn(credentialFailure("Cleaning deleted member resources", failure)) { "Post-commit cleanup failed." }
         }

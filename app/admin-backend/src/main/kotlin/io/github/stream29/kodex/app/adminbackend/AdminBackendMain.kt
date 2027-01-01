@@ -141,6 +141,7 @@ internal class AdminServeCommand : CoreCliktCommand(name = "serve") {
             port = pgPort,
             database = pgDatabase,
             schema = pgSchema,
+            appVersion = AdminBackendBuildInfo.version,
             sslMode = sslMode,
             sslRootCert = pgSslRootCert,
         ).withPoolSizes(appMaxPoolSize = pgPoolMaxSize.coerceIn(1, PostgresPoolConfig.DefaultAppPoolMaxSize), readOnlyMaxPoolSize = 0)

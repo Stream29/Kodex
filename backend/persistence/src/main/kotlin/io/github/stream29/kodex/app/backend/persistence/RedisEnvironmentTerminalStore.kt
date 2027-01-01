@@ -14,6 +14,7 @@ import io.github.stream29.kodex.agentstorage.postgres.AgentsTable
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentstorage.postgres.activeAgentOwner
 import io.github.stream29.kodex.agentstorage.postgres.visibleAgents
+import io.github.stream29.kodex.utils.coroutines.StorageHandoff
 import io.github.stream29.kodex.env.protocol.ConnectionGeneration
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentId
@@ -763,6 +764,7 @@ public class RedisEnvironmentTerminalStore(
     /** Only the replica winning the Redis transition dispatches KillTerminal. */
     public fun startLeaseReaper(
         scope: CoroutineScope, events: PostgresTerminalEvents,
+        onStorageHandoff: () -> Unit = {},
         kill: suspend (EnvironmentId, ScriptRunRef) -> Unit,
     ): Job = scope.launch(CoroutineName("cloud-env-terminal-lease-reaper")) {
         val requests = Channel<Unit>(Channel.CONFLATED)
@@ -776,6 +778,9 @@ public class RedisEnvironmentTerminalStore(
                         } catch (cancelled: CancellationException) {
                             currentCoroutineContext().ensureActive()
                             terminalStoreLogger.warn(cancelled) { "Terminal outbox drain cancelled by downstream call" }
+                        } catch (_: StorageHandoff) {
+                            runCatching { onStorageHandoff() }
+                            break
                         } catch (failure: Exception) {
                             terminalStoreLogger.warn(failure) { "Terminal outbox drain failed" }
                         }
@@ -812,6 +817,9 @@ public class RedisEnvironmentTerminalStore(
                             terminalStoreLogger.warn(cancelled) {
                                 "Environment terminal hard-deadline reaper iteration cancelled by downstream call"
                             }
+                        } catch (_: StorageHandoff) {
+                            runCatching { onStorageHandoff() }
+                            break
                         } catch (failure: Exception) {
                             terminalStoreLogger.warn(failure) { "Environment terminal hard-deadline reaper failed" }
                         }
@@ -828,6 +836,9 @@ public class RedisEnvironmentTerminalStore(
                             terminalStoreLogger.warn(cancelled) {
                                 "Environment terminal lease reaper iteration cancelled by downstream call"
                             }
+                        } catch (_: StorageHandoff) {
+                            runCatching { onStorageHandoff() }
+                            break
                         } catch (failure: Exception) {
                             terminalStoreLogger.warn(failure) { "Environment terminal lease reaper failed" }
                         }
@@ -1033,6 +1044,8 @@ public class RedisEnvironmentTerminalStore(
                 } catch (cancelled: CancellationException) {
                     currentCoroutineContext().ensureActive()
                     terminalStoreLogger.warn(cancelled) { "Terminal exit delivery cancelled for $rawRef; remains pending in outbox" }
+                } catch (handoff: StorageHandoff) {
+                    throw handoff
                 } catch (failure: Exception) {
                     terminalStoreLogger.warn(failure) { "Terminal exit event remains pending in outbox for $rawRef" }
                 }

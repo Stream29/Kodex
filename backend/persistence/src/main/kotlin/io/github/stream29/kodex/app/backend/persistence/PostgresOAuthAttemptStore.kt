@@ -2,6 +2,8 @@ package io.github.stream29.kodex.app.backend.persistence
 
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
+import io.github.stream29.kodex.utils.coroutines.StorageHandoff
+import io.github.stream29.kodex.utils.coroutines.StorageHandoffObserver
 import io.github.stream29.kodex.auth.isLoopbackHost
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.globalRejection
@@ -368,6 +370,8 @@ public class PostgresMcpAuthorizingObserver private constructor(
                         minOf(30_000L, snapshot.nextExpiryDelayMs ?: 30_000L)
                     } catch (cancelled: CancellationException) {
                         throw cancelled
+                    } catch (_: StorageHandoff) {
+                        break
                     } catch (failure: Exception) {
                         currentCoroutineContext().ensureActive()
                         oauthAttemptLogger.warn {
@@ -487,7 +491,18 @@ public class PostgresOAuthAttemptStore(
                         rejectBusiness(BusinessErrorCode.INVALID_OAUTH_TARGET, resolved.reason)
                 }
                 val access = McpWrite(caller, owner, checkNotNull(serverId), target.serverName)
-                val login = withContext(access) { mcpLogin.prepareMcp(access.serverId, redirect) }
+                val prepareHandoff = StorageHandoffObserver()
+                val login = try {
+                    withContext(access + prepareHandoff) { mcpLogin.prepareMcp(access.serverId, redirect) }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (handoff: StorageHandoff) {
+                    throw handoff
+                } catch (failure: Throwable) {
+                    if (prepareHandoff.observed) throw StorageHandoff()
+                    throw failure
+                }
+                if (prepareHandoff.observed) throw StorageHandoff()
                 val url = Url(login.authorizationUrl)
                 require(login.authorizationUrl.encodeToByteArray().size <= 16_384)
                 require(url.parameters.getAll("state") == listOf(login.state) && login.state.isNotBlank())
@@ -664,17 +679,22 @@ public class PostgresOAuthAttemptStore(
             // Notify on PENDING -> EXCHANGING so observers tighten their expiry deadline to 120s.
             if (target is OAuthTarget.Mcp) onMcpLiveChanged()
             val commit = OAuthCommit(caller, owner, target, ref)
+            val handoffObserver = StorageHandoffObserver()
             val failure = try {
                 withTimeoutOrNull(OAuthAttemptProcessing.inWholeMilliseconds) {
-                    val reason = withContext(commit) { complete(target, context) }
+                    val reason = withContext(commit + handoffObserver) { complete(target, context) }
                     check(reason != null || commit.writeAttempted) { "OAuth credential transaction did not settle the attempt." }
                     reason
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
+            } catch (handoff: StorageHandoff) {
+                throw handoff
             } catch (_: Exception) {
+                if (handoffObserver.observed) throw StorageHandoff()
                 if (commit.writeAttempted) OAuthAttemptFailureReason.PersistenceFailed else OAuthAttemptFailureReason.ExchangeFailed
             }
+            if (handoffObserver.observed) throw StorageHandoff()
             if (failure != null) database.suspendTransaction {
                 finish(caller, owner, ref, "'EXCHANGING'", "FAILED", OAuthAttemptState.Failed(failure))
             }

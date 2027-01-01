@@ -46,6 +46,8 @@ import io.github.stream29.kodex.rpc.models.SessionSpawnResult
 import io.github.stream29.kodex.rpc.models.SubagentSpawnRejection
 import io.github.stream29.kodex.rpc.models.SubagentSpawnRequest
 import io.github.stream29.kodex.rpc.models.SubagentSpawnResult
+import io.github.stream29.kodex.utils.coroutines.StorageHandoff
+import io.github.stream29.kodex.utils.coroutines.StorageHandoffObserver
 import io.github.stream29.kodex.utils.rpcexception.AgentNotFound
 import io.github.stream29.kodex.utils.rpcexception.SessionHasRunningSubagents
 import io.github.stream29.kodex.utils.rpcexception.SessionHasSchedules
@@ -179,7 +181,8 @@ public class SessionOperations(
         checkAdmission()
         recheckAgentCaller()
         val allocation = request.source?.let { NonCancellable + AgentDerivationSource(it.agentId) } ?: NonCancellable
-        return withContext(allocation) {
+        val initHandoff = StorageHandoffObserver()
+        return withContext(allocation + initHandoff) {
             val root = try {
                 repository.create(settings.cwd, providerConfig, name)
             } catch (_: AgentWriteDenied) {
@@ -190,7 +193,15 @@ public class SessionOperations(
                 val initialRevertClock = storage.initialize(settings.copy(name = ""))
                 // The wire retains this historical field. A newly created root has no live invocation.
                 SessionSpawnResult.Created(root, invocationId = "", initialRevertClock = initialRevertClock)
+            } catch (handoff: StorageHandoff) {
+                // Version fence arrived after root allocation committed: never issue a compensating
+                // delete transaction; preserve the committed root and propagate handoff directly.
+                throw handoff
             } catch (failure: Throwable) {
+                if (initHandoff.observed) {
+                    if (failure is CancellationException) throw failure
+                    throw StorageHandoff()
+                }
                 // Allocation has committed. A failed or denied cleanup is not proof of non-application.
                 runCatching { repository.delete(root) }.onFailure(failure::addSuppressed)
                 throw failure
@@ -362,6 +373,8 @@ public class SessionOperations(
             }
         } catch (cancelled: CancellationException) {
             throw cancelled
+        } catch (handoff: StorageHandoff) {
+            throw handoff
         } catch (failure: Exception) {
             currentCoroutineContext().ensureActive()
             logTitleFailure(
@@ -460,6 +473,8 @@ public class SessionOperations(
             repository.compareAndSetDefaultSessionName(prepared.agentId, generated.title, prepared.revertClock)
         } catch (cancelled: CancellationException) {
             throw cancelled
+        } catch (_: StorageHandoff) {
+            return
         } catch (failure: Exception) {
             currentCoroutineContext().ensureActive()
             logTitleFailure(

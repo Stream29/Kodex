@@ -46,7 +46,9 @@ import io.github.stream29.kodex.rpc.models.LoginIdentity
 import io.github.stream29.kodex.rpc.models.normalizeDisplayName
 import io.github.stream29.kodex.rpc.models.parseLoginIdentity
 import io.github.stream29.kodex.scheduler.postgres.hintAfterCommit
+import io.github.stream29.kodex.utils.coroutines.StorageHandoff
 import io.github.stream29.kodex.utils.redis.SharedRedisClient
+import kotlinx.coroutines.CancellationException
 import java.sql.Connection
 import java.sql.ResultSet
 import java.time.OffsetDateTime
@@ -1021,6 +1023,10 @@ public class PostgresAdminStore(
             if (shouldStop()) break
             try {
                 finishTenantDeletion(tenantId, deletingAt)?.let(finished::add)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (handoff: StorageHandoff) {
+                throw handoff
             } catch (failure: Exception) {
                 adminStoreLogger.warn(credentialFailure("Finalizing tenant deletion", failure)) {
                     "Tenant ${tenantId.value} remains fenced for retry."

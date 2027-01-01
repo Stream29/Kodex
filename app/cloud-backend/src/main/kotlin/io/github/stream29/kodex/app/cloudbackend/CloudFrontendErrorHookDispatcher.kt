@@ -9,6 +9,7 @@ import io.github.stream29.kodex.identity.ResourceOwner
 import io.github.stream29.kodex.identity.UserContext
 import io.github.stream29.kodex.rpc.models.UserNotificationHook
 import io.github.stream29.kodex.rpc.models.UserNotificationHookKind
+import io.github.stream29.kodex.utils.coroutines.StorageHandoff
 import io.github.stream29.kodex.utils.coroutines.cancelAndJoin
 import io.github.stream29.kodex.utils.coroutines.supervisorChildScope
 import kotlinx.coroutines.CancellationException
@@ -99,6 +100,8 @@ internal class CloudFrontendErrorHookDispatcher(
                     }
                 } catch (cancelled: CancellationException) {
                     throw cancelled
+                } catch (_: StorageHandoff) {
+                    // Primary storage version fence: exit cleanly without error log or retry.
                 } catch (failure: Throwable) {
                     frontendHookLogger.error(failure.forDiagnosticLog()) {
                         "Frontend error hook worker stopped unexpectedly."
@@ -163,6 +166,8 @@ internal class CloudFrontendErrorHookDispatcher(
             hooks.recheckFrontendErrorHooks(item.owner, item.snapshot.hooks.map { it.hookId })
         } catch (cancelled: CancellationException) {
             throw cancelled
+        } catch (handoff: StorageHandoff) {
+            throw handoff
         } catch (failure: Exception) {
             frontendHookLogger.warn(failure.forDiagnosticLog()) { "Could not recheck frontend error hooks." }
             return
@@ -173,6 +178,8 @@ internal class CloudFrontendErrorHookDispatcher(
                 executeHook(item.owner, hook, item.payloadJson)
             } catch (cancelled: CancellationException) {
                 throw cancelled
+            } catch (handoff: StorageHandoff) {
+                throw handoff
             } catch (failure: Exception) {
                 frontendHookLogger.warn(failure.forDiagnosticLog()) {
                     "Frontend error hook '${hook.name}' failed for env='${hook.environmentId}'."

@@ -4,6 +4,7 @@ package io.github.stream29.kodex.app.backend.persistence
 
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
+import io.github.stream29.kodex.utils.coroutines.StorageHandoff
 import io.github.stream29.kodex.auth.AuthTokenStore
 import io.github.stream29.kodex.auth.AuthTransaction
 import io.github.stream29.kodex.auth.BrowserAuthMethod
@@ -383,6 +384,8 @@ public class PostgresAuthTokenStore(
                 database.suspendTransaction { deleteExpiredSessions(clock.now()) }
             } catch (cancelled: CancellationException) {
                 throw cancelled
+            } catch (_: StorageHandoff) {
+                return
             } catch (failure: Exception) {
                 logger.warn(credentialFailure("Pruning expired browser sessions", failure)) {
                     "Periodic authentication cleanup failed."
@@ -392,6 +395,8 @@ public class PostgresAuthTokenStore(
                 cleanupEmailVerificationBatches(database) { batchSize -> deleteExpiredEmailChallengesBatch(batchSize) }
             } catch (cancelled: CancellationException) {
                 throw cancelled
+            } catch (_: StorageHandoff) {
+                return
             } catch (failure: Exception) {
                 logger.warn(credentialFailure("Pruning expired email verification challenges", failure)) {
                     "Periodic email challenge cleanup failed."
@@ -401,6 +406,8 @@ public class PostgresAuthTokenStore(
                 cleanupEmailVerificationBatches(database) { batchSize -> deleteExpiredEmailSendLimitsBatch(batchSize) }
             } catch (cancelled: CancellationException) {
                 throw cancelled
+            } catch (_: StorageHandoff) {
+                return
             } catch (failure: Exception) {
                 logger.warn(credentialFailure("Pruning expired email send limits", failure)) {
                     "Periodic email send limit cleanup failed."

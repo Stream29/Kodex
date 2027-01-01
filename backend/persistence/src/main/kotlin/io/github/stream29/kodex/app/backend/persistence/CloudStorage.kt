@@ -28,6 +28,8 @@ import io.github.stream29.kodex.agentstorage.postgres.PostgresAgentSql
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentstorage.postgres.PostgresErrorKind
 import io.github.stream29.kodex.agentstorage.postgres.PostgresFailure
+import io.github.stream29.kodex.agentstorage.postgres.isPrimaryStorageHandoff
+import io.github.stream29.kodex.utils.coroutines.StorageHandoff
 import io.github.stream29.kodex.agentturn.redis.RedisTurnStoreHandle
 import io.github.stream29.kodex.app.sessioncatalog.contract.CatalogInvalidation
 import io.github.stream29.kodex.app.sessioncatalog.contract.MaxCatalogHintKeys
@@ -117,6 +119,7 @@ public suspend fun openCloudStorage(
     acpBridges: AcpBridgeRegistry,
     sharedHints: CloudCommitHints? = null,
     namespace: String = "",
+    onStorageHandoff: () -> Unit = {},
 ): CloudStorage {
     val dispatcher = database.ioDispatcher
     var owned: CloudCommitHints? = null
@@ -199,6 +202,9 @@ public suspend fun openCloudStorage(
             transactions = object : PgTransactionRunner {
                 override suspend fun <R> write(block: JdbcTransaction.() -> R): R =
                     database.suspendTransactionRetryingDrift(dispatcher, block = block)
+
+                override fun isStorageHandoff(error: Throwable): Boolean =
+                    error is StorageHandoff || isPrimaryStorageHandoff(error)
             },
             options = DefaultSchedulerEngineOptions,
             diagnostics = { diagnostic ->
@@ -219,6 +225,7 @@ public suspend fun openCloudStorage(
                 }
             },
             externalWakeups = hints.schedulerWakeups,
+            onStorageHandoff = onStorageHandoff,
         ) {
             bindDynamicEventJobs()
             bindScheduleJob(service = scheduleService)
@@ -821,6 +828,8 @@ public class CloudStorage internal constructor(
                     continue
                 } catch (cancelled: CancellationException) {
                     throw cancelled
+                } catch (handoff: StorageHandoff) {
+                    throw handoff
                 } catch (failure: Throwable) {
                     persistenceLogger.warn {
                         "Scoped catalog hint batch resolution failed (${failure::class.simpleName}); requesting resync."
@@ -909,6 +918,9 @@ public class CloudStorage internal constructor(
                         }
                     } catch (cancelled: CancellationException) {
                         throw cancelled
+                    } catch (handoff: StorageHandoff) {
+                        observer.failAll(handoff)
+                        return@collect
                     } catch (_: Throwable) {
                         CatalogInvalidation.ResyncAll
                     }
@@ -1295,7 +1307,7 @@ private fun CatalogInvalidation.affectsCalibrationSnapshot(): Boolean =
         (this is CatalogInvalidation.Changed && hasCatalogChange)
 
 private fun isPermanentCatalogObservationFailure(error: Throwable): Boolean = when (error) {
-    is CatalogOwnerMissingSlotsException, is BackendStopping -> true
+    is CatalogOwnerMissingSlotsException, is BackendStopping, is StorageHandoff -> true
     is PostgresFailure -> error.kind in setOf(
         PostgresErrorKind.InsufficientPrivilege,
         PostgresErrorKind.SyntaxOrAccessError,

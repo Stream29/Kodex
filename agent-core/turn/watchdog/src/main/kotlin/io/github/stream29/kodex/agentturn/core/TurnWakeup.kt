@@ -5,6 +5,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentturn.contract.TurnAlreadyActiveException
 import io.github.stream29.kodex.identity.UserContext
 import io.github.stream29.kodex.identity.userContextElement
+import io.github.stream29.kodex.utils.coroutines.StorageHandoff
 import io.github.stream29.kodex.utils.redis.RedisTurnWakeups
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
@@ -77,11 +78,13 @@ public fun TurnWakeupWorker(
     source: TurnWakeupSource,
     prefetch: Int = 8,
     activeOwner: suspend (AgentId) -> UserContext?,
+    onStorageHandoff: () -> Unit = {},
     onWakeup: suspend (AgentId) -> Unit,
 ): TurnWakeupWorker = TurnWakeupWorkerImpl(
     source = source,
     prefetch = prefetch,
     activeOwner = activeOwner,
+    onStorageHandoff = onStorageHandoff,
     onWakeup = onWakeup,
 )
 
@@ -89,6 +92,7 @@ private class TurnWakeupWorkerImpl(
     private val source: TurnWakeupSource,
     private val prefetch: Int,
     private val activeOwner: suspend (AgentId) -> UserContext?,
+    private val onStorageHandoff: () -> Unit,
     private val onWakeup: suspend (AgentId) -> Unit,
 ) : TurnWakeupWorker {
     init {
@@ -116,6 +120,9 @@ private class TurnWakeupWorkerImpl(
             // A cancelled database lookup is not a business Stop and must not acknowledge the entry.
             val owner = try {
                 activeOwner(agentId) ?: return@supervisorScope true
+            } catch (_: StorageHandoff) {
+                runCatching { onStorageHandoff() }
+                return@supervisorScope false
             } catch (failure: Exception) {
                 ensureActive()
                 wakeupLogger.warn(failure) { "Could not resolve owner for agent=${agentId.value}; leaving wakeup pending" }
@@ -127,6 +134,10 @@ private class TurnWakeupWorkerImpl(
             } catch (_: TurnAlreadyActiveException) {
                 wakeupLogger.debug { "Ignoring wakeup for agent=${agentId.value}: turn already active" }
                 true
+            } catch (_: StorageHandoff) {
+                // Version fence before handoff must leave the entry in PEL without treating it as business Stop.
+                runCatching { onStorageHandoff() }
+                false
             } catch (_: CancellationException) {
                 // Only the child Turn was cancelled on business Stop, not this consumer scope.
                 ensureActive()

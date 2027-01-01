@@ -13,6 +13,12 @@ internal class CatalogProjection(
     val viewDefinitions: Map<Long, String>,
     val schemaCheckDefinitions: Map<Long, String>,
     val policies: List<CatalogPolicy>,
+    val incomingForeignKeys: List<CatalogIncomingForeignKey> = emptyList(),
+    val rules: List<CatalogRule> = emptyList(),
+    val sequenceDependencies: List<CatalogSequenceDependency> = emptyList(),
+    val objectDependencies: List<CatalogObjectDependency> = emptyList(),
+    val types: List<CatalogType> = emptyList(),
+    val standaloneSchemaObjects: List<CatalogStandaloneObject> = emptyList(),
 )
 
 /** The catalog-only part also serves callers that have not established trust in the target schema. */
@@ -69,6 +75,11 @@ internal data class CatalogColumn(
     val defaultExpr: String?,
     val collationOid: Long,
     val collation: CollationKind,
+    val typeType: String = "b",
+    val typeLength: Short = -1,
+    val typeCategory: String = "",
+    val typeElementOid: Long = 0L,
+    val typeBaseOid: Long = 0L,
 )
 
 internal data class CatalogSequence(
@@ -182,6 +193,9 @@ internal data class CatalogTrigger(
     val newTable: String?,
     val functionOid: Long,
     val argumentsHex: String,
+    val relationNamespaceOid: Long = 0L,
+    val relationSchema: String? = null,
+    val relationName: String? = null,
 )
 
 internal data class CatalogFunction(
@@ -209,6 +223,75 @@ internal data class CatalogFunction(
     val config: List<String>?,
     val sqlBody: String?,
     val sourceSha256: String,
+    val shadowsPgCatalog: Boolean = false,
+)
+
+internal data class CatalogIncomingForeignKey(
+    val oid: Long,
+    val name: String,
+    val constraintNamespaceOid: Long,
+    val constraintSchema: String,
+    val sourceRelationOid: Long,
+    val sourceSchema: String,
+    val sourceTable: String,
+    val referencedRelationOid: Long,
+    val referencedSchema: String,
+    val referencedTable: String,
+    val validated: Boolean,
+)
+
+internal data class CatalogRule(
+    val oid: Long,
+    val name: String,
+    val relationOid: Long,
+    val relationName: String,
+    val eventType: String,
+    val enabled: String,
+    val instead: Boolean,
+)
+
+internal data class CatalogSequenceDependency(
+    val sequenceOid: Long,
+    val sequenceName: String,
+    val tableOid: Long,
+    val tableSchema: String,
+    val tableName: String,
+    val columnNumber: Int,
+    val columnName: String?,
+    val dependencyType: String,
+)
+
+internal data class CatalogObjectDependency(
+    val objectClass: String,
+    val objectOid: Long,
+    val relationOid: Long,
+    val refClass: String,
+    val refOid: Long,
+    val refSubId: Int,
+    val dependencyType: String,
+    val refNamespace: String?,
+    val refName: String?,
+    val refTypeRelId: Long,
+    val refTypeElementRelId: Long,
+    val refConstraintRelId: Long = 0L,
+)
+
+internal data class CatalogType(
+    val oid: Long,
+    val name: String,
+    val type: String,
+    val relationOid: Long,
+    val relationKind: String?,
+    val elementTypeOid: Long,
+    val elementRelationOid: Long,
+    val elementRelationKind: String?,
+    val isArrayCompanion: Boolean,
+)
+
+internal data class CatalogStandaloneObject(
+    val objectClass: String,
+    val oid: Long,
+    val name: String,
 )
 
 internal data class CatalogPolicy(
@@ -277,6 +360,12 @@ private fun CatalogReader.readFullProjection(
     val inheritance = readInheritance()
     val triggers = readTriggers()
     val functions = readFunctions()
+    val incomingForeignKeys = readIncomingForeignKeys()
+    val rules = readRules()
+    val sequenceDependencies = readSequenceDependencies()
+    val objectDependencies = readObjectDependencies()
+    val types = readTypes()
+    val standaloneSchemaObjects = readStandaloneSchemaObjects()
     return connection.withTrustedSchemaSearchPath(namespaceOid, schema, isTrustedNamespace) {
         CatalogProjection(
             objects = objects,
@@ -286,6 +375,12 @@ private fun CatalogReader.readFullProjection(
             viewDefinitions = readViewDefinitions(),
             schemaCheckDefinitions = readSchemaCheckDefinitions(),
             policies = readPolicies(),
+            incomingForeignKeys = incomingForeignKeys,
+            rules = rules,
+            sequenceDependencies = sequenceDependencies,
+            objectDependencies = objectDependencies,
+            types = types,
+            standaloneSchemaObjects = standaloneSchemaObjects,
         )
     }
 }
@@ -558,6 +653,9 @@ private fun CatalogReader.readColumns(): List<CatalogColumn> = query(
     """
     SELECT c.relname, a.attrelid, a.attnum, a.attname, pg_catalog.quote_ident(a.attname) AS sql_name,
            a.atttypid, tn.nspname AS type_schema, t.typname,
+           t.typtype::pg_catalog.text AS type_type, t.typlen AS type_length,
+           t.typcategory::pg_catalog.text AS type_category,
+           t.typelem AS type_element_oid, t.typbasetype AS type_base_oid,
            a.atttypmod, a.attnotnull, a.attidentity, a.attgenerated, a.attinhcount,
            d.adbin::text AS default_tree, pg_catalog.pg_get_expr(d.adbin, d.adrelid, false) AS default_expr,
            a.attcollation AS collation_oid, cn.nspname AS collation_schema, co.collname
@@ -591,6 +689,11 @@ private fun CatalogReader.readColumns(): List<CatalogColumn> = query(
         defaultExpr = it.getString("default_expr"),
         collationOid = it.getLong("collation_oid"),
         collation = it.collationKind(),
+        typeType = it.getString("type_type"),
+        typeLength = it.getShort("type_length"),
+        typeCategory = it.getString("type_category"),
+        typeElementOid = it.getLong("type_element_oid"),
+        typeBaseOid = it.getLong("type_base_oid"),
     )
 }
 
@@ -754,14 +857,21 @@ private fun CatalogReader.readIndexes(): List<CatalogIndex> {
     }
 }
 
-// An FK also installs triggers on its referenced relation, potentially outside this namespace.
+// An FK also installs triggers on its referenced relation, potentially outside this namespace;
+// likewise, a trigger in another schema may bind a function residing in this target namespace.
 private const val TriggerScope = """
     WITH target AS (SELECT ?::oid AS oid), scoped_triggers AS (
-        SELECT t.*
+        SELECT t.*, c.relnamespace AS relation_namespace_oid, rn.nspname AS relation_schema, c.relname AS relation_name
         FROM pg_catalog.pg_trigger t
         JOIN pg_catalog.pg_class c ON c.oid = t.tgrelid
+        JOIN pg_catalog.pg_namespace rn ON rn.oid = c.relnamespace
         LEFT JOIN pg_catalog.pg_constraint k ON k.oid = t.tgconstraint
-        JOIN target ON (c.relnamespace = target.oid OR k.connamespace = target.oid)
+        JOIN pg_catalog.pg_proc p ON p.oid = t.tgfoid
+        JOIN target ON (
+            c.relnamespace = target.oid
+            OR k.connamespace = target.oid
+            OR p.pronamespace = target.oid
+        )
     )
 """
 
@@ -772,7 +882,8 @@ private fun CatalogReader.readTriggers(): List<CatalogTrigger> = query(
            tgtype, tgattr::int2[] AS attributes, tgqual::text AS condition_tree, tgoldtable, tgnewtable,
            -- Only the trigger deparser has both OLD and NEW range-table entries for tgqual.
            CASE WHEN tgqual IS NOT NULL THEN pg_catalog.pg_get_triggerdef(oid, false) END AS definition_with_condition,
-           tgfoid, COALESCE(pg_catalog.encode(tgargs, 'hex'), '') AS arguments_hex
+           tgfoid, COALESCE(pg_catalog.encode(tgargs, 'hex'), '') AS arguments_hex,
+           relation_namespace_oid, relation_schema, relation_name
     FROM scoped_triggers
     """,
 ) {
@@ -793,6 +904,9 @@ private fun CatalogReader.readTriggers(): List<CatalogTrigger> = query(
         newTable = it.getString("tgnewtable"),
         functionOid = it.getLong("tgfoid"),
         argumentsHex = it.getString("arguments_hex"),
+        relationNamespaceOid = it.getLong("relation_namespace_oid"),
+        relationSchema = it.getString("relation_schema"),
+        relationName = it.getString("relation_name"),
     )
 }
 
@@ -807,7 +921,13 @@ private fun CatalogReader.readFunctions(): Map<Long, CatalogFunction> = query(
            p.prolang, l.lanname, p.prokind, p.proparallel, p.prosecdef, p.proleakproof, p.proisstrict,
            p.provolatile, p.proowner, p.proconfig, p.prosqlbody::text AS sql_body,
            pg_catalog.encode(pg_catalog.sha256(pg_catalog.convert_to(
-               pg_catalog.replace(COALESCE(p.prosrc, ''), E'\r\n', E'\n'), 'UTF8')), 'hex') AS source_sha256
+               pg_catalog.replace(COALESCE(p.prosrc, ''), E'\r\n', E'\n'), 'UTF8')), 'hex') AS source_sha256,
+           EXISTS (
+               SELECT 1
+               FROM pg_catalog.pg_proc bp
+               WHERE bp.pronamespace = 'pg_catalog'::pg_catalog.regnamespace
+                 AND bp.proname = p.proname
+           ) AS shadows_pg_catalog
     FROM pg_catalog.pg_proc p
     JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
     JOIN pg_catalog.pg_language l ON l.oid = p.prolang
@@ -841,8 +961,289 @@ private fun CatalogReader.readFunctions(): Map<Long, CatalogFunction> = query(
         config = it.strings("proconfig"),
         sqlBody = it.getString("sql_body"),
         sourceSha256 = it.getString("source_sha256"),
+        shadowsPgCatalog = it.getBoolean("shadows_pg_catalog"),
     )
 }.associateBy { it.oid }
+
+private fun CatalogReader.readIncomingForeignKeys(): List<CatalogIncomingForeignKey> = query(
+    """
+    WITH target AS (SELECT ?::pg_catalog.oid AS oid)
+    SELECT k.oid, k.conname, k.connamespace, kn.nspname AS constraint_schema,
+           k.conrelid, cn.nspname AS source_schema, c.relname AS source_table,
+           k.confrelid, tn.nspname AS target_schema, t.relname AS target_table,
+           k.convalidated
+    FROM pg_catalog.pg_constraint k
+    JOIN pg_catalog.pg_namespace kn ON kn.oid = k.connamespace
+    JOIN pg_catalog.pg_class c ON c.oid = k.conrelid
+    JOIN pg_catalog.pg_namespace cn ON cn.oid = c.relnamespace
+    JOIN pg_catalog.pg_class t ON t.oid = k.confrelid
+    JOIN pg_catalog.pg_namespace tn ON tn.oid = t.relnamespace
+    JOIN target ON (c.relnamespace = target.oid OR t.relnamespace = target.oid)
+    WHERE k.contype = 'f'
+    ORDER BY k.oid
+    """,
+) {
+    CatalogIncomingForeignKey(
+        oid = it.getLong("oid"),
+        name = it.getString("conname"),
+        constraintNamespaceOid = it.getLong("connamespace"),
+        constraintSchema = it.getString("constraint_schema"),
+        sourceRelationOid = it.getLong("conrelid"),
+        sourceSchema = it.getString("source_schema"),
+        sourceTable = it.getString("source_table"),
+        referencedRelationOid = it.getLong("confrelid"),
+        referencedSchema = it.getString("target_schema"),
+        referencedTable = it.getString("target_table"),
+        validated = it.getBoolean("convalidated"),
+    )
+}
+
+private fun CatalogReader.readRules(): List<CatalogRule> = query(
+    """
+    SELECT r.oid, r.rulename, r.ev_class, c.relname,
+           r.ev_type::pg_catalog.text AS ev_type,
+           r.ev_enabled::pg_catalog.text AS ev_enabled,
+           r.is_instead
+    FROM pg_catalog.pg_rewrite r
+    JOIN pg_catalog.pg_class c ON c.oid = r.ev_class
+    WHERE c.relnamespace = ?::pg_catalog.oid
+    ORDER BY r.ev_class, r.rulename, r.oid
+    """,
+) {
+    CatalogRule(
+        oid = it.getLong("oid"),
+        name = it.getString("rulename"),
+        relationOid = it.getLong("ev_class"),
+        relationName = it.getString("relname"),
+        eventType = it.getString("ev_type"),
+        enabled = it.getString("ev_enabled"),
+        instead = it.getBoolean("is_instead"),
+    )
+}
+
+private fun CatalogReader.readSequenceDependencies(): List<CatalogSequenceDependency> = query(
+    """
+    WITH target AS (SELECT ?::pg_catalog.oid AS oid)
+    SELECT d.objid AS sequence_oid, s.relname AS sequence_name,
+           d.refobjid AS table_oid, tn.nspname AS table_schema, t.relname AS table_name,
+           d.refobjsubid AS column_number, a.attname AS column_name,
+           d.deptype::pg_catalog.text AS dependency_type
+    FROM pg_catalog.pg_depend d
+    JOIN pg_catalog.pg_class s ON s.oid = d.objid AND s.relkind = 'S'
+    JOIN pg_catalog.pg_class t ON t.oid = d.refobjid
+    JOIN pg_catalog.pg_namespace tn ON tn.oid = t.relnamespace
+    LEFT JOIN pg_catalog.pg_attribute a ON a.attrelid = d.refobjid AND a.attnum = d.refobjsubid
+    JOIN target ON (s.relnamespace = target.oid OR t.relnamespace = target.oid)
+    WHERE d.classid = 'pg_catalog.pg_class'::pg_catalog.regclass
+      AND d.refclassid = 'pg_catalog.pg_class'::pg_catalog.regclass
+      AND d.deptype IN ('a', 'i')
+    ORDER BY d.objid, d.refobjid, d.refobjsubid
+    """,
+) {
+    CatalogSequenceDependency(
+        sequenceOid = it.getLong("sequence_oid"),
+        sequenceName = it.getString("sequence_name"),
+        tableOid = it.getLong("table_oid"),
+        tableSchema = it.getString("table_schema"),
+        tableName = it.getString("table_name"),
+        columnNumber = it.getInt("column_number"),
+        columnName = it.getString("column_name"),
+        dependencyType = it.getString("dependency_type"),
+    )
+}
+
+private fun CatalogReader.readObjectDependencies(): List<CatalogObjectDependency> = query(
+    """
+    WITH target AS (SELECT ?::pg_catalog.oid AS oid),
+    scoped_objects AS (
+        SELECT 'pg_class'::pg_catalog.text AS object_class, c.oid AS object_oid, c.oid AS relation_oid,
+               'pg_catalog.pg_class'::pg_catalog.regclass AS dep_classid
+        FROM pg_catalog.pg_class c, target
+        WHERE c.relnamespace = target.oid AND c.relkind <> 'i'
+        UNION ALL
+        SELECT 'pg_attrdef'::pg_catalog.text, ad.oid, ad.adrelid,
+               'pg_catalog.pg_attrdef'::pg_catalog.regclass
+        FROM pg_catalog.pg_attrdef ad
+        JOIN pg_catalog.pg_class c ON c.oid = ad.adrelid, target
+        WHERE c.relnamespace = target.oid
+        UNION ALL
+        SELECT 'pg_constraint'::pg_catalog.text, k.oid, k.conrelid,
+               'pg_catalog.pg_constraint'::pg_catalog.regclass
+        FROM pg_catalog.pg_constraint k
+        JOIN pg_catalog.pg_class c ON c.oid = k.conrelid, target
+        WHERE c.relnamespace = target.oid
+        UNION ALL
+        SELECT 'pg_index'::pg_catalog.text, x.indexrelid, x.indrelid,
+               'pg_catalog.pg_class'::pg_catalog.regclass
+        FROM pg_catalog.pg_index x
+        JOIN pg_catalog.pg_class c ON c.oid = x.indrelid, target
+        WHERE c.relnamespace = target.oid
+    )
+    SELECT s.object_class,
+           s.object_oid,
+           s.relation_oid,
+           CASE d.refclassid
+               WHEN 'pg_catalog.pg_class'::pg_catalog.regclass THEN 'pg_class'
+               WHEN 'pg_catalog.pg_proc'::pg_catalog.regclass THEN 'pg_proc'
+               WHEN 'pg_catalog.pg_type'::pg_catalog.regclass THEN 'pg_type'
+               WHEN 'pg_catalog.pg_constraint'::pg_catalog.regclass THEN 'pg_constraint'
+               WHEN 'pg_catalog.pg_namespace'::pg_catalog.regclass THEN 'pg_namespace'
+               WHEN 'pg_catalog.pg_operator'::pg_catalog.regclass THEN 'pg_operator'
+               WHEN 'pg_catalog.pg_collation'::pg_catalog.regclass THEN 'pg_collation'
+               WHEN 'pg_catalog.pg_opclass'::pg_catalog.regclass THEN 'pg_opclass'
+               WHEN 'pg_catalog.pg_opfamily'::pg_catalog.regclass THEN 'pg_opfamily'
+               WHEN 'pg_catalog.pg_conversion'::pg_catalog.regclass THEN 'pg_conversion'
+               WHEN 'pg_catalog.pg_ts_config'::pg_catalog.regclass THEN 'pg_ts_config'
+               WHEN 'pg_catalog.pg_ts_dict'::pg_catalog.regclass THEN 'pg_ts_dict'
+               WHEN 'pg_catalog.pg_ts_parser'::pg_catalog.regclass THEN 'pg_ts_parser'
+               WHEN 'pg_catalog.pg_ts_template'::pg_catalog.regclass THEN 'pg_ts_template'
+               WHEN 'pg_catalog.pg_extension'::pg_catalog.regclass THEN 'pg_extension'
+               WHEN 'pg_catalog.pg_language'::pg_catalog.regclass THEN 'pg_language'
+               ELSE d.refclassid::pg_catalog.regclass::pg_catalog.text
+           END AS ref_class,
+           d.refobjid,
+           d.refobjsubid,
+           d.deptype::pg_catalog.text AS dependency_type,
+           rn.nspname AS ref_namespace,
+           COALESCE(
+               rc.relname, rp.proname, rt.typname, rk.conname, rop.oprname, rco.collname,
+               roc.opcname, rof.opfname, rcv.conname, rtc.cfgname, rtd.dictname, rtp.prsname,
+               rtt.tmplname, rex.extname, rlg.lanname, rns.nspname
+           ) AS ref_name,
+           COALESCE(rt.typrelid, 0::pg_catalog.oid) AS ref_type_relid,
+           COALESCE(ret.typrelid, 0::pg_catalog.oid) AS ref_type_elem_relid,
+           COALESCE(rk.conrelid, 0::pg_catalog.oid) AS ref_constraint_relid
+    FROM scoped_objects s
+    JOIN pg_catalog.pg_depend d
+      ON d.classid = s.dep_classid
+     AND d.objid = s.object_oid
+    CROSS JOIN target
+    LEFT JOIN pg_catalog.pg_class rc ON d.refclassid = 'pg_catalog.pg_class'::pg_catalog.regclass AND rc.oid = d.refobjid
+    LEFT JOIN pg_catalog.pg_proc rp ON d.refclassid = 'pg_catalog.pg_proc'::pg_catalog.regclass AND rp.oid = d.refobjid
+    LEFT JOIN pg_catalog.pg_type rt ON d.refclassid = 'pg_catalog.pg_type'::pg_catalog.regclass AND rt.oid = d.refobjid
+    LEFT JOIN pg_catalog.pg_type ret ON rt.typelem <> 0::pg_catalog.oid AND ret.oid = rt.typelem
+    LEFT JOIN pg_catalog.pg_constraint rk ON d.refclassid = 'pg_catalog.pg_constraint'::pg_catalog.regclass AND rk.oid = d.refobjid
+    LEFT JOIN pg_catalog.pg_operator rop ON d.refclassid = 'pg_catalog.pg_operator'::pg_catalog.regclass AND rop.oid = d.refobjid
+    LEFT JOIN pg_catalog.pg_collation rco ON d.refclassid = 'pg_catalog.pg_collation'::pg_catalog.regclass AND rco.oid = d.refobjid
+    LEFT JOIN pg_catalog.pg_opclass roc ON d.refclassid = 'pg_catalog.pg_opclass'::pg_catalog.regclass AND roc.oid = d.refobjid
+    LEFT JOIN pg_catalog.pg_opfamily rof ON d.refclassid = 'pg_catalog.pg_opfamily'::pg_catalog.regclass AND rof.oid = d.refobjid
+    LEFT JOIN pg_catalog.pg_conversion rcv ON d.refclassid = 'pg_catalog.pg_conversion'::pg_catalog.regclass AND rcv.oid = d.refobjid
+    LEFT JOIN pg_catalog.pg_ts_config rtc ON d.refclassid = 'pg_catalog.pg_ts_config'::pg_catalog.regclass AND rtc.oid = d.refobjid
+    LEFT JOIN pg_catalog.pg_ts_dict rtd ON d.refclassid = 'pg_catalog.pg_ts_dict'::pg_catalog.regclass AND rtd.oid = d.refobjid
+    LEFT JOIN pg_catalog.pg_ts_parser rtp ON d.refclassid = 'pg_catalog.pg_ts_parser'::pg_catalog.regclass AND rtp.oid = d.refobjid
+    LEFT JOIN pg_catalog.pg_ts_template rtt ON d.refclassid = 'pg_catalog.pg_ts_template'::pg_catalog.regclass AND rtt.oid = d.refobjid
+    LEFT JOIN pg_catalog.pg_extension rex ON d.refclassid = 'pg_catalog.pg_extension'::pg_catalog.regclass AND rex.oid = d.refobjid
+    LEFT JOIN pg_catalog.pg_language rlg ON d.refclassid = 'pg_catalog.pg_language'::pg_catalog.regclass AND rlg.oid = d.refobjid
+    LEFT JOIN pg_catalog.pg_namespace rns ON d.refclassid = 'pg_catalog.pg_namespace'::pg_catalog.regclass AND rns.oid = d.refobjid
+    LEFT JOIN pg_catalog.pg_namespace rn ON rn.oid = COALESCE(
+        rc.relnamespace, rp.pronamespace, rt.typnamespace, rk.connamespace, rop.oprnamespace,
+        rco.collnamespace, roc.opcnamespace, rof.opfnamespace, rcv.connamespace,
+        rtc.cfgnamespace, rtd.dictnamespace, rtp.prsnamespace, rtt.tmplnamespace
+    )
+    WHERE d.deptype IN ('n', 'a', 'i', 'e')
+      AND NOT (d.refclassid = 'pg_catalog.pg_namespace'::pg_catalog.regclass AND d.refobjid = target.oid)
+      AND NOT (
+          d.refclassid = 'pg_catalog.pg_am'::pg_catalog.regclass
+          AND EXISTS (
+              SELECT 1
+              FROM pg_catalog.pg_am ram
+              WHERE ram.oid = d.refobjid
+                AND ram.amname IN ('heap', 'btree', 'hash', 'gist', 'gin', 'spgist', 'brin')
+          )
+      )
+      AND (rn.nspname IS NULL OR rn.nspname <> 'pg_catalog')
+    ORDER BY s.relation_oid, s.object_oid, d.refclassid, d.refobjid
+    """,
+) {
+    CatalogObjectDependency(
+        objectClass = it.getString("object_class"),
+        objectOid = it.getLong("object_oid"),
+        relationOid = it.getLong("relation_oid"),
+        refClass = it.getString("ref_class"),
+        refOid = it.getLong("refobjid"),
+        refSubId = it.getInt("refobjsubid"),
+        dependencyType = it.getString("dependency_type"),
+        refNamespace = it.getString("ref_namespace"),
+        refName = it.getString("ref_name"),
+        refTypeRelId = it.getLong("ref_type_relid"),
+        refTypeElementRelId = it.getLong("ref_type_elem_relid"),
+        refConstraintRelId = it.getLong("ref_constraint_relid"),
+    )
+}
+
+private fun CatalogReader.readTypes(): List<CatalogType> = query(
+    """
+    SELECT t.oid,
+           t.typname,
+           t.typtype::pg_catalog.text AS typ_type,
+           t.typrelid,
+           c.relkind::pg_catalog.text AS rel_kind,
+           t.typelem,
+           COALESCE(et.typrelid, 0::pg_catalog.oid) AS elem_relid,
+           ec.relkind::pg_catalog.text AS elem_rel_kind,
+           (et.oid IS NOT NULL AND et.typarray = t.oid) AS is_array_companion
+    FROM pg_catalog.pg_type t
+    LEFT JOIN pg_catalog.pg_class c ON t.typrelid <> 0::pg_catalog.oid AND c.oid = t.typrelid
+    LEFT JOIN pg_catalog.pg_type et ON t.typelem <> 0::pg_catalog.oid AND et.oid = t.typelem
+    LEFT JOIN pg_catalog.pg_class ec ON et.typrelid <> 0::pg_catalog.oid AND ec.oid = et.typrelid
+    WHERE t.typnamespace = ?::pg_catalog.oid
+    ORDER BY t.typname, t.oid
+    """,
+) {
+    CatalogType(
+        oid = it.getLong("oid"),
+        name = it.getString("typname"),
+        type = it.getString("typ_type"),
+        relationOid = it.getLong("typrelid"),
+        relationKind = it.getString("rel_kind"),
+        elementTypeOid = it.getLong("typelem"),
+        elementRelationOid = it.getLong("elem_relid"),
+        elementRelationKind = it.getString("elem_rel_kind"),
+        isArrayCompanion = it.getBoolean("is_array_companion"),
+    )
+}
+
+private fun CatalogReader.readStandaloneSchemaObjects(): List<CatalogStandaloneObject> = query(
+    """
+    WITH target AS (SELECT ?::pg_catalog.oid AS oid)
+    SELECT 'operator'::pg_catalog.text AS obj_class, o.oid, o.oprname::pg_catalog.text AS obj_name
+    FROM pg_catalog.pg_operator o, target WHERE o.oprnamespace = target.oid
+    UNION ALL
+    SELECT 'collation', co.oid, co.collname::pg_catalog.text
+    FROM pg_catalog.pg_collation co, target WHERE co.collnamespace = target.oid
+    UNION ALL
+    SELECT 'opclass', oc.oid, oc.opcname::pg_catalog.text
+    FROM pg_catalog.pg_opclass oc, target WHERE oc.opcnamespace = target.oid
+    UNION ALL
+    SELECT 'opfamily', ofm.oid, ofm.opfname::pg_catalog.text
+    FROM pg_catalog.pg_opfamily ofm, target WHERE ofm.opfnamespace = target.oid
+    UNION ALL
+    SELECT 'conversion', cv.oid, cv.conname::pg_catalog.text
+    FROM pg_catalog.pg_conversion cv, target WHERE cv.connamespace = target.oid
+    UNION ALL
+    SELECT 'statistic_ext', st.oid, st.stxname::pg_catalog.text
+    FROM pg_catalog.pg_statistic_ext st, target WHERE st.stxnamespace = target.oid
+    UNION ALL
+    SELECT 'ts_config', tc.oid, tc.cfgname::pg_catalog.text
+    FROM pg_catalog.pg_ts_config tc, target WHERE tc.cfgnamespace = target.oid
+    UNION ALL
+    SELECT 'ts_dict', td.oid, td.dictname::pg_catalog.text
+    FROM pg_catalog.pg_ts_dict td, target WHERE td.dictnamespace = target.oid
+    UNION ALL
+    SELECT 'ts_parser', tp.oid, tp.prsname::pg_catalog.text
+    FROM pg_catalog.pg_ts_parser tp, target WHERE tp.prsnamespace = target.oid
+    UNION ALL
+    SELECT 'ts_template', tt.oid, tt.tmplname::pg_catalog.text
+    FROM pg_catalog.pg_ts_template tt, target WHERE tt.tmplnamespace = target.oid
+    ORDER BY obj_class, obj_name, oid
+    """,
+) {
+    CatalogStandaloneObject(
+        objectClass = it.getString("obj_class"),
+        oid = it.getLong("oid"),
+        name = it.getString("obj_name"),
+    )
+}
 
 private fun CatalogReader.readViewDefinitions(): Map<Long, String> = query(
     """

@@ -8,6 +8,8 @@ import io.github.stream29.kodex.scheduler.contract.JobKind
 import io.github.stream29.kodex.scheduler.contract.PermanentJobFailure
 import io.github.stream29.kodex.scheduler.contract.RetryPolicy
 import io.github.stream29.kodex.scheduler.contract.SchedulerEngine
+import io.github.stream29.kodex.utils.coroutines.StorageHandoff
+import io.github.stream29.kodex.utils.coroutines.StorageHandoffObserver
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
@@ -40,6 +42,7 @@ internal class PostgresEngine(
     private val diagnostics: (SchedulerDiagnostic) -> Unit,
     private val externalWakeups: Flow<Unit>?,
     private val handlers: HandlerRegistry,
+    private val onStorageHandoff: () -> Unit = {},
 ) : SchedulerEngine {
     private val stateLock = Any()
     private val running = AtomicBoolean()
@@ -57,6 +60,11 @@ internal class PostgresEngine(
             activeWakeups
         }
         wakeups?.trySend(Unit)
+    }
+
+    private fun handleStorageHandoff() {
+        beginDrain()
+        runCatching { onStorageHandoff() }
     }
 
     override suspend fun run() {
@@ -116,6 +124,9 @@ internal class PostgresEngine(
                                 }
                             } catch (cancelled: CancellationException) {
                                 throw cancelled
+                            } catch (_: StorageHandoff) {
+                                handleStorageHandoff()
+                                break
                             } catch (_: Exception) {
                                 logger.warn { "Could not scan or claim PostgreSQL scheduler jobs; will rescan." }
                                 options.rescan
@@ -143,10 +154,34 @@ internal class PostgresEngine(
                 if (handler == null) throw JobExecutionFailure("UNBOUND_JOB_KIND", permanent = true)
                 val effect = prepareWithHeartbeat(claim, handler)
                 val context = currentCoroutineContext()
-                transactions.write { JobStore(this).succeed(claim, effect, context::ensureActive) }
+                val effectHandoff = AtomicBoolean(false)
+                val succeedHandoff = StorageHandoffObserver()
+                val fencedEffect = PgEffect { now ->
+                    try {
+                        with(effect) { commit(now) }
+                    } catch (failure: Throwable) {
+                        if (transactions.isStorageHandoff(failure)) {
+                            effectHandoff.set(true)
+                        }
+                        throw failure
+                    }
+                }
+                withContext(succeedHandoff) {
+                    transactions.write {
+                        try {
+                            JobStore(this).succeed(claim, fencedEffect, context::ensureActive)
+                        } catch (failure: JobExecutionFailure) {
+                            if (effectHandoff.get() || succeedHandoff.observed) throw StorageHandoff()
+                            throw failure
+                        }
+                    }
+                }
             } catch (_: LeaseLost) {
                 return
             } catch (_: HeartbeatLost) {
+                return
+            } catch (_: StorageHandoff) {
+                handleStorageHandoff()
                 return
             } catch (failure: JobExecutionFailure) {
                 val record = transactions.write { JobStore(this).fail(claim, handler?.retry, failure) }
@@ -154,6 +189,8 @@ internal class PostgresEngine(
             }
         } catch (cancelled: CancellationException) {
             throw cancelled
+        } catch (_: StorageHandoff) {
+            handleStorageHandoff()
         } catch (_: Exception) {
             // A transaction failure can have an unknown commit outcome; the persisted lease decides recovery.
             logger.warn { "Could not finish a PostgreSQL scheduler transaction; recovery will follow the lease." }
@@ -161,20 +198,38 @@ internal class PostgresEngine(
     }
 
     private suspend fun prepareWithHeartbeat(claim: Claim, handler: BoundHandler): PgEffect = supervisorScope {
-        val work = async { handler.prepare(claim) }
+        val claimHandoff = StorageHandoffObserver()
+        val work = async(claimHandoff) { handler.prepare(claim) }
         val heartbeatLost = AtomicBoolean()
-        val heartbeat = launch {
+        val heartbeat = launch(claimHandoff) {
             while (isActive) {
                 delay(options.heartbeat)
                 val renewed = try {
                     transactions.write { JobStore(this).renew(claim, options.lease) }
                 } catch (cancelled: CancellationException) {
+                    if (claimHandoff.observed) handleStorageHandoff()
                     throw cancelled
+                } catch (_: StorageHandoff) {
+                    // Record fence cause BEFORE stopping local preparation so post-join never enters fail().
+                    claimHandoff.markObserved()
+                    handleStorageHandoff()
+                    work.cancel(HeartbeatLost())
+                    return@launch
                 } catch (_: Exception) {
+                    if (claimHandoff.observed) {
+                        handleStorageHandoff()
+                        work.cancel(HeartbeatLost())
+                        return@launch
+                    }
                     logger.warn { "Could not renew a PostgreSQL scheduler lease; abandoning local preparation." }
                     false
                 }
                 if (!renewed) {
+                    if (claimHandoff.observed) {
+                        handleStorageHandoff()
+                        work.cancel(HeartbeatLost())
+                        return@launch
+                    }
                     heartbeatLost.set(true)
                     work.cancel(HeartbeatLost())
                     return@launch
@@ -186,11 +241,20 @@ internal class PostgresEngine(
         } catch (failure: Exception) {
             Result.failure(failure)
         } finally {
-            withContext(NonCancellable) { heartbeat.cancelAndJoin() }
+            withContext(NonCancellable) {
+                heartbeat.cancelAndJoin()
+                if (!work.isCompleted) work.cancelAndJoin()
+            }
+        }
+        if (claimHandoff.observed || prepared.exceptionOrNull() is StorageHandoff) {
+            handleStorageHandoff()
+            currentCoroutineContext().ensureActive()
+            throw StorageHandoff()
         }
         currentCoroutineContext().ensureActive()
         if (heartbeatLost.get()) throw HeartbeatLost()
         prepared.getOrElse { failure ->
+            if (failure is StorageHandoff) throw failure
             if (failure is CancellationException) throw failure.asJobFailure("PREPARE_FAILED")
             throw failure
         }
@@ -203,6 +267,9 @@ internal class PostgresEngine(
                 wake()
                 try {
                     source.collect { wake() }
+                } catch (_: StorageHandoff) {
+                    handleStorageHandoff()
+                    return
                 } catch (_: Exception) {
                     currentCoroutineContext().ensureActive()
                     logger.warn { "External scheduler wakeups interrupted; periodic scans continue." }
@@ -268,6 +335,8 @@ internal class HandlerRegistry : PgHandlers {
                 prepare(Firing(claim.id, claim.due, payload))
             } catch (cancelled: CancellationException) {
                 throw cancelled
+            } catch (handoff: StorageHandoff) {
+                throw handoff
             } catch (failure: Exception) {
                 throw failure.asJobFailure("PREPARE_FAILED")
             }

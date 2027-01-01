@@ -28,6 +28,7 @@ import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
 import io.github.stream29.kodex.agentstorage.contract.TerminalAwaitTransition
 import io.github.stream29.kodex.agentstorage.contract.getPendingToolsAtOrNull
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
+import io.github.stream29.kodex.utils.coroutines.StorageHandoff
 import io.github.stream29.kodex.openai.client.contract.openAiFailureSummary
 import io.github.stream29.kodex.tool.contract.Tool
 import io.github.stream29.kodex.tool.contract.ToolDispatchPermit
@@ -438,6 +439,8 @@ internal class KodexToolRuntime(
                                 hasActionableControl(expected ?: origin, pendingProvider())
                             } catch (cancelled: CancellationException) {
                                 throw cancelled
+                            } catch (handoff: StorageHandoff) {
+                                throw handoff
                             } catch (_: Exception) {
                                 return@first false
                             }
@@ -500,7 +503,9 @@ internal class KodexToolRuntime(
             try {
                 completeToolCall(completed)
             } catch (failure: Throwable) {
-                executionFailure?.let { if (it !== failure) failure.addSuppressed(it) }
+                if (failure !is StorageHandoff) {
+                    executionFailure?.let { if (it !== failure) failure.addSuppressed(it) }
+                }
                 throw failure
             }
         }
@@ -547,6 +552,8 @@ private suspend fun <Result> KLogger.runToolCall(
     } catch (cancellation: CancellationException) {
         info { "Tool call cancelled." }
         throw cancellation
+    } catch (handoff: StorageHandoff) {
+        throw handoff
     } catch (failure: Throwable) {
         error(failure) { "Tool call failed." }
         throw failure

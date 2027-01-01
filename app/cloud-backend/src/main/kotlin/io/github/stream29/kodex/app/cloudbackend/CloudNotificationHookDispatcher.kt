@@ -18,6 +18,7 @@ import io.github.stream29.kodex.identity.userContextElement
 import io.github.stream29.kodex.rpc.models.Notification as HookNotification
 import io.github.stream29.kodex.rpc.models.UserNotificationHook
 import io.github.stream29.kodex.rpc.models.UserNotificationHookKind
+import io.github.stream29.kodex.utils.coroutines.StorageHandoff
 import io.github.stream29.kodex.utils.coroutines.cancelAndJoin
 import io.github.stream29.kodex.utils.coroutines.supervisorChildScope
 import java.util.concurrent.atomic.AtomicLong
@@ -129,6 +130,8 @@ internal class CloudNotificationHookDispatcher(
                     dispatchEvent(event)
                 } catch (cancelled: CancellationException) {
                     throw cancelled
+                } catch (_: StorageHandoff) {
+                    // Primary storage version fence: exit this item cleanly without warning or retry.
                 } catch (failure: Exception) {
                     hookDispatcherLogger.warn(failure.forDiagnosticLog()) {
                         "Could not dispatch notification hook event for agent=${event.agentId}."
@@ -157,6 +160,8 @@ internal class CloudNotificationHookDispatcher(
                 executeHook(owner, hook, payloadJson)
             } catch (cancelled: CancellationException) {
                 throw cancelled
+            } catch (handoff: StorageHandoff) {
+                throw handoff
             } catch (failure: Throwable) {
                 hookDispatcherLogger.warn(failure.forDiagnosticLog()) {
                     "Notification hook '${hook.name}' failed for env='${hook.environmentId}' agent=${event.agentId}."

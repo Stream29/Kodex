@@ -22,12 +22,56 @@ package io.github.stream29.kodex.app.backend.persistence.schema
  * - Every `PendingObservation` / `PendingExpressionObservation` emits an explicit
  *   [SchemaDifference] and never passes silently.
  */
+internal data class StructuralMatchResult(
+    val requiredDifferences: List<SchemaDifference>,
+    val matchedTableOids: Map<String, Long>,
+    val matchedSequenceOids: Set<Long>,
+    val matchedColumnsByTableOid: Map<Long, Set<Int>>,
+    val matchedConstraintOids: Set<Long>,
+    val matchedIndexOids: Set<Long>,
+    val extraColumns: List<CatalogColumn>,
+    val extraConstraints: List<CatalogConstraint>,
+    val extraIndexes: List<CatalogIndex>,
+    val matchedSequenceDependencies: Set<CatalogSequenceDependency>,
+)
+
 internal object SchemaComparator {
 
     fun compare(
         projection: CatalogProjection,
         contract: SchemaContract,
-    ): List<SchemaDifference> = buildList {
+    ): List<SchemaDifference> {
+        val result = match(projection, contract)
+        return buildList {
+            addAll(result.requiredDifferences)
+            for (extra in result.extraColumns.sortedWith(compareBy(CatalogColumn::table, CatalogColumn::name))) {
+                diff(
+                    "column",
+                    "${extra.table}.${extra.name}",
+                    "unexpected",
+                    "absent",
+                    "present (type=${extra.typeSchema}.${extra.type},notNull=${extra.notNull})",
+                )
+            }
+        }
+    }
+
+    fun match(
+        projection: CatalogProjection,
+        contract: SchemaContract,
+        matchedTriggerConstraintOids: Set<Long> = emptySet(),
+    ): StructuralMatchResult {
+        val requiredDiffs = mutableListOf<SchemaDifference>()
+        val matchedTableOids = linkedMapOf<String, Long>()
+        val matchedSequenceOids = linkedSetOf<Long>()
+        val matchedColumnsByTableOid = linkedMapOf<Long, Set<Int>>()
+        val matchedConstraintOids = linkedSetOf<Long>()
+        val matchedIndexOids = linkedSetOf<Long>()
+        val extraColumns = mutableListOf<CatalogColumn>()
+        val extraConstraints = mutableListOf<CatalogConstraint>()
+        val extraIndexes = mutableListOf<CatalogIndex>()
+        val matchedSequenceDependencies = linkedSetOf<CatalogSequenceDependency>()
+
         val relationByOid = projection.objects.relations.values.associateBy(CatalogRelation::oid)
         val columnsByRelationOid = projection.objects.columns.values
             .flatten()
@@ -40,8 +84,8 @@ internal object SchemaComparator {
             .filter(CatalogTrigger::internal)
             .groupBy(CatalogTrigger::constraintOid)
 
-        compareRetiredRelations(projection, contract.retiredRelations, this)
-        compareSequences(projection, contract.sequences, this)
+        compareRetiredRelations(projection, contract.retiredRelations, requiredDiffs)
+        compareSequences(projection, contract.sequences, matchedSequenceOids, requiredDiffs)
         for (table in contract.tables) {
             compareTable(
                 projection = projection,
@@ -50,9 +94,31 @@ internal object SchemaComparator {
                 columnsByRelationOid = columnsByRelationOid,
                 indexByOid = indexByOid,
                 internalTriggersByConstraintOid = internalTriggersByConstraintOid,
-                out = this,
+                matchedTriggerConstraintOids = matchedTriggerConstraintOids,
+                matchedTableOids = matchedTableOids,
+                matchedSequenceOids = matchedSequenceOids,
+                matchedColumnsByTableOid = matchedColumnsByTableOid,
+                matchedConstraintOids = matchedConstraintOids,
+                matchedIndexOids = matchedIndexOids,
+                extraColumns = extraColumns,
+                extraConstraints = extraConstraints,
+                extraIndexes = extraIndexes,
+                matchedSequenceDependencies = matchedSequenceDependencies,
+                out = requiredDiffs,
             )
         }
+        return StructuralMatchResult(
+            requiredDifferences = requiredDiffs,
+            matchedTableOids = matchedTableOids,
+            matchedSequenceOids = matchedSequenceOids,
+            matchedColumnsByTableOid = matchedColumnsByTableOid,
+            matchedConstraintOids = matchedConstraintOids,
+            matchedIndexOids = matchedIndexOids,
+            extraColumns = extraColumns,
+            extraConstraints = extraConstraints,
+            extraIndexes = extraIndexes,
+            matchedSequenceDependencies = matchedSequenceDependencies,
+        )
     }
 }
 
@@ -94,6 +160,7 @@ private fun compareRetiredRelations(
 private fun compareSequences(
     projection: CatalogProjection,
     sequences: List<SequenceContract>,
+    matchedSequenceOids: MutableSet<Long>,
     out: MutableList<SchemaDifference>,
 ) {
     for (expected in sequences) {
@@ -102,6 +169,7 @@ private fun compareSequences(
             out.diff("sequence", expected.name, "exists", "present (kind=S)", "missing")
             continue
         }
+        matchedSequenceOids += relation.oid
         if (relation.kind != "S") {
             out.diff("sequence", expected.name, "kind", "S", relation.kind)
         }
@@ -150,6 +218,16 @@ private fun compareTable(
     columnsByRelationOid: Map<Long, Map<Int, CatalogColumn>>,
     indexByOid: Map<Long, CatalogIndex>,
     internalTriggersByConstraintOid: Map<Long, List<CatalogTrigger>>,
+    matchedTriggerConstraintOids: Set<Long>,
+    matchedTableOids: MutableMap<String, Long>,
+    matchedSequenceOids: MutableSet<Long>,
+    matchedColumnsByTableOid: MutableMap<Long, Set<Int>>,
+    matchedConstraintOids: MutableSet<Long>,
+    matchedIndexOids: MutableSet<Long>,
+    extraColumns: MutableList<CatalogColumn>,
+    extraConstraints: MutableList<CatalogConstraint>,
+    extraIndexes: MutableList<CatalogIndex>,
+    matchedSequenceDependencies: MutableSet<CatalogSequenceDependency>,
     out: MutableList<SchemaDifference>,
 ) {
     val actualRelation = projection.objects.relations[table.name]
@@ -159,6 +237,7 @@ private fun compareTable(
         }
         return
     }
+    matchedTableOids[table.name] = actualRelation.oid
     if (actualRelation.kind != table.kind) {
         out.diff("table", table.name, "kind", table.kind, actualRelation.kind)
     }
@@ -183,10 +262,20 @@ private fun compareTable(
     val actualConstraints = projection.objects.constraints[table.name].orEmpty()
     val actualIndexes = projection.objects.indexes[table.name].orEmpty()
 
-    compareColumns(table, actualColumns, out)
+    val tableMatchedColumns = compareColumns(
+        projection = projection,
+        table = table,
+        actualRelation = actualRelation,
+        actualColumns = actualColumns,
+        matchedSequenceOids = matchedSequenceOids,
+        matchedSequenceDependencies = matchedSequenceDependencies,
+        extraColumns = extraColumns,
+        out = out,
+    )
+    matchedColumnsByTableOid[actualRelation.oid] = tableMatchedColumns
     compareRetiredConstraints(table, actualConstraints, out)
     compareRetiredIndexes(table, actualIndexes, out)
-    val consumedConstraintOids = compareConstraints(
+    val (tableConstraintOids, tableBackingIndexOids) = compareConstraints(
         projection = projection,
         table = table,
         actualRelation = actualRelation,
@@ -197,15 +286,44 @@ private fun compareTable(
         internalTriggersByConstraintOid = internalTriggersByConstraintOid,
         out = out,
     )
-    compareClosedConstraintCounts(table, actualConstraints, consumedConstraintOids.first, out)
-    compareStandaloneIndexes(table, actualRelation, actualIndexes, consumedConstraintOids.second, out)
+    val tableTriggerConstraintOids = actualConstraints
+        .filter { it.oid in matchedTriggerConstraintOids && it.relationOid == actualRelation.oid && it.type == "t" }
+        .mapTo(LinkedHashSet(), CatalogConstraint::oid)
+    val allTableConstraintOids = tableConstraintOids + tableTriggerConstraintOids
+    matchedConstraintOids += allTableConstraintOids
+    matchedIndexOids += tableBackingIndexOids
+    for (extra in actualConstraints) {
+        if (extra.oid !in allTableConstraintOids && extra.name !in table.retiredConstraints) {
+            extraConstraints += extra
+        }
+    }
+    compareClosedConstraintCounts(table, actualConstraints, allTableConstraintOids, out)
+    val tableStandaloneIndexOids = compareStandaloneIndexes(
+        table = table,
+        actualRelation = actualRelation,
+        actualIndexes = actualIndexes,
+        boundBackingIndexOids = tableBackingIndexOids,
+        out = out,
+    )
+    val tableAllMatchedIndexes = tableBackingIndexOids + tableStandaloneIndexOids
+    matchedIndexOids += tableStandaloneIndexOids
+    for (extra in actualIndexes) {
+        if (extra.oid !in tableAllMatchedIndexes && extra.name !in table.retiredIndexes) {
+            extraIndexes += extra
+        }
+    }
 }
 
 private fun compareColumns(
+    projection: CatalogProjection,
     table: TableStructureContract,
+    actualRelation: CatalogRelation,
     actualColumns: List<CatalogColumn>,
+    matchedSequenceOids: MutableSet<Long>,
+    matchedSequenceDependencies: MutableSet<CatalogSequenceDependency>,
+    extraColumns: MutableList<CatalogColumn>,
     out: MutableList<SchemaDifference>,
-) {
+): Set<Int> {
     val grouped = actualColumns.groupBy(CatalogColumn::name)
     for ((name, duplicates) in grouped.entries.sortedBy { it.key }) {
         if (duplicates.size > 1) {
@@ -221,17 +339,22 @@ private fun compareColumns(
     val actualByName = grouped.mapValues { it.value.first() }
     val expectedNames = table.columns.mapTo(HashSet(), ColumnContract::name)
 
-    for (extraName in (actualByName.keys - expectedNames).sorted()) {
-        val extra = actualByName.getValue(extraName)
+    for (retiredName in table.retiredColumns.sorted()) {
+        val retiredHit = actualByName[retiredName] ?: continue
         out.diff(
-            "column",
-            "${table.name}.$extraName",
-            "unexpected",
+            "retired_column",
+            "${table.name}.$retiredName",
+            "exists",
             "absent",
-            "present (type=${extra.typeSchema}.${extra.type},notNull=${extra.notNull})",
+            "present (type=${retiredHit.typeSchema}.${retiredHit.type},notNull=${retiredHit.notNull},attnum=${retiredHit.number})",
         )
     }
 
+    for (extraName in (actualByName.keys - expectedNames - table.retiredColumns).sorted()) {
+        extraColumns += actualByName.getValue(extraName)
+    }
+
+    val matchedAttnums = linkedSetOf<Int>()
     for (expected in table.columns.sortedBy(ColumnContract::name)) {
         val label = "${table.name}.${expected.name}"
         val actual = actualByName[expected.name]
@@ -239,6 +362,7 @@ private fun compareColumns(
             out.diff("column", label, "exists", "present", "missing")
             continue
         }
+        matchedAttnums += actual.number
         if (actual.typeSchema != expected.typeSchema) {
             out.diff("column", label, "typeSchema", expected.typeSchema, actual.typeSchema)
         }
@@ -270,6 +394,83 @@ private fun compareColumns(
             out.diff("column", label, "collation", expected.collation.name, actual.collation.name)
         }
         compareColumnDefault(label, expected.default, actual, out)
+
+        if (expected.identity.isNotEmpty()) {
+            matchIdentityColumnSequence(
+                projection = projection,
+                table = table,
+                actualRelation = actualRelation,
+                expected = expected,
+                actual = actual,
+                matchedSequenceOids = matchedSequenceOids,
+                matchedSequenceDependencies = matchedSequenceDependencies,
+                out = out,
+            )
+        }
+    }
+    return matchedAttnums
+}
+
+private fun matchIdentityColumnSequence(
+    projection: CatalogProjection,
+    table: TableStructureContract,
+    actualRelation: CatalogRelation,
+    expected: ColumnContract,
+    actual: CatalogColumn,
+    matchedSequenceOids: MutableSet<Long>,
+    matchedSequenceDependencies: MutableSet<CatalogSequenceDependency>,
+    out: MutableList<SchemaDifference>,
+) {
+    val label = "${table.name}.${expected.name}"
+    val attached = projection.sequenceDependencies.filter {
+        it.tableOid == actualRelation.oid && it.columnNumber == actual.number
+    }
+    if (attached.isNotEmpty()) {
+        if (attached.size != 1) {
+            out.diff(
+                "sequence_dependency",
+                label,
+                "count",
+                "1 attached identity sequence",
+                "${attached.size} sequences (${attached.map(CatalogSequenceDependency::sequenceName).sorted()})",
+            )
+            return
+        }
+        val dep = attached.single()
+        val seq = projection.objects.sequences[dep.sequenceName]
+        if (seq == null || seq.oid != dep.sequenceOid) {
+            out.diff(
+                "sequence_dependency",
+                label,
+                "sequence_exists",
+                "sequence '${dep.sequenceName}' (oid=${dep.sequenceOid}) in target schema",
+                "missing or OID mismatch",
+            )
+            return
+        }
+        matchedSequenceOids += seq.oid
+        matchedSequenceDependencies += dep
+        if (seq.typeSchema != "pg_catalog" || seq.typeName != expected.type) {
+            out.diff("sequence", seq.name, "type", "pg_catalog.${expected.type}", "${seq.typeSchema}.${seq.typeName}")
+        }
+        if (seq.cycle) {
+            out.diff("sequence", seq.name, "cycle", "false", "true")
+        }
+    } else if (projection.sequenceDependencies.isEmpty()) {
+        // Synthetic unit-test projections that do not populate sequenceDependencies fall back to name lookup.
+        val expectedSeqName = "${table.name}_${expected.name}_seq"
+        val seq = projection.objects.sequences[expectedSeqName]
+        if (seq != null) {
+            matchedSequenceOids += seq.oid
+        }
+    } else {
+        out.diff(
+            "sequence_dependency",
+            label,
+            "exists",
+            "1 attached identity sequence in pg_depend",
+            "missing",
+        )
     }
 }
 
@@ -971,7 +1172,8 @@ private fun compareStandaloneIndexes(
     actualIndexes: List<CatalogIndex>,
     boundBackingIndexOids: Set<Long>,
     out: MutableList<SchemaDifference>,
-) {
+): Set<Long> {
+    val matchedStandaloneOids = linkedSetOf<Long>()
     for (expected in table.indexes) {
         val binding = expected.binding as IndexBinding.ByName
         val label = "${table.name}.${binding.name}"
@@ -980,6 +1182,7 @@ private fun compareStandaloneIndexes(
             0 -> out.diff("index", label, "exists", "present", "missing")
             1 -> {
                 val actual = matches.single()
+                matchedStandaloneOids += actual.oid
                 if (actual.oid in boundBackingIndexOids) {
                     out.diff(
                         "index",
@@ -1016,6 +1219,7 @@ private fun compareStandaloneIndexes(
             )
         }
     }
+    return matchedStandaloneOids
 }
 
 private fun compareIndexFields(

@@ -5,6 +5,7 @@ import io.github.stream29.kodex.mcp.contract.McpServerConfiguration
 import io.github.stream29.kodex.mcp.contract.formatMcpDiagnostic
 import io.github.stream29.kodex.mcp.contract.mcpCommandDiagnosticSecrets
 import io.github.stream29.kodex.mcp.contract.redactMcpDiagnostic
+import io.github.stream29.kodex.utils.coroutines.StorageHandoff
 import io.ktor.http.encodeURLParameter
 import io.modelcontextprotocol.kotlin.sdk.client.StreamableHttpError
 import io.modelcontextprotocol.kotlin.sdk.types.McpException
@@ -47,5 +48,7 @@ internal fun Throwable.toMcpDiagnostic(knownSecrets: List<String>): String {
 /** A boundary exception whose message and chain are safe to publish, including via generic handlers. */
 internal class McpDiagnosticException(message: String) : IllegalStateException(message)
 
-internal fun Throwable.asMcpDiagnosticException(phase: String, secrets: List<String>): McpDiagnosticException =
-    McpDiagnosticException("$phase: ${toMcpDiagnostic(secrets)}")
+internal fun Throwable.asMcpDiagnosticException(phase: String, secrets: List<String>): McpDiagnosticException {
+    if (this is StorageHandoff) throw this
+    return McpDiagnosticException("$phase: ${toMcpDiagnostic(secrets)}")
+}

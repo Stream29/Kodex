@@ -37,6 +37,7 @@ import io.github.stream29.kodex.agentturn.contract.WatchdogEntry
 import io.github.stream29.kodex.agentturn.core.TurnAgentSnapshot
 import io.github.stream29.kodex.agentturn.core.WatchdogAgentPhase
 import io.github.stream29.kodex.eventbus.postgres.suspendTransactionRetryingDrift
+import io.github.stream29.kodex.utils.coroutines.StorageHandoff
 import java.sql.Connection
 import kotlin.coroutines.CoroutineContext
 import kotlinx.coroutines.CancellationException
@@ -210,6 +211,8 @@ public suspend fun sealAndInspectPostgresAgentSnapshot(
                 onTurnSettled(entry.agentId, settlement)
             } catch (cancelled: CancellationException) {
                 throw cancelled
+            } catch (handoff: StorageHandoff) {
+                throw handoff
             } catch (failure: Exception) {
                 turnPersistenceLogger.warn(failure) {
                     "Failed to publish ACP ask withdrawal after Watchdog turn settlement for agent=${entry.agentId.value}."
@@ -240,6 +243,7 @@ public suspend fun handleCloudTurnWakeup(
     sessionRepository: KodexSessionRepository,
     turnScope: CoroutineScope,
     turnLauncher: CloudTurnLauncher? = null,
+    onStorageHandoff: () -> Unit = {},
 ) {
     try {
         turnStore.clearWakeup(agentId)
@@ -277,6 +281,12 @@ public suspend fun handleCloudTurnWakeup(
         turn.invokeOnCompletion { failure ->
             when {
                 failure == null || failure is TurnAlreadyActiveException -> handoff.complete(Unit)
+                failure is StorageHandoff -> {
+                    // Close worker admission both before and after lease handoff; before handoff, fail
+                    // the pending handoff exceptionally so TurnWakeup returns false and leaves the PEL entry.
+                    runCatching { onStorageHandoff() }
+                    handoff.completeExceptionally(failure)
+                }
                 failure is TurnRecoveryPendingException -> {
                     // Never treat pending Watchdog recovery as TurnAlreadyActiveException: fail handoff so the
                     // wakeup stays pending until Watchdog / unclosed-turn recovery completes.

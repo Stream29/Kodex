@@ -15,6 +15,7 @@ import io.github.stream29.kodex.backend.http.rejectBusiness
 import io.github.stream29.kodex.identity.UserContext
 import io.github.stream29.kodex.identity.UserId
 import io.github.stream29.kodex.rpc.contract.http.StatelessAgentRoutes
+import io.github.stream29.kodex.utils.coroutines.StorageHandoff
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.time.Clock
 import kotlin.time.Duration
@@ -39,6 +40,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 internal enum class BusinessSubscriptionEnd(val code: BusinessErrorCode) {
     Revoked(BusinessErrorCode.UNAUTHENTICATED),
     Expired(BusinessErrorCode.UNAUTHENTICATED),
+    UpgradeRequired(BusinessErrorCode.UPGRADE_REQUIRED),
     RecheckUnavailable(BusinessErrorCode.UNAVAILABLE),
     RecheckTimeout(BusinessErrorCode.UNAVAILABLE),
     Stopping(BusinessErrorCode.UNAVAILABLE),
@@ -295,6 +297,9 @@ internal class CloudBusinessSubscriptions(
                 withTimeoutOrNull(2.seconds) { group.credential.verify() }
             } catch (failure: CancellationException) {
                 throw failure
+            } catch (handoff: StorageHandoff) {
+                endGroup(group, BusinessSubscriptionEnd.UpgradeRequired, handoff)
+                return
             } catch (failure: Exception) {
                 endGroup(group, BusinessSubscriptionEnd.RecheckUnavailable, failure)
                 return
@@ -328,6 +333,7 @@ internal class BusinessSubscriptionStopped(val reason: BusinessSubscriptionEnd, 
     Exception(when (reason) {
         BusinessSubscriptionEnd.Revoked -> "Subscription credential was revoked."
         BusinessSubscriptionEnd.Expired -> "Subscription credential expired."
+        BusinessSubscriptionEnd.UpgradeRequired -> "Upgrade required."
         BusinessSubscriptionEnd.RecheckUnavailable,
         BusinessSubscriptionEnd.RecheckTimeout -> "Subscription credential could not be reverified."
         BusinessSubscriptionEnd.Stopping -> "Backend is shutting down."

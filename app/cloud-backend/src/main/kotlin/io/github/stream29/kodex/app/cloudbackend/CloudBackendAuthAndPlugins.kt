@@ -2,6 +2,7 @@ package io.github.stream29.kodex.app.cloudbackend
 
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
+import io.github.stream29.kodex.utils.coroutines.StorageHandoff
 import io.github.stream29.kodex.app.backend.persistence.PostgresAuthTokenStore
 import io.github.stream29.kodex.auth.AgentPrincipal
 import io.github.stream29.kodex.auth.AuthenticatedPrincipal
@@ -195,6 +196,11 @@ private fun Throwable.hasPayloadTooLargeCause(): Boolean =
 internal fun Application.installCloudJsonAndStatusPages() {
     install(ContentNegotiation) { json(WireJson) }
     install(StatusPages) {
+        exception<StorageHandoff> { call, _ ->
+            if (!call.response.isCommitted) {
+                call.respondNoStore(HttpStatusCode.UpgradeRequired, CloudErrorResponse("Upgrade required."))
+            }
+        }
         exception<PayloadTooLargeException> { call, _ ->
             call.respondNoStore(HttpStatusCode.PayloadTooLarge, CloudErrorResponse("Request body exceeds $MaxJsonBodyBytes bytes."))
         }
@@ -324,7 +330,12 @@ internal fun Application.installCloudSecurityAndAuthPlugins(
                     return@authenticate rejectAuth(HttpStatusCode.Unauthorized, "EnvironmentAgent Bearer token is required.")
                 }
                 if (agentCliRegistry.isCliToken(rawToken)) {
-                    if (agentCliRegistry.verify(rawToken) == null) {
+                    val cliPrincipal = try {
+                        agentCliRegistry.verify(rawToken)
+                    } catch (_: StorageHandoff) {
+                        return@authenticate rejectAuth(HttpStatusCode.UpgradeRequired, "Upgrade required.")
+                    }
+                    if (cliPrincipal == null) {
                         return@authenticate rejectAuth(HttpStatusCode.Unauthorized, "Invalid or revoked AgentCli token.")
                     }
                     return@authenticate rejectAuth(
@@ -332,7 +343,11 @@ internal fun Application.installCloudSecurityAndAuthPlugins(
                         "Token role ${TokenRole.AgentCli} is forbidden on $AgentConnectWebSocketPath.",
                     )
                 }
-                val tokenContext = withContext(database.ioDispatcher) { tokenStore.verifyDeviceToken(rawToken) }
+                val tokenContext = try {
+                    withContext(database.ioDispatcher) { tokenStore.verifyDeviceToken(rawToken) }
+                } catch (_: StorageHandoff) {
+                    return@authenticate rejectAuth(HttpStatusCode.UpgradeRequired, "Upgrade required.")
+                }
                 if (tokenContext == null) {
                     return@authenticate rejectAuth(HttpStatusCode.Unauthorized, "Invalid or revoked EnvironmentAgent token.")
                 }

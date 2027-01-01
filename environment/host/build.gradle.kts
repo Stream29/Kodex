@@ -11,6 +11,7 @@ dependencies {
     api(project(":agent-core-identity"))
     api(project(":utils-shell-client"))
     api(project(":utils-zlib"))
+    implementation(project(":utils-coroutines"))
     api(libs.kotlinx.coroutines.core)
     api(libs.ktor.utils)
     implementation(libs.kotlinx.serialization.json)
