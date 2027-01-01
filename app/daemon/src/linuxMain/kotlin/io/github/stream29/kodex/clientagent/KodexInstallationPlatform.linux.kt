@@ -813,31 +813,96 @@ private fun readLinuxMountInfo(): LinuxProcReadResult {
     }
 }
 
-private fun parseLinuxMountInfo(text: String): List<LinuxMountInfoEntry>? {
-    if (text.isEmpty()) return null
+private enum class LinuxMountinfoEscapePolicy {
+    PathOnly,
+    FsType,
+    DisplayRoot,
+}
+
+private fun parseLinuxMountInfo(
+    text: String,
+    targetMountId: Long,
+): List<LinuxMountInfoEntry>? {
+    if (text.isEmpty() || text[text.length - 1] != '\n') return null
+    if ('\u0000' in text) return null
     val entries = ArrayList<LinuxMountInfoEntry>()
-    for (rawLine in text.lineSequence()) {
-        if (rawLine.isEmpty()) continue
-        if ('\u0000' in rawLine) return null
+    var lineStart = 0
+    while (lineStart < text.length) {
+        val lineEnd = text.indexOf('\n', lineStart)
+        if (lineEnd <= lineStart) return null
+        val rawLine = text.substring(lineStart, lineEnd)
+        lineStart = lineEnd + 1
+
         val tokens = rawLine.split(' ')
         if (tokens.size < 10) return null
-        var sepIndex = -1
-        for (idx in 6 until tokens.size) {
-            if (tokens[idx] == "-") {
-                sepIndex = idx
-                break
-            }
-        }
-        if (sepIndex < 6 || tokens.size < sepIndex + 4) return null
         val mountId = parseStrictNonNegativeLong(tokens[0]) ?: return null
         val parentId = parseStrictNonNegativeLong(tokens[1]) ?: return null
         val devParts = tokens[2].split(':')
         if (devParts.size != 2) return null
         val devMajor = parseStrictNonNegativeUInt(devParts[0]) ?: return null
         val devMinor = parseStrictNonNegativeUInt(devParts[1]) ?: return null
-        val root = unescapeLinuxMountinfoToken(tokens[3])?.let(::normalizeAbsolutePosixPath) ?: return null
-        val mountPoint = unescapeLinuxMountinfoToken(tokens[4])?.let(::normalizeAbsolutePosixPath) ?: return null
-        val fsType = unescapeLinuxMountinfoToken(tokens[sepIndex + 1])?.takeIf(String::isNotEmpty) ?: return null
+        val rawRoot = tokens[3]
+        if (rawRoot.isEmpty()) return null
+        val rawMountPoint = tokens[4]
+        if (rawMountPoint.isEmpty()) return null
+        if (!isValidLinuxMountOptions(tokens[5])) return null
+
+        var sepIndex = -1
+        for (idx in 6 until tokens.size) {
+            val token = tokens[idx]
+            if (token == "-") {
+                sepIndex = idx
+                break
+            }
+            if (token.isEmpty()) return null
+        }
+        if (sepIndex < 6 || tokens.size < sepIndex + 4) return null
+        if (tokens[sepIndex + 3].isEmpty()) return null
+
+        val fsType = unescapeLinuxMountinfoToken(
+            raw = tokens[sepIndex + 1],
+            policy = LinuxMountinfoEscapePolicy.FsType,
+        )?.takeIf(String::isNotEmpty) ?: return null
+        val mountPoint = unescapeLinuxMountinfoToken(
+            raw = rawMountPoint,
+            policy = LinuxMountinfoEscapePolicy.PathOnly,
+        )?.let(::normalizeAbsolutePosixPath) ?: return null
+
+        val root = when {
+            mountId == targetMountId -> {
+                val decoded = unescapeLinuxMountinfoToken(
+                    raw = rawRoot,
+                    policy = LinuxMountinfoEscapePolicy.PathOnly,
+                ) ?: return null
+                val normalized = normalizeAbsolutePosixPath(decoded) ?: return null
+                if (normalized != decoded) return null
+                normalized
+            }
+            fsType == "ext4" || fsType == "rootfs" -> {
+                unescapeLinuxMountinfoToken(
+                    raw = rawRoot,
+                    policy = LinuxMountinfoEscapePolicy.PathOnly,
+                )?.let(::normalizeAbsolutePosixPath) ?: return null
+            }
+            fsType == "nsfs" -> {
+                if (rawRoot.startsWith('/')) {
+                    unescapeLinuxMountinfoToken(
+                        raw = rawRoot,
+                        policy = LinuxMountinfoEscapePolicy.PathOnly,
+                    )?.let(::normalizeAbsolutePosixPath) ?: return null
+                } else {
+                    if (!isValidNsfsDisplayRoot(rawRoot)) return null
+                    rawRoot
+                }
+            }
+            else -> {
+                unescapeLinuxMountinfoToken(
+                    raw = rawRoot,
+                    policy = LinuxMountinfoEscapePolicy.DisplayRoot,
+                ) ?: return null
+            }
+        }
+
         entries.add(
             LinuxMountInfoEntry(
                 mountId = mountId,
@@ -854,8 +919,49 @@ private fun parseLinuxMountInfo(text: String): List<LinuxMountInfoEntry>? {
     return entries.takeIf { it.isNotEmpty() }
 }
 
-private fun unescapeLinuxMountinfoToken(raw: String): String? {
-    if (raw.isEmpty() || '\u0000' in raw) return null
+private fun isValidLinuxMountOptions(raw: String): Boolean {
+    if (raw.isEmpty() || '\t' in raw) return false
+    val firstComma = raw.indexOf(',')
+    val firstOption = if (firstComma < 0) raw else raw.substring(0, firstComma)
+    if (firstOption != "ro" && firstOption != "rw") return false
+    if (firstComma >= 0) {
+        var partStart = firstComma + 1
+        while (true) {
+            val nextComma = raw.indexOf(',', partStart)
+            val partEnd = if (nextComma < 0) raw.length else nextComma
+            if (partEnd == partStart) return false
+            if (nextComma < 0) break
+            partStart = nextComma + 1
+        }
+    }
+    return true
+}
+
+private fun isValidNsfsDisplayRoot(raw: String): Boolean {
+    val colon = raw.indexOf(':')
+    if (colon <= 0) return false
+    if (raw.length < colon + 4) return false
+    if (raw[colon + 1] != '[' || raw[raw.length - 1] != ']') return false
+    val first = raw[0]
+    if (first !in 'a'..'z' && first !in 'A'..'Z' && first != '_') return false
+    for (idx in 1 until colon) {
+        val ch = raw[idx]
+        val valid = (ch in 'a'..'z') || (ch in 'A'..'Z') || (ch in '0'..'9') || ch == '_' || ch == '-'
+        if (!valid) return false
+    }
+    val inumRaw = raw.substring(colon + 2, raw.length - 1)
+    if (inumRaw.isEmpty() || inumRaw[0] == '0') return false
+    return parseStrictNonNegativeUInt(inumRaw) != null
+}
+
+private fun isStandardMountinfoEscapeByte(byteVal: Int): Boolean =
+    byteVal == 0x20 || byteVal == 0x09 || byteVal == 0x0A || byteVal == 0x5C
+
+private fun unescapeLinuxMountinfoToken(
+    raw: String,
+    policy: LinuxMountinfoEscapePolicy,
+): String? {
+    if (raw.isEmpty() || '\u0000' in raw || '\t' in raw || ' ' in raw || '\n' in raw) return null
     if ('\\' !in raw) return raw
     val out = ArrayList<Byte>(raw.length)
     var spanStart = 0
@@ -872,6 +978,12 @@ private fun unescapeLinuxMountinfoToken(raw: String): String? {
             if (d1 !in '0'..'7' || d2 !in '0'..'7' || d3 !in '0'..'7') return null
             val byteVal = ((d1 - '0') shl 6) or ((d2 - '0') shl 3) or (d3 - '0')
             if (byteVal !in 1..255) return null
+            val allowed = when (policy) {
+                LinuxMountinfoEscapePolicy.PathOnly -> isStandardMountinfoEscapeByte(byteVal)
+                LinuxMountinfoEscapePolicy.FsType -> isStandardMountinfoEscapeByte(byteVal) || byteVal == 0x23
+                LinuxMountinfoEscapePolicy.DisplayRoot -> byteVal != 0x2F
+            }
+            if (!allowed) return null
             out.add(byteVal.toByte())
             i += 4
             spanStart = i
@@ -919,7 +1031,7 @@ private fun resolveLinuxDirVolumeEvidence(
         )
     }
 
-    val entries = parseLinuxMountInfo(mountInfoText)
+    val entries = parseLinuxMountInfo(mountInfoText, mountId)
         ?: return PosixLinuxDirVolumeInfo(
             mountId = null,
             evidence = KodexLinuxVolumeEvidence.ConflictOrInvalid("Malformed or empty /proc/self/mountinfo."),
@@ -947,6 +1059,12 @@ private fun resolveLinuxDirVolumeEvidence(
         return PosixLinuxDirVolumeInfo(
             mountId = null,
             evidence = KodexLinuxVolumeEvidence.ConflictOrInvalid("Malformed target mountinfo entry for mount ID $mountId."),
+        )
+    }
+    if (normalizeAbsolutePosixPath(mount.root) != mount.root) {
+        return PosixLinuxDirVolumeInfo(
+            mountId = null,
+            evidence = KodexLinuxVolumeEvidence.ConflictOrInvalid("Malformed target mount root for mount ID $mountId."),
         )
     }
 
@@ -980,7 +1098,8 @@ private fun resolveLinuxDirVolumeEvidence(
         if (other.mountPoint == mount.mountPoint) {
             val isUnderlyingRootfs = mount.mountPoint == "/" &&
                 other.mountId in ancestorIds &&
-                other.fsType == "rootfs"
+                other.fsType == "rootfs" &&
+                normalizeAbsolutePosixPath(other.root) != null
             if (!isUnderlyingRootfs) {
                 return PosixLinuxDirVolumeInfo(
                     mountId = null,
