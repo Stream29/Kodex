@@ -881,6 +881,7 @@ internal class BrowserEditorBridge(val scene: SceneFocusScope?, private val focu
         if (!alive) return
         composing = true
         interruptedComposition = InterruptedComposition.None
+        BrowserWorkspaceInteractionTracker.setComposing(this, true)
     }
 
     fun beforeDisable(temporaryObscure: Boolean) {
@@ -898,7 +899,10 @@ internal class BrowserEditorBridge(val scene: SceneFocusScope?, private val focu
     }
 
     fun afterDisable() {
-        if (alive) composing = false
+        if (alive) {
+            composing = false
+            BrowserWorkspaceInteractionTracker.setComposing(this, false)
+        }
     }
 
     fun consumeBusinessDisabled(): Boolean {
@@ -915,6 +919,8 @@ internal class BrowserEditorBridge(val scene: SceneFocusScope?, private val focu
     ) {
         if (!alive) return
         composing = false
+        BrowserWorkspaceInteractionTracker.setComposing(this, false)
+        BrowserWorkspaceInteractionTracker.markEditActivity()
         if (interruptedComposition == InterruptedComposition.AwaitingEnd) {
             interruptedComposition = InterruptedComposition.Ended
         }
@@ -937,6 +943,7 @@ internal class BrowserEditorBridge(val scene: SceneFocusScope?, private val focu
         isComposing: Boolean = false,
     ) {
         if (!alive) return
+        BrowserWorkspaceInteractionTracker.markEditActivity()
         releaseEnter()
         publish(
             input = input,
@@ -999,6 +1006,7 @@ internal class BrowserEditorBridge(val scene: SceneFocusScope?, private val focu
         }
         if (current == published) return
         published = current
+        BrowserWorkspaceInteractionTracker.markEditActivity()
         change(current.first, current.second)?.let { acceptedRevision = it }
     }
 
@@ -1008,9 +1016,10 @@ internal class BrowserEditorBridge(val scene: SceneFocusScope?, private val focu
     ) {
         if (!alive) return
         when (editorEnterAction(event, policy, locked, composing, enterSubmitted = enterReleaseTask != null)) {
-            EditorEnterAction.Native -> Unit
+            EditorEnterAction.Native -> BrowserWorkspaceInteractionTracker.markEditActivity()
             EditorEnterAction.Suppress -> event.preventDefault()
             EditorEnterAction.Submit -> {
+                BrowserWorkspaceInteractionTracker.markEditActivity()
                 event.preventDefault()
                 if (policy.sendHint) {
                     // Some IMEs omit keyup. Suppress duplicates in this turn and allow the next tap.
@@ -1273,6 +1282,7 @@ internal class BrowserEditorBridge(val scene: SceneFocusScope?, private val focu
         published = null
         external = null
         composing = false
+        BrowserWorkspaceInteractionTracker.setComposing(this, false)
         interruptedComposition = InterruptedComposition.None
         businessDisabled = false
         readOnlyReprojection.release()

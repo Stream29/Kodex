@@ -39,6 +39,12 @@ internal class BrowserEnvironmentFileContent(
     private val observer: (BusinessCallException) -> Unit,
     private val fetch: (JsAny) -> Promise<JsAny> = ::fetchFile,
 ) {
+    private var activeReadCount: Int = 0
+    private var activeWriteCount: Int = 0
+
+    internal val hasActiveTransfers: Boolean
+        get() = activeReadCount > 0 || activeWriteCount > 0
+
     suspend fun read(
         location: EnvironmentFileLocation,
         maxBytes: Long? = null,
@@ -58,7 +64,9 @@ internal class BrowserEnvironmentFileContent(
         }
         val url = contentUrl(location.environmentId, location.path) + "&$EnvironmentFilePreviewParameter=$limit" +
             (ifVersion?.let { "&$EnvironmentFileIfVersionParameter=${encodeParam(it)}" } ?: "")
-        return exchange(url, null) { response ->
+        activeReadCount++
+        return try {
+            exchange(url, null) { response ->
             val status = status(response)
             val size = header(response, EnvironmentFileSizeHeader)?.toLongOrNull()
             val rawPathHeader = header(response, EnvironmentFilePathHeader)
@@ -140,6 +148,9 @@ internal class BrowserEnvironmentFileContent(
             }
             EnvironmentFileRead.Content(preview, validatedVersion)
         }
+        } finally {
+            activeReadCount--
+        }
     }
 
     suspend fun write(
@@ -163,6 +174,7 @@ internal class BrowserEnvironmentFileContent(
         val url = contentUrl(environmentId, path) + "&expectedSha256=$expectedSha256"
         val body = newBytes(bytes.size)
         for (i in bytes.indices) putByte(body, i, bytes[i].toInt() and 0xff)
+        activeWriteCount++
         return try {
             exchange(url, body) { response ->
                 check(responseMediaType(response) == BusinessJsonContentType)
@@ -192,6 +204,8 @@ internal class BrowserEnvironmentFileContent(
                     error.code in WriteNotAppliedCodes -> EnvironmentFileWriteResult.NotApplied(message)
                 else -> EnvironmentFileWriteResult.OutcomeUnknown(message)
             }
+        } finally {
+            activeWriteCount--
         }
     }
 

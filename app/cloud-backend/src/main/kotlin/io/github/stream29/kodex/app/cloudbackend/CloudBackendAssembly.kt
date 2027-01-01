@@ -66,6 +66,7 @@ import io.github.stream29.kodex.app.backend.persistence.RedisAgentCliCredentialS
 import io.github.stream29.kodex.app.backend.persistence.RedisEnvironmentTerminalStore
 import io.github.stream29.kodex.app.backend.persistence.authRevocationPublisher
 import io.github.stream29.kodex.app.backend.persistence.formatBoundBackendBaseUrl
+import io.github.stream29.kodex.app.backend.persistence.CloudTurnLauncher
 import io.github.stream29.kodex.app.backend.persistence.handleCloudTurnWakeup
 import io.github.stream29.kodex.app.backend.persistence.monitorCloudCredentialRevocations
 import io.github.stream29.kodex.app.backend.persistence.openCloudStorage
@@ -140,6 +141,7 @@ import java.io.File
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.coroutines.EmptyCoroutineContext
 import kotlin.time.Clock
+import kotlin.time.Duration
 import kotlin.time.Duration.Companion.minutes
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.TimeSource
@@ -149,14 +151,19 @@ import kotlinx.coroutines.CoroutineName
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -205,7 +212,18 @@ internal class CloudBackendAssembly(
     private val persistenceScope = CoroutineScope(owner.coroutineContext + SupervisorJob() + criticalFailure)
     private val consumers = if (role.runsWorker) backgroundScope.supervisorChildScope() else null
     private val executions = if (role.runsWorker) SupervisorJob() else null
+    private val drainLock = Any()
     @Volatile private var draining = false
+    private val drainSignal = MutableStateFlow(false)
+    @Volatile private var workersStarted = false
+    private var memberRemovalRecoveryJob: Job? = null
+    private var wakeupOutboxWorker: WakeupOutboxWorker? = null
+    private var authPruneJob: Job? = null
+    private var terminalReaperJob: Job? = null
+    private var unclosedScannerJob: Job? = null
+    private var managedRetentionJob: Job? = null
+    private var wakeupWorkerJob: Job? = null
+    private var watchdogJob: Job? = null
     private var closeHub: suspend () -> Unit = {}
     private var closeApi: suspend () -> Unit = {}
     private var drainApi: suspend () -> Unit = {}
@@ -227,8 +245,28 @@ internal class CloudBackendAssembly(
     private var smtpDelivery: SmtpDelivery? = null
     private val subscriptionsRef = AtomicReference<CloudBusinessSubscriptions?>(null)
 
+    private val rootTurnLauncher = CloudTurnLauncher { turnScope, context, block ->
+        synchronized(drainLock) {
+            ensureAdmission()
+            turnScope.async(context = context, start = CoroutineStart.LAZY, block = block)
+        }.also { deferred ->
+            deferred.start()
+        }
+    }
+
     fun beginDrain() {
-        draining = true
+        val (shouldDrain, currentStorage, currentProviders) = synchronized(drainLock) {
+            if (draining) {
+                Triple(false, null, null)
+            } else {
+                draining = true
+                Triple(true, storage, providerManager)
+            }
+        }
+        if (!shouldDrain) return
+        drainSignal.value = true
+        currentStorage?.beginScheduleDrain()
+        currentProviders?.beginOAuthRefreshDrain()
         consumers?.cancel()
     }
 
@@ -237,17 +275,42 @@ internal class CloudBackendAssembly(
         checkAdmission()
     }
 
-    private suspend fun drainTurns() {
-        val turns = executions ?: return
-        // Only consumers create root turns. Keep existing turns and their renewal jobs alive.
-        val finished = withTimeoutOrNull(config.turnDrainTimeoutMs) {
-            checkNotNull(consumers).coroutineContext.job.join()
-            turns.complete()
-            turns.join()
+    private fun areCriticalConsumersAlive(): Boolean {
+        if (!workersStarted) return false
+        if (consumers?.isActive != true) return false
+        if (wakeupWorkerJob?.isActive != true) return false
+        if (watchdogJob?.isActive != true) return false
+        if (wakeupOutboxWorker?.isRunning != true) return false
+        if (terminalReaperJob?.isActive != true) return false
+        if (unclosedScannerJob?.isActive != true) return false
+        if (authPruneJob?.isActive != true) return false
+        if (config.turnManagedRetention && managedRetentionJob?.isActive != true) return false
+        return true
+    }
+
+    private suspend fun drainBeforeShutdown() {
+        val drainTimeoutMs = config.turnDrainTimeoutMs
+        val finished = withTimeoutOrNull(drainTimeoutMs) {
+            coroutineScope {
+                launch { drainApi() }
+                if (role.runsWorker) {
+                    launch { storage?.awaitScheduleDrain() }
+                    launch { providerManager?.awaitOAuthRefreshDrain() }
+                    launch { memberRemovalRecoveryJob?.join() }
+                    launch {
+                        val turns = checkNotNull(executions)
+                        // Only consumers create root turns. Keep existing turns and their renewal jobs alive.
+                        checkNotNull(consumers).coroutineContext.job.join()
+                        turns.complete()
+                        turns.join()
+                    }
+                }
+            }
         }
         if (finished == null) {
-            serverLogger.warn { "Turn drain timed out; cancelling remaining turns for recovery." }
-            turns.cancel()
+            serverLogger.warn {
+                "Graceful drain timed out after ${drainTimeoutMs}ms; cancelling remaining background tasks and turns for recovery."
+            }
         }
     }
 
@@ -256,14 +319,12 @@ internal class CloudBackendAssembly(
     suspend fun close(failure: Throwable?) {
         beginDrain()
         closeBackendResources(failure,
-            {
-                coroutineScope {
-                    launch { storage?.shutdownSessions() }
-                    launch { drainApi() }
-                    drainTurns()
-                }
-            },
-            { executions?.cancel() }, { executions?.join() }, { backgroundScope.cancelAndJoin() },
+            { drainBeforeShutdown() },
+            { executions?.cancel() }, { executions?.join() },
+            { storage?.shutdownSessions() },
+            { providerManager?.cancelOAuthRefreshLoop() },
+            { memberRemovalRecoveryJob?.cancel() }, { memberRemovalRecoveryJob?.join() },
+            { backgroundScope.cancelAndJoin() },
             { bridges?.close() }, { notificationSource.onFact = null }, { notifications?.closeAndJoin() },
             { webPush?.closeAndJoin() },
             { frontendHooks?.closeAndJoin() }, { manager?.close() }, { remoteService?.close() }, closeHub, closeApi,
@@ -297,7 +358,14 @@ internal class CloudBackendAssembly(
                 listModels(id, protocol, extras, snapshot, ::ProviderCatalogSnapshot)
             },
             enableOAuthRefreshLoop = role.runsWorker,
-        ).also { providerManager = it; it.start() }
+        ).also {
+            val alreadyDraining = synchronized(drainLock) {
+                providerManager = it
+                draining
+            }
+            if (alreadyDraining) it.beginOAuthRefreshDrain()
+            it.start()
+        }
         val shellStore = PostgresEnvironmentShellStore(database, Clock.System)
         val shellCatalog = shellStore.catalog(shellProbe(environmentBridge::currentHub))
         val resolvedBackendUrl = AtomicReference(config.publicBaseUrl?.trim()?.takeIf(String::isNotEmpty)
@@ -410,7 +478,10 @@ internal class CloudBackendAssembly(
                     executionReconfigureHooks = executionHooks,
                     isSubagent = isSubagent,
                     wakeupConditionalStart = config.turnManagedRetention,
-                    verifyBeforeStart = verifyBeforeStart,
+                    verifyBeforeStart = {
+                        verifyBeforeStart()
+                        ensureAdmission()
+                    },
                 )
             }
         }
@@ -422,79 +493,105 @@ internal class CloudBackendAssembly(
             environmentChanges = environmentBridge.getEnvironmentsFlow(),
             acpClientConfigService = acpClientConfigService, acpUsage = acpUsage, acpBridges = acpBridges,
             sharedHints = hints,
-        ).also { storage = it }
+        ).also {
+            val alreadyDraining = synchronized(drainLock) {
+                storage = it
+                draining
+            }
+            if (alreadyDraining) it.beginScheduleDrain()
+        }
         sessionStore = persistence.sessions
         val removal = CloudMembershipRuntime(database, turnStore, effectiveRegistry, acpBridges, persistence::refreshAfterMemberRemoval,
             activeHub.channel::reverifyActiveConnections)
         val users = PostgresUserTenantStore(database, removal, onRevoked)
         val adminStore = PostgresAdminStore(database, clock)
         val membership = TenantMembershipService(users, removal)
-        if (role.runsWorker) backgroundScope.launch(CoroutineName("cloud-member-removal-recovery")) {
-            /**
-             * Runs one recovery scan stage and logs only recoverable [PostgresFailure] errors.
-             *
-             * @return the scan result, or `null` only when this scan hit a recoverable [PostgresFailure].
-             */
-            suspend fun <T : Any> scanOrWarn(stage: String, scan: suspend () -> T): T? {
-                currentCoroutineContext().ensureActive()
-                return try {
-                    scan()
-                } catch (failure: PostgresFailure) {
-                    val recoverable = when (failure.kind) {
-                        PostgresErrorKind.LockNotAvailable,
-                        PostgresErrorKind.QueryCanceled,
-                        PostgresErrorKind.SerializationFailure,
-                        PostgresErrorKind.DeadlockDetected,
-                        -> true
-                        PostgresErrorKind.ConnectionException -> when (failure.sqlState) {
-                            null, "08000", "08001", "08003", "08006", "08007",
-                            "57P01", "57P02", "57P03", "57P05", "53300",
-                            -> true
-                            else -> false
+        if (role.runsWorker) synchronized(drainLock) {
+            if (!draining) {
+                memberRemovalRecoveryJob = backgroundScope.launch(CoroutineName("cloud-member-removal-recovery")) {
+                    /**
+                     * Runs one recovery scan stage and logs only recoverable [PostgresFailure] errors.
+                     *
+                     * @return the scan result, or `null` only when this scan hit a recoverable [PostgresFailure].
+                     */
+                    suspend fun <T : Any> scanOrWarn(stage: String, scan: suspend () -> T): T? {
+                        currentCoroutineContext().ensureActive()
+                        return try {
+                            scan()
+                        } catch (failure: PostgresFailure) {
+                            val recoverable = when (failure.kind) {
+                                PostgresErrorKind.LockNotAvailable,
+                                PostgresErrorKind.QueryCanceled,
+                                PostgresErrorKind.SerializationFailure,
+                                PostgresErrorKind.DeadlockDetected,
+                                -> true
+                                PostgresErrorKind.ConnectionException -> when (failure.sqlState) {
+                                    null, "08000", "08001", "08003", "08006", "08007",
+                                    "57P01", "57P02", "57P03", "57P05", "53300",
+                                    -> true
+                                    else -> false
+                                }
+                                PostgresErrorKind.Other -> when (failure.sqlState) {
+                                    "57P01", "57P02", "57P03", "57P05", "53300" -> true
+                                    else -> false
+                                }
+                                else -> false
+                            }
+                            if (!recoverable) throw failure
+                            currentCoroutineContext().ensureActive()
+                            serverLogger.warn(failure.forDiagnosticLog()) {
+                                "$stage recovery scan failed with recoverable ${failure.kind}/${failure.sqlState ?: "none"}; retrying next sweep."
+                            }
+                            null
                         }
-                        PostgresErrorKind.Other -> when (failure.sqlState) {
-                            "57P01", "57P02", "57P03", "57P05", "53300" -> true
-                            else -> false
+                    }
+                    suspend fun awaitDelayOrDrain(duration: Duration) {
+                        if (draining || !duration.isPositive()) return
+                        withTimeoutOrNull(duration) { drainSignal.first { it } }
+                    }
+                    val wakeups = Channel<Unit>(Channel.CONFLATED)
+                    val collector = launch(start = CoroutineStart.UNDISPATCHED) {
+                        hints.memberRemovalWakeups.collect { wakeups.trySend(Unit) }
+                    }
+                    val drainWatcher = launch(start = CoroutineStart.UNDISPATCHED) {
+                        drainSignal.first { it }
+                        collector.cancel()
+                        wakeups.trySend(Unit)
+                    }
+                    try {
+                        while (!draining) {
+                            currentCoroutineContext().ensureActive()
+                            wakeups.tryReceive()
+                            val started = TimeSource.Monotonic.markNow()
+                            val memberResult = scanOrWarn("member removal") { membership.resumeRemovals { draining } }
+                            if (draining) break
+                            val finishedTenants = scanOrWarn("tenant deletion") { adminStore.finishPendingTenantDeletions { draining } }
+                            if (finishedTenants != null) {
+                                for (finished in finishedTenants) {
+                                    broadcastTenantDeletionInvalidation(sharedRedis, namespace, finished, activeHub.owners)
+                                }
+                            }
+                            if (draining) break
+                            val sweepFailed = memberResult == null || finishedTenants == null
+                            if (sweepFailed) {
+                                // Preserve the full failure backoff interval when either scan hit a recoverable failure.
+                                awaitDelayOrDrain(1.minutes)
+                            } else {
+                                withTimeoutOrNull(1.minutes) { wakeups.receive() }
+                                if (draining) break
+                                awaitDelayOrDrain(5.seconds - started.elapsedNow())
+                            }
                         }
-                        else -> false
+                    } finally {
+                        withContext(NonCancellable) {
+                            drainWatcher.cancel()
+                            collector.cancel()
+                            drainWatcher.join()
+                            collector.join()
+                            wakeups.close()
+                        }
                     }
-                    if (!recoverable) throw failure
-                    currentCoroutineContext().ensureActive()
-                    serverLogger.warn(failure.forDiagnosticLog()) {
-                        "$stage recovery scan failed with recoverable ${failure.kind}/${failure.sqlState ?: "none"}; retrying next sweep."
-                    }
-                    null
                 }
-            }
-            val wakeups = Channel<Unit>(Channel.CONFLATED)
-            val collector = launch(start = CoroutineStart.UNDISPATCHED) {
-                hints.memberRemovalWakeups.collect { wakeups.trySend(Unit) }
-            }
-            try {
-                while (true) {
-                    currentCoroutineContext().ensureActive()
-                    wakeups.tryReceive()
-                    val started = TimeSource.Monotonic.markNow()
-                    val memberResult = scanOrWarn("member removal", membership::resumeRemovals)
-                    val finishedTenants = scanOrWarn("tenant deletion", adminStore::finishPendingTenantDeletions)
-                    if (finishedTenants != null) {
-                        for (finished in finishedTenants) {
-                            broadcastTenantDeletionInvalidation(sharedRedis, namespace, finished, activeHub.owners)
-                        }
-                    }
-                    val sweepFailed = memberResult == null || finishedTenants == null
-                    if (sweepFailed) {
-                        // Preserve the full failure backoff interval when either scan hit a recoverable failure.
-                        delay(1.minutes)
-                    } else {
-                        withTimeoutOrNull(1.minutes) { wakeups.receive() }
-                        val remaining = 5.seconds - started.elapsedNow()
-                        if (remaining.isPositive()) delay(remaining)
-                    }
-                }
-            } finally {
-                collector.cancel()
-                wakeups.close()
             }
         }
         val repository: KodexSessionRepository = sessionStore
@@ -528,11 +625,17 @@ internal class CloudBackendAssembly(
         }
         val isDraining = { draining || !activeHub.channel.isAcceptingConnections }
         val unavailable = { isDraining() || fatal.get() != null || runCatching { persistence.ensureAdmission() }.isFailure }
+        val isWorkerReadyNow: () -> Boolean = {
+            !unavailable() &&
+                turnWakeupSource?.isReady == true &&
+                persistence.isSchedulerReady &&
+                areCriticalConsumersAlive()
+        }
         val workerReady: (suspend () -> Boolean)? = if (role.runsWorker) {
-            { turnWakeupSource?.isReady == true && !persistence.runnerFailure.isCompleted }
+            { isWorkerReadyNow() }
         } else null
         fun startWorkers(): TurnWatchdog {
-            ensureAdmission()
+            synchronized(drainLock) { ensureAdmission() }
             return startCloudTurnWorkers(persistence, tokenStore, activeHub, environmentTerminalStore, terminalEvents)
         }
         CloudTelemetry.active()?.startActiveAgentsSampling(backgroundScope) { turnStore.listActiveAgents(null).size }
@@ -544,7 +647,19 @@ internal class CloudBackendAssembly(
                 role = role.wireValue,
                 version = protocolVersion,
                 clock = clock,
-                isReady = { !unavailable() && (workerReady == null || turnWakeupSource?.isReady == true) },
+                isReady = {
+                    if (role.runsWorker) {
+                        runReadinessChecks(
+                            protocolVersion = protocolVersion,
+                            isDraining = unavailable,
+                            checkPostgres = database::isReady,
+                            checkRedis = checkRedisReady,
+                            checkTurnWakeupWorker = checkNotNull(workerReady),
+                        ).status == "ready"
+                    } else {
+                        !unavailable()
+                    }
+                },
                 isDraining = isDraining,
                 sseStreams = { subscriptionsRef.get()?.snapshot()?.open ?: 0 },
             )
@@ -552,7 +667,10 @@ internal class CloudBackendAssembly(
         if (!role.runsApi) {
             val listener = CloudWorkerProbeServer {
                 runReadinessChecks(
-                    isDraining = unavailable, checkPostgres = database::isReady, checkRedis = checkRedisReady,
+                    protocolVersion = protocolVersion,
+                    isDraining = unavailable,
+                    checkPostgres = database::isReady,
+                    checkRedis = checkRedisReady,
                     checkTurnWakeupWorker = checkNotNull(workerReady),
                 )
             }.also { probe = it }
@@ -1003,9 +1121,10 @@ internal class CloudBackendAssembly(
             owner.coroutineContext + checkNotNull(executions) + CoroutineName("cloud-turn-execution") +
                 (CloudTelemetry.active()?.turnObserver ?: EmptyCoroutineContext),
         )
+        synchronized(drainLock) { ensureAdmission() }
         persistence.startScheduleRunner()
-        workerScope.launch(CoroutineName("cloud-auth-prune")) { tokenStore.runExpiryCleanup() }
-        WakeupOutboxWorker(
+        val authPrune = workerScope.launch(CoroutineName("cloud-auth-prune")) { tokenStore.runExpiryCleanup() }
+        val outboxWorker = WakeupOutboxWorker(
             database = database,
             scope = workerScope,
             turnStore = turnStore,
@@ -1015,14 +1134,14 @@ internal class CloudBackendAssembly(
                 serverLogger.error { "Wakeup outbox dead-lettered for agent=${agentId.value} commandId=$commandId reason=$reason" }
             },
         )
-        environmentTerminalStore.startLeaseReaper(workerScope, terminalEvents) { env, ref ->
+        val terminalReaper = environmentTerminalStore.startLeaseReaper(workerScope, terminalEvents) { env, ref ->
             activeHub.dispatchTerminalKill(env, ref)
         }
         val onTurnSettled: suspend (AgentId, AgentTurnSettlement) -> Unit = { agentId, settlement ->
             settlement.updatedHead?.let { head -> persistence.notifyTurnAskWithdrawn(agentId, head) }
         }
-        startUnclosedTurnFallbackScanner(workerScope, database, turnStore, onTurnSettled = onTurnSettled)
-        if (config.turnManagedRetention) {
+        val unclosedScanner = startUnclosedTurnFallbackScanner(workerScope, database, turnStore, onTurnSettled = onTurnSettled)
+        val managedRetention = if (config.turnManagedRetention) {
             check(turnStore.managedRetention) {
                 "Managed turn retention requires a managed RedisTurnStoreHandle."
             }
@@ -1031,6 +1150,8 @@ internal class CloudBackendAssembly(
                 database = database,
                 turnStore = turnStore,
             )
+        } else {
+            null
         }
         val watchdog = TurnWatchdog(
             turnStore = turnStore,
@@ -1048,18 +1169,44 @@ internal class CloudBackendAssembly(
                 }
             },
         )
-        val worker = TurnWakeupWorker(source = checkNotNull(turnWakeupSource), prefetch = config.turnWakeupPrefetch,
-            activeOwner = database::activeAgentOwner) { agentId ->
+        val worker = TurnWakeupWorker(
+            source = checkNotNull(turnWakeupSource),
+            prefetch = config.turnWakeupPrefetch,
+            activeOwner = { agentId ->
+                ensureAdmission()
+                database.activeAgentOwner(agentId)
+            },
+        ) { agentId ->
             ensureAdmission()
-            handleCloudTurnWakeup(agentId, turnStore, persistence.sessions, turnScope)
+            handleCloudTurnWakeup(agentId, turnStore, persistence.sessions, turnScope, turnLauncher = rootTurnLauncher)
         }
-        workerScope.launch(CoroutineName("cloud-turn-wakeup-worker")) {
+        val wakeupJob = workerScope.launch(CoroutineName("cloud-turn-wakeup-worker")) {
             worker.run()
             if (!draining) error("Turn wakeup consumer exited unexpectedly.")
         }
-        workerScope.launch(CoroutineName("cloud-turn-watchdog")) {
+        val watchdogLoopJob = workerScope.launch(CoroutineName("cloud-turn-watchdog")) {
             watchdog.runLoop(config.turnWatchdogIntervalMs)
             if (!draining) error("Turn watchdog exited unexpectedly.")
+        }
+        val drainedConcurrently = synchronized(drainLock) {
+            authPruneJob = authPrune
+            wakeupOutboxWorker = outboxWorker
+            terminalReaperJob = terminalReaper
+            unclosedScannerJob = unclosedScanner
+            managedRetentionJob = managedRetention
+            wakeupWorkerJob = wakeupJob
+            watchdogJob = watchdogLoopJob
+            if (draining) {
+                true
+            } else {
+                workersStarted = true
+                false
+            }
+        }
+        if (drainedConcurrently) {
+            persistence.beginScheduleDrain()
+            workerScope.cancel()
+            throw BackendStopping()
         }
         return watchdog
     }

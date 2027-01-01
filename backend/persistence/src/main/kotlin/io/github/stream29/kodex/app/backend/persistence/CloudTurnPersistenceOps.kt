@@ -38,11 +38,13 @@ import io.github.stream29.kodex.agentturn.core.TurnAgentSnapshot
 import io.github.stream29.kodex.agentturn.core.WatchdogAgentPhase
 import io.github.stream29.kodex.eventbus.postgres.suspendTransactionRetryingDrift
 import java.sql.Connection
+import kotlin.coroutines.CoroutineContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineName
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -220,11 +222,24 @@ public suspend fun sealAndInspectPostgresAgentSnapshot(
     return inspectSnapshot(database, entry.agentId, dispatcher, drain)
 }
 
+/**
+ * Mutually-exclusive root Turn registration boundary for wakeup handoff.
+ * Rejects late launches once drain begins without holding any lock across suspending I/O.
+ */
+public fun interface CloudTurnLauncher {
+    public fun launchRootTurn(
+        turnScope: CoroutineScope,
+        context: CoroutineContext,
+        block: suspend CoroutineScope.() -> Unit,
+    ): Deferred<Unit>
+}
+
 public suspend fun handleCloudTurnWakeup(
     agentId: AgentId,
     turnStore: TurnStore,
     sessionRepository: KodexSessionRepository,
     turnScope: CoroutineScope,
+    turnLauncher: CloudTurnLauncher? = null,
 ) {
     try {
         turnStore.clearWakeup(agentId)
@@ -249,8 +264,15 @@ public suspend fun handleCloudTurnWakeup(
         val handoff = CompletableDeferred<Unit>()
         val reportedFailures = TurnReportedFailures()
         // turnScope outlives the wakeup handler; carry the worker's principal across the handoff.
-        val turn = turnScope.async(CoroutineName("cloud-turn-agent-${agentId.value}") + reportedFailures + userContextElement(currentUser())) {
-            runtime.drainControls(onLeaseAcquired = { handoff.complete(Unit) })
+        val turnContext = CoroutineName("cloud-turn-agent-${agentId.value}") + reportedFailures + userContextElement(currentUser())
+        val turn = if (turnLauncher != null) {
+            turnLauncher.launchRootTurn(turnScope, turnContext) {
+                runtime.drainControls(onLeaseAcquired = { handoff.complete(Unit) })
+            }
+        } else {
+            turnScope.async(turnContext) {
+                runtime.drainControls(onLeaseAcquired = { handoff.complete(Unit) })
+            }
         }
         turn.invokeOnCompletion { failure ->
             when {

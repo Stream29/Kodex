@@ -4,6 +4,7 @@
 package io.github.stream29.kodex.clientagent
 
 import io.github.oshai.kotlinlogging.KotlinLogging
+import io.github.stream29.kodex.backend.http.BusinessProtocolHeader
 import io.github.stream29.kodex.env.protocol.ConnectionGeneration
 import io.github.stream29.kodex.env.protocol.DefaultEnvironmentMaxFrameBytes
 import io.github.stream29.kodex.env.protocol.DisconnectReason
@@ -477,6 +478,8 @@ public actual class ClientAgentDaemon internal constructor(
                 }
                 url.takeFrom(wsUrl)
                 header(HttpHeaders.Authorization, "Bearer ${config.token}")
+                headers.remove(BusinessProtocolHeader)
+                header(BusinessProtocolHeader, protocolVersion)
             },
         )
         try {

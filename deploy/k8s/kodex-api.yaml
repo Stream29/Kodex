@@ -48,6 +48,10 @@ metadata:
     app.kubernetes.io/part-of: kodex
 spec:
   replicas: 2
+  # Steady-state slot A (x2). During ZD36 serial cross-version upgrades, stage temporary slot B
+  # (deploy/k8s/kodex-bridge.yaml, x1 on S), switch L7 to B-only, scale A 2->1, wait for exit,
+  # roll A1 with maxSurge=1/maxUnavailable=0 (1->2->1 on A) so total APIs stay 2->3->2 instead of
+  # surging to 4 processes, then scale to A2T before opening dual-route (see README.md).
   # See the host memory budget in README.md before using maxSurge=1.
   # If host RAM is below gate, switch to maxSurge: 0, maxUnavailable: 1 before rollout.
   strategy:

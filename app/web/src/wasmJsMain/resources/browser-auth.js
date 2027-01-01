@@ -150,9 +150,16 @@ function resolveCanonicalAssetUrl(pathOrUrl) {
     return null;
 }
 
-function isControlledByOwnScope() {
-    const controller = navigator?.serviceWorker?.controller;
+function readRawServiceWorkerController() {
+    return navigator?.serviceWorker?.controller ?? null;
+}
+
+function isExpectedShellController(controller) {
     return Boolean(controller && typeof controller.scriptURL === "string" && controller.scriptURL === swScriptUrl);
+}
+
+function isControlledByOwnScope() {
+    return isExpectedShellController(readRawServiceWorkerController());
 }
 
 function canUseShellSw() {
@@ -490,10 +497,19 @@ let navFrozeAppInert = false;
 let navDispatched = false;
 let pageHidden = false;
 let signingOut = false;
+let versionPollTimer = null;
+let versionPollController = null;
+let versionPollEpoch = 0;
+let provenUpdateTarget = null;
 const autoReloadKey = `kodex:web:auto-reload:${base.pathname}`;
 const autoReloadAttemptTtlMs = 600_000;
 const updateWindowMs = 120_000;
 const updateExpiredCooldownMs = 30_000;
+const versionPollMinMs = 45_000;
+const versionPollMaxMs = 75_000;
+const versionPollTimeoutMs = 5_000;
+const maxVersionTextBytes = 256;
+const canonicalSemverPattern = /^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/;
 const swSchemaPingTimeoutMs = 500;
 const prepareUpdateTimeoutMs = 12_000;
 const revalidateReleaseTimeoutMs = 1_500;
@@ -501,6 +517,8 @@ const manualRevalidateTimeoutMs = 1_000;
 const navFallbackTimeoutMs = 4_500;
 const defaultUpdateBannerMessage =
     "A Kodex update is available. Save your work, then reload when ready.";
+const quiescedUpdateBannerMessage =
+    "This Kodex version is no longer accepted by the server. Stop writing, copy any unsaved content elsewhere, then click Reload when ready.";
 const draftRiskUpdateBannerMessage =
     "Drafts may not be saved. Check your work before reloading.";
 const reloadTimeoutUpdateBannerMessage =
@@ -1270,6 +1288,192 @@ async function loadMermaidEngine() {
     }
 }
 
+function parseCanonicalSemver(value) {
+    if (typeof value !== "string") return null;
+    const match = canonicalSemverPattern.exec(value);
+    if (!match) return null;
+    return [match[1], match[2], match[3]];
+}
+
+function compareDecimalSegment(left, right) {
+    if (left.length !== right.length) return left.length < right.length ? -1 : 1;
+    if (left === right) return 0;
+    return left < right ? -1 : 1;
+}
+
+function compareCanonicalSemver(left, right) {
+    const a = parseCanonicalSemver(left);
+    const b = parseCanonicalSemver(right);
+    if (!a || !b) return null;
+    for (let i = 0; i < 3; i++) {
+        const cmp = compareDecimalSegment(a[i], b[i]);
+        if (cmp !== 0) return cmp;
+    }
+    return 0;
+}
+
+function parseVersionText(raw) {
+    if (typeof raw !== "string" || !raw.endsWith("\n") || raw.includes("\r")) return null;
+    const version = raw.slice(0, -1);
+    if (!version || version.includes("\n") || !protocolVersionPattern.test(version)) return null;
+    return version;
+}
+
+function encodeCanonicalModel(model) {
+    return JSON.stringify({
+        schema: model.schema,
+        rendererVersion: model.rendererVersion,
+        protocol: model.protocol,
+        assets: model.assets.map((asset) => ({
+            role: asset.role,
+            path: asset.path,
+            url: asset.url,
+            sha256: asset.sha256,
+            bytes: asset.bytes,
+            mime: asset.mime,
+            policy: asset.policy,
+        })),
+        templateHash: model.templateHash,
+        workerHash: model.workerHash,
+    });
+}
+
+async function validateFreshProductionManifest(manifest) {
+    if (!manifest || typeof manifest !== "object" || Array.isArray(manifest)) return null;
+    if (typeof manifest.release !== "string" || !hex64Pattern.test(manifest.release)) return null;
+    const model = manifest.model;
+    if (!model || typeof model !== "object" || Array.isArray(model)) return null;
+    if (model.schema !== SHELL_SCHEMA_VERSION) return null;
+    if (typeof model.rendererVersion !== "string" || !model.rendererVersion.trim()) return null;
+    if (typeof model.protocol !== "string" || !protocolVersionPattern.test(model.protocol)) return null;
+    if (typeof model.templateHash !== "string" || !hex64Pattern.test(model.templateHash)) return null;
+    if (typeof model.workerHash !== "string" || !hex64Pattern.test(model.workerHash)) return null;
+    if (!Array.isArray(model.assets) || model.assets.length === 0) return null;
+    const seenPaths = new Set();
+    for (const asset of model.assets) {
+        if (!asset || typeof asset !== "object" || Array.isArray(asset)) return null;
+        if (typeof asset.role !== "string" || !asset.role) return null;
+        if (typeof asset.path !== "string" || !asset.path || seenPaths.has(asset.path)) return null;
+        seenPaths.add(asset.path);
+        if (typeof asset.url !== "string" || !asset.url) return null;
+        try {
+            const resolved = new URL(asset.url, base);
+            if (resolved.origin !== base.origin || !resolved.href.startsWith(base.href)) return null;
+        } catch {
+            return null;
+        }
+        if (typeof asset.sha256 !== "string" || !hex64Pattern.test(asset.sha256)) return null;
+        if (!Number.isSafeInteger(asset.bytes) || asset.bytes <= 0) return null;
+        if (typeof asset.mime !== "string" || !asset.mime) return null;
+        if (typeof asset.policy !== "string" || !asset.policy) return null;
+    }
+    if (typeof globalThis.crypto?.subtle?.digest !== "function") return null;
+    const computedRelease = await sha256Hex(new TextEncoder().encode(encodeCanonicalModel(model)));
+    if (computedRelease !== manifest.release) return null;
+    return {
+        release: manifest.release,
+        protocol: model.protocol,
+        model,
+    };
+}
+
+async function proveProductionCandidate(targetProtocol, headerReleaseRaw, signal) {
+    const manifestUrl = new URL("asset-manifest.json", base);
+    try {
+        const manifestResponse = await fetch(manifestUrl, {
+            ...staticFetchOptions,
+            method: "GET",
+            cache: "no-store",
+            referrerPolicy: "strict-origin",
+            headers: { Accept: "application/json" },
+            signal,
+        });
+        if (signal?.aborted || manifestResponse.status !== 200 || manifestResponse.redirected ||
+            manifestResponse.type === "opaque" || manifestResponse.type === "opaqueredirect") {
+            void manifestResponse.body?.cancel?.().catch(() => {});
+            return {
+                state: "proof-failed",
+                protocol: targetProtocol,
+                release: null,
+                diagnostic: `${manifestUrl.pathname}: HTTP ${manifestResponse.status}; could not prove Kodex web release.`,
+            };
+        }
+        const manifest = await readBoundedJson(manifestResponse, maxManifestResponseBytes, { label: "Manifest" });
+        if (signal?.aborted) return null;
+        const validated = await validateFreshProductionManifest(manifest);
+        if (signal?.aborted) return null;
+        if (!validated) {
+            return {
+                state: "proof-failed",
+                protocol: targetProtocol,
+                release: null,
+                diagnostic: `${manifestUrl.pathname}: invalid or mismatched canonical web manifest digest.`,
+            };
+        }
+        const release = validated.release;
+        const manifestProtocol = validated.protocol;
+        if (manifestProtocol !== targetProtocol) {
+            return {
+                state: "prompt-only",
+                reason: "protocol-manifest-mismatch",
+                protocol: targetProtocol,
+                release,
+                diagnostic: `Server protocol (${targetProtocol}) does not match web manifest protocol (${manifestProtocol}). Reload when ready.`,
+            };
+        }
+        const headerValue = typeof headerReleaseRaw === "string" ? headerReleaseRaw.trim() : "";
+        if (hex64Pattern.test(headerValue) && headerValue !== release) {
+            return {
+                state: "prompt-only",
+                reason: "header-manifest-mismatch",
+                protocol: targetProtocol,
+                release,
+                diagnostic: "Server web release header does not match asset-manifest.json. Reload when ready.",
+            };
+        }
+        if (targetProtocol === docProtocol && release === docRelease) {
+            return { state: "matched", protocol: targetProtocol, release };
+        }
+        if (targetProtocol === docProtocol && release !== docRelease) {
+            return {
+                state: "prompt-only",
+                reason: "same-version-different-release",
+                protocol: targetProtocol,
+                release,
+                diagnostic: defaultUpdateBannerMessage,
+            };
+        }
+        if (targetProtocol !== docProtocol && release === docRelease) {
+            return {
+                state: "prompt-only",
+                reason: "protocol-without-release-change",
+                protocol: targetProtocol,
+                release,
+                diagnostic: `Server protocol (${targetProtocol}) changed while static web release is still ${docRelease.slice(0, 12)}. Reload when ready.`,
+            };
+        }
+        const versionCmp = compareCanonicalSemver(targetProtocol, docProtocol);
+        if (versionCmp === 1) {
+            return { state: "upgrade", protocol: targetProtocol, release };
+        }
+        return {
+            state: "prompt-only",
+            reason: versionCmp === -1 ? "downgrade" : "non-canonical-semver",
+            protocol: targetProtocol,
+            release,
+            diagnostic: defaultUpdateBannerMessage,
+        };
+    } catch (error) {
+        if (signal?.aborted) return null;
+        return {
+            state: "proof-failed",
+            protocol: targetProtocol,
+            release: null,
+            diagnostic: withDiagnostic("Could not verify Kodex release from asset-manifest.json.", error).message,
+        };
+    }
+}
+
 // Verify X-Kodex-Web-Release on production 200 session and readiness responses.
 // Only when the header is missing or malformed on a production 200 response do we
 // perform a single fresh asset-manifest.json proof request.
@@ -1368,6 +1572,16 @@ async function readBoundedText(response, maxBytes, label) {
         } finally {
             reader.releaseLock();
         }
+    } else if (typeof response.arrayBuffer === "function") {
+        const buffer = await response.arrayBuffer();
+        if (buffer.byteLength > maxBytes) throw new DisplayError(`${label} response exceeds ${maxBytes} bytes.`);
+        text = decoder.decode(buffer);
+    } else if (typeof response.text === "function") {
+        const raw = await response.text();
+        if (new TextEncoder().encode(raw).byteLength > maxBytes) {
+            throw new DisplayError(`${label} response exceeds ${maxBytes} bytes.`);
+        }
+        text = raw;
     }
     return text;
 }
@@ -1722,6 +1936,7 @@ function revokePasskeyAndSlot() {
 
 function revokeSessionUi({ keepQuestion = false } = {}) {
     if (!keepQuestion) pendingQuestion = null;
+    provenUpdateTarget = null;
     if (bannerSaveNotice) hideUpdateBanner();
     revokeWorkspaceFrame();
     revokePasskeyAndSlot();
@@ -2148,11 +2363,16 @@ function showUpdateBanner(message, { preserveExisting = false, saveNotice = null
 
 function showSaveNotice(saveNotice) {
     if (saveNotice.owner !== workspaceOwnerGeneration || !workspaceActive) {
-        return showUpdateBanner(defaultUpdateBannerMessage, { preserveExisting: true });
+        return showUpdateBanner(activeUpdateBannerMessage(defaultUpdateBannerMessage), { preserveExisting: true });
     }
-    showUpdateBanner(saveNotice.confirmed
-        ? "Save check complete. Reload when ready."
-        : draftRiskUpdateBannerMessage, { saveNotice });
+    const message = saveNotice.confirmed
+        ? (workspaceUpgradeRequired
+            ? "Save check complete. This Kodex version is no longer accepted by the server; click Reload when ready."
+            : "Save check complete. Reload when ready.")
+        : (workspaceUpgradeRequired
+            ? "This Kodex version is no longer accepted by the server. Drafts may not be saved; retry saving or copy unsaved content before reloading."
+            : draftRiskUpdateBannerMessage);
+    showUpdateBanner(message, { saveNotice });
 }
 
 function canRetryBannerSave() {
@@ -2191,6 +2411,46 @@ function revalidatedPointerSafe(reply) {
         typeof reply.serverRelease === "string" &&
         hex64Pattern.test(reply.serverRelease) &&
         reply.serverRelease !== docRelease) {
+        return true;
+    }
+    return false;
+}
+
+function prepareUpdateCommittedForTarget(reply, target) {
+    if (!reply || typeof reply !== "object" || reply.type !== "prepare-update-result") {
+        return false;
+    }
+    if (reply.committed !== true || reply.pointerSafe !== true) return false;
+    if (typeof target?.release !== "string" || !hex64Pattern.test(target.release)) return false;
+    if (reply.serverRelease !== target.release) return false;
+    if (reply.protocol !== undefined && reply.protocol !== target.protocol) return false;
+    return true;
+}
+
+function revalidatedForAutoReload(reply, targetRelease) {
+    if (!reply || typeof reply !== "object" || reply.type !== "revalidate-release-result") {
+        return false;
+    }
+    if (reply.pointerSafe === false) return false;
+    const validTarget = typeof targetRelease === "string" && hex64Pattern.test(targetRelease);
+    const hasServerRelease = reply.serverRelease !== undefined && reply.serverRelease !== null;
+    if (hasServerRelease && (!validTarget || typeof reply.serverRelease !== "string" || reply.serverRelease !== targetRelease)) {
+        return false;
+    }
+    const hasCurrent = reply.currentRelease !== undefined && reply.currentRelease !== null;
+    if (reply.revoked === true) {
+        if (hasCurrent) return false;
+        if (reply.reason !== undefined && reply.reason !== "revoked") return false;
+        return true;
+    }
+    if (reply.revoked !== false) return false;
+    if (reply.reason === "no-cache" || reply.reason === "no-current") {
+        return !hasCurrent;
+    }
+    if (validTarget &&
+        typeof reply.currentRelease === "string" &&
+        reply.currentRelease === targetRelease &&
+        (reply.reason === undefined || reply.reason === "already-current")) {
         return true;
     }
     return false;
@@ -2243,6 +2503,7 @@ function manualReloadBypassingStaleShell() {
         document.visibilityState === "visible" &&
         (!veil || veil.hidden);
     if (activeReloadLock !== null || !canManualReload()) return Promise.resolve();
+    cancelVersionPoll();
     cancelUpdateCheck();
     if (activeReloadLock !== null || !canManualReload()) return Promise.resolve();
     const myLock = activeReloadLock = ++navLockEpoch;
@@ -2284,6 +2545,7 @@ function manualReloadBypassingStaleShell() {
             if (!dispatched && activeReloadLock === myLock) {
                 activeReloadLock = null;
                 updateRecoveryCardControls();
+                scheduleVersionPoll();
             }
         }
     })();
@@ -2308,11 +2570,231 @@ function isAuthenticatedForPrewarm() {
     return Boolean(workspaceActive || authAdmitted || browserAuthenticated);
 }
 
+function sameIdentityOrBothNull(a, b) {
+    return (a == null && b == null) || sameIdentity(a, b);
+}
+
+function probeAllowed() {
+    return !hasDeviceParam && !deviceCode && !recoveryBootPending() && !shellManifest.corrupted && !moduleFailure &&
+        !expiryCover && !rendererFailure && !pageHidden && !signingOut && !registering &&
+        !invitationResultUnconfirmed &&
+        document.visibilityState === "visible" && navigator?.onLine !== false && (!veil || veil.hidden);
+}
+
 function updateAllowed() {
-    return !hasDeviceParam && !recoveryBootPending() && !shellManifest.corrupted && !moduleFailure &&
+    return !hasDeviceParam && !deviceCode && !recoveryBootPending() && !shellManifest.corrupted && !moduleFailure &&
         !expiryCover && !rendererFailure && !pageHidden && !signingOut && !registering && !view?.busy && !view?.sendController &&
         !invitationResultUnconfirmed && !gateHasUnsavedInput() &&
-        document.visibilityState === "visible" && (!veil || veil.hidden);
+        document.visibilityState === "visible" && navigator?.onLine !== false && (!veil || veil.hidden);
+}
+
+function queryWorkspaceSafety(options = {}) {
+    if (!workspaceActive) {
+        return { safe: true, reasons: [], saveFailure: false, retrySaveRequired: false };
+    }
+    const query = workspaceHooks?.queryAutoReloadSafety;
+    if (typeof query !== "function") {
+        return { safe: false, reasons: ["safety-query-missing"], saveFailure: false, retrySaveRequired: false };
+    }
+    try {
+        const result = query(options);
+        if (!result || typeof result !== "object" || result.safe !== true) {
+            const saveFailure = result?.saveFailure === true;
+            const retrySaveRequired = result?.retrySaveRequired === true;
+            return {
+                safe: false,
+                reasons: Array.isArray(result?.reasons) ? result.reasons : ["workspace-unsafe"],
+                saveFailure,
+                retrySaveRequired: retrySaveRequired || saveFailure,
+            };
+        }
+        return { safe: true, reasons: [], saveFailure: false, retrySaveRequired: false };
+    } catch {
+        return { safe: false, reasons: ["safety-query-threw"], saveFailure: false, retrySaveRequired: false };
+    }
+}
+
+function noteDeferredSaveFailureIfNeeded(target, safety = null) {
+    if (!workspaceActive || !target) return false;
+    const autoEligible = target.state === "upgrade" ||
+        (!isProductionManifest && target.state === "mismatch") ||
+        target.autoEligible === true;
+    if (!autoEligible) return false;
+    const checked = safety ?? queryWorkspaceSafety();
+    if (checked.saveFailure !== true && checked.retrySaveRequired !== true) return false;
+    const targetKey = updateTargetKey(target);
+    if (targetKey === null) return false;
+    if (deferredSaveFailure?.targetKey !== targetKey ||
+        deferredSaveFailure?.owner !== workspaceOwnerGeneration) {
+        deferredSaveFailure = { targetKey, owner: workspaceOwnerGeneration, confirmed: false };
+    } else {
+        deferredSaveFailure.confirmed = false;
+    }
+    return true;
+}
+
+function autoNavigateAllowed(options = {}) {
+    if (!updateAllowed()) return false;
+    if (workspaceActive && !queryWorkspaceSafety(options).safe) return false;
+    return true;
+}
+
+function currentProvenTarget() {
+    if (!provenUpdateTarget) return null;
+    if (provenUpdateTarget.documentId !== documentId || provenUpdateTarget.owner !== workspaceOwnerGeneration) {
+        provenUpdateTarget = null;
+        return null;
+    }
+    return provenUpdateTarget;
+}
+
+function versionPollAllowed() {
+    return isProductionManifest &&
+        Boolean(docProtocol) &&
+        !shellManifest.corrupted &&
+        !hasDeviceParam &&
+        !deviceCode &&
+        !recoveryBootPending() &&
+        !moduleFailure &&
+        !rendererFailure &&
+        !expiryCover &&
+        !signingOut &&
+        !pageHidden &&
+        document.visibilityState === "visible" &&
+        navigator?.onLine !== false &&
+        (!veil || veil.hidden) &&
+        activeReloadLock === null;
+}
+
+function cancelVersionPoll() {
+    versionPollEpoch++;
+    clearTimeout(versionPollTimer);
+    versionPollTimer = null;
+    versionPollController?.abort();
+    versionPollController = null;
+}
+
+function nextVersionPollDelayMs() {
+    const span = versionPollMaxMs - versionPollMinMs;
+    return versionPollMinMs + Math.floor(Math.random() * (span + 1));
+}
+
+function isUpdateCheckActiveOrInCooldown(now = Date.now()) {
+    if (!updateCheck) return false;
+    if (!updateCheck.paused && !updateCheck.expired) return true;
+    return Boolean(
+        updateCheck.expired &&
+        typeof updateCheck.expiredAt === "number" &&
+        (now - updateCheck.expiredAt) < updateExpiredCooldownMs,
+    );
+}
+
+async function fetchVersionText(signal) {
+    const url = new URL("version.txt", base);
+    const response = await fetch(url, {
+        ...staticFetchOptions,
+        method: "GET",
+        cache: "no-store",
+        referrerPolicy: "strict-origin",
+        headers: { Accept: "text/plain" },
+        signal,
+    });
+    if (signal?.aborted || response.status !== 200 || response.redirected ||
+        response.type === "opaque" || response.type === "opaqueredirect") {
+        void response.body?.cancel?.().catch(() => {});
+        return null;
+    }
+    const text = await readBoundedText(response, maxVersionTextBytes, "Version");
+    return parseVersionText(text);
+}
+
+function scheduleVersionPoll() {
+    if (!versionPollAllowed()) {
+        cancelVersionPoll();
+        return;
+    }
+    if (versionPollTimer !== null || versionPollController !== null) return;
+    const epoch = versionPollEpoch;
+    versionPollTimer = setTimeout(() => {
+        versionPollTimer = null;
+        if (epoch !== versionPollEpoch) return;
+        void runVersionPollTick({ fromResume: false });
+    }, nextVersionPollDelayMs());
+}
+
+function triggerVersionPollRecheck() {
+    if (!versionPollAllowed()) {
+        cancelVersionPoll();
+        return;
+    }
+    cancelVersionPoll();
+    void runVersionPollTick({ fromResume: true });
+}
+
+async function runVersionPollTick({ fromResume = false } = {}) {
+    if (!versionPollAllowed()) {
+        cancelVersionPoll();
+        return;
+    }
+    const epoch = versionPollEpoch;
+    if (isUpdateCheckActiveOrInCooldown()) {
+        scheduleVersionPoll();
+        return;
+    }
+    const controller = versionPollController = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), versionPollTimeoutMs);
+    let polledVersion = null;
+    try {
+        polledVersion = await fetchVersionText(controller.signal);
+    } catch {
+        // Outage, timeout, or invalid version.txt is ignored until next scheduled tick.
+    } finally {
+        clearTimeout(timeout);
+        if (versionPollController === controller) versionPollController = null;
+    }
+    if (epoch !== versionPollEpoch || !versionPollAllowed()) return;
+    if (!isUpdateCheckActiveOrInCooldown() && polledVersion !== null) {
+        const ownedProven = currentProvenTarget();
+        if (polledVersion === docProtocol) {
+            if (ownedProven && !workspaceUpgradeRequired) {
+                provenUpdateTarget = null;
+            }
+        } else if (ownedProven && ownedProven.protocol === polledVersion) {
+            const provenKey = updateTargetKey(ownedProven);
+            const safety = workspaceActive
+                ? queryWorkspaceSafety()
+                : { safe: true, reasons: [], saveFailure: false, retrySaveRequired: false };
+            const notedNewSaveFailure = noteDeferredSaveFailureIfNeeded(ownedProven, safety);
+            const saveDeferredForTarget = notedNewSaveFailure || (provenKey !== null &&
+                deferredSaveFailure?.targetKey === provenKey &&
+                deferredSaveFailure?.owner === workspaceOwnerGeneration);
+            if (saveDeferredForTarget) {
+                if (deferredSaveFailure?.owner === workspaceOwnerGeneration &&
+                    deferredSaveFailure?.confirmed === false &&
+                    (notedNewSaveFailure ||
+                        bannerSaveNotice !== deferredSaveFailure ||
+                        updateBanner?.hidden !== false ||
+                        updateBannerRetrySave?.hidden !== false)) {
+                    showSaveNotice(deferredSaveFailure);
+                }
+            } else if (ownedProven.autoEligible && updateAllowed() && safety.safe) {
+                provenUpdateTarget = null;
+                reconcileUpdate({ conflict: false, wake: fromResume, fromVersionTick: true });
+            }
+            // Same V while busy, save-deferred, or non-auto-eligible: do not penetrate /readyz (PG/Redis).
+        } else if (ownedProven) {
+            const higherThanProven = compareCanonicalSemver(polledVersion, ownedProven.protocol) === 1;
+            if (higherThanProven || autoNavigateAllowed()) {
+                provenUpdateTarget = null;
+                reconcileUpdate({ conflict: false, wake: fromResume, fromVersionTick: true });
+            }
+        } else {
+            reconcileUpdate({ conflict: false, wake: fromResume, fromVersionTick: true });
+        }
+    }
+    if (epoch === versionPollEpoch && versionPollAllowed()) {
+        scheduleVersionPoll();
+    }
 }
 
 function cancelUpdateCheck(keepIntent = false) {
@@ -2342,13 +2824,29 @@ function updateTargetKey(target) {
     return typeof target.protocol === "string" && target.protocol ? target.protocol : null;
 }
 
+function activeUpdateBannerMessage(fallback = defaultUpdateBannerMessage) {
+    return workspaceUpgradeRequired ? quiescedUpdateBannerMessage : fallback;
+}
+
 function projectMandatoryUpdateBanner() {
     if (!workspaceUpgradeRequired) return;
-    if (deferredSaveFailure !== null) {
+    const safety = workspaceActive
+        ? queryWorkspaceSafety()
+        : { safe: true, reasons: [], saveFailure: false, retrySaveRequired: false };
+    const saveFailedNow = safety.saveFailure === true || safety.retrySaveRequired === true;
+    if (deferredSaveFailure !== null && deferredSaveFailure.owner === workspaceOwnerGeneration) {
+        if (saveFailedNow) deferredSaveFailure.confirmed = false;
         showSaveNotice(deferredSaveFailure);
         return;
     }
-    showUpdateBanner(defaultUpdateBannerMessage, { preserveExisting: true });
+    if (workspaceActive && saveFailedNow) {
+        const notice = bannerSaveNotice?.owner === workspaceOwnerGeneration && !bannerSaveNotice.confirmed
+            ? bannerSaveNotice
+            : { targetKey: null, owner: workspaceOwnerGeneration, confirmed: false };
+        showSaveNotice(notice);
+        return;
+    }
+    showUpdateBanner(quiescedUpdateBannerMessage);
 }
 
 function acceptWorkspaceUpgrade() {
@@ -2356,6 +2854,7 @@ function acceptWorkspaceUpgrade() {
     pendingQuestion = null;
     const newlyRequired = !workspaceUpgradeRequired;
     workspaceUpgradeRequired = true;
+    projectMandatoryUpdateBanner();
     try {
         reconcileUpdate({ conflict: true, wake: newlyRequired });
     } catch {
@@ -2365,13 +2864,14 @@ function acceptWorkspaceUpgrade() {
 }
 
 // Foreground, online, and first-conflict signals can wake a sleeping check. Repeated
-// transport errors or repeated conflicts cannot reset backoff into permanent 1s polling.
-function reconcileUpdate({ conflict = false, wake = false } = {}) {
+// transport errors, repeated conflicts, or ordinary version ticks cannot reset backoff.
+function reconcileUpdate({ conflict = false, wake = false, fromVersionTick = false } = {}) {
     const effectiveConflict = conflict || workspaceUpgradeRequired;
     const previous = updateCheck;
 
     // Bucket 1: High-priority terminal / overlay / sign-out states.
     if (rendererFailure || signingOut || expiryCover || (veil && !veil.hidden)) {
+        cancelVersionPoll();
         hideUpdateBanner();
         if (effectiveConflict) {
             if (previous) previous.conflict ||= effectiveConflict;
@@ -2381,12 +2881,19 @@ function reconcileUpdate({ conflict = false, wake = false } = {}) {
     }
 
     // Bucket 2: Transient states with deterministic wake sources.
-    if (pageHidden || document.visibilityState !== "visible" || registering || recoveryBootPending() || activeReloadLock !== null) {
+    if (pageHidden || document.visibilityState !== "visible" || navigator?.onLine === false ||
+        registering || recoveryBootPending() || activeReloadLock !== null) {
         if (previous) {
             previous.conflict ||= effectiveConflict;
-        } else if (workspaceUpgradeRequired || (!pageHidden && !hasDeviceParam)) {
+        } else if (workspaceUpgradeRequired || (!pageHidden && !hasDeviceParam && !deviceCode)) {
             updateCheck = { conflict: effectiveConflict, paused: true };
         }
+        return;
+    }
+
+    // Ordinary version.txt ticks share single-flight updateCheck and never preempt active checks
+    // or reset the 5s timeout, 1-2-4-8-15s backoff, 120s window, or 30s cooldown.
+    if (fromVersionTick && isUpdateCheckActiveOrInCooldown()) {
         return;
     }
 
@@ -2395,8 +2902,8 @@ function reconcileUpdate({ conflict = false, wake = false } = {}) {
     if (previous) previous.conflict ||= effectiveConflict;
 
     const protocolAvailable = Boolean(docProtocol ?? developmentProtocol);
-    if (!updateAllowed() || !protocolAvailable) {
-        if (!hasDeviceParam && !previous && (effectiveConflict || view?.busy || gateHasUnsavedInput())) {
+    if (!probeAllowed() || !protocolAvailable) {
+        if (!hasDeviceParam && !deviceCode && !previous && (effectiveConflict || view?.busy || gateHasUnsavedInput())) {
             updateCheck = { conflict: effectiveConflict, paused: true };
         }
         if (workspaceUpgradeRequired) {
@@ -2418,8 +2925,8 @@ function reconcileUpdate({ conflict = false, wake = false } = {}) {
         return;
     }
 
-    if (workspaceUpgradeRequired && deferredSaveFailure !== null) {
-        showSaveNotice(deferredSaveFailure);
+    if (workspaceUpgradeRequired) {
+        projectMandatoryUpdateBanner();
     }
 
     if (!previous || previous.paused || previous.expired) {
@@ -2430,6 +2937,7 @@ function reconcileUpdate({ conflict = false, wake = false } = {}) {
             lock: null,
             phase: "probing",
             recheckOnSettle: false,
+            recheckOnContextChange: false,
         };
     } else {
         if (previous.phase === "preparing" || previous.phase === "committing") return;
@@ -2452,9 +2960,37 @@ function requestUpdateCheck(conflict = false, wake = false) {
     reconcileUpdate({ conflict, wake });
 }
 
+function currentProbeUpdate(task) {
+    return updateCheck === task && activeReloadLock === task.lock && probeAllowed() &&
+        task.activation === pageActivationGeneration && task.owner === workspaceOwnerGeneration &&
+        sameIdentityOrBothNull(activeIdentity, task.identity);
+}
+
 function currentUpdate(task) {
-    return updateCheck === task && activeReloadLock === task.lock && updateAllowed() &&
-        task.activation === pageActivationGeneration && task.owner === workspaceOwnerGeneration;
+    return currentProbeUpdate(task) && autoNavigateAllowed();
+}
+
+function recordProvenTargetAndNotify(result, { safety = null } = {}) {
+    const autoEligible = result.state === "upgrade" || (!isProductionManifest && result.state === "mismatch");
+    provenUpdateTarget = Object.freeze({
+        protocol: result.protocol,
+        release: result.release ?? null,
+        owner: workspaceOwnerGeneration,
+        documentId,
+        autoEligible,
+        diagnostic: result.diagnostic ?? null,
+    });
+    if (autoEligible) {
+        noteDeferredSaveFailureIfNeeded(result, safety);
+    }
+    const targetKey = updateTargetKey(result);
+    if (autoEligible && targetKey !== null &&
+        deferredSaveFailure?.targetKey === targetKey &&
+        deferredSaveFailure?.owner === workspaceOwnerGeneration) {
+        showSaveNotice(deferredSaveFailure);
+    } else {
+        showUpdateBanner(activeUpdateBannerMessage(result.diagnostic || defaultUpdateBannerMessage));
+    }
 }
 
 async function runUpdateCheck(task) {
@@ -2466,12 +3002,18 @@ async function runUpdateCheck(task) {
         task.controller = null;
         task.timer = null;
         if (workspaceUpgradeRequired) projectMandatoryUpdateBanner();
+        scheduleVersionPoll();
         return;
     }
     task.phase = "probing";
     task.activation = pageActivationGeneration;
     task.owner = workspaceOwnerGeneration;
-    if (!currentUpdate(task)) return cancelUpdateCheck(true);
+    task.identity = activeIdentity;
+    if (!currentProbeUpdate(task)) {
+        cancelUpdateCheck(true);
+        scheduleVersionPoll();
+        return;
+    }
     const controller = task.controller = new AbortController();
     task.timeout = setTimeout(() => controller.abort(), Math.min(remaining, 5_000));
     let result;
@@ -2483,21 +3025,50 @@ async function runUpdateCheck(task) {
         clearTimeout(task.timeout);
     }
     if (task !== updateCheck) return;
-    if (!currentUpdate(task)) return cancelUpdateCheck(true);
-    if (!controller.signal.aborted && result?.state === "mismatch") {
+    if (!currentProbeUpdate(task)) {
+        cancelUpdateCheck(true);
+        scheduleVersionPoll();
+        return;
+    }
+    if (!controller.signal.aborted && (result?.state === "upgrade" || (!isProductionManifest && result?.state === "mismatch"))) {
+        const safety = workspaceActive
+            ? queryWorkspaceSafety()
+            : { safe: true, reasons: [], saveFailure: false, retrySaveRequired: false };
+        if (!updateAllowed() || !safety.safe) {
+            recordProvenTargetAndNotify(result, { safety });
+            cancelUpdateCheck(false);
+            scheduleVersionPoll();
+            return;
+        }
         task.conflict = true;
         try {
             await reloadForUpdate(task, result);
         } finally {
+            const shouldRecheck = task === updateCheck && task.recheckOnContextChange === true;
+            const keepConflict = task.conflict;
             if (task === updateCheck) cancelUpdateCheck(Boolean(task.keepIntent));
+            if (shouldRecheck) reconcileUpdate({ conflict: keepConflict, wake: true });
+            scheduleVersionPoll();
         }
         return;
     }
-    if (!controller.signal.aborted && result?.state === "matched" && !task.conflict) {
-        cancelUpdateCheck();
+    if (!controller.signal.aborted && result?.state === "prompt-only") {
+        recordProvenTargetAndNotify(result);
+        cancelUpdateCheck(false);
+        scheduleVersionPoll();
         return;
     }
-    if (result?.state === "proof-failed") showUpdateBanner(result.diagnostic);
+    if (!controller.signal.aborted && result?.state === "matched") {
+        if (currentProvenTarget() && !workspaceUpgradeRequired) provenUpdateTarget = null;
+        if (!task.conflict) {
+            cancelUpdateCheck();
+            scheduleVersionPoll();
+            return;
+        }
+    }
+    if (result?.state === "proof-failed") {
+        showUpdateBanner(activeUpdateBannerMessage(result.diagnostic));
+    }
     task.controller = null;
     if (task.recheckOnSettle) {
         task.recheckOnSettle = false;
@@ -2509,24 +3080,27 @@ async function runUpdateCheck(task) {
         task.expired = true;
         task.expiredAt = Date.now();
         if (workspaceUpgradeRequired) projectMandatoryUpdateBanner();
+        scheduleVersionPoll();
         return;
     }
     task.timer = setTimeout(() => void runUpdateCheck(task), Math.min(task.delay, remainingAfter));
     task.delay = Math.min(15_000, task.delay * 2);
 }
 
-async function probeReadyUpdate(task, signal) {
+async function probeReadyUpdate(task, signal, { allowWhilePreparing = false } = {}) {
+    const stillValid = () => (allowWhilePreparing ? updateCheck === task && probeAllowed() : currentProbeUpdate(task));
     const response = await fetch(new URL("readyz", base), {
         ...staticFetchOptions, cache: "no-store", referrerPolicy: "strict-origin",
         headers: { Accept: "application/json" }, signal,
     });
-    if (signal.aborted || !currentUpdate(task) || response.status !== 200) {
-        void response.body?.cancel().catch(() => {});
+    if (signal?.aborted || !stillValid() || response.status !== 200 || response.redirected ||
+        response.type === "opaque" || response.type === "opaqueredirect") {
+        void response.body?.cancel?.().catch(() => {});
         return;
     }
     const body = await readBoundedJson(response, maxAuthResponseBytes, { label: "Readiness" });
     const protocol = body?.business_protocol;
-    if (signal.aborted || !currentUpdate(task) || body?.status !== "ready" ||
+    if (signal?.aborted || !stillValid() || body?.status !== "ready" ||
         typeof protocol !== "string" || !protocol.trim()) return;
     if (!isProductionManifest) {
         const expectedProtocol = developmentProtocol;
@@ -2535,23 +3109,10 @@ async function probeReadyUpdate(task, signal) {
             ? { state: "mismatch", protocol, release: null }
             : { state: "matched", protocol, release: null };
     }
-    const releaseCheck = await verifyProductionRelease(response, signal);
-    if (signal.aborted || !currentUpdate(task)) return;
-    if (releaseCheck.state === "mismatch") {
-        return { state: "mismatch", protocol, release: releaseCheck.release };
-    }
-    if (releaseCheck.state === "proof-failed") {
-        return { state: "proof-failed", protocol, release: null, diagnostic: releaseCheck.diagnostic };
-    }
-    if (protocol !== docProtocol && releaseCheck.state === "matched") {
-        return {
-            state: "proof-failed",
-            protocol,
-            release: releaseCheck.release,
-            diagnostic: `Server protocol (${protocol}) changed while static web release is still ${docRelease.slice(0, 12)}. Waiting for web assets to synchronize.`,
-        };
-    }
-    return { state: "matched", protocol, release: releaseCheck.release };
+    const headerRelease = response.headers?.get?.("X-Kodex-Web-Release") ?? null;
+    const proof = await proveProductionCandidate(protocol, headerRelease, signal);
+    if (signal?.aborted || !stillValid()) return;
+    return proof;
 }
 
 function untriedUpdates(target) {
@@ -2576,39 +3137,89 @@ function untriedUpdates(target) {
 }
 
 function handleInterruptedUpdate(task, manual) {
-    if (task !== updateCheck || rendererFailure || signingOut || (veil && !veil.hidden) || hasDeviceParam) return;
+    if (task !== updateCheck || rendererFailure || signingOut || (veil && !veil.hidden) || hasDeviceParam || deviceCode) return;
     if (task.conflict || workspaceUpgradeRequired) {
         task.keepIntent = true;
-        if (gateHasUnsavedInput() || view?.busy) {
-            showUpdateBanner(manual);
+        if (gateHasUnsavedInput() || view?.busy || workspaceUpgradeRequired) {
+            showUpdateBanner(activeUpdateBannerMessage(manual));
         }
     }
 }
 
 async function reloadForUpdate(task, target) {
-    const manual = defaultUpdateBannerMessage;
+    const manual = activeUpdateBannerMessage(defaultUpdateBannerMessage);
+    const rawController = readRawServiceWorkerController();
+    // Never fold an unexpected/foreign SW controller into null (truly uncontrolled): fall back to manual Reload.
+    if (rawController !== null && !isExpectedShellController(rawController)) {
+        recordProvenTargetAndNotify(target);
+        return;
+    }
+    const startContext = {
+        doc: documentId,
+        auth: authGeneration,
+        activation: pageActivationGeneration,
+        owner: workspaceOwnerGeneration,
+        identity: activeIdentity,
+        controller: rawController,
+        targetProtocol: target.protocol,
+        targetRelease: target.release ?? null,
+    };
+    const sameContext = () => {
+        const liveController = readRawServiceWorkerController();
+        const controllerMatches = startContext.controller === null
+            ? liveController === null
+            : (liveController === startContext.controller && isExpectedShellController(liveController));
+        return updateCheck === task &&
+            activeReloadLock === task.lock &&
+            documentId === startContext.doc &&
+            authGeneration === startContext.auth &&
+            pageActivationGeneration === startContext.activation &&
+            workspaceOwnerGeneration === startContext.owner &&
+            sameIdentityOrBothNull(activeIdentity, startContext.identity) &&
+            controllerMatches;
+    };
+    const matchesTarget = (candidate) => (
+        isProductionManifest
+            ? candidate?.state === "upgrade" &&
+                candidate.protocol === startContext.targetProtocol &&
+                candidate.release === startContext.targetRelease
+            : candidate?.state === "mismatch" &&
+                candidate.protocol === startContext.targetProtocol
+    );
     try {
         const targetKey = updateTargetKey(target);
-        if (targetKey !== null && deferredSaveFailure?.targetKey === targetKey) {
-            return showSaveNotice(deferredSaveFailure);
+        if (targetKey !== null &&
+            deferredSaveFailure?.targetKey === targetKey &&
+            deferredSaveFailure?.owner === startContext.owner) {
+            recordProvenTargetAndNotify(target);
+            return;
         }
-        if (!untriedUpdates(target)) return showUpdateBanner(manual);
+        if (!untriedUpdates(target)) {
+            recordProvenTargetAndNotify(target);
+            return;
+        }
+        // Checkpoint 1 (Pre-Prepare synchronous check).
+        if (!sameContext()) {
+            task.recheckOnContextChange = true;
+            return;
+        }
+        if (!autoNavigateAllowed()) {
+            recordProvenTargetAndNotify(target);
+            return;
+        }
 
         // Phase 1 (Preparing): keep UI readable and interactive while SW prewarms or revokes pointer.
         task.phase = "preparing";
-        if (isControlledByOwnScope()) {
-            const worker = navigator.serviceWorker.controller;
+        if (startContext.controller !== null) {
+            const worker = startContext.controller;
             let pointerSafe = false;
             if (isProductionManifest && target.release && isAuthenticatedForPrewarm()) {
                 const pingReply = await postSwMessageWithReply(worker, {
                     type: "ping-shell-schema",
                 }, swSchemaPingTimeoutMs, task.controller.signal);
-                if (!currentUpdate(task)) {
-                    handleInterruptedUpdate(task, manual);
+                if (!sameContext()) {
+                    task.recheckOnContextChange = true;
                     return;
-                }
-                if (navigator.serviceWorker.controller !== worker) {
-                    return showUpdateBanner(manual);
                 }
                 const supportsPrepareUpdate =
                     pingReply?.type === "shell-schema" &&
@@ -2621,14 +3232,11 @@ async function reloadForUpdate(task, target) {
                         protocol: target.protocol,
                         currentRelease: docRelease,
                     }, prepareUpdateTimeoutMs, task.controller.signal);
-                    if (!currentUpdate(task)) {
-                        handleInterruptedUpdate(task, manual);
+                    if (!sameContext()) {
+                        task.recheckOnContextChange = true;
                         return;
                     }
-                    if (navigator.serviceWorker.controller !== worker) {
-                        return showUpdateBanner(manual);
-                    }
-                    if (prepReply?.type === "prepare-update-result" && prepReply?.pointerSafe === true) {
+                    if (prepareUpdateCommittedForTarget(prepReply, target)) {
                         pointerSafe = true;
                     }
                 }
@@ -2638,44 +3246,117 @@ async function reloadForUpdate(task, target) {
                     type: "revalidate-release",
                     currentRelease: docRelease,
                 }, revalidateReleaseTimeoutMs, task.controller.signal);
-                if (!currentUpdate(task)) {
-                    handleInterruptedUpdate(task, manual);
+                if (!sameContext()) {
+                    task.recheckOnContextChange = true;
                     return;
                 }
-                if (navigator.serviceWorker.controller !== worker || !revalidatedPointerSafe(revalReply)) {
-                    return showUpdateBanner(manual);
+                if (!revalidatedForAutoReload(revalReply, target.release)) {
+                    recordProvenTargetAndNotify(target);
+                    return;
                 }
             }
         }
 
-        // Phase 2 (Committing): acquire navigation lock, briefly freeze input, confirm persistence, and reload.
-        if (!currentUpdate(task) || activeReloadLock !== null) {
-            handleInterruptedUpdate(task, manual);
+        // End-of-Prepare fresh network proof BEFORE acquiring the commit lock.
+        if (!sameContext()) {
+            task.recheckOnContextChange = true;
             return;
         }
+        const reproofController = new AbortController();
+        const abortReproof = () => reproofController.abort();
+        task.controller.signal.addEventListener("abort", abortReproof, { once: true });
+        const reproofTimeout = setTimeout(() => reproofController.abort(), 5_000);
+        let reproved;
+        try {
+            reproved = await probeReadyUpdate(task, reproofController.signal, { allowWhilePreparing: true });
+        } finally {
+            clearTimeout(reproofTimeout);
+            task.controller.signal.removeEventListener("abort", abortReproof);
+        }
+        if (!sameContext()) {
+            task.recheckOnContextChange = true;
+            return;
+        }
+        if (!matchesTarget(reproved)) {
+            if (reproved?.state === "upgrade" || (!isProductionManifest && reproved?.state === "mismatch")) {
+                task.recheckOnContextChange = true;
+            } else if (reproved?.state === "prompt-only") {
+                recordProvenTargetAndNotify(reproved);
+            } else if (reproved?.state === "proof-failed") {
+                showUpdateBanner(activeUpdateBannerMessage(reproved.diagnostic));
+            }
+            return;
+        }
+
+        // Checkpoint 2 (Pre-Lock synchronous check).
+        if (!sameContext() || activeReloadLock !== null) {
+            task.recheckOnContextChange = true;
+            return;
+        }
+        if (!autoNavigateAllowed()) {
+            recordProvenTargetAndNotify(target);
+            return;
+        }
+        if (!untriedUpdates(target)) {
+            recordProvenTargetAndNotify(target);
+            return;
+        }
+
+        // Phase 2 (Committing): acquire navigation lock, briefly freeze input, confirm persistence, and reload.
         task.phase = "committing";
         task.lock = activeReloadLock = ++navLockEpoch;
+        cancelVersionPoll();
         updateRecoveryCardControls();
 
+        let confirmedSnapshotToken = null;
         if (workspaceActive) {
             task.frozeInput = !app.inert;
             if (task.frozeInput) app.inert = true;
             const saved = await waitForWorkspaceSaveWithCap({
                 intent: true, timeoutMs: 3_000, signal: task.controller.signal,
             });
-            if (!currentUpdate(task)) {
+            if (!sameContext()) {
                 handleInterruptedUpdate(task, manual);
                 return;
             }
             if (saved.confirmed !== true || !saved.current?.()) {
-                const notice = { targetKey, owner: task.owner, confirmed: false };
+                const notice = { targetKey, owner: startContext.owner, confirmed: false };
                 if (targetKey !== null) deferredSaveFailure = notice;
-                return showSaveNotice(notice);
+                recordProvenTargetAndNotify(target);
+                return;
             }
+            confirmedSnapshotToken = typeof saved.snapshotToken === "string" && saved.snapshotToken.length > 0
+                ? saved.snapshotToken : null;
+        }
+
+        // Checkpoint 3 (Pre-Dispatch synchronous check — ZERO async awaits after save confirmation).
+        if (!sameContext()) {
+            handleInterruptedUpdate(task, manual);
+            return;
+        }
+        const finalSafetyOptions = workspaceActive
+            ? { confirmedSnapshotToken }
+            : {};
+        if (!autoNavigateAllowed(finalSafetyOptions)) {
+            if (workspaceActive) {
+                const finalSafety = queryWorkspaceSafety(finalSafetyOptions);
+                if (finalSafety.reasons.includes("confirmed-snapshot-drifted") ||
+                    finalSafety.reasons.includes("invalid-snapshot-token")) {
+                    const notice = { targetKey, owner: startContext.owner, confirmed: false };
+                    if (targetKey !== null) deferredSaveFailure = notice;
+                    recordProvenTargetAndNotify(target);
+                    return;
+                }
+            }
+            recordProvenTargetAndNotify(target);
+            return;
         }
 
         const attempts = untriedUpdates(target);
-        if (!attempts) return showUpdateBanner(manual);
+        if (!attempts) {
+            recordProvenTargetAndNotify(target);
+            return;
+        }
         attempts.push({
             sourceRelease: docRelease,
             sourceProtocol: docProtocol ?? developmentProtocol,
@@ -2685,11 +3366,14 @@ async function reloadForUpdate(task, target) {
         });
         const encoded = JSON.stringify(attempts);
         sessionStorage.setItem(autoReloadKey, encoded);
-        if (sessionStorage.getItem(autoReloadKey) !== encoded) return showUpdateBanner(manual);
+        if (sessionStorage.getItem(autoReloadKey) !== encoded) {
+            recordProvenTargetAndNotify(target);
+            return;
+        }
         view?.conditional?.abort();
         dispatchCommittedNavigation(task.lock, () => location.reload(), { transferTask: task });
     } catch {
-        if (currentUpdate(task)) showUpdateBanner(manual);
+        if (currentProbeUpdate(task)) recordProvenTargetAndNotify(target);
     }
 }
 
@@ -2873,9 +3557,11 @@ function flushWorkspaceSave(intent, current) {
         (res) => {
             const confirmed = Boolean(res && res.confirmed === true);
             const reason = typeof res?.reason === "string" ? res.reason : (confirmed ? "confirmed" : "unconfirmed");
-            return { confirmed, reason };
+            const snapshotToken = typeof res?.snapshotToken === "string" && res.snapshotToken.length > 0
+                ? res.snapshotToken : null;
+            return { confirmed, reason, snapshotToken };
         },
-        () => ({ confirmed: false, reason: "flush-rejected" }),
+        () => ({ confirmed: false, reason: "flush-rejected", snapshotToken: null }),
     );
 }
 
@@ -2928,6 +3614,7 @@ async function retryWorkspaceSave(notice) {
         if (activeReloadLock === lockId) {
             activeReloadLock = null;
             updateRecoveryCardControls();
+            scheduleVersionPoll();
         }
     }
 }
@@ -2989,7 +3676,9 @@ function recordRendererFailure(generation, rawReason) {
         : "renderer-failed";
     rendererFailure = Object.freeze({ generation: normalizedGen, reason });
     pendingQuestion = null;
+    provenUpdateTarget = null;
     revokeWorkspaceFrame();
+    cancelVersionPoll();
     cancelUpdateCheck();
     hideUpdateBanner();
     invalidateNavigationLock();
@@ -3452,6 +4141,8 @@ function revokeActiveWorkspace(message = null) {
     activeBfCacheRecheck = null;
     cancelBfCacheRetry?.();
     cancelBfCacheRetry = null;
+    provenUpdateTarget = null;
+    cancelVersionPoll();
     cancelUpdateCheck();
     workspaceUpgradeRequired = false;
     deferredSaveFailure = null;
@@ -3583,6 +4274,7 @@ function onAppMountedSuccessfully() {
     if (!moduleFailure && !isRecoveryQueryPresent()) {
         schedulePostAuthWarmUp(wasRecoveringBoot);
     }
+    scheduleVersionPoll();
     if (updateCheck?.paused || workspaceUpgradeRequired) {
         reconcileUpdate({ wake: wasRecoveringBoot });
     }
@@ -5224,6 +5916,7 @@ function renderGate(status, message = "", {
     invalidateNavigationLock();
     projectRendererRecovery();
     bootGuard?.markGateVisible?.();
+    scheduleVersionPoll();
     if (!find("passkey-login").hidden) void conditionalPasskey(gate);
     return gate;
 }
@@ -5416,19 +6109,26 @@ function recheckActiveWorkspaceAfterBfCache(retryDelay = 1_000) {
             if (!conflict) {
                 hooks.onBfCacheResume?.("ok");
                 reconcileUpdate({ wake: true });
+                triggerVersionPollRecheck();
                 return;
             }
             if (!status.protocolMismatch) {
                 showUpdateBanner(status.releaseDiagnostic ||
                     "A newer version of Kodex is available. Save or finish editing, then reload when ready.");
                 reconcileUpdate({ conflict: status.releaseMismatch, wake: true });
+                scheduleVersionPoll();
                 hooks.onBfCacheResume?.("release-mismatch");
                 return;
             }
             revokePasskeyAndSlot();
-            showUpdateBanner(status.protocolDiagnostic ||
-                "Cloud backend protocol changed. Save or finish editing, then reload when ready.");
-            reconcileUpdate({ conflict: true, wake: true });
+            if (acceptWorkspaceUpgrade()) {
+                hooks.onWorkspaceUpgrade?.();
+            } else {
+                showUpdateBanner(status.protocolDiagnostic ||
+                    "Cloud backend protocol changed. Save or finish editing, then reload when ready.");
+                reconcileUpdate({ conflict: true, wake: true });
+            }
+            scheduleVersionPoll();
             hooks.onBfCacheResume?.("protocol-mismatch");
         } catch (error) {
             if (!current()) return;
@@ -5456,8 +6156,14 @@ function recheckActiveWorkspaceAfterBfCache(retryDelay = 1_000) {
                 hideBfCacheVeil();
                 if (!current()) return;
                 revokePasskeyAndSlot();
-                showUpdateBanner(text);
-                reconcileUpdate({ conflict: true, wake: true });
+                if (acceptWorkspaceUpgrade()) {
+                    hooks.onWorkspaceUpgrade?.();
+                } else {
+                    showUpdateBanner(text);
+                    reconcileUpdate({ conflict: true, wake: true });
+                }
+                scheduleVersionPoll();
+                hooks.onBfCacheResume?.("protocol-mismatch");
                 return;
             }
             showBfCacheVeil(text, {
@@ -5482,6 +6188,7 @@ function recheckActiveWorkspaceAfterBfCache(retryDelay = 1_000) {
 function handlePageHide() {
     pageHidden = true;
     withdrawRoleNotice();
+    cancelVersionPoll();
     cancelUpdateCheck();
     pageActivationGeneration++;
     // Keep automatic reload suppressed for this target, but never reuse a pre-hide save check.
@@ -5535,6 +6242,7 @@ function handlePageShow(event) {
         } else {
             kotlinResumeHook?.();
             reconcileUpdate({ wake: true });
+            triggerVersionPollRecheck();
         }
         return;
     }
@@ -5544,15 +6252,27 @@ function handlePageShow(event) {
 globalThis.addEventListener?.("pagehide", handlePageHide);
 globalThis.addEventListener?.("authRevocation", () => invalidateWorkspaceIdentity("Session revoked."));
 globalThis.addEventListener?.("pageshow", handlePageShow);
-globalThis.addEventListener?.("online", () => reconcileUpdate({ wake: true }));
+globalThis.addEventListener?.("offline", () => {
+    cancelVersionPoll();
+    cancelUpdateCheck(true);
+});
+globalThis.addEventListener?.("online", () => {
+    reconcileUpdate({ wake: true });
+    triggerVersionPollRecheck();
+});
 document.addEventListener?.("visibilitychange", () => {
     if (document.visibilityState === "visible") {
-        if (!pageHidden && workspaceActive && !signingOut && !expiryCover) void recheckActiveWorkspaceAfterBfCache();
+        if (!pageHidden && workspaceActive && !signingOut && !expiryCover) {
+            void recheckActiveWorkspaceAfterBfCache();
+        } else if (!pageHidden && !signingOut && !expiryCover) {
+            triggerVersionPollRecheck();
+        }
         if (pushAdmitted()) pushListener?.refresh();
         requestFrame();
         reconcileUpdate({ wake: true });
     } else {
         captureHiddenFrame();
+        cancelVersionPoll();
         cancelUpdateCheck(true);
         if (!navDispatched && activeReloadLock !== null && !isRecoveryCardAllowed()) {
             invalidateNavigationLock({ releaseCommittedInert: false });
@@ -5617,8 +6337,10 @@ globalThis.kodexBrowserAuth = {
     reportModuleFailure,
     onSignOutStarted: () => {
         pendingQuestion = null;
+        provenUpdateTarget = null;
         signingOut = true;
         revokeWorkspaceFrame(true);
+        cancelVersionPoll();
         cancelUpdateCheck(true);
         invalidateNavigationLock();
         hideUpdateBanner();
@@ -5644,6 +6366,7 @@ globalThis.kodexBrowserAuth = {
             if (bannerSaveNotice) hideUpdateBanner();
             const mountedTransition = !wasActive && nextActive;
             workspaceOwnerGeneration++;
+            provenUpdateTarget = null;
             revokeWorkspaceFrame();
             frameOwner = nextActive && !rendererFailure && !moduleFailure;
             invalidateWorkspaceSave();
@@ -5661,6 +6384,7 @@ globalThis.kodexBrowserAuth = {
         if (!workspaceActive) {
             workspaceUpgradeRequired = false;
             deferredSaveFailure = null;
+            provenUpdateTarget = null;
             signingOut = false;
             if (!expiryCover) hideBfCacheVeil();
             if (rendererFailure) {
@@ -5668,6 +6392,7 @@ globalThis.kodexBrowserAuth = {
             }
         }
         projectRendererRecovery();
+        scheduleVersionPoll();
         if (workspaceActive && (updateCheck?.paused || workspaceUpgradeRequired)) {
             reconcileUpdate({ wake: true });
         }
@@ -5681,7 +6406,9 @@ globalThis.kodexBrowserAuth = {
     signOut: async () => {
         if (!browserAuthenticated && !workspaceActive) throw new DisplayError("Browser sign-out is unavailable.");
         signingOut = true;
+        provenUpdateTarget = null;
         revokeWorkspaceFrame(true);
+        cancelVersionPoll();
         cancelUpdateCheck(true);
         invalidateNavigationLock();
         hideUpdateBanner();
@@ -5707,6 +6434,8 @@ globalThis.kodexBrowserAuth = {
     },
     waitForSignIn: (reason, isError, clearNoticeIfAuthenticated = false, announceIfUnauthenticated = false, workspaceExit = null) => {
         if (!signInWaiter) {
+            provenUpdateTarget = null;
+            cancelVersionPoll();
             cancelUpdateCheck();
             invalidateNavigationLock();
             hideUpdateBanner();

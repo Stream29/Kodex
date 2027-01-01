@@ -199,6 +199,7 @@ internal enum class BrowserSaveIntent { Normal, Verify, RetrySave }
 internal data class BrowserPersistenceFlushResult(
     val confirmed: Boolean,
     val reason: String,
+    val snapshotToken: Long? = null,
 )
 
 /** Forward-compatible decode outcome for versioned JSON envelopes (`v = 1`). */
@@ -1300,6 +1301,11 @@ internal class NonBlockingLocalPersistenceChannel(
     }
 }
 
+internal data class AutoReloadPersistenceBlock(
+    val reason: String,
+    val retrySaveRequired: Boolean = false,
+)
+
 internal class BrowserLocalPersistenceBarrier(
     val store: ClientLocalStore,
     val controller: BrowserLocalPersistenceController?,
@@ -1315,6 +1321,17 @@ internal class BrowserLocalPersistenceBarrier(
         intent: BrowserSaveIntent,
         current: () -> Boolean,
     ): Deferred<BrowserPersistenceFlushResult>? = controller?.launchFlushPendingWithReceipt(intent, current)
+
+    fun inspectAutoReloadBlock(): AutoReloadPersistenceBlock? {
+        if (storeClosed) return AutoReloadPersistenceBlock("persistence-closed")
+        val activeController = controller ?: return AutoReloadPersistenceBlock("persistence-unregistered")
+        return activeController.inspectAutoReloadBlock()
+    }
+
+    fun matchesConfirmedSnapshot(token: Long): Boolean {
+        if (storeClosed) return false
+        return controller?.matchesConfirmedSnapshot(token) == true
+    }
 
     suspend fun drainForExit() {
         if (!storeClosed) controller?.drainPending(sampleCurrentDrafts = false)
@@ -1457,6 +1474,14 @@ internal class BrowserLocalPersistenceController(
     private var pageFlushRegistration: AutoCloseable? = null
     private var beforePageHideFlushRegistration: AutoCloseable? = null
     private var pageHideRegistration: AutoCloseable? = null
+    private data class ConfirmedWorkspaceSnapshot(
+        val token: Long,
+        val live: LiveWorkspace,
+        val pageHideEpoch: Long,
+    )
+
+    private var confirmedSnapshotSeq: Long = 0L
+    private var lastConfirmedSnapshot: ConfirmedWorkspaceSnapshot? = null
     private var started = false
     private var closed = false
 
@@ -1582,6 +1607,7 @@ internal class BrowserLocalPersistenceController(
     internal fun onPageHide() {
         if (closed) return
         pageHideEpoch++
+        lastConfirmedSnapshot = null
         sessionDurabilityInvalidatedByPageHide = true
     }
 
@@ -1619,6 +1645,7 @@ internal class BrowserLocalPersistenceController(
                         viewModel.environmentFiles?.localExpandedPersistence?.value.orEmpty()
                     nonBlockingChannel.withIoExclusive {
                         restoreWindow = null
+                        lastConfirmedSnapshot = null
                         try {
                             val written = revokeBeforeClear(drafts, tabs)
                             val medium = clearAllBrowserLocalStorage(store, backendScope)
@@ -1770,9 +1797,151 @@ internal class BrowserLocalPersistenceController(
                     }
                 }
                 val confirmed = verifySnapshot(scope, live) { valid() && captureWorkspace() == live }
-                BrowserPersistenceFlushResult(confirmed, if (confirmed) "confirmed" else "snapshot-unconfirmed")
+                val token = if (confirmed) {
+                    (++confirmedSnapshotSeq).also { nextToken ->
+                        lastConfirmedSnapshot = ConfirmedWorkspaceSnapshot(nextToken, live, epoch)
+                    }
+                } else {
+                    null
+                }
+                BrowserPersistenceFlushResult(
+                    confirmed = confirmed,
+                    reason = if (confirmed) "confirmed" else "snapshot-unconfirmed",
+                    snapshotToken = token,
+                )
             }
         }
+    }
+
+    /**
+     * Pure, side-effect-free synchronous inspection of local persistence blockers for auto-reload.
+     * Distinguishes prior background save failures (`drainFailed`, `retryOnly` slots, `Protected`,
+     * and `RescueUnknown`) via `retrySaveRequired = true` ahead of transient debounce waits so the
+     * host can enter `Retry save` immediately instead of stalling on an opaque update banner.
+     * Never schedules writes, never mutates maps, and never returns draft text or identifiers.
+     */
+    internal fun inspectAutoReloadBlock(): AutoReloadPersistenceBlock? {
+        if (closed || !started) return AutoReloadPersistenceBlock("persistence-inactive")
+        if (pageHideFlushActive) return AutoReloadPersistenceBlock("persistence-pagehide-flush")
+        if (restoreWindow == null) return AutoReloadPersistenceBlock("persistence-clear-active")
+        if (!tabsRestoreCompleted || navigationJob?.isActive != true) {
+            return AutoReloadPersistenceBlock("tabs-restoring")
+        }
+
+        if (drainFailed) {
+            return AutoReloadPersistenceBlock("persistence-drain-failed", retrySaveRequired = true)
+        }
+        if (pendingDrafts.values.any { it.retryOnly }) {
+            return AutoReloadPersistenceBlock("draft-retry-save-required", retrySaveRequired = true)
+        }
+        if (pendingTabsFlush?.retryOnly == true) {
+            return AutoReloadPersistenceBlock("tabs-retry-save-required", retrySaveRequired = true)
+        }
+
+        val navigation = viewModel.navigation.value
+        val expectedSnapshot = navigation.toPersistedTabsSnapshot()
+        val currentTabs = tabsContent
+        if (currentTabs != null &&
+            (currentTabs.evidence == Evidence.Protected || currentTabs.evidence == Evidence.RescueUnknown)
+        ) {
+            return AutoReloadPersistenceBlock("tabs-unconfirmed", retrySaveRequired = true)
+        }
+
+        var firstTransientDraftBlock: AutoReloadPersistenceBlock? = null
+        fun inspectComposer(
+            key: String,
+            composer: ComposerViewModel,
+            tab: AgentTabViewModel?,
+        ): AutoReloadPersistenceBlock? {
+            val state = composer.state.value
+            if (state.lifecycle != ComposerLifecycle.Open) return null
+            val tracked = trackedComposers[key]
+            if (tracked == null || tracked.composer !== composer || tracked.tab !== tab || tracked.phase != DraftPhase.Ready) {
+                return AutoReloadPersistenceBlock("draft-restoring")
+            }
+            val content = draftContents[key]
+            if (content == null || content.composer !== composer || content.tab !== tab ||
+                content.text != state.text || content.revision != state.revision
+            ) {
+                return AutoReloadPersistenceBlock("draft-unaligned")
+            }
+            if (content.evidence == Evidence.Protected || content.evidence == Evidence.RescueUnknown) {
+                return AutoReloadPersistenceBlock("draft-unconfirmed", retrySaveRequired = true)
+            }
+            if (content.required && (content.needsWrite || content.evidence != Evidence.Persistent)) {
+                return AutoReloadPersistenceBlock("draft-unpersisted")
+            }
+            return null
+        }
+
+        inspectComposer(NewSessionDraftKey, viewModel.newSession.composer, null)?.let { block ->
+            if (block.retrySaveRequired) return block
+            if (firstTransientDraftBlock == null) firstTransientDraftBlock = block
+        }
+        for (tab in navigation.tabs) {
+            val composer = tab.agent.value?.composer ?: continue
+            inspectComposer(agentDraftStorageKey(tab.agentId), composer, tab)?.let { block ->
+                if (block.retrySaveRequired) return block
+                if (firstTransientDraftBlock == null) firstTransientDraftBlock = block
+            }
+        }
+
+        if (pendingDrafts.isNotEmpty()) return AutoReloadPersistenceBlock("draft-flush-pending")
+        if (pendingTabsFlush != null) return AutoReloadPersistenceBlock("tabs-flush-pending")
+        if (currentTabs == null || currentTabs.snapshot != expectedSnapshot) {
+            return AutoReloadPersistenceBlock("tabs-unaligned")
+        }
+        if (currentTabs.required && currentTabs.needsWrite) {
+            return AutoReloadPersistenceBlock("tabs-write-pending")
+        }
+        return firstTransientDraftBlock
+    }
+
+    /**
+     * Pure, side-effect-free full-snapshot equality check against the exact [LiveWorkspace]
+     * confirmed by [launchFlushPendingWithReceipt] (preserving explicit-clear, empty-draft, and
+     * tabs-only exemptions).
+     */
+    internal fun matchesConfirmedSnapshot(token: Long): Boolean {
+        if (closed || !started || drainFailed || pageHideFlushActive || restoreWindow == null) return false
+        if (!tabsRestoreCompleted || navigationJob?.isActive != true) return false
+        if (pendingDrafts.isNotEmpty() || pendingTabsFlush != null) return false
+        val confirmed = lastConfirmedSnapshot ?: return false
+        if (confirmed.token != token || confirmed.pageHideEpoch != pageHideEpoch) return false
+
+        val navigation = viewModel.navigation.value
+        val expectedNav = confirmed.live.navigation
+        if (tabsContent !== expectedNav) return false
+        if (expectedNav.snapshot != navigation.toPersistedTabsSnapshot()) return false
+        if (expectedNav.evidence == Evidence.Protected || expectedNav.evidence == Evidence.RescueUnknown) return false
+        if (expectedNav.required && expectedNav.needsWrite) return false
+
+        val expectedDrafts = confirmed.live.drafts
+        var observedOpenCount = 0
+        fun matchesDraft(key: String, composer: ComposerViewModel, tab: AgentTabViewModel?): Boolean {
+            val state = composer.state.value
+            if (state.lifecycle != ComposerLifecycle.Open) return true
+            observedOpenCount++
+            val expected = expectedDrafts[key] ?: return false
+            val tracked = trackedComposers[key]
+            val content = draftContents[key]
+            if (tracked == null || tracked !== expected.tracked || tracked.phase != DraftPhase.Ready) return false
+            if (content == null || content !== expected.content) return false
+            if (content.composer !== composer || content.tab !== tab) return false
+            if (content.text != state.text || content.revision != state.revision || expected.revision != state.revision) {
+                return false
+            }
+            if (content.evidence == Evidence.Protected || content.evidence == Evidence.RescueUnknown) return false
+            if (content.required && (content.needsWrite || content.evidence != Evidence.Persistent)) return false
+            return true
+        }
+
+        if (!matchesDraft(NewSessionDraftKey, viewModel.newSession.composer, null)) return false
+        for (tab in navigation.tabs) {
+            val composer = tab.agent.value?.composer ?: continue
+            if (!matchesDraft(agentDraftStorageKey(tab.agentId), composer, tab)) return false
+        }
+        return observedOpenCount == expectedDrafts.size
     }
 
     // These attempts are never installed as automatically drainable slots. A failed rescue
@@ -2253,6 +2422,7 @@ internal class BrowserLocalPersistenceController(
     override fun close() {
         if (closed) return
         closed = true
+        lastConfirmedSnapshot = null
         releasePageFlush()
         nonBlockingChannel.close()
         pendingDrafts.values.forEach { it.debounce?.cancel() }

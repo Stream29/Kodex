@@ -109,6 +109,16 @@ Use one change set; wait for each rollout and inspect loaded files, not just obj
   reason to use the previous Worker during the 3m exporter cache. Disk age ≥90s,
   PG age ≥180s, future, inconsistent, missing or invalid samples are unknown.
   Inspect `kodex:capacity:{warning,critical,unknown,blocked}` by `domain=fs|pg`.
+- **ZD36 serial Worker rollout alert window**: Do **not** relax the single fresh
+  Worker UUID rule in `kodex-expected-capacity.yml` or disable alerts during a
+  ZD36 `1->2->1` Worker overlap. While two Worker UUIDs overlap and during the
+  trailing `60s` heartbeat window after the old Worker exits, `domain=pg` will
+  report `unknown` and fire `KodexCapacityUnknown` / `KodexCapacityBlocked`
+  critical alerts. When this optional guard is enabled, obtain explicit approval
+  for that alert window beforehand, keep all alerts active, wait until a single
+  valid fresh Worker UUID recovers clean `domain=pg` readings before advancing
+  to API rollout, and halt immediately on any real critical reading, abnormal
+  missing sample, or recovery timeout.
 
 | Signal | Available bytes | Available inodes | Database |
 | --- | --- | --- | --- |

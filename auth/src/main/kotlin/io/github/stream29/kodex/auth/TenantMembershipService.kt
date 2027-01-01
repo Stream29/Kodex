@@ -168,15 +168,17 @@ public class TenantMembershipService(private val store: TenantStore, private val
         drain(store.beginRemoval(caller, target), waitForIdle = false)
 
     /** Internal recovery entry point, never exposed as a business route. */
-    public suspend fun resumeRemovals() {
+    public suspend fun resumeRemovals(shouldStop: () -> Boolean = { false }) {
+        if (shouldStop()) return
         val fences = store.pendingRemovals()
-        if (fences.isEmpty()) return
+        if (fences.isEmpty() || shouldStop()) return
         val next = AtomicInteger(0)
         coroutineScope {
             List(minOf(2, fences.size)) {
                 async {
                     while (true) {
                         ensureActive()
+                        if (shouldStop()) break
                         val fence = fences.getOrNull(next.getAndIncrement()) ?: break
                         try {
                             drain(fence, waitForIdle = true)

@@ -167,33 +167,41 @@ public class WakeupOutboxWorker(
 
     private val job: Job = scope.launch(database.ioDispatcher) {
         var nextReview = TimeSource.Monotonic.markNow()
-        while (true) {
-            currentCoroutineContext().ensureActive()
-            if (nextReview.hasPassedNow()) {
-                nextReview = TimeSource.Monotonic.markNow() + 10.seconds
+        try {
+            while (true) {
+                currentCoroutineContext().ensureActive()
+                if (nextReview.hasPassedNow()) {
+                    nextReview = TimeSource.Monotonic.markNow() + 10.seconds
+                    try {
+                        database.suspendTransaction { recheckListeners() }
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (error: Exception) {
+                        logger.warn(error) { "Listener access review failed; retrying on the next sweep." }
+                    }
+                }
                 try {
-                    database.suspendTransaction { recheckListeners() }
+                    val processed = drainOnce()
+                    if (processed >= batchSize) continue
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (error: Exception) {
-                    logger.warn(error) { "Listener access review failed; retrying on the next sweep." }
+                    logger.warn(error) { "WakeupOutboxWorker sweep failed; retrying." }
+                    delay(minOf(outboxSweepInterval, 500.milliseconds))
+                    continue
+                }
+                withTimeoutOrNull(outboxSweepInterval) {
+                    wakeSignal.receive()
                 }
             }
-            try {
-                val processed = drainOnce()
-                if (processed >= batchSize) continue
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (error: Exception) {
-                logger.warn(error) { "WakeupOutboxWorker sweep failed; retrying." }
-                delay(minOf(outboxSweepInterval, 500.milliseconds))
-                continue
-            }
-            withTimeoutOrNull(outboxSweepInterval) {
-                wakeSignal.receive()
-            }
+        } finally {
+            wakeSignal.close()
         }
     }
+
+    /** Whether the background outbox consumer loop is currently active. */
+    public val isRunning: Boolean
+        get() = job.isActive
 
     /** Executes one batch claim-deliver-confirm cycle; returns the number of claimed rows processed. */
     public suspend fun drainOnce(): Int {
@@ -398,6 +406,7 @@ public class WakeupOutboxWorker(
     public override fun close() {
         forwarderJob?.cancel()
         job.cancel()
+        wakeSignal.close()
     }
 }
 

@@ -41,27 +41,54 @@ internal class PostgresEngine(
     private val externalWakeups: Flow<Unit>?,
     private val handlers: HandlerRegistry,
 ) : SchedulerEngine {
+    private val stateLock = Any()
     private val running = AtomicBoolean()
+    @Volatile private var draining = false
+    @Volatile private var activeWakeups: Channel<Unit>? = null
     private val externalStatus = MutableStateFlow(SchedulerListenerStatus.Stopped)
     val listenerStatus: StateFlow<SchedulerListenerStatus>
         get() = externalStatus.asStateFlow()
+    internal val isRunning: Boolean
+        get() = running.get() && !draining
+
+    internal fun beginDrain() {
+        val wakeups = synchronized(stateLock) {
+            draining = true
+            activeWakeups
+        }
+        wakeups?.trySend(Unit)
+    }
 
     override suspend fun run() {
-        check(running.compareAndSet(false, true)) { "This scheduler is already running" }
+        synchronized(stateLock) {
+            if (draining) return
+            check(running.compareAndSet(false, true)) { "This scheduler is already running" }
+        }
         try {
             coroutineScope {
                 Channel<Unit>(Channel.CONFLATED).useWakeups { wakeups ->
+                    val alreadyDraining = synchronized(stateLock) {
+                        if (draining) {
+                            true
+                        } else {
+                            activeWakeups = wakeups
+                            false
+                        }
+                    }
+                    if (alreadyDraining) return@useWakeups
                     val inFlight = AtomicInteger()
                     val listening = launch {
                         runExternalWakeups(externalWakeups) { wakeups.trySend(Unit) }
                     }
                     try {
                         var expiredFirst = true
-                        while (isActive) {
+                        while (isActive && !draining) {
                             val available = options.capacity - inFlight.get()
                             val wait = try {
+                                if (draining) break
                                 val dead = transactions.write { JobStore(this).expireExhausted(ExpiredBatchSize) }
                                 dead.forEach { report(SchedulerDiagnostic.DeadLettered(it)) }
+                                if (draining) break
                                 val claims = if (available == 0) {
                                     emptyList()
                                 } else {
@@ -80,6 +107,7 @@ internal class PostgresEngine(
                                         }
                                     }
                                 }
+                                if (draining) break
                                 when {
                                     dead.size == ExpiredBatchSize -> Duration.ZERO
                                     options.capacity == inFlight.get() -> options.rescan
@@ -92,9 +120,13 @@ internal class PostgresEngine(
                                 logger.warn { "Could not scan or claim PostgreSQL scheduler jobs; will rescan." }
                                 options.rescan
                             }
+                            if (draining) break
                             if (wait > Duration.ZERO) withTimeoutOrNull(wait) { wakeups.receive() }
                         }
                     } finally {
+                        synchronized(stateLock) {
+                            if (activeWakeups === wakeups) activeWakeups = null
+                        }
                         withContext(NonCancellable) { listening.cancelAndJoin() }
                     }
                 }
@@ -198,6 +230,18 @@ internal class PostgresEngine(
         }
     }
 }
+
+/**
+ * Signals a PostgreSQL [SchedulerEngine] to stop new scans and claims via a non-cancellation
+ * wakeup so already-claimed in-flight jobs finish heartbeats, effects, and final lease checks.
+ */
+public fun SchedulerEngine.beginDrain() {
+    (this as? PostgresEngine)?.beginDrain() ?: error("Not a PostgreSQL scheduler")
+}
+
+/** Returns whether this PostgreSQL [SchedulerEngine] has entered its active loop and is not draining. */
+public fun SchedulerEngine.isRunning(): Boolean =
+    (this as? PostgresEngine)?.isRunning == true
 
 private inline fun <T> Channel<Unit>.useWakeups(block: (Channel<Unit>) -> T): T =
     try {

@@ -27,10 +27,13 @@ internal class EnvironmentDocumentInput {
     fun startComposition() {
         composing = true
         interruptedComposition = InterruptedComposition.None
+        BrowserWorkspaceInteractionTracker.setComposing(this, true)
     }
 
     fun endComposition() {
         composing = false
+        BrowserWorkspaceInteractionTracker.setComposing(this, false)
+        BrowserWorkspaceInteractionTracker.markEditActivity()
         if (interruptedComposition == InterruptedComposition.AwaitingEnd) {
             interruptedComposition = InterruptedComposition.Ended
         }
@@ -43,6 +46,7 @@ internal class EnvironmentDocumentInput {
         currentOnDraft = onDraft
         interruptedComposition = InterruptedComposition.None
         input.oninput = { event ->
+            BrowserWorkspaceInteractionTracker.markEditActivity()
             if (!isComposingInputEvent(event)) {
                 publish(allowObscuredSync = interruptedComposition == InterruptedComposition.Ended)
             }
@@ -54,6 +58,7 @@ internal class EnvironmentDocumentInput {
         element = null
         latestRevision = null
         composing = false
+        BrowserWorkspaceInteractionTracker.setComposing(this, false)
         interruptedComposition = InterruptedComposition.None
         currentOnDraft = null
         readOnlyReprojection.release()
@@ -86,6 +91,7 @@ internal class EnvironmentDocumentInput {
     fun afterDisable() {
         if (composing && element?.disabled == true) {
             composing = false
+            BrowserWorkspaceInteractionTracker.setComposing(this, false)
         }
     }
 
@@ -117,6 +123,7 @@ internal class EnvironmentDocumentInput {
         val onDraft = currentOnDraft ?: return false
         if (input.readOnly || composing || (input.disabled && !allowObscuredSync)) return false
         val accepted = onDraft(input.value) ?: return false
+        BrowserWorkspaceInteractionTracker.markEditActivity()
         if (latestRevision?.let { accepted <= it } != true) latestRevision = accepted
         return true
     }

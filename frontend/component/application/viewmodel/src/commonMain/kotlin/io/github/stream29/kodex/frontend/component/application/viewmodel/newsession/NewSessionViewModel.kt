@@ -53,6 +53,8 @@ private class DefaultNewSessionViewModel(
     override val environments = draft.environments
     override val composer = draft.composer
     override val submitting: StateFlow<Boolean> = arguments.submitting
+    override val hasPendingFirstSubmit: Boolean
+        get() = draft.frame.value.pendingFirstSubmit != null
     override val localOverrides = draft.localOverrides
     override val daemonRegistrationCommand = daemonRegistrationCommand(arguments.backendUrl)
 

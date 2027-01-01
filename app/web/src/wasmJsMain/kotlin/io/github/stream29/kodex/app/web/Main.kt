@@ -38,11 +38,19 @@ import io.github.stream29.kodex.app.ui.compose.FrontendToastOverlay
 import io.github.stream29.kodex.app.ui.compose.openBrowserExternalUrl
 import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.ApplicationViewModel
 import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.ApplicationPopupState
+import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.EnvironmentOpenLocalState
+import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.EnvironmentPreviewState
 import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.FrontendToastHost
 import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.SessionOpenResult
 import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.SidebarLocalSeed
 import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.SidebarSettingsViewModel
+import io.github.stream29.kodex.frontend.component.composer.viewmodel.contract.ComposerSubmissionState
+import io.github.stream29.kodex.frontend.component.requestuserinput.viewmodel.contract.RequestUserInputState
+import io.github.stream29.kodex.frontend.component.requestuserinput.viewmodel.contract.RequestUserInputSubmissionState
 import io.github.stream29.kodex.backend.http.BusinessCallException
+import io.github.stream29.kodex.backend.http.BusinessCallFailure
+import io.github.stream29.kodex.backend.http.BusinessEffect
+import io.github.stream29.kodex.backend.http.BusinessError
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.cli.app.WorkspaceLocalSeed
 import io.github.stream29.kodex.cli.app.httpFrontendServices
@@ -60,13 +68,25 @@ import io.github.stream29.kodex.frontend.rpc.cache.ClientCacheClearOutcome
 import io.github.stream29.kodex.frontend.rpc.cache.ClientCacheStore
 import io.github.stream29.kodex.frontend.rpc.cache.FrontendWorkspaceCache
 import io.github.stream29.kodex.rpc.browser.browserWebPushClient
+import io.github.stream29.kodex.rpc.client.http.BusinessHttpClient
+import io.github.stream29.kodex.rpc.client.http.WebPushClient
+import io.github.stream29.kodex.rpc.client.http.WebPushRequestException
+import io.github.stream29.kodex.rpc.contract.http.BusinessHttpRoute
+import io.github.stream29.kodex.rpc.contract.http.BusinessRecovery
+import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes
 import io.github.stream29.kodex.rpc.contract.http.WebPushRegistration
+import io.github.stream29.kodex.rpc.contract.http.WebPushStatus
+import io.github.stream29.kodex.rpc.contract.http.WebPushUpdate
 import io.github.stream29.kodex.rpc.browser.CloudSessionException
 import io.github.stream29.kodex.rpc.browser.CloudSessionStatus
 import io.github.stream29.kodex.rpc.browser.withCloudBrowserBusinessClient
 import io.github.stream29.kodex.rpc.browser.resolveBrowserBackendUrl
 import io.github.stream29.kodex.rpc.client.http.withFailureObserver
 import io.github.stream29.kodex.rpc.models.AccessPasswordChangeResult
+import io.github.stream29.kodex.rpc.models.AttemptRef
+import io.github.stream29.kodex.rpc.models.OAuthAttemptState
+import io.github.stream29.kodex.rpc.models.UserNotificationHook
+import io.github.stream29.kodex.rpc.models.UserNotificationHookKind
 import io.github.stream29.kodex.utils.localstorage.ClientLocalStore
 import io.github.stream29.kodex.utils.localstorage.ClientLocalStoreLocation
 import io.github.stream29.kodex.utils.localstorage.LocalStorageScope
@@ -119,6 +139,94 @@ private enum class CloudAuthPhase {
 
 private const val PasswordChangedMessage = "Password changed. Sign in again."
 private const val PasswordChangePendingMessage = "Session ended. Checking password change result…"
+private const val AutoReloadEditQuietWindowMs: Double = 5_000.0
+
+/**
+ * Tracks in-flight non-replayable writes, finite transfers, and latched unknown-outcome writes
+ * independently of popup or dialog lifetimes so unconfirmed mutations never allow auto-reload.
+ */
+private class WorkspaceMutationTracker {
+    var inFlightBusinessWrites: Int = 0
+    var inFlightPushWrites: Int = 0
+    var unknownOutcomeCount: Int = 0
+    var fileContent: BrowserEnvironmentFileContent? = null
+
+    val unconfirmedWritePending: Boolean
+        get() = unknownOutcomeCount > 0
+
+    fun recordUnknownOutcome() {
+        unknownOutcomeCount++
+    }
+
+    fun hasActiveOperation(): Boolean =
+        inFlightBusinessWrites > 0 || inFlightPushWrites > 0 || fileContent?.hasActiveTransfers == true
+}
+
+private class TrackingBusinessHttpClient(
+    private val delegate: BusinessHttpClient,
+    private val tracker: WorkspaceMutationTracker,
+) : BusinessHttpClient {
+    override suspend fun <P, B, R> unary(
+        route: BusinessHttpRoute<P, B, R>,
+        parameters: P,
+        body: B,
+        mayRetry: () -> Boolean,
+    ): R {
+        val track = (route.recovery == BusinessRecovery.NeverReplay || route.recovery == BusinessRecovery.TurnControl) &&
+            route.id != GlobalBusinessRoutes.reportFrontendError.id
+        if (!track) return delegate.unary(route, parameters, body, mayRetry)
+        tracker.inFlightBusinessWrites++
+        return try {
+            delegate.unary(route, parameters, body, mayRetry)
+        } catch (failure: Throwable) {
+            if (!failure.isDefiniteNonAppliedBusinessFailure()) {
+                tracker.recordUnknownOutcome()
+            }
+            throw failure
+        } finally {
+            tracker.inFlightBusinessWrites--
+        }
+    }
+
+    override fun <P, B, R> snapshots(
+        route: BusinessHttpRoute<P, B, R>,
+        parameters: P,
+        body: B,
+    ): Flow<R> = delegate.snapshots(route, parameters, body)
+
+    override fun oauthAttemptStates(ref: AttemptRef): Flow<OAuthAttemptState> =
+        delegate.oauthAttemptStates(ref)
+
+    override suspend fun listUserNotificationHooks(kind: UserNotificationHookKind): List<UserNotificationHook> {
+        tracker.inFlightBusinessWrites++
+        return try {
+            delegate.listUserNotificationHooks(kind)
+        } finally {
+            tracker.inFlightBusinessWrites--
+        }
+    }
+}
+
+private class TrackingWebPushClient(
+    private val delegate: WebPushClient,
+    private val tracker: WorkspaceMutationTracker,
+) : WebPushClient {
+    override suspend fun current(root: Int?): WebPushStatus = delegate.current(root)
+
+    override suspend fun change(update: WebPushUpdate): WebPushStatus {
+        tracker.inFlightPushWrites++
+        return try {
+            delegate.change(update)
+        } catch (failure: Throwable) {
+            if (!failure.isDefiniteNonAppliedPushFailure()) {
+                tracker.recordUnknownOutcome()
+            }
+            throw failure
+        } finally {
+            tracker.inFlightPushWrites--
+        }
+    }
+}
 
 private sealed interface WorkspaceExitReason {
     data object SignedOut : WorkspaceExitReason
@@ -201,6 +309,7 @@ internal class PasswordChangeRunner(
     private var boundSession: PasswordChangeSession? = null
     private var readIdentity: (() -> UserContext?)? = null
     private var activeAttempt: InFlightPasswordChange? = null
+    private var unconfirmedOutcome: Boolean = false
 
     fun bind(session: PasswordChangeSession): AutoCloseable {
         boundSession = session
@@ -214,6 +323,11 @@ internal class PasswordChangeRunner(
 
     fun hasDispatchedInFlight(caller: UserContext): Boolean =
         activeAttempt?.let { it.caller == caller && it.result.isActive } == true
+
+    fun hasActiveAttempt(): Boolean =
+        activeAttempt?.let { !it.result.isCompleted || it.result.getCompleted() } == true
+
+    fun hasUnconfirmedOutcome(): Boolean = unconfirmedOutcome
 
     fun pendingOrConfirmed(caller: UserContext): Boolean =
         activeAttempt?.let { it.caller == caller && (!it.result.isCompleted || it.result.getCompleted()) } == true
@@ -237,6 +351,7 @@ internal class PasswordChangeRunner(
         boundSession = null
         readIdentity = null
         activeAttempt = null
+        unconfirmedOutcome = false
     }
 
     suspend fun run(
@@ -272,9 +387,16 @@ internal class PasswordChangeRunner(
                 }
                 Result.success(reply)
             } catch (cancelled: CancellationException) {
+                if (callDispatched) {
+                    unconfirmedOutcome = true
+                }
                 outcome.complete(false)
                 throw cancelled
             } catch (failure: Throwable) {
+                // Latch unknown outcomes so closing Settings after an unconfirmed G06 write never allows auto-reload.
+                if (callDispatched && !failure.isDefiniteNonAppliedBusinessFailure()) {
+                    unconfirmedOutcome = true
+                }
                 // Return non-cancellation failures in Result so outerScope (rememberCoroutineScope) is never canceled.
                 outcome.complete(false)
                 Result.failure(failure)
@@ -373,8 +495,10 @@ private class ActiveWorkspaceSession(
     private val revoke: (ActiveWorkspaceSession, Boolean, String?) -> Unit,
     private val isPublished: (ActiveWorkspaceSession) -> Boolean,
 ) {
+    private val pushTracker = WorkspaceMutationTracker()
+
     val push = browserPush(
-        scope, browserWebPushClient(protocolVersion),
+        scope, TrackingWebPushClient(browserWebPushClient(protocolVersion), pushTracker),
         acceptsCommands = { acceptsCommands() && pushAdmitted() },
         pageVisible = { clearPageVisible() },
         onPageHidden = ::onPushPageHidden,
@@ -483,6 +607,127 @@ private class ActiveWorkspaceSession(
 
     fun canSubmitPasswordChange(submittedCaller: UserContext): Boolean =
         acceptsCommands() && matchesCurrentCaller(submittedCaller)
+
+    fun isClearingBrowserData(): Boolean =
+        clearJob != null || clearUi.value == BrowserDataClearUi.Running
+
+    /**
+     * Synchronous safety query for automatic update reload. Returns a structured report carrying
+     * static blocker reason and whether prior background local persistence failed (`saveFailure` /
+     * `retrySaveRequired`); never collects editor text, secrets, or user content.
+     */
+    fun evaluateAutoReloadSafety(rawSnapshotToken: String, signOutPending: Boolean): AutoReloadSafetyReport {
+        val snapshotToken = if (rawSnapshotToken.isNotEmpty()) {
+            rawSnapshotToken.toLongOrNull() ?: return AutoReloadSafetyReport(
+                safe = false,
+                reason = "invalid-snapshot-token",
+                saveFailure = true,
+                retrySaveRequired = true,
+            )
+        } else {
+            null
+        }
+        if (!isLive() || workspace.authenticationExpired.value != null) {
+            return AutoReloadSafetyReport(safe = false, reason = "workspace-inactive")
+        }
+        if (signOutPending) {
+            return AutoReloadSafetyReport(safe = false, reason = "sign-out-pending")
+        }
+        if (isClearingBrowserData()) {
+            return AutoReloadSafetyReport(safe = false, reason = "browser-data-clear-running")
+        }
+
+        val persistenceBlock = if (snapshotToken == null) barrier.inspectAutoReloadBlock() else null
+        val saveFailure = persistenceBlock?.retrySaveRequired == true
+        fun blocked(reason: String) = AutoReloadSafetyReport(
+            safe = false,
+            reason = reason,
+            saveFailure = saveFailure,
+            retrySaveRequired = saveFailure,
+        )
+
+        if (passwordChange.hasActiveAttempt()) return blocked("password-change-in-flight")
+        if (passwordChange.hasUnconfirmedOutcome()) return blocked("password-change-unconfirmed")
+        if (push.pendingChange() != null || pushTracker.hasActiveOperation()) return blocked("browser-push-updating")
+        if (pushTracker.unconfirmedWritePending) return blocked("browser-push-unconfirmed")
+        if (workspace.hasActiveMutations()) return blocked("in-flight-write-or-transfer")
+        if (workspace.hasUnconfirmedWrites()) return blocked("unconfirmed-write-pending")
+
+        val interaction = readBrowserWorkspaceInteractionSnapshot()
+        if (interaction.hasActiveImeComposition) return blocked("ime-composing")
+        if (interaction.hasActiveModalOverlay) return blocked("modal-overlay-open")
+        val elapsedSinceEdit = interaction.msSinceLastEditActivity
+        if (elapsedSinceEdit != null && elapsedSinceEdit < AutoReloadEditQuietWindowMs) {
+            return blocked("editing-recently-active")
+        }
+
+        val viewModel = workspace.viewModel ?: return blocked("viewmodel-missing")
+        if (viewModel.popup.value != ApplicationPopupState.Closed) return blocked("application-popup-open")
+
+        viewModel.environmentPreview?.let { preview ->
+            if (preview.pendingReplacement.value) return blocked("file-pending-replacement")
+            val previewFile = preview.state.value as? EnvironmentPreviewState.File
+            if (previewFile != null) {
+                if (previewFile.editSession != null) return blocked("file-edit-session")
+                if (previewFile.openLocalState is EnvironmentOpenLocalState.Opening) {
+                    return blocked("file-open-local-in-flight")
+                }
+            }
+        }
+
+        val newSession = viewModel.newSession
+        if (newSession.submitting.value) return blocked("new-session-submitting")
+        if (newSession.hasPendingFirstSubmit) return blocked("new-session-pending-retry")
+        when (val submission = newSession.composer.state.value.submission) {
+            is ComposerSubmissionState.Submitting -> return blocked("composer-submitting")
+            is ComposerSubmissionState.Failed -> if (submission.failure.cause.isUnconfirmedWrite()) {
+                return blocked("composer-submit-unknown")
+            }
+            ComposerSubmissionState.Editing -> Unit
+        }
+
+        for (tab in viewModel.navigation.value.tabs) {
+            val agent = tab.agent.value ?: continue
+            if (agent.timelineCommandInProgress.value) return blocked("timeline-command-in-progress")
+            when (val submission = agent.composer.state.value.submission) {
+                is ComposerSubmissionState.Submitting -> return blocked("composer-submitting")
+                is ComposerSubmissionState.Failed -> if (submission.failure.cause.isUnconfirmedWrite()) {
+                    return blocked("composer-submit-unknown")
+                }
+                ComposerSubmissionState.Editing -> Unit
+            }
+            val ask = agent.requestUserInput.state.value as? RequestUserInputState.Pending
+            if (ask != null) {
+                when (ask.submission) {
+                    RequestUserInputSubmissionState.Submitting -> return blocked("ask-submitting")
+                    RequestUserInputSubmissionState.Accepted -> return blocked("ask-settling")
+                    is RequestUserInputSubmissionState.Failed -> return blocked("ask-failed-unpersisted")
+                    RequestUserInputSubmissionState.Editing -> if (ask.answers.isNotEmpty()) {
+                        return blocked("ask-unpersisted-draft")
+                    }
+                }
+            }
+        }
+
+        if (snapshotToken != null) {
+            if (!barrier.matchesConfirmedSnapshot(snapshotToken)) {
+                return AutoReloadSafetyReport(
+                    safe = false,
+                    reason = "confirmed-snapshot-drifted",
+                    saveFailure = true,
+                    retrySaveRequired = true,
+                )
+            }
+        } else if (persistenceBlock != null) {
+            return AutoReloadSafetyReport(
+                safe = false,
+                reason = persistenceBlock.reason,
+                saveFailure = persistenceBlock.retrySaveRequired,
+                retrySaveRequired = persistenceBlock.retrySaveRequired,
+            )
+        }
+        return AutoReloadSafetyReport(safe = true)
+    }
 
     fun exit(trigger: WorkspaceExitReason? = null, staleHandoff: Boolean = false) {
         if (exiting || exitSignal.isCompleted) return
@@ -694,6 +939,8 @@ internal interface CloudBrowserHost {
         active: Boolean,
         onBfCacheSession: ((String, String) -> Unit)? = null,
         onFlushPersistence: ((String, JsAny) -> Promise<JsString>)? = null,
+        onQueryAutoReloadSafety: ((String) -> String)? = null,
+        onWorkspaceUpgrade: (() -> Unit)? = null,
     ) {}
     fun isRendererUnrecoverable(): Boolean = false
     fun setKotlinResumeHook(onResume: (() -> Unit)?) {}
@@ -705,12 +952,22 @@ private fun browserOnlineWakeups(): Flow<Unit> = callbackFlow {
     awaitClose { window.removeEventListener("online", listener) }
 }
 
+internal data class AutoReloadSafetyReport(
+    val safe: Boolean,
+    val reason: String? = null,
+    val saveFailure: Boolean = false,
+    val retrySaveRequired: Boolean = false,
+)
+
 internal class CloudWorkspace(
     val authenticationExpired: StateFlow<String?>,
     val toastHost: FrontendToastHost,
     val viewModel: ApplicationViewModel? = null,
     val sidebarSettings: SidebarSettingsViewModel? = null,
     val cancelRequests: () -> Unit = {},
+    val hasActiveMutations: () -> Boolean = { false },
+    val hasUnconfirmedWrites: () -> Boolean = { false },
+    val quiesceForUpgrade: () -> Unit = {},
     val content: @Composable (SettingsHostCapabilities, BrowserSessionDisplay) -> Unit,
 )
 
@@ -734,6 +991,52 @@ private fun Throwable.hasBusinessErrorCode(code: BusinessErrorCode): Boolean {
     }
     return false
 }
+
+private fun Throwable.isDefiniteNonAppliedBusinessFailure(): Boolean {
+    val visited = mutableSetOf<Throwable>()
+    var current: Throwable? = this
+    while (current != null && visited.add(current)) {
+        val call = current as? BusinessCallException
+        if (call != null) {
+            return when (val failure = call.failure) {
+                BusinessCallFailure.NotSent -> true
+                is BusinessCallFailure.Reported -> {
+                    val err = failure.error
+                    when {
+                        err.effect == BusinessEffect.NotApplied -> true
+                        err.effect == BusinessEffect.Unknown || err.effect == BusinessEffect.Partial -> false
+                        err.code == BusinessErrorCode.COMMAND_ATTEMPT_UNCONFIRMED -> false
+                        err.code.status in 400..499 -> true
+                        else -> false
+                    }
+                }
+                BusinessCallFailure.Unconfirmed,
+                BusinessCallFailure.Transient,
+                -> false
+            }
+        }
+        current = current.cause
+    }
+    return false
+}
+
+private fun Throwable.isDefiniteNonAppliedPushFailure(): Boolean {
+    val visited = mutableSetOf<Throwable>()
+    var current: Throwable? = this
+    while (current != null && visited.add(current)) {
+        val pushError = current as? WebPushRequestException
+        if (pushError != null) {
+            val status = pushError.httpStatus
+            return pushError.reason == WebPushRequestException.Reason.Http &&
+                status != null && status in 400..499 && status != 408
+        }
+        current = current.cause
+    }
+    return false
+}
+
+private fun Throwable?.isUnconfirmedWrite(): Boolean =
+    this != null && !isDefiniteNonAppliedBusinessFailure()
 
 private class BrowserCloudHost(private val protocolVersion: String) : CloudBrowserHost {
     private var lastSessionGeneration: Int = 0
@@ -802,9 +1105,16 @@ private class BrowserCloudHost(private val protocolVersion: String) : CloudBrows
         active: Boolean,
         onBfCacheSession: ((String, String) -> Unit)?,
         onFlushPersistence: ((String, JsAny) -> Promise<JsString>)?,
+        onQueryAutoReloadSafety: ((String) -> String)?,
+        onWorkspaceUpgrade: (() -> Unit)?,
     ) {
         if (active && onBfCacheSession != null) {
-            activateBrowserWorkspaceLifecycle(onBfCacheSession, onFlushPersistence)
+            activateBrowserWorkspaceLifecycle(
+                onBfCacheSession,
+                onFlushPersistence,
+                onQueryAutoReloadSafety,
+                onWorkspaceUpgrade,
+            )
         } else {
             deactivateBrowserWorkspaceLifecycle()
         }
@@ -840,10 +1150,14 @@ private class BrowserCloudHost(private val protocolVersion: String) : CloudBrows
     ) {
         withCloudBrowserBusinessClient(protocolVersion) { http ->
             val backendUrl = resolveBrowserBackendUrl("/").trimEnd('/')
+            val mutationTracker = WorkspaceMutationTracker()
             // Subscriptions can reconnect without ever unwinding withWorkspace.
-            val observed = http.withFailureObserver { failure ->
-                if (failure.isConnectionOutage()) requestUpdateCheck(conflict = false)
-            }
+            val observed = TrackingBusinessHttpClient(
+                delegate = http.withFailureObserver { failure ->
+                    if (failure.isConnectionOutage()) requestUpdateCheck(conflict = false)
+                },
+                tracker = mutationTracker,
+            )
             withFrontendApplication(
                 httpFrontendServices(
                     observed,
@@ -857,6 +1171,7 @@ private class BrowserCloudHost(private val protocolVersion: String) : CloudBrows
                             if (failure.isConnectionOutage()) requestUpdateCheck(conflict = false)
                             observer(failure)
                         })
+                        mutationTracker.fileContent = content
                         BrowserEnvironmentFilesPort(global, content)
                     },
                     cache = workspaceCache,
@@ -874,6 +1189,21 @@ private class BrowserCloudHost(private val protocolVersion: String) : CloudBrows
                     app.viewModel,
                     app.sidebarSettings,
                     cancelRequests = { frontendJob.cancel() },
+                    hasActiveMutations = mutationTracker::hasActiveOperation,
+                    hasUnconfirmedWrites = { mutationTracker.unconfirmedWritePending },
+                    quiesceForUpgrade = {
+                        app.reportUnhandledError(
+                            BusinessCallException(
+                                BusinessCallFailure.Reported(
+                                    BusinessError(
+                                        BusinessErrorCode.UPGRADE_REQUIRED,
+                                        "session-426",
+                                        BusinessEffect.NotApplied,
+                                    ),
+                                ),
+                            ),
+                        )
+                    },
                 ) { capabilities, session ->
                     ComposeApplicationScreen(
                         app.viewModel, app.newLineKey, app.sidebarSettings, app.reportUnhandledError,
@@ -1198,7 +1528,19 @@ internal fun CloudBrowserApplication(
                                         host.onWorkspaceActive(true, { diagnostic, kind ->
                                             if (kind == "role-changed") session.exit(WorkspaceExitReason.RoleChanged)
                                             else session.expire(diagnostic)
-                                        }, barrier::flushForBrowser)
+                                        }, barrier::flushForBrowser, { rawToken ->
+                                            encodeAutoReloadSafetyJson(
+                                                session.evaluateAutoReloadSafety(
+                                                    rawSnapshotToken = rawToken,
+                                                    signOutPending = signingOut || signOutRequest != null,
+                                                ),
+                                            )
+                                        }, {
+                                            if (activeWorkspace === session) {
+                                                app.quiesceForUpgrade()
+                                                session.push.requireUpgrade()
+                                            }
+                                        })
                                         if (!exitSignal.isCompleted) activeWorkspace = session
                                         exitSignal.await()
                                     } finally {
@@ -1732,11 +2074,12 @@ private external fun commitBrowserNonWorkspaceUi()
 @JsFun("(current) => current() === true")
 private external fun isCurrentWorkspaceSave(current: JsAny): Boolean
 
-@JsFun("""(onBfCacheSession, onFlushPersistence) => {
+@JsFun("""(onBfCacheSession, onFlushPersistence, onQueryAutoReloadSafety, onWorkspaceUpgrade) => {
     globalThis.kodexBrowserAuth?.setWorkspaceLifecycle?.(true, {
         onBfCacheSession: (diagnostic, kind) => onBfCacheSession(
             String(diagnostic ?? "Session expired."), typeof kind === "string" ? kind : "unknown"
         ),
+        onWorkspaceUpgrade: typeof onWorkspaceUpgrade === "function" ? () => onWorkspaceUpgrade() : null,
         flushPersistence: typeof onFlushPersistence === "function"
             ? (intent, current) => {
                 const mappedIntent = intent === false ? "normal"
@@ -1752,11 +2095,42 @@ private external fun isCurrentWorkspaceSave(current: JsAny): Boolean
                 });
             }
             : null,
+        queryAutoReloadSafety: typeof onQueryAutoReloadSafety === "function"
+            ? (options) => {
+                try {
+                    const token = typeof options?.confirmedSnapshotToken === "string"
+                        ? options.confirmedSnapshotToken
+                        : "";
+                    const raw = String(onQueryAutoReloadSafety(token) ?? "");
+                    if (raw.length === 0) {
+                        return { safe: true, reasons: [], saveFailure: false, retrySaveRequired: false };
+                    }
+                    if (raw.startsWith("{")) {
+                        const parsed = JSON.parse(raw);
+                        const safe = parsed?.safe === true;
+                        const reason = typeof parsed?.reason === "string" && parsed.reason.length > 0
+                            ? parsed.reason
+                            : null;
+                        return {
+                            safe,
+                            reasons: safe ? [] : (reason ? [reason] : ["workspace-unsafe"]),
+                            saveFailure: parsed?.saveFailure === true,
+                            retrySaveRequired: parsed?.retrySaveRequired === true,
+                        };
+                    }
+                    return { safe: false, reasons: [raw], saveFailure: false, retrySaveRequired: false };
+                } catch {
+                    return { safe: false, reasons: ["safety-query-error"], saveFailure: false, retrySaveRequired: false };
+                }
+            }
+            : null,
     });
 }""")
 private external fun activateBrowserWorkspaceLifecycle(
     onBfCacheSession: (String, String) -> Unit,
     onFlushPersistence: ((String, JsAny) -> Promise<JsString>)?,
+    onQueryAutoReloadSafety: ((String) -> String)?,
+    onWorkspaceUpgrade: (() -> Unit)?,
 )
 
 @JsFun("() => { globalThis.kodexBrowserAuth?.setWorkspaceLifecycle?.(false, null); }")
@@ -1799,6 +2173,14 @@ private fun BrowserLocalPersistenceBarrier.flushForBrowser(rawIntent: String, cu
 private fun encodeFlushReceiptJson(result: BrowserPersistenceFlushResult): String = buildJsonObject {
     put("confirmed", result.confirmed)
     put("reason", result.reason)
+    result.snapshotToken?.let { put("snapshotToken", it.toString()) }
+}.toString()
+
+private fun encodeAutoReloadSafetyJson(report: AutoReloadSafetyReport): String = buildJsonObject {
+    put("safe", report.safe)
+    report.reason?.let { put("reason", it) }
+    if (report.saveFailure) put("saveFailure", true)
+    if (report.retrySaveRequired) put("retrySaveRequired", true)
 }.toString()
 
 @JsFun("(onResume) => { globalThis.kodexBrowserAuth?.setKotlinResumeHook?.(onResume); }")

@@ -1453,6 +1453,21 @@ abstract class VerifyWebMathAssetsTask : DefaultTask() {
         val swAsset = byRole.getValue("service-worker").single()
         check(swAsset.sha256 == model.workerHash) { "sw.js SHA-256 does not match model.workerHash" }
 
+        val versionTextAsset = byRole.getValue("version-text").single()
+        check(
+            versionTextAsset.path == "version.txt" &&
+                versionTextAsset.url == "version.txt" &&
+                versionTextAsset.mime == "text/plain" &&
+                versionTextAsset.policy == "entry",
+        ) {
+            "Unexpected version-text manifest entry: $versionTextAsset"
+        }
+        val expectedVersionText = "${expectedProtocolVersion.get()}\n"
+        val actualVersionText = root.resolve("version.txt").readText(Charsets.UTF_8)
+        check(actualVersionText == expectedVersionText) {
+            "version.txt content does not match expected protocol '${expectedProtocolVersion.get()}' plus LF"
+        }
+
         val sqliteClient = byRole.getValue("sqlite-client").single()
         val sqliteDir = root.resolve(sqliteClient.path).parentFile
         WebShellBuildSupport.verifySqliteRelativeClosure(sqliteDir)

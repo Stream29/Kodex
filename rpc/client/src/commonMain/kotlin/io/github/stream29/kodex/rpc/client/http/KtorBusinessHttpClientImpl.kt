@@ -166,6 +166,7 @@ private class KtorBusinessTransport(
                         header(HttpHeaders.Origin, anonymousOrigin)
                     }
                     header(HttpHeaders.XRequestId, request.requestId)
+                    this.headers.remove(BusinessProtocolHeader)
                     header(BusinessProtocolHeader, request.protocol)
                     request.commandNonce?.let { header(BusinessCommandNonceHeader, it) }
                     request.expectedSubject?.let { header(SubjectHeader, it) }

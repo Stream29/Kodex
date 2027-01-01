@@ -60,12 +60,35 @@ internal class BrowserFocusHost(
     private var frame: Int? = null
     private val refresh: (Event) -> Unit = { sync() }
     private val blur: (Event) -> Unit = {
+        BrowserWorkspaceInteractionTracker.setComposing(this, false)
         scenes.revoke()
         allowsRecovery = false
         hostAllowsProjection = false
     }
     private val admit: (Event) -> Unit = { sync(returnToCanvas = true) }
     private val input: (Event) -> Unit = { scenes.advance() }
+    private val onShadowCompositionStart: (Event) -> Unit = { event ->
+        val target = canvas
+        val origin = eventOrigin(event)
+        if (target != null && origin != null && isPrivateInput(target, origin, clipTarget())) {
+            BrowserWorkspaceInteractionTracker.setComposing(this, true)
+        }
+    }
+    private val onShadowCompositionEnd: (Event) -> Unit = { event ->
+        val target = canvas
+        val origin = eventOrigin(event)
+        BrowserWorkspaceInteractionTracker.setComposing(this, false)
+        if (target != null && origin != null && isPrivateInput(target, origin, clipTarget())) {
+            BrowserWorkspaceInteractionTracker.markEditActivity()
+        }
+    }
+    private val onShadowPrivateEdit: (Event) -> Unit = { event ->
+        val target = canvas
+        val origin = eventOrigin(event)
+        if (target != null && origin != null && isPrivateInput(target, origin, clipTarget())) {
+            BrowserWorkspaceInteractionTracker.markEditActivity()
+        }
+    }
     private val onCanvasKey: (Event) -> Unit = { navigate(it as KeyboardEvent, escaped = false) }
     private val onWindowKey: (Event) -> Unit = {
         scenes.advance()
@@ -87,6 +110,10 @@ internal class BrowserFocusHost(
         shadow = shadowRootOf(target)
         shadow?.addEventListener("focusin", refresh)
         shadow?.addEventListener("focusout", refresh)
+        shadow?.addEventListener("compositionstart", onShadowCompositionStart)
+        shadow?.addEventListener("compositionend", onShadowCompositionEnd)
+        shadow?.addEventListener("beforeinput", onShadowPrivateEdit)
+        shadow?.addEventListener("input", onShadowPrivateEdit)
         document.addEventListener("focusin", refresh)
         document.addEventListener("focusout", refresh)
         document.addEventListener("visibilitychange", refresh)
@@ -109,6 +136,11 @@ internal class BrowserFocusHost(
         observer = null
         shadow?.removeEventListener("focusin", refresh)
         shadow?.removeEventListener("focusout", refresh)
+        shadow?.removeEventListener("compositionstart", onShadowCompositionStart)
+        shadow?.removeEventListener("compositionend", onShadowCompositionEnd)
+        shadow?.removeEventListener("beforeinput", onShadowPrivateEdit)
+        shadow?.removeEventListener("input", onShadowPrivateEdit)
+        BrowserWorkspaceInteractionTracker.setComposing(this, false)
         document.removeEventListener("focusin", refresh)
         document.removeEventListener("focusout", refresh)
         document.removeEventListener("visibilitychange", refresh)
@@ -152,6 +184,7 @@ internal class BrowserFocusHost(
             backingScene = scene
             backingRevocation = revocationGeneration
         } else if (!privateInput && !escapedToPage(active)) {
+            BrowserWorkspaceInteractionTracker.setComposing(this, false)
             backing = null
             backingScene = null
         }
@@ -217,7 +250,7 @@ private fun shadowRootOf(canvas: HTMLElement): EventTarget? =
 internal fun escapedToPage(active: HTMLElement?): Boolean =
     js("active === document.body || active === document.documentElement")
 
-private fun eventOrigin(event: KeyboardEvent): HTMLElement? = js("event.composedPath()[0] || null")
+private fun eventOrigin(event: Event): HTMLElement? = js("event.composedPath()[0] || null")
 
 private fun viewportAdmitted(container: HTMLElement): Boolean = js("""{
     if (document.hidden || !document.hasFocus() || !container.isConnected ||

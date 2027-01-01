@@ -9,6 +9,7 @@ import io.github.stream29.kodex.utils.redis.RedisTurnWakeups
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.supervisorScope
 
@@ -104,6 +105,7 @@ private class TurnWakeupWorkerImpl(
     }
 
     private suspend fun handleWakeup(agentIdValue: String): Boolean {
+        currentCoroutineContext().ensureActive()
         val parsedId = agentIdValue.toIntOrNull()?.takeIf { it >= 0 }
         if (parsedId == null) {
             wakeupLogger.warn { "Discarding malformed agent_id='$agentIdValue' from turn wakeup stream" }
@@ -131,6 +133,7 @@ private class TurnWakeupWorkerImpl(
                 wakeupLogger.debug { "Wakeup for agent=${agentId.value} ended via business Stop; acknowledging" }
                 true
             } catch (e: Throwable) {
+                ensureActive()
                 wakeupLogger.warn(e) {
                     "Turn wakeup handler failed for agent=${agentId.value}; leaving pending for recovery"
                 }

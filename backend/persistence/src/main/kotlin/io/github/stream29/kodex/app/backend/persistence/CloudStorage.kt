@@ -49,6 +49,8 @@ import io.github.stream29.kodex.scheduler.contract.EngineOptions
 import io.github.stream29.kodex.scheduler.contract.SchedulerEngine
 import io.github.stream29.kodex.scheduler.postgres.PgTransactionRunner
 import io.github.stream29.kodex.scheduler.postgres.SchedulerDiagnostic
+import io.github.stream29.kodex.scheduler.postgres.beginDrain
+import io.github.stream29.kodex.scheduler.postgres.isRunning
 import io.github.stream29.kodex.scheduler.postgres.postgresScheduler
 import io.github.stream29.kodex.utils.coroutines.cancelAndJoin
 import io.github.stream29.kodex.utils.redis.SharedRedisClient
@@ -311,6 +313,10 @@ public class CloudStorage internal constructor(
 
     @Volatile
     private var stopping: Boolean = false
+    @Volatile
+    private var schedulerDraining: Boolean = false
+    @Volatile
+    private var schedulerInitialized: Boolean = false
     private var scheduleRunnerJob: Job? = null
     private val acpCatalogInvalidationJob: Job = persistenceScope.launch(
         CoroutineName("cloud-acp-catalog-invalidation"),
@@ -1185,34 +1191,77 @@ public class CloudStorage internal constructor(
         }
     }
 
+    public val isSchedulerReady: Boolean
+        get() = !stopping &&
+            !schedulerDraining &&
+            schedulerInitialized &&
+            schedulerEngine?.isRunning() == true &&
+            scheduleRunnerJob?.isActive == true &&
+            !runnerFailure.isCompleted
+
     public fun startScheduleRunner() {
         synchronized(schedulerStartLock) {
-            if (stopping || scheduleRunnerJob != null) return
+            if (stopping || schedulerDraining || scheduleRunnerJob != null) return
             val engine = checkNotNull(schedulerEngine) { "Cannot start a scheduler on a query-only cloud backend." }
             scheduleRunnerJob = persistenceScope.launch(CoroutineName("cloud-l0-scheduler")) {
                 try {
+                    if (stopping || schedulerDraining) return@launch
                     database.suspendTransaction(dispatcher) {
                         ensureCollectEventsJobScheduled()
                     }
+                    if (stopping || schedulerDraining) return@launch
+                    schedulerInitialized = true
                     engine.run()
-                    if (!stopping) error("Cloud scheduler exited unexpectedly.")
+                    if (!stopping && !schedulerDraining) error("Cloud scheduler exited unexpectedly.")
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (failure: Throwable) {
-                    if (!stopping) {
+                    if (!stopping && !schedulerDraining) {
                         runnerFailure.complete(failure)
                     }
                     throw failure
+                } finally {
+                    schedulerInitialized = false
                 }
             }
         }
     }
 
-    public suspend fun shutdownSessions(): Unit = withContext(NonCancellable) {
-        val schedJob = synchronized(schedulerStartLock) {
-            stopping = true
-            scheduleRunnerJob?.also { it.cancel() }
+    /**
+     * Signals the L0 PostgreSQL scheduler to stop new scans and claims without cancelling in-flight
+     * claimed jobs, sharing [schedulerStartLock] to prevent late starts.
+     */
+    public fun beginScheduleDrain() {
+        val engine = synchronized(schedulerStartLock) {
+            schedulerDraining = true
+            schedulerInitialized = false
+            schedulerEngine
         }
+        engine?.beginDrain()
+    }
+
+    /**
+     * Begins scheduler drain and waits naturally for the already-claimed batch to finish heartbeats,
+     * `PgEffect` commits, and final lease checks.
+     */
+    public suspend fun awaitScheduleDrain() {
+        val (engine, schedJob) = synchronized(schedulerStartLock) {
+            schedulerDraining = true
+            schedulerInitialized = false
+            schedulerEngine to scheduleRunnerJob
+        }
+        engine?.beginDrain()
+        schedJob?.join()
+    }
+
+    public suspend fun shutdownSessions(): Unit = withContext(NonCancellable) {
+        val (engine, schedJob) = synchronized(schedulerStartLock) {
+            stopping = true
+            schedulerDraining = true
+            schedulerInitialized = false
+            schedulerEngine to scheduleRunnerJob?.also { it.cancel() }
+        }
+        engine?.beginDrain()
         schedJob?.cancelJobAndJoin()
     }
 

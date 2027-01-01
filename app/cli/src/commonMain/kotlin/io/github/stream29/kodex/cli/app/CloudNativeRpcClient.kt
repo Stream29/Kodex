@@ -196,6 +196,8 @@ internal suspend fun checkCloudBackendHealth(
     try {
         http.prepareGet(backendUrl + CloudHealthPath) {
             expectSuccess = false
+            headers.remove(BusinessProtocolHeader)
+            header(BusinessProtocolHeader, protocolVersion)
         }.execute { response ->
             receivedHeaders = true
             checkCloudBackendHealthResponse(
@@ -264,6 +266,7 @@ internal suspend fun checkCloudBackendSession(http: HttpClient, backendUrl: Stri
         return http.prepareGet(backendUrl + CloudSessionPath) {
             expectSuccess = false
             header(HttpHeaders.Authorization, "Bearer $token")
+            headers.remove(BusinessProtocolHeader)
             header(BusinessProtocolHeader, protocolVersion)
         }.execute { response ->
             receivedHeaders = true

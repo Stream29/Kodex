@@ -22,6 +22,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
@@ -237,8 +240,17 @@ private fun UserInputPasswordField(
     CompositionLocalProvider(LocalTextSelectionColors provides OutlinedTextFieldDefaults.colors().textSelectionColors) {
         BasicTextField(
             value = value,
-            onValueChange = onValueChange,
+            onValueChange = { next ->
+                BrowserWorkspaceInteractionTracker.markEditActivity()
+                onValueChange(next)
+            },
             modifier = modifier.then(focus)
+                .onPreviewKeyEvent { event ->
+                    if (event.type == KeyEventType.KeyDown) {
+                        BrowserWorkspaceInteractionTracker.markEditActivity()
+                    }
+                    false
+                }
                 .semantics(mergeDescendants = true) { contentDescription = label }
                 .padding(top = 8.dp)
                 .defaultMinSize(minHeight = OutlinedTextFieldDefaults.MinHeight),
@@ -250,7 +262,10 @@ private fun UserInputPasswordField(
             ),
             cursorBrush = SolidColor(colors.primary),
             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = ImeAction.Done),
-            keyboardActions = KeyboardActions(onDone = { onDone() }),
+            keyboardActions = KeyboardActions(onDone = {
+                BrowserWorkspaceInteractionTracker.markEditActivity()
+                onDone()
+            }),
             interactionSource = interactions,
             decorationBox = { field ->
                 OutlinedTextFieldDefaults.DecorationBox(

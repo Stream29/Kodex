@@ -1,5 +1,10 @@
-# Kodex Worker Deployment (x1, Recreate) + internal ClusterIP Service on 8081.
+# Kodex Worker Deployment (steady-state x1, Recreate) + internal ClusterIP Service on 8081.
 # Never expose kodex-worker publicly; port 8081 serves private /healthz and /readyz only.
+# Keep Recreate in the base manifest to preserve the legacy stop-the-world path and forbid
+# permanent dual Workers. For approved ZD36 §2A.3 serial cross-version upgrades, change only
+# spec.strategy to RollingUpdate(maxSurge=1, maxUnavailable=0) without altering the Pod template,
+# roll the image 1->2->1 (new Ready before old exits), verify old termination/connections, and
+# restore Recreate per deploy/k8s/README.md.
 apiVersion: v1
 kind: Service
 metadata:
@@ -27,6 +32,9 @@ metadata:
     app.kubernetes.io/part-of: kodex
 spec:
   replicas: 1
+  # Steady-state Recreate (legacy stop-the-world default; never run permanent dual Workers).
+  # ZD36 serial rollout switches strategy alone to RollingUpdate(maxSurge=1, maxUnavailable=0)
+  # before rolling image 1->2->1, then returns to Recreate (see deploy/k8s/README.md).
   strategy:
     type: Recreate
   selector:

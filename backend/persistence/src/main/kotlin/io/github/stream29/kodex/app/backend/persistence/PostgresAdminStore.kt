@@ -998,7 +998,10 @@ public class PostgresAdminStore(
      * Scans and finalizes only fenced tenants (`tenants.deleting_at IS NOT NULL`) with zero remaining users.
      * Active zero-member tenants are never deleted.
      */
-    public suspend fun finishPendingTenantDeletions(): List<AdminTenantDeletionFinishResult> {
+    public suspend fun finishPendingTenantDeletions(
+        shouldStop: () -> Boolean = { false },
+    ): List<AdminTenantDeletionFinishResult> {
+        if (shouldStop()) return emptyList()
         val candidates = database.suspendTransaction {
             val conn = connection.connection as Connection
             conn.createStatement().use { stmt ->
@@ -1013,16 +1016,18 @@ public class PostgresAdminStore(
                 }
             }
         }
-        return candidates.mapNotNull { (tenantId, deletingAt) ->
+        val finished = mutableListOf<AdminTenantDeletionFinishResult>()
+        for ((tenantId, deletingAt) in candidates) {
+            if (shouldStop()) break
             try {
-                finishTenantDeletion(tenantId, deletingAt)
+                finishTenantDeletion(tenantId, deletingAt)?.let(finished::add)
             } catch (failure: Exception) {
                 adminStoreLogger.warn(credentialFailure("Finalizing tenant deletion", failure)) {
                     "Tenant ${tenantId.value} remains fenced for retry."
                 }
-                null
             }
         }
+        return finished
     }
 
     private suspend fun finishTenantDeletion(

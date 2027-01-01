@@ -44,7 +44,7 @@ data:
         header_up -Front-End-Https
     }
 
-    (edge) {
+    (edge_api) {
         reverse_proxy {
             import api
             header_up Host {args[0]}
@@ -68,11 +68,11 @@ data:
         route {
             handle @ecs {
                 respond @invalid 403
-                import edge kodex.stream0.top 443
+                import edge_api kodex.stream0.top 443
             }
             handle @compat {
                 respond @invalid 403
-                import edge macbook-pro.tailb2d261.ts.net:8443 8443
+                import edge_api macbook-pro.tailb2d261.ts.net:8443 8443
             }
             handle @probe {
                 reverse_proxy {
@@ -82,6 +82,11 @@ data:
                     header_up -X-Forwarded-Host
                     header_up -X-Forwarded-Proto
                     header_up -X-Forwarded-Port
+                    header_down X-Kodex-L7-Stage "a-only"
+                    header_down X-Kodex-L7-Generation "steady-a-only"
+                    header_down X-Kodex-L7-Source-Version "none"
+                    header_down X-Kodex-L7-Target-Version "steady"
+                    header_down X-Kodex-L7-Bridge-Deadline "0"
                 }
             }
             respond 403
@@ -97,6 +102,24 @@ spec:
   podSelector:
     matchLabels:
       app.kubernetes.io/name: kodex-api
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: kodex-l7
+      ports:
+        - {protocol: TCP, port: 8443}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: kodex-bridge-from-l7
+  namespace: kodex
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: kodex-bridge
   policyTypes: [Ingress]
   ingress:
     - from:
@@ -142,6 +165,12 @@ spec:
               app.kubernetes.io/name: kodex-api
       ports:
         - {protocol: TCP, port: 8443}
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: kodex-bridge
+      ports:
+        - {protocol: TCP, port: 8443}
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -179,11 +208,14 @@ spec:
           image: caddy:2.11.7-alpine@sha256:04913b1da43339a40ad1ea87827d70a576ac5aa6cf674c6e24fdca675887533a
           # The image binary carries cap_net_bind_service=ep. Copy without xattrs
           # so exec works with an empty capability bounding set on port 9443.
+          # --watch reloads single-file directory projections from ConfigMap/kodex-l7
+          # while retaining admin off and zero exec; verify loaded stage headers on
+          # restricted internal GET /healthz and /readyz before advancing stages.
           command: ["/bin/sh", "-ec"]
           args:
             - |
               cp /usr/bin/caddy /tmp/caddy
-              exec /tmp/caddy run --config /etc/caddy/Caddyfile --adapter caddyfile
+              exec /tmp/caddy run --config /etc/caddy/Caddyfile --adapter caddyfile --watch
           env:
             - {name: XDG_CONFIG_HOME, value: /tmp/config}
             - {name: XDG_DATA_HOME, value: /tmp/data}
@@ -222,6 +254,10 @@ spec:
         - name: config
           configMap:
             name: kodex-l7
+            # Single-file directory projection (no subPath) so kubelet atomic symlink swap triggers --watch.
+            items:
+              - key: Caddyfile
+                path: Caddyfile
         - name: tailnet-tls
           secret:
             secretName: kodex-tailnet-tls

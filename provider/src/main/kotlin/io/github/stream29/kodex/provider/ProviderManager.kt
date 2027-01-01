@@ -59,6 +59,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
@@ -67,6 +68,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.retryWhen
 import kotlinx.coroutines.isActive
@@ -114,7 +116,10 @@ public class ProviderManager(
     private var loadedRecordsRevision = 0L
     private var lastPublishedRecordsRevision = -1L
     private var lastPublishedSnapshots: Map<String, ProviderCatalogSnapshot> = emptyMap()
+    private val oauthRefreshLock = Any()
     private var oauthRefreshJob: Job? = null
+    @Volatile private var oauthRefreshDraining = false
+    private val oauthDrainSignal = MutableStateFlow(false)
     @Volatile private var closed = false
 
     internal val catalogManager: MultiProviderModelCatalogManager =
@@ -210,15 +215,15 @@ public class ProviderManager(
 
     /**
      * Starts the periodic OAuth token refresh loop if not already running and returns its [Job],
-     * or `null` if this manager has been closed. Intended for `worker` / `all` roles.
+     * or `null` if this manager has been closed or has begun draining OAuth refreshes.
+     * Intended for `worker` / `all` roles.
      */
-    @Synchronized
-    public fun startOAuthRefreshLoop(): Job? {
-        if (closed) return null
+    public fun startOAuthRefreshLoop(): Job? = synchronized(oauthRefreshLock) {
+        if (closed || oauthRefreshDraining) return null
         val existing = oauthRefreshJob
         if (existing != null && existing.isActive) return existing
-        return childScope.launch {
-            while (currentCoroutineContext().isActive) {
+        childScope.launch {
+            while (currentCoroutineContext().isActive && !oauthRefreshDraining && !closed) {
                 try {
                     refreshAllDueOAuth()
                 } catch (cancelled: CancellationException) {
@@ -228,9 +233,60 @@ public class ProviderManager(
                         "Retrying provider maintenance next cycle."
                     }
                 }
-                waitMaintenance()
+                awaitNextMaintenanceOrDrain()
             }
         }.also { oauthRefreshJob = it }
+    }
+
+    /**
+     * Signals the periodic OAuth refresh loop to stop claiming new credentials and wakes any idle
+     * maintenance delay without cancelling an already-claimed token exchange.
+     */
+    public fun beginOAuthRefreshDrain() {
+        synchronized(oauthRefreshLock) {
+            oauthRefreshDraining = true
+        }
+        oauthDrainSignal.value = true
+    }
+
+    /**
+     * Begins OAuth refresh drain and waits naturally for the periodic loop (and any already-claimed
+     * exchange settling via its `claimToken`) to exit without cancellation.
+     */
+    public suspend fun awaitOAuthRefreshDrain() {
+        val job = synchronized(oauthRefreshLock) {
+            oauthRefreshDraining = true
+            oauthRefreshJob
+        }
+        oauthDrainSignal.value = true
+        job?.join()
+    }
+
+    /** Cancels and joins the periodic OAuth refresh loop (used on drain timeout fallback). */
+    public suspend fun cancelOAuthRefreshLoop() {
+        val job = synchronized(oauthRefreshLock) {
+            oauthRefreshDraining = true
+            oauthRefreshJob
+        }
+        oauthDrainSignal.value = true
+        job?.cancel()
+        job?.join()
+    }
+
+    private suspend fun awaitNextMaintenanceOrDrain() {
+        if (oauthRefreshDraining || closed) return
+        coroutineScope {
+            val waiter = launch { waitMaintenance() }
+            val drainWatcher = launch {
+                oauthDrainSignal.first { it }
+                waiter.cancel()
+            }
+            try {
+                waiter.join()
+            } finally {
+                drainWatcher.cancel()
+            }
+        }
     }
 
     private fun launchCatalogReconcileLoop() {
@@ -652,10 +708,12 @@ public class ProviderManager(
     }
 
     public suspend fun refreshAllDueOAuth() {
+        if (oauthRefreshDraining || closed) return
         val rows = providerMutations.withLock { loadAndSyncProviders() }
         val now = clock.now()
         var mutated = false
         for (record in rows) {
+            if (oauthRefreshDraining || closed) break
             if (record.protocol != ProviderProtocol.ChatGptOAuth) continue
             currentCoroutineContext().ensureActive()
             try {
@@ -663,6 +721,7 @@ public class ProviderManager(
                 val lastRefresh = record.lastRefreshAt ?: record.createdAt
                 val refreshAt = subscriptionRefreshAt(tokens, lastRefresh)
                 if (record.health == ProviderHealth.Active && refreshAt > now) continue
+                if (oauthRefreshDraining || closed) break
 
                 when (val claimResult = repository.tryClaimOAuthRefresh(record.id, clock.now())) {
                     is OAuthRefreshClaimResult.Skip -> {
@@ -684,7 +743,7 @@ public class ProviderManager(
                 }
             }
         }
-        if (mutated) syncFromRepository()
+        if (mutated && !closed) syncFromRepository()
     }
 
     private suspend fun executeClaimedOAuthRefresh(
@@ -892,7 +951,11 @@ public class ProviderManager(
     override fun close() {
         if (closed) return
         closed = true
-        oauthRefreshJob = null
+        synchronized(oauthRefreshLock) {
+            oauthRefreshDraining = true
+            oauthRefreshJob = null
+        }
+        oauthDrainSignal.value = true
         usageStores.values.forEach { runCatching { it.store.close() } }
         usageStores.clear()
         runCatching { catalogManager.close() }

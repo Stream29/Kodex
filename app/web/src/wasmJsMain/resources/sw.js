@@ -1157,6 +1157,7 @@ async function handleRevalidateRelease(currentDocRelease = null) {
     if (!opened) {
         return {
             revoked: false,
+            currentRelease: null,
             pointerSafe: computePointerSafe(null, validDocRelease, { noCacheOrCurrent: true }),
             reason: "no-cache",
         };
@@ -1166,6 +1167,7 @@ async function handleRevalidateRelease(currentDocRelease = null) {
     if (!currentBefore) {
         return {
             revoked: false,
+            currentRelease: null,
             pointerSafe: computePointerSafe(null, validDocRelease, { noCacheOrCurrent: true }),
             reason: "no-current",
         };
@@ -1246,6 +1248,7 @@ async function handlePrepareUpdate({ release, protocol, currentRelease }) {
                     committed: true,
                     pointerSafe: true,
                     serverRelease: targetRelease,
+                    protocol: targetProtocol,
                 };
             }
         }
@@ -1258,13 +1261,14 @@ async function handlePrepareUpdate({ release, protocol, currentRelease }) {
         fontBuffers: null,
         deferGc: true,
     });
-    if (staged?.ok && staged?.committed) {
+    if (staged?.ok && staged?.committed === true && staged.release === targetRelease) {
         return {
             ok: true,
             mode: "committed",
             committed: true,
             pointerSafe: true,
-            serverRelease: staged.release || targetRelease,
+            serverRelease: targetRelease,
+            protocol: targetProtocol,
         };
     }
 
@@ -1276,6 +1280,7 @@ async function handlePrepareUpdate({ release, protocol, currentRelease }) {
         committed: false,
         pointerSafe: revalidated.pointerSafe === true,
         revoked: revalidated.revoked === true,
+        currentRelease: revalidated.currentRelease ?? null,
         serverRelease: revalidated.serverRelease ?? staged?.serverRelease ?? null,
         reason: staged?.reason || revalidated.reason || "stage-not-committed",
     };
@@ -1372,7 +1377,8 @@ function isBypassPath(relPath) {
     if (relPath.startsWith("rpc/") || relPath.startsWith("agent/") || relPath.startsWith("downloads/") || relPath.startsWith("connect.")) {
         return true;
     }
-    if (relPath === "sw.js" || relPath === "asset-manifest.json" || relPath === "version.txt") return true;
+    if (relPath === "sw.js" || relPath === "asset-manifest.json" || relPath === "version.txt" ||
+        relPath === "readyz" || relPath === "healthz") return true;
     if (relPath.startsWith("sqlite/") ||
         relPath === "kodex-sqlite-client.js" ||
         relPath === "kodex-sqlite.worker.js" ||

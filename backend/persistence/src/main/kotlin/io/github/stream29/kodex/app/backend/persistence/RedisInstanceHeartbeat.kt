@@ -48,7 +48,7 @@ public suspend fun publishClusterInstanceHeartbeat(
     role: String,
     version: String,
     clock: Clock = Clock.System,
-    isReady: () -> Boolean,
+    isReady: suspend () -> Boolean,
     isDraining: () -> Boolean,
     sseStreams: () -> Int,
     activeAgentsLocal: () -> Int = { 0 },

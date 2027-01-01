@@ -156,6 +156,9 @@ public interface NewSessionViewModel : ExecutionSettingsEditor, AutoCloseable {
     /** True from application admission until the New Session command completes, even if its caller unmounts. */
     public val submitting: StateFlow<Boolean>
         get() = idleNewSessionSubmission
+    /** True while an in-memory retry target for a previously created root awaits first-turn admission. */
+    public val hasPendingFirstSubmit: Boolean
+        get() = false
     public fun refreshAcpClients(): Unit = Unit
     /** Live inventory of execution environments from the connected Backend. */
     public val environments: StateFlow<List<EnvironmentDescriptor>>

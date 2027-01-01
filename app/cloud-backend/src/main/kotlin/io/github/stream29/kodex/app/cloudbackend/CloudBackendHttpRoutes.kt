@@ -122,8 +122,21 @@ internal suspend fun runReadinessChecks(
     val pgOk = pg.await()
     val redisOk = redis.await()
     val workerOk = worker?.await()
-    val ready = pgOk && redisOk && workerOk != false && !isDraining()
-    ReadyzResponse(if (ready) "ready" else "not_ready", protocolVersion, pgOk, redisOk, workerOk)
+    val workerStillReady = checkTurnWakeupWorker?.let { recheck ->
+        if (workerOk == true) {
+            try {
+                withTimeoutOrNull(timeout) { recheck() } == true
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                false
+            }
+        } else {
+            workerOk
+        }
+    }
+    val ready = pgOk && redisOk && workerStillReady != false && !isDraining()
+    ReadyzResponse(if (ready) "ready" else "not_ready", protocolVersion, pgOk, redisOk, workerStillReady)
 }
 
 private val httpRoutesLogger = KotlinLogging.logger {}

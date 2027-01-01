@@ -10,6 +10,7 @@ import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
 import io.github.stream29.kodex.app.web.renderer.ui.BrowserFocusHost
+import io.github.stream29.kodex.app.web.renderer.ui.BrowserWorkspaceInteractionTracker
 
 internal val LocalSceneFocusScope = staticCompositionLocalOf<SceneFocusScope?> { null }
 
@@ -30,10 +31,12 @@ internal class SceneFocusHost(val browser: BrowserFocusHost?) {
 
     fun enter(scope: SceneFocusScope) {
         layers.add(scope)
+        BrowserWorkspaceInteractionTracker.syncModalScope(scope, attached = true)
         revoke()
     }
 
     fun exit(scope: SceneFocusScope) {
+        BrowserWorkspaceInteractionTracker.syncModalScope(scope, attached = false)
         if (layers.remove(scope)) revoke()
     }
 }
@@ -106,7 +109,10 @@ internal class SceneFocusScope(
             host.enter(this@SceneFocusScope)
             onDispose { host.exit(this@SceneFocusScope) }
         }
-        SideEffect { enabled = expanded }
+        SideEffect {
+            enabled = expanded
+            BrowserWorkspaceInteractionTracker.syncModalScope(this, attached = true)
+        }
         // Leave explicit initial focus, disclosure and row restoration a two-frame head start.
         // The only renderer-less entry in the viewport is the theme's font failure page.
         // An isolated offscreen renderer (for example a history list) has no such page.
